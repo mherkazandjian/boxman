@@ -4,7 +4,6 @@
 import contextlib
 import hashlib
 import os
-import re
 import secrets
 import shlex
 from urllib.parse import urlparse
@@ -562,11 +561,6 @@ class ImagesMixin:
             # Repair ownership in place so it stays usable; a failure here is
             # not fatal — the entry is left intact either way.
             self._take_ownership(entry.path, my_uid, my_gid)
-
-    #: MAC spelling accepted for a direct-boot VM's ``networks[].mac`` — the
-    #: same one ``dhcp.hosts`` reservations use (providers/libvirt/net.py), so a
-    #: pinned NIC and its reservation are guaranteed to compare equal.
-    _MAC_RE = re.compile(r'[0-9a-f]{1,2}(:[0-9a-f]{1,2}){5}')
 
     @staticmethod
     def _is_diskless_boot(vm_info: dict) -> bool:
@@ -1447,10 +1441,6 @@ class ImagesMixin:
             })
         return specs
 
-    def _resolved_network_names(self, cluster_name: str, vm_info: dict) -> list[str]:
-        """Fully-qualified libvirt names for a VM's ``networks:`` (first-NIC list)."""
-        return [s["name"] for s in self._resolved_network_specs(cluster_name, vm_info)]
-
     def _resolve_iso_config(self, full_vm_names: set | None = None) -> None:
         """Resolve ISO/cdrom/network references for direct-boot VMs, in place.
 
@@ -1502,12 +1492,10 @@ class ImagesMixin:
             for cluster_name, cluster, vm_name, vm_info in targets:
                 resolved = self._inject_resolved_iso(vm_info, resolved_isos)
                 if self._is_diskless_boot(resolved):
-                    # Specs, not names. `_resolved_network_names` is the
-                    # names-only wrapper over this one, and the {name, mac}
-                    # form is what carries a pinned MAC through to virt-install
-                    # -- taking the wrapper here would drop every pin without
-                    # failing anywhere until a DHCP reservation quietly stopped
-                    # matching its NIC.
+                    # Specs, not names. The {name, mac} form is what carries a
+                    # pinned MAC through to virt-install -- taking only the
+                    # names here would drop every pin without failing anywhere
+                    # until a DHCP reservation quietly stopped matching its NIC.
                     resolved["_resolved_networks"] = self._resolved_network_specs(
                         cluster_name, resolved)
                 cluster["vms"][vm_name] = resolved

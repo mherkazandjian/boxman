@@ -1644,12 +1644,10 @@ class TestManagerDispatch:
     def test_all_lifecycle_helpers_route_to_session(self):
         manager, dc = self._mixed_manager()
         manager.stop_compose_clusters()
-        manager.start_compose_clusters()
         manager.deprovision_compose_clusters()
         manager.destroy_compose_clusters()
         assert dc.calls == [
             ("stop", "svc"),
-            ("start", "svc"),
             ("down", "svc"),
             ("destroy", "svc"),
         ]
@@ -2000,7 +1998,6 @@ class TestFlowWiring:
         monkeypatch.setattr(m, "ensure_templates_exist", lambda *a, **k: True)
         monkeypatch.setattr(m, "_find_existing_project_vms", lambda *a, **k: [])
         monkeypatch.setattr(m, "_get_vm_states", lambda *a, **k: {})
-        monkeypatch.setattr(m, "get_connect_info", lambda *a, **k: True)
         # record the ordering-relevant hooks
         monkeypatch.setattr(m, "configure_and_start_vms", lambda: order.append("vms"))
         monkeypatch.setattr(m, "ensure_shared_bridges", lambda: order.append("bridges"))
@@ -2008,8 +2005,7 @@ class TestFlowWiring:
         monkeypatch.setattr(m, "ensure_netlab_up", lambda: order.append("netlab_up"))
         monkeypatch.setattr(m, "destroy_netlab", lambda: order.append("netlab_down"))
         for hook in ["provision_compose_clusters", "stop_compose_clusters",
-                     "start_compose_clusters", "deprovision_compose_clusters",
-                     "destroy_compose_clusters"]:
+                     "deprovision_compose_clusters", "destroy_compose_clusters"]:
             monkeypatch.setattr(m, hook, (lambda h: lambda: order.append(h))(hook))
 
     def test_provision_brings_compose_up_after_vms_before_netlab(self, monkeypatch):

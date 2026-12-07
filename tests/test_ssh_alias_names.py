@@ -221,7 +221,7 @@ class TestEverySiteThatNamesTheVmForSsh:
         manager = self._manager(tmp_path)
         manager._try_add_ssh_key = MagicMock(return_value=True)
 
-        assert manager.add_ssh_keys_to_vms() is True
+        assert manager._push_ssh_keys() == []
 
         assert [c.kwargs["hostname"] for c in manager._try_add_ssh_key.call_args_list] == [
             "lab_myvm"]

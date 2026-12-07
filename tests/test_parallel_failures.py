@@ -629,15 +629,6 @@ class TestUpdateParallelFailures:
         assert any("failed" in msg and "node01" in msg for msg in errors)
 
 
-class TestGetConnectInfo:
-
-    def test_crashed_child_does_not_deadlock(self):
-        """A worker that raises must not hang the parent on queue.get()."""
-        mgr = _manager()
-        mgr.provider.get_vm_ip_addresses.side_effect = RuntimeError("virsh down")
-        assert mgr.get_connect_info() is False
-
-
 def _big_payload_worker(size):
     # Returns more than a pipe buffer's worth of data. The old
     # join-then-drain loop deadlocked here: the child blocked in the queue

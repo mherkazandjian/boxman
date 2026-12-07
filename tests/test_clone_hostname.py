@@ -192,7 +192,7 @@ class TestSshAliasOfANullHostname:
         manager = self._manager(tmp_path)
         manager._try_add_ssh_key = MagicMock(return_value=True)
 
-        assert manager.add_ssh_keys_to_vms() is True
+        assert manager._push_ssh_keys() == []
 
         pushed = [c.kwargs["hostname"]
                   for c in manager._try_add_ssh_key.call_args_list]

@@ -193,20 +193,6 @@ class ComposeMixin:
             lambda name, cfg: self.session_for_cluster(name).stop_cluster(name, cfg))
         self._raise_for_compose_failures(failed, 'stop')
 
-    def start_compose_clusters(self) -> None:
-        """``docker compose start`` every docker-compose cluster.
-
-        Reserved API surface for the later control-verb phase (a cheaper,
-        no-recreate ``start`` after ``stop``). Not wired into a flow yet:
-        ``up``-after-``down`` currently reconciles via
-        :meth:`provision_compose_clusters` (``up -d --wait``), which also
-        starts stopped containers and re-asserts readiness.
-        """
-        failed = self._for_each_compose_cluster(
-            'start',
-            lambda name, cfg: self.session_for_cluster(name).start_cluster(name, cfg))
-        self._raise_for_compose_failures(failed, 'start')
-
     def deprovision_compose_clusters(self) -> None:
         """``docker compose down`` every docker-compose cluster (keep volumes).
 
