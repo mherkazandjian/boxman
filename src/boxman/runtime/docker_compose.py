@@ -324,19 +324,6 @@ class DockerComposeRuntime(RuntimeBase):
             out.append((source, destination, "ro" not in options))
         return out
 
-    @classmethod
-    def _declared_mount_pairs(cls, volumes) -> set[tuple[str, str]]:
-        """The ``(source, destination)`` pairs that are declared *writable*.
-
-        Read-only entries are excluded because every mount boxman injects
-        needs to be writable, and a ``ro`` declaration of the same pair does
-        not satisfy that — it merely used to hide it, so injection skipped
-        the mount and the readiness check then rejected the container for
-        the very mapping it had refused to add (#164 FB-2 review).
-        """
-        return {(src, dst) for src, dst, writable
-                in cls._declared_mounts(volumes) if writable}
-
     def _mounts_to_add(self, volumes,
                        wanted: list[tuple[str, str]]) -> list[str]:
         """
@@ -832,18 +819,6 @@ class DockerComposeRuntime(RuntimeBase):
                 # (#164 FB-2 review).
                 require_writable=False)
         ]
-
-    def _state_is_persisted(self) -> bool:
-        """
-        Whether libvirt's state already lives outside the writable layer.
-
-        A live container answers from its own mount table; only when that
-        cannot be read does the marker decide.
-        """
-        pending = self._unpersisted_trees()
-        if pending is not None:
-            return not pending
-        return os.path.isfile(self._state_marker_path())
 
     def _destination_is_complete(self) -> bool:
         """Whether every state tree is present at the destination."""

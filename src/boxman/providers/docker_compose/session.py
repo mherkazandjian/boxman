@@ -67,7 +67,7 @@ class _FileFirstRunner:
     #: left the container running, and a label-only retry then stopped it
     #: without the hook and reported success. A failed hook is exactly the
     #: file-defined behaviour that must not be silently dropped (#164 NET-C1).
-    _RETRYABLE = ("ps", "ps_json")
+    _RETRYABLE = ("ps_json",)
 
     def __init__(self, primary, label_only, cluster_name, compose_file,
                  logger) -> None:
@@ -144,8 +144,7 @@ class DockerComposeSession(SessionConfigMixin):
     def start_cluster(self, cluster_name: str, cluster_cfg: dict[str, Any]) -> bool:
         """``docker compose start`` — reserved API surface for the later
         control-verb phase; not driven by a flow yet (``up``-after-``down``
-        reconciles via :meth:`up_cluster`). See
-        ``BoxmanManager.start_compose_clusters``."""
+        reconciles via :meth:`up_cluster`)."""
         runner, _wd, _cf = self._teardown_runner(cluster_name, cluster_cfg)
         self.logger.info(f"[{cluster_name}] docker compose start")
         return self._check(cluster_name, "start", runner.start())
