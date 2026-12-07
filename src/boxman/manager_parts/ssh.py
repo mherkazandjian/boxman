@@ -258,41 +258,6 @@ def _no_password(value) -> bool:
 
 class SSHMixin:
 
-    def get_connect_info(self) -> bool:
-        """
-        Gather connection information for all VMs in all clusters.
-
-        Queries all VMs in parallel and returns True only if every VM has at
-        least one IP address.
-
-        Returns:
-            True if all VMs have at least one IP address, False otherwise
-        """
-        prj_name = f'bprj__{self.config["project"]}__bprj'
-        vm_names = [
-            f"{prj_name}_{cluster_name}_{vm_name}"
-            for cluster_name, cluster in self._vm_clusters.items()
-            for vm_name in cluster['vms']
-        ]
-
-        def _check(full_vm_name):
-            return self.session_for_vm(full_vm_name).get_vm_ip_addresses(full_vm_name)
-
-        # Routed through _run_parallel: a crashed child can no longer
-        # deadlock the parent on a blocking result_queue.get().
-        results, _failures = self._run_parallel(
-            [(n, _check, (n,)) for n in vm_names],
-            op_label='ip address check')
-
-        all_vms_have_ip = True
-        for full_vm_name in vm_names:
-            ips = results.get(full_vm_name)
-            if not ips:
-                all_vms_have_ip = False
-                self.logger.warning(f"vm {full_vm_name} does not have an ip address yet")
-
-        return all_vms_have_ip
-
     def connect_info(self) -> None:
         """
         Display connection information for all VMs in all clusters.
@@ -856,19 +821,6 @@ class SSHMixin:
             FileNotFoundError: If the referenced file does not exist.
         """
         return resolve_reference(value)
-
-    def add_ssh_keys_to_vms(self) -> bool:
-        """
-        Add the generated SSH public key to all VMs to enable password-less login.
-
-        Uses sshpass to add the public key to each VM using the admin password.
-        Every VM is treated as running; :meth:`setup_ssh_access` passes
-        :meth:`_push_ssh_keys` the VMs' states instead.
-
-        Returns:
-            bool: True if all VMs received the key successfully, False otherwise
-        """
-        return not self._push_ssh_keys()
 
     def _push_ssh_keys(self,
                        vm_states: dict[str, str] | None = None,

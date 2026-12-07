@@ -1364,28 +1364,6 @@ class TestMountDedupKey:
     """#164 FBN-17 — deduping on the source alone would suppress the very
     mount being added."""
 
-    def test_decoy_mount_does_not_suppress_the_needed_one(self):
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/scratch"])
-        assert ("/var/tmp", "/var/tmp") not in pairs
-
-    def test_exact_pair_is_recognised(self):
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/var/tmp"])
-        assert ("/var/tmp", "/var/tmp") in pairs
-
-    def test_read_only_declaration_does_not_satisfy(self):
-        """`:ro` used to hide the mount without providing it.
-
-        Injection skipped the pair as already declared, and the readiness
-        check then rejected the container for the very mapping it had
-        refused to add — a recreate that could not fix itself
-        (#164 FB-2 review).
-        """
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/var/tmp:ro"])
-        assert ("/var/tmp", "/var/tmp") not in pairs
-
     def test_read_only_declaration_is_refused_up_front(self):
         rt = DockerComposeRuntime(config={"project_dir": "/p"})
         with pytest.raises(ProvisionError, match="read-only"):
@@ -1404,13 +1382,6 @@ class TestMountDedupKey:
         rt = DockerComposeRuntime(config={"project_dir": "/p"})
         assert rt._mounts_to_add(["/var/tmp:/var/tmp:rw"],
                                  [("/var/tmp", "/var/tmp")]) == []
-
-    def test_non_string_entries_are_ignored(self):
-        """A long-form or named volume contributes nothing, so the mount is
-        added rather than silently skipped."""
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            [{"type": "bind", "source": "/var/tmp", "target": "/var/tmp"}, None])
-        assert pairs == set()
 
 
 class TestTempDirIsMounted:

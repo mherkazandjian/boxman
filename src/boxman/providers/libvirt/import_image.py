@@ -491,7 +491,7 @@ class ImageImporter:
             raise ImageImportError(f"{key} not found: {path}")
         return path
 
-    def import_image(self, package_url: str = None, vm_name: str = None) -> None:
+    def import_image(self, vm_name: str = None) -> None:
         """
         Import and initialize a VM from a manifest and its siblings.
 
@@ -500,7 +500,6 @@ class ImageImporter:
         a half-built vm directory behind to block the retry.
 
         Args:
-            package_url: unused; kept for signature compatibility
             vm_name: Name for the new VM
 
         Returns:

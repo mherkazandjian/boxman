@@ -1,7 +1,6 @@
 """Inspection and ad-hoc execution handlers (ps, show-conf, run-task, ...) for BoxmanManager."""
 
 import json
-import os
 
 import yaml
 
@@ -292,17 +291,10 @@ class MiscMixin:
         as_json = getattr(cli_args, 'json', False)
 
         # The text load_config() rendered, when this manager did the load.
-        # Preferred over the on-disk dump: the dump is best-effort and is
-        # absent on a read-only config dir (#164 CL-C1), and when both
-        # exist the in-memory copy is the one that was actually parsed.
+        # The on-disk dump is not read back: it is best-effort and is absent
+        # on a read-only config dir (#164 CL-C1), and the in-memory copy is
+        # the one that was actually parsed.
         rendered_config = getattr(self, 'rendered_config_text', None)
-        if rendered_config is None and self.config_path:
-            config_dir = os.path.dirname(os.path.abspath(self.config_path))
-            config_basename = os.path.splitext(os.path.basename(self.config_path))[0]
-            rendered_path = os.path.join(config_dir, f"{config_basename}.rendered.yml")
-            if os.path.isfile(rendered_path):
-                with open(rendered_path) as fobj:
-                    rendered_config = fobj.read()
 
         if as_json:
             output = {

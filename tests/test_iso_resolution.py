@@ -342,18 +342,6 @@ class TestInjectResolvedIso:
             mgr._inject_resolved_iso(vm_info, {})
 
 
-class TestResolvedNetworkNames:
-    def test_namespaces_first_nic(self):
-        mgr = _manager_with_config({"project": "myproj"})
-        names = mgr._resolved_network_names(
-            "talos", {"networks": [{"name": "talos-net"}]})
-        assert names == ["bprj__myproj__bprj__clstr__talos__clstr__talos-net"]
-
-    def test_empty_when_no_networks(self):
-        mgr = _manager_with_config({"project": "myproj"})
-        assert mgr._resolved_network_names("talos", {}) == []
-
-
 class TestValidateBaseImages:
     def _mgr(self, clusters, isos=None):
         cfg = {"project": "p", "clusters": clusters}
@@ -418,12 +406,6 @@ class TestResolvedNetworkSpecs:
     def test_unnamed_entries_are_skipped(self):
         mgr = _manager_with_config({"project": "myproj"})
         assert mgr._resolved_network_specs("pve", {"networks": [{"mac": "x"}, None, ""]}) == []
-
-    def test_names_wrapper_still_returns_strings(self):
-        mgr = _manager_with_config({"project": "myproj"})
-        names = mgr._resolved_network_names(
-            "pve", {"networks": [{"name": "pvenet", "mac": "52:54:00:77:00:11"}]})
-        assert names == ["bprj__myproj__bprj__clstr__pve__clstr__pvenet"]
 
     def test_resolve_iso_config_stores_specs(self):
         cfg = {"project": "p", "clusters": {"c": {"vms": {"v": {

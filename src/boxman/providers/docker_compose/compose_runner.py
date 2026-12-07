@@ -78,13 +78,6 @@ class ComposeRunner:
                 "install it or upgrade Docker."
             )
 
-    def available(self) -> bool:
-        """Whether ``docker`` and the Compose v2 plugin can be invoked."""
-        if shutil.which("docker") is None:
-            return False
-        return run(f"{self._sudo}docker compose version",
-                   hide=True, warn=True).ok
-
     def validate(self, compose_file: str):
         """``docker compose -f <file> config --quiet`` — resolve and check.
 
@@ -168,10 +161,6 @@ class ComposeRunner:
     def start(self):
         """``docker compose start`` — start previously-stopped containers."""
         return run(f"{self._base()} start", warn=True)
-
-    def ps(self):
-        """``docker compose ps`` (captured)."""
-        return run(f"{self._base()} ps", hide=True, warn=True)
 
     def ps_json(self):
         """``docker compose ps --format json --all`` (captured).

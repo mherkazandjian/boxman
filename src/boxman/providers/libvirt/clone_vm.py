@@ -517,9 +517,6 @@ class CloneVM:
     Class to clone VMs in libvirt using virt-clone and virsh commands.
     """
 
-    #: Retained under its original name; every clone-identity property
-    #: shares the same set of policy values.
-    MACHINE_ID_POLICIES = IDENTITY_POLICIES
     DEFAULT_SYSPREP_TIMEOUT = 300
     SYSPREP_RUNNER_GRACE = VirtSysprepCommand.TIMEOUT_KILL_GRACE + 5
 
