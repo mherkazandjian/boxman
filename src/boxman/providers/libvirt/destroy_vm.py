@@ -227,18 +227,12 @@ class DestroyVM:
         # unreachable. Only a successful listing can tell the two apart.
         return self.confirm_absent()
 
-    def shutdown_vm(self,
-                    timeout: int | None = None,
-                    force: bool = False) -> bool:
+    def shutdown_vm(self, timeout: int | None = None) -> bool:
         """
-        Shutdown a VM gracefully or by force if requested.
-
-        This method attempts to shutdown the VM gracefully first. If the force parameter
-        is True and graceful shutdown times out, it will forcibly power off the VM.
+        Shutdown a VM gracefully.
 
         Args:
             timeout: Maximum seconds to wait for graceful shutdown
-            force: Whether to force power off if graceful shutdown fails
 
         Returns:
             True if VM is successfully shut down, False otherwise
@@ -265,17 +259,10 @@ class DestroyVM:
                 self.logger.info(f"vm {self.name} shut down successfully")
                 return True
 
-            if not force:
-                self.logger.warning(
-                    f"vm {self.name} did not shut down within {timeout} "
-                    f"seconds and force is disabled")
-                return False
-
-            # force shutdown if requested
             self.logger.warning(
-                f"the vm {self.name} did not shut down within {timeout} "
-                f"seconds, forcing shutdown")
-            return self.force_shutdown_vm()
+                f"vm {self.name} did not shut down within {timeout} "
+                f"seconds and force is disabled")
+            return False
 
         except RuntimeError as exc:
             self.logger.error(f"error shutting down the vm {self.name}: {exc}")
@@ -309,28 +296,6 @@ class DestroyVM:
         except RuntimeError as exc:
             self.logger.error(f"error force shutting down vm {self.name}: {exc}")
             return False
-
-    def destroy_vm(self,
-                   force: bool | None = None,
-                   timeout: int | None = None) -> bool:
-        """
-        Stop a running VM either gracefully or by force.
-
-        This is a convenience method that combines shutdown_vm and force_shutdown_vm.
-        For more control, use those methods directly.
-
-        Args:
-            force: Whether to force destroy the VM. If None, will try graceful shutdown first,
-                  then force destroy if timeout is reached
-            timeout: Maximum seconds to wait for shutdown, defaults to self.shutdown_timeout
-
-        Returns:
-            True if VM is stopped successfully, False otherwise
-        """
-        if force is True:
-            return self.force_shutdown_vm()
-
-        return self.shutdown_vm(timeout=timeout, force=force is not False)
 
     def undefine_vm(self) -> bool:
         """
@@ -463,6 +428,6 @@ class DestroyVM:
         # is not fatal: force_undefine_vm() force-kills whatever is still
         # alive (running, paused, in-shutdown) before undefining.
         if force is not True and self.is_vm_running():
-            self.shutdown_vm(timeout=self.shutdown_timeout, force=False)
+            self.shutdown_vm(timeout=self.shutdown_timeout)
 
         return self.force_undefine_vm()
