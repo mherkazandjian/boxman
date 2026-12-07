@@ -25,6 +25,29 @@ from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
 from boxman.utils.shell import run
 
+#: The keys of a ``templates:`` entry that go to ``CloudInitTemplate`` as
+#: they are written, each under the parameter named here. One that is absent
+#: is not passed, which leaves that parameter's own default. ``name``,
+#: ``image`` and ``workdir`` are not here: each has a rule of its own in
+#: :meth:`ImagesMixin._create_templates_impl`.
+TEMPLATE_KEYS = {
+    'cloudinit': 'cloudinit_userdata',
+    'cloudinit_metadata': 'cloudinit_metadata',
+    'cloudinit_network_config': 'cloudinit_network_config',
+    'cloudinit_done_marker': 'cloudinit_done_marker',
+    'cloudinit_agent_timeout': 'cloudinit_agent_timeout',
+    'cloudinit_guest_exec_timeout': 'cloudinit_guest_exec_timeout',
+    'cloudinit_done_timeout': 'cloudinit_done_timeout',
+    'cloudinit_fallback_timeout': 'cloudinit_fallback_timeout',
+    'memory': 'memory',
+    'vcpus': 'vcpus',
+    'os_variant': 'os_variant',
+    'disk_format': 'disk_format',
+    'disk_size': 'disk_size',
+    'network': 'network',
+    'bridge': 'bridge',
+}
+
 
 class ImagesMixin:
 
@@ -164,8 +187,6 @@ class ImagesMixin:
             requested: Optional list of template keys to create (None = all).
             force: If True, recreate existing templates.
         """
-        from boxman.image_cache import ImageCache
-
         cache_conf = self.app_config.get('cache', {}) if self.app_config else {}
         image_cache = ImageCache.from_config(cache_conf)
 
@@ -248,21 +269,6 @@ class ImagesMixin:
                     f"template '{tpl_key}': 'file' is not a valid key, "
                     f"did you mean 'image'? Using '{image_path}' as the image path.")
 
-            cloudinit_userdata = tpl_conf.get('cloudinit', None)
-            cloudinit_metadata = tpl_conf.get('cloudinit_metadata', None)
-            cloudinit_network_config = tpl_conf.get('cloudinit_network_config', None)
-            cloudinit_done_marker = tpl_conf.get('cloudinit_done_marker', None)
-            cloudinit_agent_timeout = tpl_conf.get('cloudinit_agent_timeout', 300)
-            cloudinit_guest_exec_timeout = tpl_conf.get('cloudinit_guest_exec_timeout', 120)
-            cloudinit_done_timeout = tpl_conf.get('cloudinit_done_timeout', 120)
-            cloudinit_fallback_timeout = tpl_conf.get('cloudinit_fallback_timeout', 180)
-            tpl_memory = tpl_conf.get('memory', 2048)
-            tpl_vcpus = tpl_conf.get('vcpus', 2)
-            tpl_os_variant = tpl_conf.get('os_variant', 'generic')
-            tpl_disk_format = tpl_conf.get('disk_format', 'qcow2')
-            tpl_disk_size = tpl_conf.get('disk_size', None)
-            tpl_network = tpl_conf.get('network', 'default')
-            tpl_bridge = tpl_conf.get('bridge', None)
             tpl_workdir = tpl_conf.get('workdir', default_workdir)
 
             ct = None
@@ -271,25 +277,13 @@ class ImagesMixin:
                     tpl_key, tpl_name, tpl_workdir,
                     template_name=tpl_name,
                     image_path=image_path,
-                    cloudinit_userdata=cloudinit_userdata,
-                    cloudinit_metadata=cloudinit_metadata,
-                    cloudinit_network_config=cloudinit_network_config,
-                    cloudinit_done_marker=cloudinit_done_marker,
-                    cloudinit_agent_timeout=cloudinit_agent_timeout,
-                    cloudinit_guest_exec_timeout=cloudinit_guest_exec_timeout,
-                    cloudinit_done_timeout=cloudinit_done_timeout,
-                    cloudinit_fallback_timeout=cloudinit_fallback_timeout,
                     workdir=tpl_workdir,
                     provider_config=provider_config,
-                    memory=tpl_memory,
-                    vcpus=tpl_vcpus,
-                    os_variant=tpl_os_variant,
-                    disk_format=tpl_disk_format,
-                    disk_size=tpl_disk_size,
-                    network=tpl_network,
-                    bridge=tpl_bridge,
                     image_checksum=image_checksum,
                     image_cache=image_cache,
+                    **{parameter: tpl_conf[key]
+                       for key, parameter in TEMPLATE_KEYS.items()
+                       if key in tpl_conf},
                 )
                 success = ct.create_template(force=force)
             except (ValueError, OSError) as exc:
