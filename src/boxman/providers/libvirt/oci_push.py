@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
+
+from .oci_pull import _run_oras
 
 
 def push_oci_image(
@@ -90,30 +91,4 @@ def _oras_push(
 
     cmd = ["oras", "push", image_ref] + files_to_push
 
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            "oras CLI not found. Please install 'oras' and ensure it is on PATH."
-        ) from exc
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            "oras push failed for '{ref}'.\n"
-            "command: {cmd}\n"
-            "exit code: {code}\n"
-            "stdout:\n{stdout}\n"
-            "stderr:\n{stderr}\n".format(
-                ref=image_ref,
-                cmd=" ".join(cmd),
-                code=result.returncode,
-                stdout=(result.stdout or "").strip(),
-                stderr=(result.stderr or "").strip(),
-            )
-        )
+    _run_oras(cmd, action="push", ref=image_ref, cwd=str(work_dir))
