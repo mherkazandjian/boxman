@@ -113,6 +113,24 @@ def parse_domiflist(output: str) -> list[DomifRow]:
     return rows
 
 
+def listed_domain_names(listing) -> set[str] | None:
+    """
+    The domain names a ``virsh list --all --name`` printed, or ``None`` when
+    the listing failed: a listing that failed names nothing, which is not a
+    listing of no domains.
+
+    *listing* is the command's result. What ``None`` means, and what an
+    error of running the command does, is each caller's to decide.
+    """
+    if not listing.ok:
+        return None
+    return {
+        line.strip()
+        for line in (listing.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
 def _is_header_or_separator(line: str) -> bool:
     """True for the table's header row and its dashed separator row."""
     stripped = line.strip()

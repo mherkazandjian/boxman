@@ -22,7 +22,7 @@ from boxman.utils.shell import run as _shell_run
 from .commands import VirshCommand, VirtCloneCommand, VirtSysprepCommand
 from .disk_cleanup import entry_exists, file_identities, remove_if_unchanged
 from .storage_pools import refresh_pools_holding
-from .virsh_parse import parse_domiflist
+from .virsh_parse import listed_domain_names, parse_domiflist
 
 # Internal hand-off used by the retry wrapper. Clone attempts run under log
 # suppression so transient errors stay quiet; successful ``auto`` degradations
@@ -1210,8 +1210,8 @@ class CloneVM:
             listing = self.virsh.execute("list", "--all", "--name", warn=True)
         except Exception:
             return False
-        names = {line.strip() for line in (listing.stdout or "").splitlines()}
-        return listing.ok and self.new_vm_name not in names
+        names = listed_domain_names(listing)
+        return names is not None and self.new_vm_name not in names
 
     def _raise_disk_left(self,
                          sanitizer_error: CloneSanitizerError | None,

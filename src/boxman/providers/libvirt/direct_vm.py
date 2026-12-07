@@ -26,6 +26,7 @@ from .commands import VirshCommand, VirtInstallCommand, virt_install_path
 from .disk import create_image_exclusive, libvirt_disk_source
 from .disk_cleanup import remove_if_unchanged
 from .storage_pools import refresh_pools_holding
+from .virsh_parse import listed_domain_names
 
 #: The virtio-serial port name the QEMU guest agent listens on.
 GUEST_AGENT_CHANNEL = "org.qemu.guest_agent.0"
@@ -428,7 +429,5 @@ class DirectInstallVM:
         cmd = self.virsh.build_command("list", "--all", "--name")
         result = _shell_run(self.virsh._wrap_for_runtime(cmd),
                             hide=True, warn=True)
-        if not result.ok:
-            return False
-        names = {line.strip() for line in (result.stdout or "").splitlines()}
-        return self.vm_name not in names
+        names = listed_domain_names(result)
+        return names is not None and self.vm_name not in names
