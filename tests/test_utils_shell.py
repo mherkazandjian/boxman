@@ -136,6 +136,74 @@ _IGNORES_SIGINT_AND_SIGTERM = _IGNORES_SIGINT.replace(
     "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n")
 
+#: a program that, on SIGINT, leaves a process behind and ends: a ``sleep``
+#: in its group that is not below it, being the child of a child that has
+#: ended, and that takes SIGINT as any program does. It ends once that
+#: process is up, its PID in the file named first with ``-left`` added
+_LEAVES_A_PROCESS_BEHIND = (
+    "import os, pathlib, signal, sys, time\n"
+    "up = pathlib.Path(sys.argv[1])\n"
+    "left = up.with_name(up.name + '-left')\n"
+    "def stop(*_):\n"
+    "    # none reaches the process left before SIGINT is at its default there\n"
+    "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})\n"
+    "    if not os.fork():\n"
+    "        signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "        if not os.fork():\n"
+    "            left.with_name(left.name + '.tmp').write_text(str(os.getpid()))\n"
+    "            left.with_name(left.name + '.tmp').replace(left)\n"
+    "            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})\n"
+    "            os.execv('/bin/sleep', ['sleep', '60'])\n"
+    "        os._exit(0)\n"
+    "    os.wait()\n"
+    "    deadline = time.monotonic() + 20\n"
+    "    while not left.exists() and time.monotonic() < deadline:\n"
+    "        time.sleep(0.01)\n"
+    "    os._exit(3)\n"
+    "signal.signal(signal.SIGINT, stop)\n"
+    "up.with_name(up.name + '.tmp').write_text(str(os.getpid()))\n"
+    "up.with_name(up.name + '.tmp').replace(up)\n"
+    "time.sleep(60)\n"
+)
+
+#: a program that, on SIGINT, starts a process below it, which holds none of
+#: its output, and ends once that process has had a SIGINT of its own. The
+#: process below says it is up with its PID in the file named first with
+#: ``-below`` added, and takes its SIGINT as _TRAPS_SIGINT does: that name
+#: with ``.stopping``, and, a second later, with ``.sigint``
+_HANDS_OVER_ON_SIGINT = (
+    "import os, pathlib, signal, sys, time\n"
+    "up = pathlib.Path(sys.argv[1])\n"
+    "below = up.with_name(up.name + '-below')\n"
+    "def stop_below(*_):\n"
+    "    below.with_name(below.name + '.stopping').touch()\n"
+    "    time.sleep(1)\n"
+    "    below.with_name(below.name + '.sigint').touch()\n"
+    "    os._exit(3)\n"
+    "def stop(*_):\n"
+    "    # none reaches the process below before it has its own handler\n"
+    "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})\n"
+    "    if not os.fork():\n"
+    "        null = os.open(os.devnull, os.O_RDWR)\n"
+    "        for stream in (0, 1, 2):\n"
+    "            os.dup2(null, stream)\n"
+    "        signal.signal(signal.SIGINT, stop_below)\n"
+    "        below.with_name(below.name + '.tmp').write_text(str(os.getpid()))\n"
+    "        below.with_name(below.name + '.tmp').replace(below)\n"
+    "        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})\n"
+    "        time.sleep(60)\n"
+    "        os._exit(0)\n"
+    "    deadline = time.monotonic() + 20\n"
+    "    while (not below.with_name(below.name + '.stopping').exists()\n"
+    "           and time.monotonic() < deadline):\n"
+    "        time.sleep(0.01)\n"
+    "    os._exit(3)\n"
+    "signal.signal(signal.SIGINT, stop)\n"
+    "up.with_name(up.name + '.tmp').write_text(str(os.getpid()))\n"
+    "up.with_name(up.name + '.tmp').replace(up)\n"
+    "time.sleep(60)\n"
+)
+
 
 def _program(source: str, up) -> str:
     """The command line that runs the program *source*, up at *up*."""
@@ -989,15 +1057,18 @@ except KeyboardInterrupt:
 """
 
 
-#: the same scan, where read 0's first command dies of a SIGINT, as the
-#: terminal's Ctrl-C ends it, and the Ctrl-C reaches boxman a little later,
-#: as a busy main thread takes it: read 0 creates ``died`` first, and the
-#: others wait for that before they start
+#: the same scan, where read 0's first command, the one given, is ended by a
+#: SIGINT, as the terminal's Ctrl-C ends it, and the Ctrl-C reaches boxman a
+#: little later, as a busy main thread takes it: read 0 creates ``died``
+#: first, and the others wait for that before they start. That command is
+#: run with ``warn``, or, with ``raises`` given, without: read 0 then goes on
+#: after the failure it raises, as a read may
 _A_READS_COMMAND_DIES_OF_SIGINT = """
 import os, signal, sys, threading, time
+import invoke
 from boxman.providers.libvirt.scan_pool import InOrder
 from boxman.utils import shell
-marks = sys.argv[1]
+marks, dies, warn = sys.argv[1], sys.argv[2], sys.argv[3] == "warns"
 def ctrl_c_reaches_boxman():
     while not os.path.exists(f"{marks}/died"):
         time.sleep(0.01)
@@ -1007,7 +1078,10 @@ threading.Thread(target=ctrl_c_reaches_boxman, daemon=True).start()
 def read(item):
     if item == 0:
         open(f"{marks}/died", "w").close()
-        shell.run("sh -c 'kill -INT $$'", hide=True, warn=True)
+        try:
+            shell.run(dies, hide=True, warn=warn)
+        except invoke.exceptions.Failure:
+            pass
     else:
         while not os.path.exists(f"{marks}/died"):
             time.sleep(0.01)
@@ -1126,12 +1200,19 @@ class TestCommandsOnOtherThreads:
         assert not _running(then)
         assert time.monotonic() - started < 9
 
-    def test_a_read_whose_command_the_ctrl_c_ended_starts_no_next_command(self, tmp_path):
+    @pytest.mark.parametrize(("dies", "how"), [("sh -c 'kill -INT $$'", "warns"),
+                                               ("sh -c 'kill -INT $$' && true", "warns"),
+                                               ("sh -c 'kill -INT $$'", "raises")],
+                             ids=["died-of-sigint", "its-shell-exits-130", "run-without-warn"])
+    def test_a_read_whose_command_the_ctrl_c_ended_starts_no_next_command(
+            self, dies, how, tmp_path):
         """The terminal's Ctrl-C ended a read's command before the main
         thread's handler had begun the stop, and the read went on to its next
         command, which the Ctrl-C had not reached (#309, a failure of the
         test above under load). A read whose command died of SIGINT waits a
-        moment for that stop now, and starts no next command."""
+        moment for that stop now, and starts no next command: so does one
+        whose shell reports that death, with an exit of 130, and one that
+        ran the command without ``warn`` and goes on after a failure."""
         import os
         import signal
         import time
@@ -1141,7 +1222,7 @@ class TestCommandsOnOtherThreads:
         try:
             started = time.monotonic()
             out, err, code = _interrupt(
-                tmp_path, _A_READS_COMMAND_DIES_OF_SIGINT, [marks], [])
+                tmp_path, _A_READS_COMMAND_DIES_OF_SIGINT, [marks, dies, how], [])
             assert code == -signal.SIGINT, (out, err)
             assert time.monotonic() - started < 4
             # read 0 starts no next command; another read may have started
@@ -1258,6 +1339,86 @@ with shell.interrupt_on_signals():
             for path in up:
                 if _running(path):
                     os.kill(int(path.read_text()), signal.SIGKILL)
+
+    def test_a_process_a_reads_command_leaves_behind_in_its_group_is_stopped_too(
+            self, tmp_path):
+        """Without a terminal, a process that a read's command leaves behind
+        as it ends on its SIGINT, in its group but no longer below it, is
+        found by no walk down from the command, which has gone: the group is
+        then sent the signal once more, and the stop does not wait out the
+        SIGINT's grace for the SIGTERM to end that process (#309)."""
+        import os
+        import signal
+
+        up, left = tmp_path / "up", tmp_path / "up-left"
+        timings = {}
+        try:
+            out, err, code = _interrupt(
+                tmp_path, _A_READ_RUNS_A_COMMAND, [_program(_LEAVES_A_PROCESS_BEHIND, up)],
+                [up], timings=timings)
+            assert code == -signal.SIGINT, (out, err)
+            assert left.exists() and not _running(left)
+            # by the SIGINT sent once more: the SIGTERM comes ten seconds on
+            assert timings["ended"] - timings["first"] < 5
+        finally:
+            if _running(left):
+                os.kill(int(left.read_text()), signal.SIGKILL)
+
+    def test_with_a_terminal_a_process_signalled_as_it_appeared_is_waited_for_too(
+            self, tmp_path):
+        """With a terminal, where a command has no group of its own, a stop
+        has ended once every process it signalled has: one that appeared
+        during the stop, and was sent the signal then (#309), is one of
+        them, and boxman does not leave it in the middle of handling that
+        signal when the command itself has ended."""
+        import signal
+
+        up, below = tmp_path / "up", tmp_path / "up-below"
+        out, err, code = _interrupt(
+            tmp_path, _A_READ_RUNS_A_COMMAND, [_program(_HANDS_OVER_ON_SIGINT, up)],
+            [up], how="alone", terminal=True)
+        still_there = _running(below)
+        assert code == -signal.SIGINT, (out, err)
+        assert not still_there
+        assert (tmp_path / "up-below.sigint").exists()
+
+    def test_once_a_stop_has_begun_another_thread_starts_no_command_at_all(self, monkeypatch):
+        """A thread other than the main one is refused a command once a stop
+        has begun (#294 review), before anything is started: a command
+        started and stopped at once ends the same way, but has run
+        meanwhile. The main thread, which the KeyboardInterrupt reaches, ends
+        the stop when it starts a command again."""
+        import threading
+
+        from boxman.utils import shell
+
+        started, ends = [], []
+        real = shell._StoppingLocal._start
+
+        def start(self, *args, **kwargs):
+            started.append(threading.current_thread() is threading.main_thread())
+            return real(self, *args, **kwargs)
+
+        def on_another_thread():
+            def runs():
+                try:
+                    ends.append(shell.run("true", hide=True).exited)
+                except KeyboardInterrupt:
+                    ends.append("refused")
+            thread = threading.Thread(target=runs)
+            thread.start()
+            thread.join(30)
+
+        monkeypatch.setattr(shell._StoppingLocal, "_start", start)
+        shell.stop_commands()
+        try:
+            on_another_thread()
+            assert (ends, started) == (["refused"], [])
+            assert shell.run("true", hide=True).ok
+            on_another_thread()
+            assert (ends, started) == (["refused", 0], [True, False])
+        finally:
+            shell._end_stop()
 
     def test_with_a_terminal_a_stop_ends_even_when_no_helper_can_be_started(self, tmp_path):
         """The signals of a stop came from a helper process alone, and a
@@ -1712,6 +1873,62 @@ class TestWhatAStopReadsAndWaitsFor:
             named.kill()
             named.wait()
 
+    def test_a_pid_listed_below_a_command_and_since_another_processs_is_not_taken(
+            self, monkeypatch):
+        """A PID read from a list of children may have ended since, and be
+        another process's by the time it is looked at: that one has another
+        parent, and a stop must not signal it."""
+        import subprocess
+
+        from boxman.utils import shell
+
+        if not shell._children_listed():
+            pytest.skip("this kernel lists no thread's children")
+        command, another = (subprocess.Popen(["/bin/sleep", "30"]) for _ in range(2))
+        try:
+            monkeypatch.setattr(
+                shell, "_children", lambda pid: [another.pid] if pid == command.pid else [])
+            assert set(shell._tree(command.pid)) == {command.pid}
+        finally:
+            for each in (command, another):
+                each.kill()
+                each.wait()
+
+    def test_a_child_that_a_thread_other_than_the_first_started_is_found(self):
+        """The kernel lists a child under the thread that started it: the
+        children of a command with threads are not all in its first
+        thread's list."""
+        import os
+        import subprocess
+        import threading
+        import time
+
+        from boxman.utils import shell
+
+        if not shell._children_listed():
+            pytest.skip("this kernel lists no thread's children")
+        started, done = [], threading.Event()
+
+        def starts():
+            started.append(subprocess.Popen(["/bin/sleep", "30"]))
+            # the child is this thread's for as long as the thread is there
+            done.wait(30)
+
+        thread = threading.Thread(target=starts)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 30
+            while not started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert started[0].pid in shell._children(os.getpid())
+            assert started[0].pid in shell._tree(os.getpid())
+        finally:
+            done.set()
+            thread.join()
+            for child in started:
+                child.kill()
+                child.wait()
+
     def test_a_ctrl_c_as_the_items_are_handed_out_still_cancels_and_waits(self, tmp_path):
         """A Ctrl-C as InOrder made its outcomes, once every item was
         queued, left ``__enter__`` before the block was entered, so that no
@@ -1833,7 +2050,9 @@ except KeyboardInterrupt:
         had ended, a SIGTERM too: a read stuck in Python kept boxman from
         ending until it was killed (#311 review). The first waits for the
         reads; a second, or a SIGTERM, ends the wait, and the scan, at
-        once, the reads still running left to the stop, as before #311."""
+        once, the reads still running left to the stop, as before #311.
+        The read left is on a daemon thread, so boxman then ends: Python
+        waits for every thread of a ThreadPoolExecutor as it exits."""
         out, err, code = _interrupt(tmp_path, f"""
 import os, signal, threading, time
 from boxman.providers.libvirt.scan_pool import InOrder
@@ -1846,9 +2065,12 @@ def read(item):
     return item
 def signals():
     for at, number in ((0.3, signal.SIGINT), (1.0, signal.{second})):
-        time.sleep(at - (time.monotonic() - began))
+        time.sleep(max(0.0, at - (time.monotonic() - began)))
         sent.append(time.monotonic())
         os.kill(os.getpid(), number)
+    # a boxman still there by now is waiting for the stuck read's thread
+    time.sleep(5)
+    os._exit(3)
 threading.Thread(target=signals, daemon=True).start()
 try:
     with shell.interrupt_on_signals():
@@ -1857,13 +2079,13 @@ try:
 except KeyboardInterrupt:
     now = time.monotonic()
     print("STOPPED", len(sent), round(now - sent[-1], 2), flush=True)
-# the stuck read's thread is not waited for
-os._exit(0)
 """, [], [])
         stopped = out.split()
         # not on the first: after the second, at once
         assert stopped[:2] == ["STOPPED", "2"], (out, err)
         assert float(stopped[2]) < 1.0, (out, err)
+        # and boxman ends, the stuck read's thread not waited for
+        assert code == 0, (out, err)
 
     def test_a_ctrl_c_as_the_way_out_begins_to_hold_is_raised_not_lost(self, tmp_path):
         """The way out read how many Ctrl-Cs had been taken once it held
@@ -1897,6 +2119,125 @@ except KeyboardInterrupt:
     print("STOPPED", len(landed), flush=True)
 """, [], [])
         assert out.split() == ["STOPPED", "1"], (out, err)
+
+    @pytest.mark.parametrize("left", ["early", "on-an-error"])
+    def test_a_ctrl_c_while_the_way_out_waits_is_raised_once_the_reads_have_ended(
+            self, tmp_path, left):
+        """The block left early, or on an error, and a Ctrl-C as the way out
+        waits for the reads under way: the stop begins, the reads are waited
+        for as on any first Ctrl-C, and the way out raises the
+        KeyboardInterrupt -- in place of the error, if there was one. The
+        wait holds it back, so nothing else does."""
+        out, err, code = _interrupt(tmp_path, """
+import signal, sys, threading, time
+from boxman.providers.libvirt import scan_pool
+from boxman.providers.libvirt.scan_pool import InOrder
+from boxman.utils import shell
+started, ended, lock = [], [], threading.Lock()
+def read(item):
+    with lock:
+        started.append(item)
+    time.sleep(0.3)
+    with lock:
+        ended.append(item)
+    return item
+real, leaving, landed = scan_pool._wait_for_all, [], []
+def wait(futures, held, enough):
+    if leaving and not landed:
+        # a Ctrl-C, its handler run here, as the way out waits
+        landed.append(True)
+        signal.raise_signal(signal.SIGINT)
+    return real(futures, held, enough)
+scan_pool._wait_for_all = wait
+try:
+    with shell.interrupt_on_signals():
+        with InOrder(read, range(200), 4) as outcomes:
+            while len(started) < 4:
+                time.sleep(0.01)
+            leaving.append(True)
+            if sys.argv[1] == "on-an-error":
+                raise ValueError("what the caller made of an outcome")
+        print("WENT ON", flush=True)
+except KeyboardInterrupt:
+    print("STOPPED", len(landed), len(started), len(ended), shell._STOPPING.is_set(), flush=True)
+except ValueError:
+    print("AN ERROR", flush=True)
+""", [left], [])
+        stopped = out.split()
+        assert stopped[:2] == ["STOPPED", "1"], (out, err)
+        # the reads under way were waited for, and the stop had begun
+        assert stopped[2] == stopped[3] and 4 <= int(stopped[2]) < 200, (out, err)
+        assert stopped[4] == "True", (out, err)
+
+    def test_a_ctrl_c_in_the_blocks_own_code_then_one_more_ends_the_scan_at_once(self, tmp_path):
+        """A Ctrl-C handled in the block's own code, between two outcomes,
+        where nothing holds it back, is raised there, and no wait of the
+        pool's has counted it: on the way out, one more is the second, and
+        ends the wait for a read that never does."""
+        out, err, code = _interrupt(tmp_path, """
+import os, signal, threading, time
+from boxman.providers.libvirt.scan_pool import InOrder
+from boxman.utils import shell
+inside, sent = threading.Event(), []
+def read(item):
+    if item == 0:
+        threading.Event().wait()
+    return item
+def signals():
+    inside.wait()
+    for wait in (0.1, 0.4):
+        time.sleep(wait)
+        sent.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGINT)
+    # a boxman still there by now waits for a third
+    time.sleep(5)
+    print("STILL WAITING", len(sent), flush=True)
+    os._exit(3)
+threading.Thread(target=signals, daemon=True).start()
+try:
+    with shell.interrupt_on_signals():
+        with InOrder(read, range(4), 4) as outcomes:
+            inside.set()
+            while True:
+                time.sleep(0.01)
+except KeyboardInterrupt:
+    print("STOPPED", len(sent), round(time.monotonic() - sent[-1], 2), flush=True)
+""", [], [])
+        stopped = out.split()
+        assert stopped[:2] == ["STOPPED", "2"], (out, err)
+        assert float(stopped[2]) < 1.0, (out, err)
+        assert code == 0, (out, err)
+
+    def test_with_sigint_ignored_a_sigterm_in_the_wait_for_a_read_is_raised_by_the_wait(
+            self, tmp_path):
+        """With SIGINT ignored, as in the background job of a script, a
+        SIGTERM raises the KeyboardInterrupt itself, there being no handler
+        of SIGINT's to: in a wait of the pool's it is held back as a Ctrl-C
+        is, and the wait raises it, once it holds nothing."""
+        waiting = tmp_path / "waiting"
+        out, err, code = _interrupt(tmp_path, """
+import signal, sys, time, traceback
+from boxman.providers.libvirt import scan_pool
+from boxman.providers.libvirt.scan_pool import InOrder
+from boxman.utils import shell
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+real = scan_pool.wait_for
+def wait_for(*args, **kwargs):
+    # the main thread is in the wait for an outcome from here on
+    open(sys.argv[1], "w").close()
+    return real(*args, **kwargs)
+scan_pool.wait_for = wait_for
+def read(item):
+    time.sleep(1.0)
+    return item
+try:
+    with shell.interrupt_on_signals():
+        with InOrder(read, range(4), 4) as outcomes:
+            [outcome.result() for outcome in outcomes]
+except KeyboardInterrupt as stop:
+    print("STOPPED", traceback.extract_tb(stop.__traceback__)[-1].name, flush=True)
+""", [waiting], [waiting], how="sigterm")
+        assert (out.split(), code) == (["STOPPED", "result"], 0), err
 
     def test_a_ctrl_c_in_the_wait_for_a_read_leaves_no_lock_of_its_held(self, tmp_path):
         """A KeyboardInterrupt raised in ``concurrent.futures.wait``, or in
