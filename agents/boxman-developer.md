@@ -285,9 +285,10 @@ BoxmanError
 
 Always chain: `raise ProvisionError(...) from exc`. `main()` turns any
 `BoxmanError` into a one-line `log.error` + `sys.exit(2)` with no traceback, so
-the message *is* the user interface — make it say what to change. A
-`NotImplementedError` from the virtualbox stubs is likewise translated to exit
-2 with a "Phase 1" note.
+the message *is* the user interface — make it say what to change. An
+operation the virtualbox provider does not have yet raises its own
+`BoxmanError`, `VirtualBoxNotImplementedError` (in `providers/virtualbox/`),
+and so ends the same way, with a "Phase 1" note.
 
 Do not exit 0 on a failure path. Aborts on config/restore/update were
 deliberately converted from `exit 0` to raises; do not reintroduce the pattern.

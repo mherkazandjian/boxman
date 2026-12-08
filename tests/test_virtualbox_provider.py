@@ -3,15 +3,18 @@ Unit tests for the Phase 1 VirtualBox provider skeleton.
 
 Phase 1 is skeleton / consolidation: the provider is wired, satisfies the
 :class:`~boxman.abstract.providers.ProviderSession` protocol, and has a working
-``VBoxManage`` command runner — but every per-VM/network/snapshot operation is
-still a ``NotImplementedError`` stub. These tests pin that contract:
+``VBoxManage`` command runner — but no per-VM/network/snapshot operation is
+built yet. These tests pin that contract:
 
 * the session satisfies the protocol (structural isinstance);
 * construction is side-effect free (no shell-out — the core legacy bug);
 * the command runner builds the expected string and *captures* output (the
   other core legacy bug — output capture was commented out);
 * the runtime guard rejects any non-``local`` runtime;
-* the stubbed methods raise ``NotImplementedError`` (red-to-green target).
+* an operation that is not built yet raises ``VirtualBoxNotImplementedError``,
+  which the CLI ends as one line and exit 2 (red-to-green target).
+
+What a user sees at the command line is in ``test_virtualbox_project_cli.py``.
 
 All external calls are mocked — no VBoxManage is invoked on any host.
 """
@@ -25,10 +28,13 @@ from unittest.mock import patch
 import pytest
 
 from boxman.abstract.providers import ProviderSession
-from boxman.exceptions import ConfigError
+from boxman.exceptions import BoxmanError, ConfigError
 from boxman.providers.virtualbox import VirtualBoxSession as VirtualBoxSessionExport
 from boxman.providers.virtualbox.commands import VBoxManageCommand
-from boxman.providers.virtualbox.session import VirtualBoxSession
+from boxman.providers.virtualbox.session import (
+    VirtualBoxNotImplementedError,
+    VirtualBoxSession,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -260,64 +266,86 @@ class TestRuntimeGuard:
             ensure_virtualbox_runtime_is_local(runtime)
 
 
-# --- stubbed operations -----------------------------------------------------
+# --- operations not built yet -----------------------------------------------
 
-class TestStubbedOperations:
+class TestOperationsNotBuiltYet:
 
     def _session(self):
         return VirtualBoxSession(config={"provider": {"virtualbox": {}}})
 
     @pytest.mark.parametrize(
-        "call",
+        "call, operation, phase",
         [
-            lambda s: s.start_vm("vm"),
-            lambda s: s.destroy_vm("vm"),
-            lambda s: s.clone_vm("new", "src", {}, "/tmp"),
-            lambda s: s.vm_exists("vm"),
-            lambda s: s.define_network(name="net"),
-            lambda s: s.destroy_network(name="net"),
-            lambda s: s.remove_network(name="net"),
-            lambda s: s.configure_vm_cpu_memory("vm"),
-            lambda s: s.configure_vm_network_interfaces("vm", []),
-            lambda s: s.configure_vm_disks("vm", [], "/tmp"),
-            lambda s: s.configure_vm_cdroms("vm", []),
-            lambda s: s.configure_vm_shared_folders("vm", []),
-            lambda s: s.get_vm_ip_addresses("vm"),
-            lambda s: s.suspend_vm("vm"),
-            lambda s: s.resume_vm("vm"),
-            lambda s: s.save_vm("vm", "/tmp"),
-            lambda s: s.restore_vm("vm", "/tmp"),
-            lambda s: s.destroy_disks("/tmp", "vm", []),
-            lambda s: s.vm_storage_devices("vm"),
-            lambda s: s.set_boot_order("vm", ["hd"]),
-            lambda s: s.import_image("file://m", "vm", "/tmp"),
-            lambda s: s.snapshot_take(vm_name="vm"),
-            lambda s: s.snapshot_restore("vm"),
-            lambda s: s.snapshot_delete("vm", "snap"),
-            lambda s: s.snapshot_list("vm"),
+            (lambda s: s.start_vm("vm"), "start_vm", 2),
+            (lambda s: s.clone_vm("new", "src", {}, "/tmp"), "clone_vm", 2),
+            (lambda s: s.define_network(name="net"), "define_network", 3),
+            (lambda s: s.snapshot_take(vm_name="vm"), "snapshot_take", 4),
+            (lambda s: s.import_image("file://m", "vm", "/tmp"), "import_image", 5),
+            (lambda s: s.storage, "storage", 6),
         ],
     )
-    def test_operations_raise_not_implemented(self, call):
-        with pytest.raises(NotImplementedError) as exc:
+    def test_an_operation_is_refused_by_name_with_its_phase(
+            self, call, operation, phase):
+        with pytest.raises(VirtualBoxNotImplementedError) as exc:
             call(self._session())
-        assert "VirtualBox provider" in str(exc.value)
+        assert (exc.value.operation, exc.value.phase) == (operation, phase)
+        assert str(exc.value) == (
+            f"VirtualBox provider: {operation} lands in Phase {phase} — the "
+            "virtualbox provider is Phase 1 (config surface only, "
+            "non-functional)")
 
-    def test_storage_property_raises(self):
-        with pytest.raises(NotImplementedError):
-            _ = self._session().storage
+    def test_the_refusal_is_a_boxman_error(self):
+        # so the CLI ends it as one line and exit 2, with no handler of its own
+        assert issubclass(VirtualBoxNotImplementedError, BoxmanError)
+        assert not issubclass(VirtualBoxNotImplementedError, NotImplementedError)
+
+    def test_every_operation_is_refused_under_its_own_name(self):
+        """Each is listed in the class by name, so none can be refused under
+        another's, and what the session has is what ``hasattr`` says."""
+        session = self._session()
+        listed = {name: value for name, value in vars(VirtualBoxSession).items()
+                  if type(value).__name__ == "_NotBuiltYet"}
+        assert len(listed) == 38
+        for name, entry in listed.items():
+            assert entry.operation == name
+            assert callable(getattr(session, name))
+            with pytest.raises(VirtualBoxNotImplementedError) as exc:
+                getattr(session, name)("anything", some="thing")
+            assert (exc.value.operation, exc.value.phase) == (name, entry.phase)
+
+    def test_what_the_manager_asks_for_with_hasattr(self):
+        """The manager probes sessions for what they have. The answers decide
+        which branch it takes, so they are part of the contract."""
+        session = self._session()
+        # asked for before use (manager_parts/images.py)
+        assert hasattr(session, "vm_exists")
+        assert hasattr(session, "template_disks_present")
+        # the mixin's no-op, asked for by the manager
+        assert hasattr(session, "update_provider_config_with_runtime")
+        # libvirt-only: their absence is how the manager skips them
+        for absent in ("plan_network", "reconcile_network_isolation",
+                       "validate_guest_clock_wait", "eject_install_media",
+                       "remove_pending_iso_overlays", "has_managed_save"):
+            assert not hasattr(session, absent)
+
+    def test_no_name_is_answered_that_is_not_listed(self):
+        session = self._session()
+        for name in ("no_such_operation", "undefine_network", "destroy_disks"):
+            with pytest.raises(AttributeError):
+                getattr(session, name)
 
 
 # --- CLI dispatch -------------------------------------------------------------
 
 class TestCliDispatch:
-    """#85 item 28: a virtualbox stub dying mid-flow must surface as a clean
-    exit 2 with a Phase 1 message, not a raw traceback."""
+    """#85 item 28: an operation the virtualbox provider does not have, met
+    mid-flow, must surface as a clean exit 2 with a Phase 1 message, not a raw
+    traceback."""
 
     def test_virtualbox_stub_exits_2_with_message(self):
         from boxman.scripts import app
         with patch("boxman.scripts.app._main",
-                   side_effect=NotImplementedError(
-                       "VirtualBox provider: start_vm lands in Phase 2")), \
+                   side_effect=VirtualBoxNotImplementedError("start_vm", 2)), \
                 patch("boxman.scripts.app.log") as mock_log:
             with pytest.raises(SystemExit) as exc:
                 app.main()
@@ -328,79 +356,10 @@ class TestCliDispatch:
         assert "non-functional" in msg
 
     def test_unrelated_not_implemented_still_raises(self):
-        """Only the virtualbox stubs are translated; an unrelated
-        NotImplementedError keeps its traceback."""
+        """Only boxman's own errors end as one line; a NotImplementedError
+        from anywhere keeps its traceback."""
         from boxman.scripts import app
         with patch("boxman.scripts.app._main",
                    side_effect=NotImplementedError("something else broke")):
             with pytest.raises(NotImplementedError, match="something else"):
                 app.main()
-
-
-# --- salvaged command builders ----------------------------------------------
-
-class TestCommandBuilders:
-
-    def test_clone_vm_builder(self):
-        from boxman.providers.virtualbox.clone_vm import CloneVM
-        built = CloneVM(provider_config={}).build_clone_command(
-            src_vm_name="base", new_vm_name="node01")
-        assert built == "VBoxManage clonevm base --mode all --name node01 --register"
-
-    def test_natnetwork_add_builder_uses_dhcp_not_dchp(self):
-        """The legacy builder had a dchp/dhcp NameError; assert the fixed one
-        emits a valid --dhcp on argument."""
-        from boxman.providers.virtualbox.net import NatNetwork
-        built = NatNetwork(provider_config={}).build_add_command(
-            network_name="labnet", network="10.0.1.0/24", enable=True)
-        assert "natnetwork add" in built
-        assert "--netname labnet" in built
-        assert "--dhcp on" in built
-        assert "--enable" in built
-
-    def test_natnetwork_parse_list(self):
-        from boxman.providers.virtualbox.net import NatNetwork
-        fixture = (
-            "NAT Networks:\n\n"
-            "Name:        labnet\n"
-            "Network:     10.0.1.0/24\n"
-            "Gateway:     10.0.1.1\n"
-            "IPv6:        No\n"
-            "Enabled:     Yes\n\n"
-            "1 network found\n"
-        )
-        parsed = NatNetwork.parse_list(fixture)
-        assert parsed["labnet"]["network"] == "10.0.1.0/24"
-
-    def test_snapshot_take_builder(self):
-        from boxman.providers.virtualbox.snapshot import Snapshot
-        built = Snapshot(provider_config={}).build_take_command(
-            "node01", "state1", description="first", live=True)
-        assert built == (
-            "VBoxManage snapshot node01 take state1 "
-            "--description first --live")
-
-    def test_storage_createmedium_defaults_to_config_format(self):
-        from boxman.providers.virtualbox.storage import Storage
-        storage = Storage(provider_config={"default_medium_format": "VMDK"})
-        built = storage.build_createmedium_command(filename="/tmp/d.vmdk", size_mb=1024)
-        assert "--format VMDK" in built
-        assert "--size 1024" in built
-
-    def test_destroy_vm_unregister_builder(self):
-        from boxman.providers.virtualbox.destroy_vm import DestroyVM
-        built = DestroyVM(provider_config={}).build_unregister_command("node01")
-        assert built == "VBoxManage unregistervm node01 --delete"
-
-    def test_modifyvm_natpf_builder(self):
-        from boxman.providers.virtualbox.modifyvm import ModifyVm
-        built = ModifyVm(provider_config={}).build_natpf_command(
-            "node 01", host_port=2222, guest_port=22,
-            rule_name="guest ssh; echo nope")
-        assert shlex.split(built) == [
-            "VBoxManage",
-            "modifyvm",
-            "node 01",
-            "--natpf1",
-            "guest ssh; echo nope,tcp,,2222,,22",
-        ]
