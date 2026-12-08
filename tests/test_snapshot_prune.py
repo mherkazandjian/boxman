@@ -66,7 +66,7 @@ from boxman.providers.libvirt.snapshot_prune import (
     save_image_xml,
 )
 from conftest import domain_listing, domain_uuid
-from fake_libvirt_host import FakeHost, Result
+from fakes.libvirt_host import FakeHost, Result
 from test_libvirt_snapshot import (
     _files_in_use,
     _restore,

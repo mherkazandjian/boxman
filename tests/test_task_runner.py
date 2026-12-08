@@ -9,9 +9,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman.exceptions import BoxmanError, ConfigError
-from boxman.manager import BoxmanManager
 from boxman.task_runner import TaskRunner
 from boxman.utils.env_loader import load_workspace_env, source_env_file
+from conftest import make_bare_manager
 
 # ---------------------------------------------------------------------------
 # env_loader tests
@@ -742,9 +742,7 @@ class TestRunTaskArgparseMisclassification:
                 },
             },
         }
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = config
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager(config)
         return mgr
 
     def _run_task(self, manager, cli_args):

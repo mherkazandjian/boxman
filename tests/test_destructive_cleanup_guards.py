@@ -28,7 +28,6 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.exceptions import ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.disk_cleanup import (
@@ -39,7 +38,9 @@ from boxman.providers.libvirt.disk_cleanup import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.utils import retained_tree
-from fake_libvirt_pools import FakePools
+from conftest import make_bare_manager
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 
@@ -247,9 +248,7 @@ class _TeardownGate:
                             self.remove)
 
     def _base_manager(self):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {"project": "demo"}
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager({"project": "demo"})
         self.inventory = SimpleNamespace(saved_at=None, locator_at=None,
                                          memory_images={})
         mgr._capture_vm_storage = MagicMock(return_value=self.inventory)
@@ -346,8 +345,7 @@ class TestDestroyNetworksWorker:
     NET = "bprj__demo__bprj_cluster_1_net1"
 
     def _manager(self, tmp_path, removed):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "project": "demo",
             "clusters": {
                 "cluster_1": {
@@ -356,8 +354,7 @@ class TestDestroyNetworksWorker:
                     "networks": {"net1": {}},
                 },
             },
-        }
-        mgr.logger = MagicMock()
+        })
         session = MagicMock()
         session.remove_network.return_value = removed
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -401,8 +398,7 @@ class TestDestroyNetworksWorker:
 # X2 — destroy only deletes irreversible state on a confirmed teardown
 # --------------------------------------------------------------------------
 def _destroy_manager(workspace):
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = {
+    mgr = make_bare_manager({
         "project": "demo",
         "workspace": {"path": str(workspace)},
         "clusters": {
@@ -411,10 +407,8 @@ def _destroy_manager(workspace):
                 "vms": {"node01": {}},
             },
         },
-    }
+    }, session=MagicMock())
     mgr.config_path = "conf.yml"
-    mgr.provider = MagicMock()
-    mgr.logger = MagicMock()
     mgr.cache = MagicMock()
     mgr.cache.projects = {"demo": {}}
     mgr._runtime_instance = MagicMock()   # not a DockerComposeRuntime
@@ -679,8 +673,7 @@ class TestPrepareRuntimeWorkdirs:
     def test_startup_never_sweeps_the_workdir_contents(self):
         """Every docker-runtime command runs this over every workdir,
         including ones holding live VM disks."""
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager()
         mgr._ensure_writable_dir = MagicMock()
 
         mgr.prepare_runtime_workdirs(["/ws/demo", "/ws/demo/cluster_1"])
@@ -691,8 +684,7 @@ class TestPrepareRuntimeWorkdirs:
         ]
 
     def test_a_failure_to_prepare_one_workdir_is_not_fatal(self):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager()
         mgr._ensure_writable_dir = MagicMock(
             side_effect=[PermissionError("nope"), None])
 
@@ -1532,12 +1524,12 @@ class TestDestroyRetiresPools:
     def _libvirt(self, monkeypatch):
         """This libvirt's pools and domains, for every virsh destroy runs;
         the absence probe is the real one (it runs no virsh)."""
-        fake_libvirt_pools.reset()
+        libvirt_pools.reset()
         self.virsh = FakePools()
         monkeypatch.setattr("boxman.manager_parts.flows.VirshCommand",
                             lambda provider_config=None: self.virsh)
         yield
-        deleted = [c for c in fake_libvirt_pools.ISSUED
+        deleted = [c for c in libvirt_pools.ISSUED
                    if c[0] == "pool-delete"]
         assert not deleted, f"pool-delete was issued: {deleted}"
 

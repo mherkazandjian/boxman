@@ -446,8 +446,10 @@ Never fire one off silently; ask, or run it in the background and say so.
 
 ### Writing tests
 
-- Give every test a marker. An unmarked test still runs by default, but the
-  tiering only works if the marker is right.
+- Give a `smoke`, `integration` or `slow` test its marker. A test that names
+  none of those tiers is marked `unit` when it is collected
+  (`tests/conftest.py`), so the tiering only works if a test that is not a
+  unit test says so. `regression` goes with any tier.
 - Mock the shell boundary, not the logic. The libvirt provider is tested by
   asserting on the composed `virsh` / `virt-install` command strings and on
   parsed output fixtures; go through the same helpers rather than inventing a
@@ -457,6 +459,9 @@ Never fire one off silently; ask, or run it in the background and say so.
   methods, and an autouse fixture points boxman's per-user cache dir at a
   per-test temp dir. No test may reach the real `~/.config/boxman/cache`;
   patch `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific dir.
+- A test double more than one file uses lives in `tests/fakes/`, imported by
+  bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
+  lists them.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a

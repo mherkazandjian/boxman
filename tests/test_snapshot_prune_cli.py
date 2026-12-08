@@ -37,7 +37,7 @@ from boxman.providers.libvirt.snapshot_prune import (
     parse_kinds,
 )
 from boxman.scripts.app import main
-from conftest import domain_uuid
+from conftest import domain_uuid, make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -165,8 +165,7 @@ class _Project:
         return path
 
     def manager(self) -> BoxmanManager:
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = self.config
+        mgr = make_bare_manager(self.config)
         mgr.app_config = {"cache": {"cache_dir": str(self.cache)}}
         mgr._runtime_name = "local"
         mgr._sessions = {"libvirt": self.session}

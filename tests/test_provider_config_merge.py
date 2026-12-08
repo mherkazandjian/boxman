@@ -16,14 +16,13 @@ the sudo-list union/eviction semantics end to end:
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
-from boxman.scripts.app import main
+from conftest import _run_cli
 
 pytestmark = pytest.mark.unit
 
@@ -55,16 +54,6 @@ PROJECT_CONFIG = {
         },
     },
 }
-
-
-def _run_cli(argv: list[str]) -> int:
-    """Invoke ``main()`` with *argv*, returning the exit code."""
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 0
 
 
 @pytest.fixture

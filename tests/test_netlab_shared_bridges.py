@@ -16,6 +16,7 @@ from invoke.runners import Result
 
 from boxman.exceptions import ConfigError
 from boxman.netlab import shared_bridges
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -770,10 +771,7 @@ class TestDockerRuntimeIsRefused:
     def _manager(runtime_name):
         from unittest.mock import MagicMock
 
-        from boxman.manager import BoxmanManager
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {"shared_networks": {"lab": {"bridge": "br_lab"}}}
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager({"shared_networks": {"lab": {"bridge": "br_lab"}}})
         mgr._runtime_name = runtime_name
         mgr._provider = MagicMock()
         mgr._provider.provider_config = {"use_sudo": True}

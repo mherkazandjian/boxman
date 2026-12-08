@@ -13,12 +13,23 @@ Fixtures:
                        :class:`HostCommandGuard`), for a test that calls them
                        on purpose.
 
+Tiers:
+
+    A test that names none of ``unit``, ``smoke``, ``integration`` and
+    ``slow`` is marked ``unit`` when it is collected (see
+    :func:`pytest_collection_modifyitems`).
+
 Helpers (plain importable functions, not fixtures):
 
     make_bare_manager — a ``BoxmanManager`` built via ``__new__`` (constructor
                        bypassed, so no config files are loaded) with an
                        in-memory config dict and a mocked logger, for unit
                        tests that exercise manager methods in isolation.
+    _result           — what a mocked command returns: an ``invoke.Result``
+                       stand-in with ``stdout``, ``stderr``, ``ok``,
+                       ``failed`` and ``return_code``.
+    _run_cli          — run boxman's ``main()`` with an argv and return its
+                       exit code.
 """
 
 from __future__ import annotations
@@ -28,12 +39,13 @@ import logging
 import os
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -255,24 +267,105 @@ def host_commands(request: pytest.FixtureRequest) -> HostCommandGuard:
 
 
 # ---------------------------------------------------------------------------
+# Tiers — a test that names none is a unit test
+# ---------------------------------------------------------------------------
+
+#: The tiers. ``regression`` is not one: it says why a test exists, and goes
+#: with any of them.
+TIERS = ("unit", "smoke", "integration", "slow")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config,
+                                  items: list[pytest.Item]) -> None:
+    """
+    Mark ``unit`` every collected test that names no tier.
+
+    ``-m unit`` then selects every fast test, whether or not its file says
+    ``pytestmark = pytest.mark.unit``, and ``-m 'not unit'`` only the smoke,
+    integration and slow ones. The default selection (``not slow and not
+    integration``) is the same with or without this.
+
+    ``tryfirst``, because pytest applies ``-m`` in its own hook of this
+    name, which has to see the marker.
+    """
+    for item in items:
+        if not any(item.get_closest_marker(tier) for tier in TIERS):
+            item.add_marker(pytest.mark.unit)
+
+
+# ---------------------------------------------------------------------------
 # Bare manager — the BoxmanManager.__new__ bypass shared by unit tests
 # ---------------------------------------------------------------------------
 
-def make_bare_manager(config: dict[str, Any] | None = None) -> BoxmanManager:
+def make_bare_manager(config: dict[str, Any] | None = None,
+                      session: Any = None) -> BoxmanManager:
     """
     Return a bare ``BoxmanManager`` with an in-memory config dict.
 
     The constructor is bypassed (``__new__`` only), so no config files are
     loaded and no provider/runtime is created; only the attributes unit
-    tests rely on are populated. Callers set any further attributes
-    (``provider``, …) on the returned instance as needed.
+    tests rely on are populated: ``config``, ``config_path`` (None), a
+    mocked ``logger`` and ``_netlab`` (None). Callers set any further
+    attributes on the returned instance as needed.
+
+    *session*, when given, becomes the manager's session the way a test
+    installs one by hand, ``mgr.provider = session``: the setter also
+    registers it for the project's primary provider type, so
+    ``session_for_cluster`` and ``session_for_vm`` resolve to it. Without
+    one the manager has no session at all, not even a ``None``.
     """
     mgr = BoxmanManager.__new__(BoxmanManager)
     mgr.config = config
     mgr.config_path = None
     mgr.logger = MagicMock()
     mgr._netlab = None
+    if session is not None:
+        mgr.provider = session
     return mgr
+
+
+# ---------------------------------------------------------------------------
+# What a mocked command returns, and running the CLI in-process
+# ---------------------------------------------------------------------------
+
+def _result(stdout: str = "", ok: bool = True, stderr: str = "",
+            return_code: int = 0) -> MagicMock:
+    """
+    What a mocked ``virsh``, ``qemu-img`` or shell call returns: a stand-in
+    for an ``invoke.Result``.
+
+    ``return_code`` does not follow *ok*: it is 0 unless given. Test files
+    whose own ``_result`` differs (*ok* as the first argument, a return code
+    derived from *ok*, or no ``return_code`` or ``failed`` at all, which then
+    read as truthy mocks) keep theirs: the code under test can tell.
+    """
+    r = MagicMock(name="invoke.Result")
+    r.stdout = stdout
+    r.stderr = stderr
+    r.ok = ok
+    r.failed = not ok
+    r.return_code = return_code
+    return r
+
+
+def _run_cli(argv: list[str]) -> int:
+    """
+    Run boxman's ``main()`` with *argv* and return its exit code.
+
+    ``main()`` ends in ``sys.exit(N)`` rather than returning, so the code is
+    taken from the ``SystemExit``. One that carries no integer counts as 0:
+    argparse's ``--help`` exits that way.
+    """
+    # imported here, so that loading conftest does not load the CLI
+    from boxman.scripts.app import main
+
+    with patch.object(sys, "argv", ["boxman"] + argv):
+        try:
+            main()
+            return 0
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 0
 
 
 # ---------------------------------------------------------------------------

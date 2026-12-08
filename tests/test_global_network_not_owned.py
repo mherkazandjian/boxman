@@ -61,7 +61,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.manager import BoxmanManager
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -157,11 +157,7 @@ def _manager(workdir, *, networks=DEFAULT, adapters=None, plan='none'):
     elif networks is not NO_KEY:
         cluster['networks'] = networks
 
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = {'project': 'demo', 'clusters': {'cluster_1': cluster}}
-    mgr.config_path = None
-    mgr.logger = MagicMock()
-    mgr._netlab = None
+    mgr = make_bare_manager({'project': 'demo', 'clusters': {'cluster_1': cluster}})
 
     session = MagicMock()
     _trip_on_the_foreign_network(session)

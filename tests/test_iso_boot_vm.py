@@ -14,6 +14,7 @@ from boxman.exceptions import (
 from boxman.providers.libvirt import direct_vm
 from boxman.providers.libvirt.direct_vm import normalize_disk_size
 from boxman.providers.libvirt.iso_boot_vm import IsoBootVM
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -375,13 +376,9 @@ class TestTheConfigureStepLeavesIsoBootCdromsAlone:
 
     @staticmethod
     def _configure(vm_info):
-        from boxman.manager import BoxmanManager
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {"project": "demo", "clusters": {
-            "c1": {"workdir": "/tmp/ws", "vms": {"vm1": vm_info}}}}
-        mgr.provider = MagicMock()
+        mgr = make_bare_manager({"project": "demo", "clusters": {
+            "c1": {"workdir": "/tmp/ws", "vms": {"vm1": vm_info}}}}, session=MagicMock())
         mgr.provider.has_managed_save.return_value = False
-        mgr.logger = MagicMock()
         mgr.cache = MagicMock()
         mgr.cache.projects = {}
         mgr._configure_and_start_vm(

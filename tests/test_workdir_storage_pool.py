@@ -20,11 +20,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.exceptions import ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_mod
-from fake_libvirt_pools import FakePools
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 
@@ -38,9 +38,9 @@ MUTATING = ("pool-define-as", "pool-start", "pool-autostart", "pool-destroy",
 
 @pytest.fixture(autouse=True)
 def _never_pool_delete():
-    fake_libvirt_pools.reset()
+    libvirt_pools.reset()
     yield
-    deleted = [c for c in fake_libvirt_pools.ISSUED if c[0] == "pool-delete"]
+    deleted = [c for c in libvirt_pools.ISSUED if c[0] == "pool-delete"]
     assert not deleted, f"pool-delete was issued: {deleted}"
 
 

@@ -31,7 +31,7 @@ from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
 from conftest import domain_listing, domain_uuid, make_bare_manager
-from fake_libvirt_host import FakeHost
+from fakes.libvirt_host import FakeHost
 
 pytestmark = pytest.mark.unit
 

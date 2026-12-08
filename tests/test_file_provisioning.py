@@ -10,6 +10,7 @@ import pytest
 from boxman.manager import BoxmanManager
 from boxman.task_runner import TaskRunner
 from boxman.utils.io import write_files
+from conftest import make_bare_manager
 
 # ---------------------------------------------------------------------------
 # write_files: env.sh skip behaviour
@@ -222,8 +223,7 @@ class TestDeprovisionFiles:
         (ws_path / "env.sh").write_text("export FOO=1\n")
         (cluster_dir / "env.sh").write_text("export BAR=2\n")
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {
                 "path": str(ws_path),
                 "files": {"env.sh": "export FOO=1\n"},
@@ -234,7 +234,7 @@ class TestDeprovisionFiles:
                     "files": {"env.sh": "export BAR=2\n"},
                 },
             },
-        }
+        })
         mgr.deprovision_files()
         assert not (ws_path / "env.sh").exists()
         assert not (cluster_dir / "env.sh").exists()
@@ -248,13 +248,12 @@ class TestDeprovisionFiles:
         (ws_path / "id_ed25519_boxman").write_text("private")
         (ws_path / "id_ed25519_boxman.pub").write_text("public")
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(ws_path)},
             "clusters": {
                 "c1": {"workdir": str(cluster_dir)},
             },
-        }
+        })
         mgr.deprovision_files()
         assert not (ws_path / "id_ed25519_boxman").exists()
         assert not (ws_path / "id_ed25519_boxman.pub").exists()
@@ -268,8 +267,7 @@ class TestDeprovisionFiles:
         (ws_path / "my_key").write_text("private")
         (ws_path / "my_key.pub").write_text("public")
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(ws_path)},
             "clusters": {
                 "c1": {
@@ -277,7 +275,7 @@ class TestDeprovisionFiles:
                     "admin_key_name": "my_key",
                 },
             },
-        }
+        })
         mgr.deprovision_files()
         assert not (ws_path / "my_key").exists()
         assert not (ws_path / "my_key.pub").exists()
@@ -290,13 +288,12 @@ class TestDeprovisionFiles:
 
         (ws_path / "ssh_config").write_text("Host *\n")
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(ws_path)},
             "clusters": {
                 "c1": {"workdir": str(cluster_dir)},
             },
-        }
+        })
         mgr.deprovision_files()
         assert not (ws_path / "ssh_config").exists()
 
@@ -306,13 +303,12 @@ class TestDeprovisionFiles:
         cluster_dir = ws_path / "cluster_1"
         cluster_dir.mkdir()
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(ws_path)},
             "clusters": {
                 "c1": {"workdir": str(cluster_dir)},
             },
-        }
+        })
         mgr.deprovision_files()
         assert not cluster_dir.exists()
 
@@ -323,24 +319,22 @@ class TestDeprovisionFiles:
         cluster_dir.mkdir()
         (cluster_dir / "keep_me.txt").write_text("important")
 
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(ws_path)},
             "clusters": {
                 "c1": {"workdir": str(cluster_dir)},
             },
-        }
+        })
         mgr.deprovision_files()
         assert cluster_dir.exists()
 
     def test_no_files_key_is_fine(self, tmp_path):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "workspace": {"path": str(tmp_path)},
             "clusters": {
                 "c1": {"workdir": str(tmp_path)},
             },
-        }
+        })
         # Should not raise
         mgr.deprovision_files()
 

@@ -41,7 +41,7 @@ from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
-from test_ssh_access import Lab, full
+from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
 
