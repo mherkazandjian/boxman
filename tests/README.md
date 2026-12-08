@@ -5,6 +5,46 @@ Tiers (markers in `pyproject.toml`): `unit`, `smoke`, `regression`, and
 VM, `make help`). A default `pytest` run excludes `slow` and `integration`
 via `addopts`. Shared fixtures live in `conftest.py`.
 
+## How a test gets its tier
+
+A test belongs to a tier: `unit`, `smoke`, `integration` or `slow`. Mark a
+smoke, integration or slow test yourself, with `pytestmark` at the top of
+the file or a decorator on the test. A test that names none of the four is
+marked `unit` when it is collected, by `pytest_collection_modifyitems` in
+`conftest.py`. So a new unit test file needs no `pytestmark`, `-m unit`
+selects every fast test, and `-m "not unit"` selects only the smoke,
+integration and slow ones. An explicit `pytest.mark.unit` still works and
+changes nothing.
+
+`regression` is a separate axis: it says why a test exists and goes with
+any tier, so a test marked only `regression` is a unit test.
+
+The default run is not affected: it is still everything that is not `slow`
+or `integration`.
+
+## Shared helpers: `conftest.py`
+
+Besides fixtures, `conftest.py` has plain functions, imported by name as
+`from conftest import make_bare_manager`:
+
+- `make_bare_manager(config=None, session=None)` — a `BoxmanManager` built
+  without its constructor, so no config file is read. It always has
+  `config`, `config_path` (None), a mocked `logger` and `_netlab` (None).
+  Given a `session`, it installs it as `mgr.provider = session` does, which
+  also registers it for the project's primary provider type. Use it in
+  place of `BoxmanManager.__new__`, unless the test needs a real logger or
+  a manager with nothing set at all.
+- `_result(stdout="", ok=True, stderr="", return_code=0)` — what a mocked
+  command returns. Some test files keep a `_result` of their own that is a
+  different function (`ok` first, a return code derived from `ok`, or no
+  `return_code` or `failed` at all, which then read as truthy mocks). The
+  code under test can tell them apart, so check before swapping one for
+  the other.
+- `_run_cli(argv)` — run `main()` in-process and return its exit code; a
+  `SystemExit` without an integer code counts as 0.
+- `domain_uuid`, `domain_listing` — what `virsh list` prints for test
+  domains.
+
 ## docker, virsh and sudo are for the integration tier only
 
 Around every test not marked `integration`, `conftest.py` puts fakes of

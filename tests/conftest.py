@@ -13,6 +13,12 @@ Fixtures:
                        :class:`HostCommandGuard`), for a test that calls them
                        on purpose.
 
+Tiers:
+
+    A test that names none of ``unit``, ``smoke``, ``integration`` and
+    ``slow`` is marked ``unit`` when it is collected (see
+    :func:`pytest_collection_modifyitems`).
+
 Helpers (plain importable functions, not fixtures):
 
     make_bare_manager — a ``BoxmanManager`` built via ``__new__`` (constructor
@@ -258,6 +264,34 @@ def host_commands(request: pytest.FixtureRequest) -> HostCommandGuard:
     back with :meth:`HostCommandGuard.take` before teardown.
     """
     return request.config.stash[_HOST_COMMANDS]
+
+
+# ---------------------------------------------------------------------------
+# Tiers — a test that names none is a unit test
+# ---------------------------------------------------------------------------
+
+#: The tiers. ``regression`` is not one: it says why a test exists, and goes
+#: with any of them.
+TIERS = ("unit", "smoke", "integration", "slow")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config,
+                                  items: list[pytest.Item]) -> None:
+    """
+    Mark ``unit`` every collected test that names no tier.
+
+    ``-m unit`` then selects every fast test, whether or not its file says
+    ``pytestmark = pytest.mark.unit``, and ``-m 'not unit'`` only the smoke,
+    integration and slow ones. The default selection (``not slow and not
+    integration``) is the same with or without this.
+
+    ``tryfirst``, because pytest applies ``-m`` in its own hook of this
+    name, which has to see the marker.
+    """
+    for item in items:
+        if not any(item.get_closest_marker(tier) for tier in TIERS):
+            item.add_marker(pytest.mark.unit)
 
 
 # ---------------------------------------------------------------------------
