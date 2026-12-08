@@ -141,6 +141,13 @@ def docker_exec_wrap(command: str, container: str,
 
 class DockerComposeRuntime(RuntimeBase):
 
+    #: libvirt runs in a container: it sees a host directory only if that is
+    #: bind-mounted into it
+    shares_host_filesystem = False
+
+    #: every command is ``docker exec --user root`` (:func:`docker_exec_wrap`)
+    runs_as_root = True
+
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
         self.logger = log
@@ -189,6 +196,24 @@ class DockerComposeRuntime(RuntimeBase):
     def project_name(self, value: str | None) -> None:
         """Set the project name used to scope Docker resources."""
         self._project_name = value
+
+    def bind_project(self, conf_path: str,
+                     config: dict[str, Any] | None,
+                     allow_recreate: bool | None = None) -> None:
+        """
+        Scope the runtime to one project: the directory its ``conf.yml`` is
+        in, where the bundled assets are deployed (under
+        ``.boxman/runtime/docker/``), and its name, which the container, the
+        volumes and the network are named after.
+
+        See :meth:`RuntimeBase.bind_project`. A config without a ``project``
+        leaves the name as it is.
+        """
+        self.project_dir = os.path.abspath(os.path.dirname(conf_path))
+        if config and 'project' in config:
+            self.project_name = config['project']
+        if allow_recreate is not None:
+            self.allow_recreate = allow_recreate
 
     @staticmethod
     def _sanitize_project_name(name: str) -> str:

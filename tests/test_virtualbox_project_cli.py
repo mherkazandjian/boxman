@@ -182,7 +182,7 @@ class TestARuntimeOtherThanLocal:
         # that is not what is under test, and must not reach docker here
         with patch.object(DockerComposeRuntime, "ensure_ready"), \
              patch.object(BoxmanManager, "prepare_runtime_workdirs"), \
-             patch("boxman.providers.create_session") as built:
+             patch("boxman.scripts.app.create_session") as built:
             run = Run(tmp_path, capsys, argv, boxman_yml)
         assert run.code == 2
         assert run.errors == [

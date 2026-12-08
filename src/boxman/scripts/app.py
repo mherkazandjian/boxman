@@ -2,7 +2,6 @@
 
 import logging
 import os
-import shutil
 import sys
 
 import jinja2
@@ -13,11 +12,18 @@ from boxman import log
 from boxman.exceptions import BoxmanError, ConfigError
 from boxman.loggers.logger import set_quiet, set_verbosity, suppressed
 from boxman.manager import BoxmanManager
-from boxman.providers import create_session, merge_provider_configs, primary_provider_type
+from boxman.providers import (
+    PROVIDERS,
+    create_session,
+    merge_provider_configs,
+    primary_provider_type,
+    provider_spec,
+)
 from boxman.providers.libvirt.import_image import (
     ImageImporter,
     normalise_provider_name,
 )
+from boxman.runtime import DEFAULT_RUNTIME, canonical_runtime_name
 from boxman.scripts.cli_parser import parse_args, resolve_verbosity
 from boxman.utils.config_diagnostics import (
     template_config_error,
@@ -47,13 +53,63 @@ _CLI_HANDLERS = frozenset({
 })
 
 
+#: What a user is told when a provider is paired with a runtime it does not
+#: run under, by provider. ``{runtime}`` is the runtime's name as it was given.
+#: Which runtimes a provider runs under is not here but in its spec.
+_RUNTIME_REFUSALS = {
+    # The docker-compose PROVIDER shells out to `docker compose` on the
+    # host; the `docker-compose` RUNTIME is libvirt-in-a-container (a
+    # different axis). The message keeps the two from being confused.
+    'docker-compose': (
+        "the docker-compose provider requires runtime 'local' "
+        "(got '{runtime}'). The 'docker-compose' runtime "
+        "is libvirt-in-a-container — a different setting; see "
+        "doc/docker-compose-provider/config-schema.md."),
+    # VirtualBox is a host-local hypervisor: ``VBoxManage`` must run directly
+    # on the host and cannot be driven through a container runtime.
+    'virtualbox': (
+        "the 'virtualbox' provider only supports the 'local' runtime, "
+        "but the resolved runtime is '{runtime}'. Remove the --runtime "
+        "flag / the 'runtime:' setting in boxman.yml, or set it to 'local'."),
+}
+
+
+def ensure_provider_runs_under(provider_type: str, runtime: str) -> None:
+    """
+    Guard: refuse a provider under a runtime it does not run under.
+
+    The runtimes a provider runs under are in its spec
+    (:attr:`boxman.providers.ProviderSpec.runtimes`). A provider the registry
+    does not know is not refused here: building its session is, with the
+    list of the providers there are.
+
+    Args:
+        provider_type: The provider's name.
+        runtime: The resolved runtime name as it was given (``local``,
+            ``docker``, ``docker-compose``, or a name boxman does not know).
+
+    Raises:
+        ConfigError: If the provider does not run under *runtime*.
+    """
+    spec = provider_spec(provider_type)
+    if spec is None or canonical_runtime_name(runtime) in spec.runtimes:
+        return
+    refusal = _RUNTIME_REFUSALS.get(provider_type)
+    if refusal is None:
+        # a provider with no wording of its own
+        raise ConfigError(
+            f"the '{provider_type}' provider does not run under the "
+            f"'{runtime}' runtime (it runs under: "
+            f"{', '.join(sorted(spec.runtimes))}).")
+    raise ConfigError(refusal.format(runtime=runtime))
+
+
 def ensure_virtualbox_runtime_is_local(runtime: str) -> None:
     """
     Guard: the VirtualBox provider only supports the ``local`` runtime.
 
-    VirtualBox is a host-local hypervisor — ``VBoxManage`` must run directly on
-    the host and cannot be driven through a container runtime. Any non-``local``
-    runtime is therefore a configuration error.
+    :func:`ensure_provider_runs_under` for ``virtualbox``, under the name it
+    has always had.
 
     Args:
         runtime: The resolved runtime name (e.g. ``local``, ``docker``).
@@ -61,12 +117,7 @@ def ensure_virtualbox_runtime_is_local(runtime: str) -> None:
     Raises:
         ConfigError: If *runtime* is anything other than ``local``.
     """
-    if runtime != 'local':
-        raise ConfigError(
-            f"the 'virtualbox' provider only supports the 'local' runtime, "
-            f"but the resolved runtime is '{runtime}'. Remove the --runtime "
-            f"flag / the 'runtime:' setting in boxman.yml, or set it to 'local'."
-        )
+    ensure_provider_runs_under('virtualbox', runtime)
 
 
 def _default_boxman_config() -> dict:
@@ -74,11 +125,12 @@ def _default_boxman_config() -> dict:
     Return the default boxman application configuration.
 
     Uses system paths for virt-install, virt-clone, virt-sysprep, and virsh
-    (resolved via ``shutil.which``), with verbose and use_sudo both set to
-    False.
+    (resolved via ``shutil.which`` by libvirt's
+    :attr:`~boxman.providers.ProviderSpec.app_defaults`), with verbose and
+    use_sudo both set to False.
     """
     return {
-        "runtime": "local",
+        "runtime": DEFAULT_RUNTIME,
         "runtime_config": {
             "runtime_container": "boxman-libvirt-default",
         },
@@ -89,17 +141,11 @@ def _default_boxman_config() -> dict:
             "enabled": True,
             "cache_dir": "~/.cache/boxman/images",
         },
+        # each provider's own defaults; today only libvirt has any
         "providers": {
-            "libvirt": {
-                "uri": "qemu:///system",
-                "use_sudo": False,
-                "verbose": False,
-                "virt_install_cmd": shutil.which("virt-install") or "virt-install",
-                "virt_clone_cmd": shutil.which("virt-clone") or "virt-clone",
-                "virt_sysprep_cmd": shutil.which("virt-sysprep") or "virt-sysprep",
-                "virt_sysprep_timeout": 300,
-                "virsh_cmd": shutil.which("virsh") or "virsh",
-            },
+            name: spec.app_defaults()
+            for name, spec in PROVIDERS.items()
+            if spec.app_defaults is not None
         },
     }
 
@@ -296,14 +342,10 @@ def _main():
             # boxman.yml (uri, sudo lists) and the resolved runtime
             boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
             manager.load_app_config(boxman_config)
-            manager.runtime = args.runtime or boxman_config.get('runtime', 'local')
-            # scope the runtime container to this project (as the full
-            # session path does) so ps targets the right container
-            if manager.runtime_instance.name == 'docker-compose':
-                manager.runtime_instance.project_dir = os.path.abspath(
-                    os.path.dirname(args.conf))
-                if 'project' in manager.config:
-                    manager.runtime_instance.project_name = manager.config['project']
+            manager.runtime = args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
+            # scope the runtime to this project (as the full session path
+            # does) so ps targets the right container
+            manager.runtime_instance.bind_project(args.conf, manager.config)
             getattr(manager, args.handler)(args)
         sys.exit(0)
 
@@ -325,12 +367,8 @@ def _main():
                 sys.exit(2)
             manager.runtime = 'local'
         else:
-            manager.runtime = args.runtime or boxman_config.get('runtime', 'local')
-            if manager.runtime_instance.name == 'docker-compose':
-                manager.runtime_instance.project_dir = os.path.abspath(
-                    os.path.dirname(args.conf))
-                if 'project' in manager.config:
-                    manager.runtime_instance.project_name = manager.config['project']
+            manager.runtime = args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
+            manager.runtime_instance.bind_project(args.conf, manager.config)
         getattr(manager, args.handler)(args)
         sys.exit(0)
 
@@ -350,7 +388,7 @@ def _main():
             sys.exit(1)
         boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
         manager.load_app_config(boxman_config)
-        runtime = args.runtime or boxman_config.get('runtime', 'local')
+        runtime = args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
         manager.runtime = runtime
         # Compute merged provider config (same logic as provision path)
         provider_type = primary_provider_type(manager.config)
@@ -418,7 +456,7 @@ def _main():
         manager.load_app_config(boxman_config)
 
         # resolve the runtime: CLI flag overrides boxman.yml default
-        runtime = args.runtime or boxman_config.get('runtime', 'local')
+        runtime = args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
         manager.runtime = runtime
 
         # If any workdir on disk was previously owned by a different
@@ -430,17 +468,31 @@ def _main():
             manager.reconcile_workdirs_with_runtime(
                 manager.runtime_instance.name)
 
-        # tell the runtime where the project conf.yml lives so bundled
-        # assets are deployed next to it (in .boxman/runtime/docker/)
-        if manager.runtime_instance.name == 'docker-compose':
-            conf_dir = os.path.abspath(os.path.dirname(args.conf))
-            manager.runtime_instance.project_dir = conf_dir
+        # Tell the runtime which project it serves. The docker runtime takes
+        # where the project conf.yml lives, so bundled assets are deployed
+        # next to it (in .boxman/runtime/docker/), and the project name, so
+        # Docker resources (container, volumes, network) are scoped per
+        # project. The local runtime has nothing to scope.
+        #
+        # --force on provision/up already means "deprovision what is
+        # there first", so it is also the authorisation to recreate the
+        # runtime container while guests are running inside it
+        # (#164 FB-2). Verbs without --force refuse instead: the fix
+        # for `boxman ps` hitting a recreate is not to kill a guest.
+        #
+        # Restricted to those two handlers by name. `force` is a dest
+        # several unrelated subcommands share — `snapshot take
+        # --overwrite` and `create-templates --force` set it too — and
+        # neither of those asks to destroy a running guest, so reading
+        # the flag alone would let a snapshot overwrite authorise it
+        # (#164 FB-2 review).
+        runtime_instance = manager.runtime_instance
+        runtime_instance.bind_project(
+            args.conf, manager.config,
+            allow_recreate=(args.handler in FORCE_AUTHORISES_RECREATE
+                            and bool(getattr(args, 'force', False))))
 
-            # Set the project name on the runtime so Docker resources
-            # (container, volumes, network) are scoped per project.
-            if manager.config and 'project' in manager.config:
-                manager.runtime_instance.project_name = manager.config['project']
-
+        if not runtime_instance.shares_host_filesystem:
             # Collect every workdir from the project config (clusters and
             # templates) and pass them to the runtime so they can be
             # bind-mounted into the container. Template workdirs must be
@@ -448,24 +500,8 @@ def _main():
             # not see files copied to the host-side template directory.
             workdirs = manager.collect_workdirs()
             if workdirs:
-                manager.runtime_instance.workdirs = workdirs
+                runtime_instance.workdirs = workdirs
                 manager.prepare_runtime_workdirs(workdirs)
-
-            # --force on provision/up already means "deprovision what is
-            # there first", so it is also the authorisation to recreate the
-            # runtime container while guests are running inside it
-            # (#164 FB-2). Verbs without --force refuse instead: the fix
-            # for `boxman ps` hitting a recreate is not to kill a guest.
-            #
-            # Restricted to those two handlers by name. `force` is a dest
-            # several unrelated subcommands share — `snapshot take
-            # --overwrite` and `create-templates --force` set it too — and
-            # neither of those asks to destroy a running guest, so reading
-            # the flag alone would let a snapshot overwrite authorise it
-            # (#164 FB-2 review).
-            manager.runtime_instance.allow_recreate = (
-                args.handler in FORCE_AUTHORISES_RECREATE
-                and bool(getattr(args, 'force', False)))
 
         # Handle destroy-runtime — tear down Docker resources without
         # starting the container first
@@ -542,26 +578,14 @@ def _main():
                     provider_types.append(_cluster_type)
 
         for _ptype in provider_types:
-            # The docker-compose PROVIDER shells out to `docker compose` on
-            # the host; the `docker-compose` RUNTIME is libvirt-in-a-container
-            # (a different axis). Requiring runtime 'local' keeps them from
-            # being confused. Fail fast with a clean message.
-            if _ptype == 'docker-compose' and manager.runtime != 'local':
-                log.error(
-                    f"the docker-compose provider requires runtime 'local' "
-                    f"(got '{manager.runtime}'). The 'docker-compose' runtime "
-                    f"is libvirt-in-a-container — a different setting; see "
-                    f"doc/docker-compose-provider/config-schema.md."
-                )
+            # A provider that does not run under the resolved runtime (the
+            # docker-compose provider and virtualbox need 'local') is refused
+            # before its session is built. Fail fast with a clean message.
+            try:
+                ensure_provider_runs_under(_ptype, manager.runtime)
+            except ConfigError as exc:
+                log.error(str(exc))
                 sys.exit(2)
-            if _ptype == 'virtualbox':
-                # VirtualBox is a host-local hypervisor: fail fast before
-                # building the session if the resolved runtime is not 'local'.
-                try:
-                    ensure_virtualbox_runtime_is_local(manager.runtime)
-                except ConfigError as exc:
-                    log.error(str(exc))
-                    sys.exit(2)
             # merge runtime metadata into the provider config from boxman.yml
             provider_conf_with_runtime = manager.get_provider_config_with_runtime(
                 boxman_config.get('providers', {}).get(_ptype, {})

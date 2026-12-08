@@ -13,7 +13,7 @@ import jinja2
 import yaml
 
 from boxman.exceptions import ConfigError
-from boxman.providers import PROVIDERS, primary_provider_type
+from boxman.providers import PROVIDERS, primary_provider_type, provider_spec
 from boxman.utils.config_diagnostics import (
     template_config_error,
     yaml_config_error,
@@ -234,9 +234,11 @@ class ConfigMixin:
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """
-        Reject a v1.0 / versionless config that resolves any cluster to the
-        docker-compose provider.
+        Reject a v1.0 / versionless config that resolves any cluster to a
+        provider not wired for version 1.0: the docker-compose provider.
 
+        Which versions a provider is wired for is in its spec
+        (:attr:`~boxman.providers.ProviderSpec.config_versions`).
         The docker-compose provider consumes ``boxes:``, which v1.0 ignores
         (see :meth:`_warn_on_v1_boxes`). Without this guard the cluster would
         be picked up by ``_compose_clusters`` and provisioned into live
@@ -245,19 +247,24 @@ class ConfigMixin:
         provider is new in this epic, so no legitimate v1 config uses it;
         failing fast with a clear message is safe.
 
+        A provider the registry does not know is not looked at here, as
+        before: building its session refuses it.
+
         Raises:
             ConfigError: If a cluster's effective provider (per-cluster
-                ``provider:`` or the primary provider) is ``docker-compose``.
+                ``provider:`` or the primary provider) is not wired for
+                version 1.0.
         """
         for cluster_name, cluster in (conf.get('clusters') or {}).items():
             if not isinstance(cluster, dict):
                 continue
             provider = cluster.get('provider') or primary_provider_type(conf)
-            if provider == 'docker-compose':
+            spec = provider_spec(provider)
+            if spec is not None and '1.0' not in spec.config_versions:
                 raise ConfigError(
-                    f"cluster '{cluster_name}' uses the docker-compose "
-                    f"provider, which requires version: '2.0' (docker-compose "
-                    f"clusters consume 'boxes:', ignored under v1.0). Add "
+                    f"cluster '{cluster_name}' uses the {provider} "
+                    f"provider, which requires version: '2.0' ({provider} "
+                    f"clusters consume '{spec.unit_key}:', ignored under v1.0). Add "
                     f"\"version: '2.0'\" to the config."
                 )
 
@@ -334,7 +341,14 @@ class ConfigMixin:
             self._reject_per_box_provider(cluster_name, cluster.get('boxes'))
             self._reject_per_box_provider(cluster_name, cluster.get('vms'))
 
-            if provider == 'libvirt':
+            # what the provider's units are under (``vms:`` for libvirt,
+            # ``boxes:`` for docker-compose) decides what is done with the
+            # generic ``boxes:`` key; a provider not wired for 2.0
+            # (virtualbox) or not registered falls through to a refusal
+            spec = provider_spec(provider)
+            wired = spec is not None and '2.0' in spec.config_versions
+
+            if wired and spec.unit_key == 'vms':
                 if has_boxes and has_vms:
                     raise ConfigError(
                         f"cluster '{cluster_name}' declares both 'boxes:' "
@@ -348,11 +362,11 @@ class ConfigMixin:
                         f"key under version: '2.0' — 'boxes:' is the "
                         f"preferred generic key. 'vms:' remains accepted."
                     )
-            elif provider == 'docker-compose':
+            elif wired:
                 if has_vms:
                     raise ConfigError(
                         f"cluster '{cluster_name}' declares 'vms:'; "
-                        f"docker-compose clusters only support 'boxes:'."
+                        f"{provider} clusters only support '{spec.unit_key}:'."
                     )
                 # 'boxes:' is kept verbatim for the docker-compose provider.
             elif provider in PROVIDERS:
