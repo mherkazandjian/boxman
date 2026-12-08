@@ -26,7 +26,7 @@ from boxman.providers.libvirt.disk_cleanup import last_scan_failure
 from boxman.providers.libvirt.scan_pool import InOrder, OnceEach
 from boxman.providers.libvirt.session import LibVirtSession, _ChainReads
 from conftest import domain_listing, domain_uuid
-from fake_libvirt_host import FakeHost, Result
+from fakes.libvirt_host import FakeHost, Result
 
 pytestmark = pytest.mark.unit
 

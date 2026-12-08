@@ -14,7 +14,6 @@ import os
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.providers.libvirt.storage_pools import (
     Pool,
     domain_pool_refs,
@@ -22,16 +21,17 @@ from boxman.providers.libvirt.storage_pools import (
     read_pools,
     retire_pool,
 )
-from fake_libvirt_pools import FakePools
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
 def _never_pool_delete():
-    fake_libvirt_pools.reset()
+    libvirt_pools.reset()
     yield
-    deleted = [c for c in fake_libvirt_pools.ISSUED if c[0] == "pool-delete"]
+    deleted = [c for c in libvirt_pools.ISSUED if c[0] == "pool-delete"]
     assert not deleted, f"pool-delete was issued: {deleted}"
 
 
@@ -90,7 +90,7 @@ class TestReadPools:
     def test_a_description_that_is_not_a_pool_fails_closed(self, tmp_path):
         virsh = FakePools()
         virsh.define("cluster_1", str(tmp_path))
-        virsh._pool_dumpxml = lambda args: fake_libvirt_pools._result(
+        virsh._pool_dumpxml = lambda args: libvirt_pools._result(
             stdout="<pool type='dir'><name>cluster_1</name>")
         assert read_pools(virsh) is None
 
@@ -203,7 +203,7 @@ class TestDomainPoolRefs:
 
     def test_a_listing_it_cannot_parse_fails_closed(self):
         virsh = FakePools()
-        virsh._list = lambda args: fake_libvirt_pools._result(
+        virsh._list = lambda args: libvirt_pools._result(
             stdout="not-a-uuid vm\n")
         assert domain_pool_refs(virsh) is None
 

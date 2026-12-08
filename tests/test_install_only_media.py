@@ -13,7 +13,7 @@ as a raw ``--disk``: declared in ``cdroms:``, the ISO was put back by every
 a removed drive and detached it.
 
 Only virsh is faked: :class:`InstallDomain` adds the guest agent and the
-eject to the libvirt 10.0 model of ``test_cdrom_running_vm``.
+eject to the libvirt 10.0 model of ``fakes.libvirt_cdrom_domain``.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from boxman.providers.libvirt.install_media import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import make_bare_manager
-from test_cdrom_running_vm import VM, FakeDomain, Result, _diff, _virsh
+from fakes.libvirt_cdrom_domain import VM, FakeDomain, Result, _diff, _virsh
 
 pytestmark = pytest.mark.unit
 
@@ -878,7 +878,7 @@ class TestNoRestartMidInstall:
     def _run(held, allow_restart=True, force_restart=False, dry_run=False,
              install_done=False, state='running'):
         from boxman.providers.libvirt.vm_differ import VMStateDiffer
-        from test_update_restart_opt_in import _diff
+        from fakes.vm_diff import _diff
         mgr = make_bare_manager({'project': 'demo'})
         mgr.provider = MagicMock()
         mgr.provider.update_vm_cpu_memory.return_value = {

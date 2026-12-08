@@ -19,7 +19,7 @@ from boxman.providers.libvirt.commands import LibVirtCommandBase, VirshCommand
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from conftest import domain_listing
-from fake_libvirt_host import Result
+from fakes.libvirt_host import Result
 
 pytestmark = pytest.mark.unit
 

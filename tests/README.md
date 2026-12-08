@@ -19,6 +19,32 @@ command-dispatch stand-ins in `test_runtime.py` and
 `integration`. A test that runs a fake on purpose takes the calls back with
 the `host_commands` fixture.
 
+## Shared test doubles: `tests/fakes/`
+
+A double that more than one test file uses lives in the `tests/fakes/`
+package, one module each:
+
+- `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
+  reaches the shell: backing chains, pools, the host-wide in-use scan.
+- `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the
+  domains that name them.
+- `fakes.libvirt_cdrom_domain` — `FakeDomain`, one domain and its CD-ROM
+  drives, live and persistent.
+- `fakes.ssh_lab` — `Lab`, a bare manager with one cluster and a mocked
+  session, for tests that run the ssh flow.
+- `fakes.vm_diff` — a `diff_vm` result with nothing changed.
+
+Import them by bare name, as `from fakes.libvirt_host import FakeHost`.
+`tests/` has no `__init__.py`, so pytest puts it on `sys.path`; it is the
+same arrangement that makes `from conftest import ...` work. Do not import
+them as `tests.fakes...`: that loads a second copy of the module, and
+`fakes.libvirt_pools` keeps state in its own.
+
+Each double models one family of scenarios, and fails the test on a call it
+does not model. That strictness is part of what its tests check, so the
+doubles are kept apart, not merged into one. A double only one file uses
+stays in that file; when a second file needs it, move it here.
+
 ## Dead base-image URLs
 
 The example boxes pin point-release cloud images and ISOs, and mirrors

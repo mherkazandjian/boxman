@@ -42,8 +42,8 @@ from boxman.providers.libvirt.session import (
     _ScanFailedError,
 )
 from conftest import domain_listing, domain_uuid
-from fake_libvirt_host import FakeHost
-from fake_libvirt_host import Result as FakeResult
+from fakes.libvirt_host import FakeHost
+from fakes.libvirt_host import Result as FakeResult
 
 pytestmark = pytest.mark.unit
 

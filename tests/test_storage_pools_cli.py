@@ -18,11 +18,11 @@ from unittest.mock import patch
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.scripts.app import main
-from fake_libvirt_pools import FakePools
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 
@@ -34,7 +34,7 @@ unless_root = pytest.mark.skipif(os.geteuid() == 0,
 
 @pytest.fixture(autouse=True)
 def _libvirt(monkeypatch):
-    fake_libvirt_pools.reset()
+    libvirt_pools.reset()
     virsh = FakePools()
     virsh.uri = "qemu:///system"
     seen = []
@@ -46,7 +46,7 @@ def _libvirt(monkeypatch):
                         virsh_command)
     virsh.provider_configs = seen
     yield virsh
-    deleted = [c for c in fake_libvirt_pools.ISSUED if c[0] == "pool-delete"]
+    deleted = [c for c in libvirt_pools.ISSUED if c[0] == "pool-delete"]
     assert not deleted, f"pool-delete was issued: {deleted}"
 
 

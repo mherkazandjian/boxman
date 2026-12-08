@@ -28,7 +28,6 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.exceptions import ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.disk_cleanup import (
@@ -39,7 +38,8 @@ from boxman.providers.libvirt.disk_cleanup import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.utils import retained_tree
-from fake_libvirt_pools import FakePools
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 
@@ -1532,12 +1532,12 @@ class TestDestroyRetiresPools:
     def _libvirt(self, monkeypatch):
         """This libvirt's pools and domains, for every virsh destroy runs;
         the absence probe is the real one (it runs no virsh)."""
-        fake_libvirt_pools.reset()
+        libvirt_pools.reset()
         self.virsh = FakePools()
         monkeypatch.setattr("boxman.manager_parts.flows.VirshCommand",
                             lambda provider_config=None: self.virsh)
         yield
-        deleted = [c for c in fake_libvirt_pools.ISSUED
+        deleted = [c for c in libvirt_pools.ISSUED
                    if c[0] == "pool-delete"]
         assert not deleted, f"pool-delete was issued: {deleted}"
 
