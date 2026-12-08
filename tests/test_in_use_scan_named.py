@@ -218,7 +218,8 @@ class TestUnreadableWithoutSudo:
         (warning,) = _warnings(captured_logs)
         assert "domain foreign01" in warning and FOREIGN in warning
         assert f"make {FOREIGN} readable" in warning
-        assert "libvirt could not describe it either" in warning
+        assert ("libvirt could not describe it either: libvirt lists it in "
+                "no storage pool") in warning
         assert "set use_sudo: true" in warning
         assert "cannot be told (" not in warning
         assert "whether that file is there" not in warning
@@ -378,6 +379,34 @@ class TestChainsThroughSudo:
             session = _session(provider)
             assert session._chain_or_none(_ChainReads(provider),
                                           FOREIGN) == []
+
+    def test_chain_or_none_unproved_names_why(self):
+        shell = FakeShell()
+        provider = {"use_sudo": True}
+        with patch("boxman.providers.libvirt.commands._shell_run",
+                   side_effect=shell):
+            reads = _ChainReads(provider)
+            session = _session(provider)
+            assert session._chain_or_none(reads, FOREIGN) is None
+            chain, why = session._chain_or_why(reads, FOREIGN)
+        assert chain is None
+        assert "No such file or directory" in why
+
+    def test_a_held_file_whose_chain_cannot_be_read_is_named_with_why(
+            self, captured_logs):
+        """``snapshot prune``'s G1 names why it could not read the chain of
+        a file a managed save or a backup job holds."""
+        shell = FakeShell()
+        provider = {"use_sudo": True}
+        with patch("boxman.providers.libvirt.commands._shell_run",
+                   side_effect=shell):
+            assert not _session(provider)._hold_files(
+                _ChainReads(provider), MagicMock(), "a managed save of x",
+                [FOREIGN])
+        (warning,) = _warnings(captured_logs)
+        assert f"the backing chain of {FOREIGN}, which a managed save of x " \
+               f"holds, could not be read (Could not open '{FOREIGN}': No " \
+               f"such file or directory)" in warning
 
 
 @pytest.mark.skipif(shutil.which("qemu-img") is None, reason="needs qemu-img")

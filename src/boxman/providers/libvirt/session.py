@@ -2091,8 +2091,8 @@ class LibVirtSession(SessionConfigMixin):
         ``None`` when it cannot be read or its answer is not a non-empty
         list of images that each name their file; with why it is ``None``,
         in short (``""`` otherwise): ``qemu-img``'s error, and whether
-        libvirt could not read it either. ``-U`` reads images a running
-        guest holds locked.
+        libvirt could not read it either, and at which step. ``-U`` reads
+        images a running guest holds locked.
 
         When ``qemu-img`` ran as the user — its wrapper added no ``sudo`` —
         and could not open *source* because the user may not read it
@@ -2111,10 +2111,10 @@ class LibVirtSession(SessionConfigMixin):
             why = _command_error(result)
             if (not reads.cmd.sudo_prefix(qemu_img)
                     and self._source_unreadable(reads, source)):
-                chain = self._libvirt_backing_chain(reads, source)
+                chain, step = self._libvirt_backing_chain(reads, source)
                 return chain, ("" if chain is not None else
                                f"{why}, and libvirt could not describe it "
-                               f"either")
+                               f"either: {step}")
             return None, why
         unfollowed = "qemu-img printed no backing chain it can follow"
         try:
@@ -2147,8 +2147,8 @@ class LibVirtSession(SessionConfigMixin):
         result = reads.probe.execute_shell(_unreadable_probe(path), warn=True)
         return bool(result.ok) and (result.stdout or "").strip() == _UNREADABLE
 
-    def _libvirt_backing_chain(self, reads: _ChainReads,
-                               source: str) -> list[dict] | None:
+    def _libvirt_backing_chain(self, reads: _ChainReads, source: str
+                               ) -> tuple[list[dict] | None, str]:
         """
         The backing chain of *source*, head first, read through libvirt:
         each layer from ``virsh vol-dumpxml``, its pool refreshed first
@@ -2162,8 +2162,9 @@ class LibVirtSession(SessionConfigMixin):
         review R1).
 
         Returns:
-            The chain, or ``None`` when libvirt cannot describe it: a layer
-            is not a storage-pool volume, its pool cannot be refreshed, its
+            ``(chain, "")``, or ``(None, why)`` when libvirt cannot describe
+            it, *why* saying at which layer and step: a layer is not a
+            storage-pool volume, its pool cannot be refreshed, its
             description cannot be read, or the chain loops or runs deeper
             than :data:`_MAX_CHAIN_DEPTH` layers.
         """
@@ -2176,24 +2177,33 @@ class LibVirtSession(SessionConfigMixin):
                 self.logger.debug(
                     f"the backing chain of {source} loops or runs deeper "
                     f"than {_MAX_CHAIN_DEPTH} layers at {path}")
-                return None
-            image = self._libvirt_image(reads, path, refreshed)
+                return None, (f"its chain loops or runs deeper than "
+                              f"{_MAX_CHAIN_DEPTH} layers at {path}")
+            image, step = self._libvirt_layer(reads, path, refreshed)
             if image is None:
-                return None
+                return None, (step if path == source
+                              else f"its backing file {path}: {step}")
             chain.append(image)
             path = image.get("full-backing-filename")
-        return chain
+        return chain, ""
 
     def _libvirt_image(self, reads: _ChainReads, path: str,
                        refreshed: dict[str, bool]) -> dict | None:
+        """:meth:`_libvirt_layer`'s layer alone, ``None`` when it gave
+        none."""
+        return self._libvirt_layer(reads, path, refreshed)[0]
+
+    def _libvirt_layer(self, reads: _ChainReads, path: str,
+                       refreshed: dict[str, bool]
+                       ) -> tuple[dict | None, str]:
         """
         One layer of a chain, *path*, as libvirt describes it: the pool
         that holds it (``virsh vol-pool``), refreshed — once per chain,
         *refreshed* recording which pools this chain's read refreshed —
         because libvirt describes a file as its pool last saw it (an image
         rebased since still shows its old backing file until then), then
-        ``virsh vol-dumpxml`` (:func:`_volume_image`). ``None`` when any
-        step fails.
+        ``virsh vol-dumpxml`` (:func:`_volume_image`): ``(layer, "")``, or
+        ``(None, why)`` saying which step failed.
 
         A file made since its pool was last refreshed — the overlay a
         snapshot adds, which nothing refreshes a pool for — is in no pool
@@ -2210,17 +2220,21 @@ class LibVirtSession(SessionConfigMixin):
         if pool is None:
             self.logger.debug(
                 f"{path} is not a storage-pool volume libvirt lists")
-            return None
+            return None, "libvirt lists it in no storage pool"
         if not reads.refresh(pool, refreshed):
             self.logger.debug(f"could not refresh storage pool {pool}, "
                               f"which holds {path}")
-            return None
+            return None, (f"storage pool {pool}, which holds it, could not "
+                          f"be refreshed")
         dumped = reads.virsh.execute("vol-dumpxml", path, warn=True)
         image = _volume_image(dumped.stdout or "", path) if dumped.ok else None
         if image is None:
             self.logger.debug(f"libvirt gave no description of {path}: "
                               f"{(dumped.stderr or '').strip()}")
-        return image
+            return None, ("virsh vol-dumpxml gave no description of it"
+                          + (f" ({_command_error(dumped)})"
+                             if not dumped.ok else ""))
+        return image, ""
 
     def _backing_chain_files(self, reads: _ChainReads, source: str
                              ) -> tuple[list[str] | None, str]:
@@ -3388,13 +3402,14 @@ class LibVirtSession(SessionConfigMixin):
             for name, (_record, files) in snapshots.items():
                 paths = list(files)
                 for path in files:
-                    chain = chains.get(
-                        path, lambda path=path: self._chain_or_none(reads, path))
+                    chain, why = chains.get(
+                        path, lambda path=path: self._chain_or_why(reads, path))
                     if chain is None:
                         self.logger.warning(
                             f"the backing chain of {path}, which snapshot "
                             f"'{name}' of domain {domain} names, could not be "
-                            f"read, so what is built under it cannot be told")
+                            f"read ({why}), so what is built under it cannot "
+                            f"be told")
                         return None
                     paths += chain
                 if not self._record_named(
@@ -3533,9 +3548,15 @@ class LibVirtSession(SessionConfigMixin):
         them; none for a file confirmed absent, a ``.raw.zst`` that is not
         there, or one that is no image; ``None`` when they cannot be
         read."""
+        return self._chain_or_why(reads, path)[0]
+
+    def _chain_or_why(self, reads: _ChainReads, path: str
+                      ) -> tuple[list[str] | None, str]:
+        """:meth:`_chain_or_none`, with why the chain could not be read
+        (:meth:`_backing_chain_files`), for the warning that names it."""
         if path.endswith(".zst") or self._source_absent(path, sudo=reads.sudo):
-            return []
-        return self._backing_chain_files(reads, path)[0]
+            return [], ""
+        return self._backing_chain_files(reads, path)
 
     def _record_named(self, scan: FilesInUse, who: str,
                       paths: list[str]) -> bool:
@@ -3597,11 +3618,12 @@ class LibVirtSession(SessionConfigMixin):
         read."""
         named = list(paths)
         for path in paths:
-            chain = self._chain_or_none(reads, path)
+            chain, why = self._chain_or_why(reads, path)
             if chain is None:
                 self.logger.warning(
                     f"the backing chain of {path}, which {who} holds, could "
-                    f"not be read, so which files it holds cannot be told")
+                    f"not be read ({why}), so which files it holds cannot be "
+                    f"told")
                 return False
             named += chain
         return self._record_named(held, who, named)
