@@ -104,21 +104,18 @@ def parse_args():
 
     parser.add_argument(
         '--conf',
-        type=str,
         help='the name of the configuration file',
         default='conf.yml'
     )
 
     parser.add_argument(
         '--boxman-conf',
-        type=str,
         help='the name of the boxman configuration file',
         default='~/.config/boxman/boxman.yml'
     )
 
     parser.add_argument(
         '--runtime',
-        type=str,
         help=(
             'the runtime environment in which to execute provider commands.\n'
             'overrides the "runtime" setting in boxman.yml.\n'
@@ -168,7 +165,6 @@ def parse_args():
     vms_parent = argparse.ArgumentParser(add_help=False)
     vms_parent.add_argument(
         '--vms',
-        type=str,
         help='the names of the vms as a csv list',
         default='all'
     )
@@ -176,14 +172,12 @@ def parse_args():
     cluster_parent = argparse.ArgumentParser(add_help=False)
     cluster_parent.add_argument(
         '--cluster',
-        type=str,
         help='restrict to a single cluster (honoured for docker-compose clusters)'
     )
 
     cluster_env_parent = argparse.ArgumentParser(add_help=False)
     cluster_env_parent.add_argument(
         '--cluster',
-        type=str,
         help='cluster name to scope the workspace environment to'
     )
 
@@ -235,7 +229,6 @@ def parse_args():
 
     parser_import_image.add_argument(
         '--uri',
-        type=str,
         help='the URI of the manifest of the image to import',
         dest='manifest_uri',
         required=True
@@ -243,21 +236,18 @@ def parse_args():
 
     parser_import_image.add_argument(
         '--name',
-        type=str,
         help='the name to assign to the imported vm',
         dest='vm_name'    # not required: the default is used from the manifest
     )
 
     parser_import_image.add_argument(
         '--directory',
-        type=str,
         help='the directory to download/extract the image into',
         dest='vm_dir'
     )
 
     parser_import_image.add_argument(
         '--provider',
-        type=str,
         help=(
             'the provider to import the image into '
             f'(one of: {", ".join(SUPPORTED_PROVIDERS)}; '
@@ -282,18 +272,15 @@ def parse_args():
     parser_image_push.set_defaults(handler='push_image')
     parser_image_push.add_argument(
         'image_ref',
-        type=str,
         help='OCI image reference (e.g. registry.example.com/repo:tag)'
     )
     parser_image_push.add_argument(
         '--qcow2',
-        type=str,
         help='path to the qcow2 disk image file to push',
         required=True
     )
     parser_image_push.add_argument(
         '--metadata',
-        type=str,
         help='optional path to a vmimage.json metadata file'
     )
 
@@ -306,7 +293,6 @@ def parse_args():
     parser_image_inspect.set_defaults(handler='inspect_image')
     parser_image_inspect.add_argument(
         'image_ref',
-        type=str,
         help='OCI image reference (e.g. oci://registry.example.com/repo:tag)'
     )
 
@@ -319,7 +305,6 @@ def parse_args():
     parser_create_templates.set_defaults(handler='create_templates')
     parser_create_templates.add_argument(
         '--templates',
-        type=str,
         help='comma-separated list of template keys to create (default: all)',
         dest='template_names'
     )
@@ -338,7 +323,6 @@ def parse_args():
     list_format_group = parser_list.add_mutually_exclusive_group()
     list_format_group.add_argument(
         '--pretty', '-p',
-        type=str,
         nargs='?',
         const='plain',
         choices=['plain', 'table'],
@@ -352,7 +336,6 @@ def parse_args():
 
     parser_list.add_argument(
         '--color',
-        type=str,
         default='yes',
         choices=['yes', 'no'],
         help='enable or disable colored output (default: yes)'
@@ -499,12 +482,10 @@ def parse_args():
     parser_snap_take.set_defaults(handler='snapshot_take')
     parser_snap_take.add_argument(
         '--cluster',
-        type=str,
         help='restrict the snapshot to a single cluster',
     )
     parser_snap_take.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
         dest='snapshot_name',
         default=snap_name
@@ -512,7 +493,6 @@ def parse_args():
     parser_snap_take.add_argument(
         "--description",
         '-m',
-        type=str,
         help='the description of the snapshot',
         dest='snapshot_descr',
         default=f'boxman snapshot {snap_name}'
@@ -582,12 +562,10 @@ def parse_args():
     parser_snap_restore.set_defaults(handler='snapshot_restore')
     parser_snap_restore.add_argument(
         '--cluster',
-        type=str,
         help='restrict the restore to a single cluster',
     )
     parser_snap_restore.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
         dest='snapshot_name'
     )
@@ -599,12 +577,10 @@ def parse_args():
     parser_snap_delete.set_defaults(handler='snapshot_delete')
     parser_snap_delete.add_argument(
         '--cluster',
-        type=str,
         help='restrict the delete to a single cluster',
     )
     parser_snap_delete.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
         dest='snapshot_name'
     )
@@ -619,7 +595,6 @@ def parse_args():
     parser_snap_collapse.set_defaults(handler='snapshot_collapse')
     parser_snap_collapse.add_argument(
         '--to',
-        type=str,
         required=True,
         dest='target',
         help='oldest snapshot to keep revertable; everything between '
@@ -682,7 +657,6 @@ def parse_args():
     )
     parser_snap_prune.add_argument(
         '--cluster',
-        type=str,
         help='restrict to a single cluster',
     )
     parser_snap_prune.add_argument(
@@ -976,7 +950,6 @@ def parse_args():
 
     parser_run.add_argument(
         'task_name',
-        type=str,
         nargs='?',
         help='name of the task to run (defined in conf.yml tasks section)'
     )
@@ -994,12 +967,10 @@ def parse_args():
     )
     parser_run.add_argument(
         '--cmd',
-        type=str,
         help='run an ad-hoc command with the workspace environment loaded'
     )
     parser_run.add_argument(
         '--ansible-flags',
-        type=str,
         help='flags passed to ansible for --cmd'
     )
 
@@ -1073,7 +1044,6 @@ def parse_args():
 
     parser_ssh.add_argument(
         'vm_name',
-        type=str,
         nargs='?',
         help='VM name to ssh into (default: gateway host)'
     )
@@ -1100,12 +1070,10 @@ def parse_args():
     parser_exec.set_defaults(handler='exec_container')
     parser_exec.add_argument(
         'target',
-        type=str,
         help='container to exec into, as <cluster>.<box>'
     )
     parser_exec.add_argument(
         '--shell',
-        type=str,
         help='interactive shell to open when no command is given (default: sh)'
     )
     parser_exec.add_argument(
@@ -1139,13 +1107,11 @@ def parse_args():
     parser_pxe.set_defaults(handler='pxe_boot')
     parser_pxe.add_argument(
         '--vm',
-        type=str,
         required=True,
         help='full domain name of the VM to PXE boot'
     )
     parser_pxe.add_argument(
         '--expected-ip',
-        type=str,
         help='IP address to poll for SSH after the OS is installed'
     )
     parser_pxe.add_argument(
@@ -1200,12 +1166,10 @@ def parse_args():
     parser_netlab_ssh.set_defaults(handler='netlab_ssh')
     parser_netlab_ssh.add_argument(
         'node',
-        type=str,
         help='lab node name as declared in containerlab.topology.nodes',
     )
     parser_netlab_ssh.add_argument(
         '--user',
-        type=str,
         help='override the ssh user (default: node login-user or "admin")',
     )
 
