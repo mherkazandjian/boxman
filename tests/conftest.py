@@ -12,6 +12,9 @@ Fixtures:
                        outside the integration tier runs against (see
                        :class:`HostCommandGuard`), for a test that calls them
                        on purpose.
+    fake_shell       — the commands boxman runs, answered by the test and
+                       kept for it to read back; one it gave no answer for
+                       fails it (see ``fakes/shell.py``).
 
 Tiers:
 
@@ -52,6 +55,7 @@ import pytest
 
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt import disk_cleanup, revert_locks, session
+from fakes.shell import CALL_FAILED, fake_shell  # noqa: F401  (a fixture)
 
 # ---------------------------------------------------------------------------
 # Captured logs — attach caplog to boxman's module-level singleton
@@ -293,6 +297,15 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
                 "libvirt, or as root (#214). Mock it, or mark the test "
                 "'integration':\n    " + "\n    ".join(calls),
                 pytrace=False)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    # for the fake_shell fixture, torn down after the test's own call
+    report = yield
+    if report.when == "call":
+        item.stash[CALL_FAILED] = report.failed
+    return report
 
 
 @pytest.fixture

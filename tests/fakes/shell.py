@@ -1,0 +1,492 @@
+"""
+One fake for the commands boxman runs.
+
+boxman starts a process in two places:
+
+* ``boxman.utils.shell._run``, which is under both
+  :func:`boxman.utils.shell.run` and :func:`boxman.utils.shell.run_stoppable`,
+  whatever name a module imports them by (``run``, ``_shell_run``);
+* ``subprocess.run``, which a few modules call themselves.
+
+:class:`FakeShell` stands at both. A test that uses it does not name the
+module whose command it answers, so it stays as it is when that module's
+private ``_shell_run`` is renamed, merged with another or removed.
+
+A test says what a command answers by the words of its argv, and reads back
+what was run::
+
+    def test_the_disk_is_made_before_the_install(fake_shell):
+        fake_shell.on("qemu-img", "create")
+        fake_shell.on("virt-install", stderr="no kvm here", code=1)
+
+        assert vm.create() is False
+
+        assert [call.program for call in fake_shell.calls] == [
+            "qemu-img", "virt-install"]
+        assert fake_shell.ran("qemu-img").argv[-1] == "20G"
+
+A command no answer was given for fails the test at once, naming it. It is
+not run, and it is never answered as though it had worked. If the code under
+test swallows that failure, the test fails when it ends instead.
+
+What wraps a command is taken off before it is matched, and kept on the
+call: ``exec``, ``sudo``, ``docker exec <container>``, ``sh -c``. So the
+answer for ``virsh list`` is the same whether boxman runs it as itself, with
+``sudo`` or in the libvirt container.
+
+A command line is often several commands: ``cd dir && guard || exit 97;
+qemu-img create ...``. An answer is for a line that has its command
+anywhere in it, and the line is run, and answered, once.
+
+The fake fails as the real runner does. A command that exits non-zero raises
+``invoke.exceptions.UnexpectedExit`` unless it was run with ``warn=True``,
+and ``subprocess.CalledProcessError`` when it was run with ``check=True``.
+
+Not covered: a test that still patches ``invoke.run`` keeps its stand-in for
+:func:`~boxman.utils.shell.run`, which asks ``invoke.run`` first when it is
+patched; and a command run in another process (a ``multiprocessing`` worker)
+is answered there, but not recorded here.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import invoke
+import pytest
+
+import boxman.utils.shell as boxman_shell
+
+#: the options of ``sudo`` that take a value
+_SUDO_VALUED = ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t")
+#: the options of ``docker exec`` that take a value
+_DOCKER_EXEC_VALUED = ("-u", "--user", "-e", "--env", "-w", "--workdir",
+                       "--env-file", "--detach-keys")
+_SHELLS = ("sh", "bash", "dash")
+#: what stands between the commands of one command line
+_BETWEEN_COMMANDS = ("&&", "||", ";", "|", "&")
+
+#: Whether the test's own call failed, which ``conftest.py`` notes for the
+#: ``fake_shell`` fixture.
+CALL_FAILED = pytest.StashKey[bool]()
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What a command prints, and what it exits with."""
+    stdout: str = ""
+    stderr: str = ""
+    code: int = 0
+
+
+@dataclass
+class Call:
+    """One command line boxman ran."""
+    #: the command line as boxman built it
+    command: str
+    #: The words of the command, once :attr:`wrappers` are taken off. Of a
+    #: line of several commands, the one the answer was given for; the first
+    #: until then, and when the answer was for no command in particular.
+    argv: list[str]
+    #: every command of the line, each as :attr:`argv` is
+    simple: list[list[str]]
+    #: what wrapped them, outermost first: ``"exec"``, ``"sudo"``,
+    #: ``"docker exec <container>"``, ``"bash -c"``
+    wrappers: list[str]
+    #: ``"shell"`` for ``boxman.utils.shell``, ``"subprocess"`` for
+    #: ``subprocess.run``
+    via: str
+    #: the keyword arguments it was run with: ``warn``, ``hide``, ``env``,
+    #: ``timeout``; or ``check``, ``capture_output``, ``cwd``, ``input``
+    kwargs: dict[str, Any]
+
+    @property
+    def program(self) -> str:
+        """The program, without the directory it was named in."""
+        return os.path.basename(self.argv[0]) if self.argv else ""
+
+    @property
+    def sudo(self) -> bool:
+        return "sudo" in self.wrappers
+
+    @property
+    def container(self) -> str | None:
+        """The container it was run in with ``docker exec``, if any."""
+        for wrapper in self.wrappers:
+            if wrapper.startswith("docker exec "):
+                return wrapper[len("docker exec "):]
+        return None
+
+    def __str__(self) -> str:
+        return self.command
+
+
+def _split(argv: list[str]) -> list[list[str]]:
+    """The commands in the words of a command line: what ``&&``, ``||``,
+    ``;`` and ``|`` stand between."""
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for word in argv:
+        if word in _BETWEEN_COMMANDS:
+            commands.append(current)
+            current = []
+        elif len(word) > 1 and word.endswith(";"):
+            commands.append([*current, word[:-1]])
+            current = []
+        else:
+            current.append(word)
+    commands.append(current)
+    return [command for command in commands if command]
+
+
+def _parse(argv: list[str]) -> tuple[list[list[str]], list[str]]:
+    """The commands in *argv*, each without what wraps it, and everything
+    that wrapped one."""
+    commands: list[list[str]] = []
+    wrappers: list[str] = []
+    for part in _split(argv):
+        inner, taken = _unwrap(part)
+        if len(_split(inner)) > 1:
+            # the script of an `sh -c`, which is commands in its turn
+            inner_commands, more = _parse(inner)
+            commands += inner_commands
+            taken = taken + more
+        else:
+            commands.append(inner)
+        wrappers += [wrapper for wrapper in taken if wrapper not in wrappers]
+    return commands, wrappers
+
+
+def _unwrap(argv: list[str]) -> tuple[list[str], list[str]]:
+    """*argv* without what wraps the command, and what that was."""
+    wrappers: list[str] = []
+    while len(argv) > 1:
+        head = os.path.basename(argv[0])
+        if head == "exec":
+            wrappers.append("exec")
+            argv = argv[1:]
+        elif head == "sudo":
+            at = 1
+            while at < len(argv) and argv[at].startswith("-"):
+                at += 2 if argv[at] in _SUDO_VALUED else 1
+            if at >= len(argv):
+                break
+            wrappers.append("sudo")
+            argv = argv[at:]
+        elif head == "docker" and argv[1] == "exec":
+            at = 2
+            while at < len(argv) and argv[at].startswith("-"):
+                at += 2 if argv[at] in _DOCKER_EXEC_VALUED else 1
+            if at + 1 >= len(argv):
+                break
+            wrappers.append(f"docker exec {argv[at]}")
+            argv = argv[at + 1:]
+        elif head in _SHELLS and len(argv) >= 3 and argv[1] == "-c":
+            try:
+                inner = shlex.split(argv[2])
+            except ValueError:
+                break
+            if not inner:
+                break
+            wrappers.append(f"{head} -c")
+            argv = inner
+        else:
+            break
+    return argv, wrappers
+
+
+class _Rule:
+    """An answer, and the commands it is for. Used as a context manager, it
+    is withdrawn at the end of the block."""
+
+    def __init__(self, shell: FakeShell, words: tuple[str, ...],
+                 when: Callable[[Call], bool] | None, answer: Answer,
+                 raises: BaseException | type[BaseException] | None,
+                 does: Callable[[Call], Any] | None) -> None:
+        self.shell, self.words, self.when = shell, words, when
+        self.answer, self.raises, self.does = answer, raises, does
+
+    def command_of(self, call: Call) -> list[str] | None:
+        """The command of *call* this is for, or None when it is for none
+        of them."""
+        if self.when is not None and not self.when(call):
+            return None
+        if not self.words:
+            return call.simple[0] if call.simple else []
+        for argv in call.simple:
+            if os.path.basename(argv[0]) != self.words[0]:
+                continue
+            rest = iter(argv[1:])
+            # each word in turn, somewhere after the one before it
+            if all(word in rest for word in self.words[1:]):
+                return argv
+        return None
+
+    def matches(self, call: Call) -> bool:
+        return self.command_of(call) is not None
+
+    @property
+    def weight(self) -> int:
+        return len(self.words) + (self.when is not None)
+
+    def __str__(self) -> str:
+        return " ".join(self.words) + (" (when ...)" if self.when else "")
+
+    def __enter__(self) -> _Rule:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.shell.forget(self)
+
+
+class FakeShell:
+    """
+    See the module docstring. A test gets one from the ``fake_shell``
+    fixture. A helper that is not given the fixture stands one in for a
+    block, which fails on leaving if a command in it had no answer::
+
+        with FakeShell() as shell:
+            shell.on("virsh", "list", stdout="vm01\n")
+            ...
+    """
+
+    def __init__(self) -> None:
+        #: every command that was run, in order
+        self.calls: list[Call] = []
+        #: those of them no answer was given for
+        self.unexpected: list[Call] = []
+        self._rules: list[_Rule] = []
+        self._lock = threading.Lock()
+        self._real_subprocess_run = subprocess.run
+        self._own_patches: pytest.MonkeyPatch | None = None
+
+    def __enter__(self) -> FakeShell:
+        self._own_patches = pytest.MonkeyPatch()
+        self.install(self._own_patches)
+        return self
+
+    def __exit__(self, raised: type[BaseException] | None,
+                 *_exc: object) -> None:
+        self._own_patches.undo()
+        self._own_patches = None
+        if raised is None:
+            self.verify()
+
+    # -- what a command answers ----------------------------------------------
+
+    def on(self, *words: str, stdout: str = "", stderr: str = "",
+           code: int = 0,
+           raises: BaseException | type[BaseException] | None = None,
+           does: Callable[[Call], Any] | None = None,
+           when: Callable[[Call], bool] | None = None) -> _Rule:
+        """
+        Give the answer of the commands that are *words*: the program, then
+        words of its argv, each somewhere after the one before it.
+        ``on("virsh", "domstate")`` is for ``virsh -c qemu:///system domstate
+        vm01``, and for ``/usr/bin/virsh domstate vm02``.
+
+        With no more than that, the command succeeds and prints nothing.
+
+        Args:
+            words: The program and words of its argv. None at all, with
+                *when*, for any program.
+            stdout: What it prints.
+            stderr: What it prints on stderr.
+            code: Its exit status.
+            raises: An exception the call raises instead of returning: a
+                timeout, a program that is not installed.
+            does: Called with the :class:`Call` in place of a fixed answer,
+                for one that depends on the command or on what ran before.
+                It returns None for *stdout*, *stderr* and *code* as given
+                here, a string for what the command prints, or an
+                :class:`Answer`.
+            when: Called with the :class:`Call`; the answer is for the
+                commands it is true of.
+
+        Of two answers for one command, the one given with more words is
+        used, and of two with as many, the one given last: a test can give
+        another answer than its file's default.
+
+        Returns:
+            The answer, which is withdrawn at the end of a ``with`` block
+            that it is the subject of.
+        """
+        if not words and when is None:
+            raise TypeError("on() takes the program's name, or when=")
+        rule = _Rule(self, words, when, Answer(stdout, stderr, code), raises,
+                     does)
+        with self._lock:
+            self._rules.append(rule)
+        return rule
+
+    def forget(self, rule: _Rule) -> None:
+        """Withdraw an answer :meth:`on` gave."""
+        with self._lock:
+            if rule in self._rules:
+                self._rules.remove(rule)
+
+    # -- what was run --------------------------------------------------------
+
+    @property
+    def commands(self) -> list[str]:
+        """The command lines that were run, in order, as boxman built them."""
+        return [call.command for call in self.calls]
+
+    def runs(self, *words: str,
+             when: Callable[[Call], bool] | None = None) -> list[Call]:
+        """The calls that are *words* (as for :meth:`on`), in order."""
+        rule = _Rule(self, words, when, Answer(), None, None)
+        return [call for call in self.calls if rule.matches(call)]
+
+    def ran(self, *words: str,
+            when: Callable[[Call], bool] | None = None) -> Call:
+        """The one call that is *words*. Fails when there is none, or more
+        than one."""
+        found = self.runs(*words, when=when)
+        if len(found) != 1:
+            raise AssertionError(
+                f"{len(found)} commands were {' '.join(words) or 'that'}, "
+                f"not one. What ran:\n" + self._listed(self.calls))
+        return found[0]
+
+    # -- the two places boxman starts a process from -------------------------
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Stand where boxman's commands start, until *monkeypatch* undoes
+        it."""
+        monkeypatch.setattr(boxman_shell, "_run", self._shell_run)
+        monkeypatch.setattr(subprocess, "run", self._subprocess_run)
+
+    def verify(self) -> None:
+        """Fail if a command ran that no answer was given for, in case the
+        failure it raised then did not reach the test."""
+        if self.unexpected:
+            pytest.fail(self._refusal(self.unexpected), pytrace=False)
+
+    def _shell_run(self, command: str, **kwargs: Any) -> invoke.runners.Result:
+        """In place of ``boxman.utils.shell._run``."""
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            argv = command.split()
+        answer = self._answer(self._call(command, argv, "shell", kwargs))
+        result = invoke.runners.Result(
+            stdout=answer.stdout, stderr=answer.stderr, exited=answer.code,
+            command=command)
+        if answer.code != 0 and not kwargs.get("warn"):
+            raise invoke.exceptions.UnexpectedExit(result)
+        return result
+
+    def _subprocess_run(self, *popenargs: Any, **kwargs: Any
+                        ) -> subprocess.CompletedProcess:
+        """In place of ``subprocess.run``, for the calls boxman makes. Any
+        other caller's goes to the real one."""
+        frame = sys._getframe(1)
+        while frame is not None and frame.f_globals.get(
+                "__name__") == "subprocess":
+            frame = frame.f_back
+        caller = frame.f_globals.get("__name__", "") if frame else ""
+        if caller != "boxman" and not caller.startswith("boxman."):
+            return self._real_subprocess_run(*popenargs, **kwargs)
+
+        args = popenargs[0] if popenargs else kwargs.pop("args")
+        if isinstance(args, (str, bytes, os.PathLike)):
+            command = os.fsdecode(args)
+            try:
+                argv = shlex.split(command)
+            except ValueError:
+                argv = command.split()
+        else:
+            argv = [os.fsdecode(word) for word in args]
+            command = shlex.join(argv)
+        answer = self._answer(self._call(command, argv, "subprocess", kwargs))
+
+        text = bool(kwargs.get("text") or kwargs.get("universal_newlines")
+                    or kwargs.get("encoding") or kwargs.get("errors"))
+        captured = bool(kwargs.get("capture_output"))
+
+        def stream(name: str, printed: str) -> str | bytes | None:
+            if not captured and kwargs.get(name) != subprocess.PIPE:
+                return None
+            return printed if text else printed.encode()
+
+        stdout, stderr = (stream("stdout", answer.stdout),
+                          stream("stderr", answer.stderr))
+        if answer.code != 0 and kwargs.get("check"):
+            raise subprocess.CalledProcessError(
+                answer.code, args, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(args, answer.code, stdout, stderr)
+
+    # -- the dispatch --------------------------------------------------------
+
+    def _call(self, command: str, argv: list[str], via: str,
+              kwargs: dict[str, Any]) -> Call:
+        simple, wrappers = _parse(argv)
+        return Call(command, simple[0] if simple else [], simple, wrappers,
+                    via, dict(kwargs))
+
+    def _answer(self, call: Call) -> Answer:
+        with self._lock:
+            self.calls.append(call)
+            rule = max((rule for rule in self._rules if rule.matches(call)),
+                       key=lambda rule: (rule.weight, self._rules.index(rule)),
+                       default=None)
+            if rule is None:
+                self.unexpected.append(call)
+        if rule is None:
+            pytest.fail(self._refusal([call]))
+        call.argv = rule.command_of(call) or call.argv
+        if rule.raises is not None:
+            raise rule.raises
+        if rule.does is None:
+            return rule.answer
+        outcome = rule.does(call)
+        if outcome is None:
+            return rule.answer
+        if isinstance(outcome, str):
+            return Answer(stdout=outcome)
+        if isinstance(outcome, Answer):
+            return outcome
+        raise TypeError(
+            f"what on({rule}) does returned {outcome!r}: it returns None, "
+            f"what the command prints, or an Answer")
+
+    def _refusal(self, calls: list[Call]) -> str:
+        known = sorted({str(rule) for rule in self._rules})
+        return (
+            "boxman ran a command this test gave no answer for. It was not "
+            "run, and the fake shell does not answer for it as if it had "
+            "worked:\n" + self._listed(calls)
+            + "\nAnswers were given for: " + ("; ".join(known) or "nothing")
+            + ".\nGive its answer with fake_shell.on(...), by the program "
+            "and words of its argv.")
+
+    @staticmethod
+    def _listed(calls: list[Call]) -> str:
+        lines = []
+        for call in calls:
+            inside = f"   [in: {', '.join(call.wrappers)}]" if call.wrappers else ""
+            lines.append(f"    {call.command}{inside}")
+        return "\n".join(lines) or "    (nothing)"
+
+
+@pytest.fixture
+def fake_shell(request: pytest.FixtureRequest,
+               monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeShell]:
+    """
+    The commands boxman runs, answered by the test: see
+    :mod:`fakes.shell`. A command the test gave no answer for fails it.
+    """
+    shell = FakeShell()
+    shell.install(monkeypatch)
+    yield shell
+    # a test the refusal has already failed is not failed a second time
+    if not request.node.stash.get(CALL_FAILED, False):
+        shell.verify()
