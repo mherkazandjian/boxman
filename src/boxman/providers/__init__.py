@@ -185,6 +185,42 @@ def merge_provider_configs(global_config: dict[str, Any],
     return merged
 
 
+def effective_provider_config(
+        provider_type: str,
+        app_providers: dict[str, Any],
+        project_providers: dict[str, Any],
+        add_runtime: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    The configuration a provider's session works with.
+
+    boxman.yml's block for the provider is the default. The runtime adds
+    the keys that tell the provider's commands where they run, and the
+    project's block is laid over that with :func:`merge_provider_configs`:
+    what the project sets wins, the runtime's keys included.
+
+    A provider with no block in a section has an empty one. A block is
+    otherwise taken as it is written, so one left empty (``libvirt:`` with
+    nothing under it) fails here; a caller that takes it for an empty block
+    passes it as one.
+
+    Args:
+        provider_type: The provider's name.
+        app_providers: The ``providers:`` section of boxman.yml.
+        project_providers: The ``provider:`` section of the project config.
+        add_runtime: Returns a copy of a provider block with the runtime's
+            keys added (``BoxmanManager.get_provider_config_with_runtime``).
+            It is called once the app config's block is read and before the
+            project's is, so of two faults the earlier one is reported.
+
+    Returns:
+        The merged block.
+    """
+    with_runtime = add_runtime(app_providers.get(provider_type, {}))
+    return merge_provider_configs(
+        with_runtime, project_providers.get(provider_type, {}))
+
+
 def primary_provider_type(config: dict[str, Any] | None) -> str:
     """
     Return the project's primary provider type.
