@@ -133,6 +133,13 @@ def _compose_up_call(mock_run):
 
 class TestDockerComposeRuntime:
 
+    @pytest.fixture(autouse=True)
+    def _in_a_directory_of_its_own(self, tmp_path, monkeypatch):
+        """A runtime that is given no project directory takes the current
+        one, and keeps libvirt's state under ``.boxman/`` there: it must
+        not be the directory pytest was started from."""
+        monkeypatch.chdir(tmp_path)
+
     def test_default_container_name(self):
         rt = DockerComposeRuntime()
         assert rt.container_name == "boxman-libvirt-default"
