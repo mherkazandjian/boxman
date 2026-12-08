@@ -34,7 +34,7 @@ edit.
 ```
 src/boxman/
   scripts/
-    app.py             # CLI entry point: dispatch, exit codes, per-verb setup
+    app.py             # CLI entry point: the verb table (VERBS), the setup pipeline, exit codes
     cli_parser.py      # all argparse wiring: parse_args(), resolve_verbosity()
   manager.py           # BoxmanManager: composes the mixins, owns sessions + runtime
   manager_parts/       # the manager, split by concern (see below)
@@ -140,9 +140,28 @@ to `manager_parts/vms.py` and the function name instead.
    keyword arguments that only restate argparse's default (`default=None` on an
    option that stores a value, `default=False` on `store_true`,
    `required=False`, a `dest=` argparse would derive anyway).
-2. `set_defaults(handler='<name>')`. Dispatch is **name-based**, resolved
-   against an allowlist in `app.py`; a handler name not in that allowlist is a
-   parser error, so add it there too.
+2. `set_defaults(handler='<name>')`, and give the handler a row in `VERBS` in
+   `app.py`. Dispatch is **name-based**: a handler without a row is a parser
+   error, and the row says how far the setup goes before the handler runs.
+   Pick the lowest level that is enough; each includes the ones before it:
+
+   | `Needs` | What the handler is given |
+   |---|---|
+   | `NOTHING` | a manager with no project config |
+   | `PROJECT` | the project's `conf.yml`, rendered and loaded |
+   | `APP` | `boxman.yml` as well, and the name of the runtime |
+   | `RUNTIME` | the runtime bound to the project, for a command that only looks |
+   | `READY` | the runtime prepared for work: bound, given its workdirs, started |
+   | `SESSIONS` | a session for every provider the project uses |
+
+   A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
+   of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
+   `providers`) are for a handler that differs from its level, and `Verb`'s
+   docstring says what each does: a new difference between verbs belongs in
+   the row, not in a branch on the handler's name. Then add the handler to
+   `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup every
+   sub-command gets and does not collect without it. `tests/test_verb_table.py`
+   fails when the parser and the table disagree.
 3. Implement `<name>(self, cli_args)` on the right mixin.
 4. If the verb touches VMs, select them with `_select_vm_targets(cli_args)` so
    `--vms` / `--cluster` behave consistently. Do not re-implement the filter.
