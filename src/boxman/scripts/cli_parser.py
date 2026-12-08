@@ -220,6 +220,11 @@ def parse_args():
               'A network with guests still attached is never removed')
     )
 
+    auto_accept_parent = argparse.ArgumentParser(add_help=False)
+    auto_accept_parent.add_argument(
+        '--auto-accept', '-y', action='store_true',
+        help='skip the confirmation prompt and proceed immediately')
+
     subparsers = parser.add_subparsers(help="sub-commands for boxman")
 
     #
@@ -444,24 +449,18 @@ def parse_args():
     # sub parser for destroying the runtime environment
     #
     parser_destroy_rt = subparsers.add_parser(
-        'destroy-runtime', parents=[common],
+        'destroy-runtime', parents=[common, auto_accept_parent],
         help='destroy the docker-compose runtime environment and clean up .boxman')
-    parser_destroy_rt.add_argument(
-        '--auto-accept', '-y', action='store_true',
-        help='skip the confirmation prompt and proceed immediately')
     parser_destroy_rt.set_defaults(handler='destroy_runtime')
 
     #
     # sub parser for the full-teardown 'destroy' command
     #
     parser_destroy = subparsers.add_parser(
-        'destroy', parents=[common],
+        'destroy', parents=[common, auto_accept_parent],
         help=('nuke everything provisioned by this config: VMs, networks, '
               'generated files, the docker runtime (if used) and the '
               'workspace workdir. Prompts [y/N] unless -y is given.'))
-    parser_destroy.add_argument(
-        '--auto-accept', '-y', action='store_true',
-        help='skip the confirmation prompt and proceed immediately')
     parser_destroy.add_argument(
         '--templates', action='store_true',
         help=('also remove template workdirs (~/boxman-templates by '
