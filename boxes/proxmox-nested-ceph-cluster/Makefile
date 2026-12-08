@@ -26,6 +26,9 @@ SSH_ALIAS_host2 ?=
 export SSH_ALIAS_host1
 export SSH_ALIAS_host2
 LAB ?= /home/mher/pve-lab
+# Where the local logs of long steps go (iso, ha-failover). The tests set
+# their own, so a test run never overwrites the log of a real drill.
+LOG_DIR ?= /tmp
 PVE_ROOT_PASSWORD ?= pvelab123
 TARGET ?= pve3
 BOXMAN_FLAGS ?= -v
@@ -127,13 +130,13 @@ iso:   #@ download + bake the auto-install ISO on every host (parallel, ~5 min)
 	@pids=(); hosts=(); rc=0; \
 	for h in $(HOSTS); do $(SSH) $$h 'mkdir -p $(LAB)/iso && touch $(LAB)/.iso-build-marker' || exit 1; done; \
 	for h in $(HOSTS); do \
-	  $(call run,$$h,prepare-iso.sh) > /tmp/pve-iso-$$h.log 2>&1 & \
+	  $(call run,$$h,prepare-iso.sh) > "$(LOG_DIR)/pve-iso-$$h.log" 2>&1 & \
 	  pids+=($$!); hosts+=("$$h"); \
 	done; \
 	for i in $${!pids[@]}; do \
 	  h=$${hosts[$$i]}; \
 	  if wait $${pids[$$i]}; then echo "== $$h"; else echo "== $$h  BUILD FAILED"; rc=1; fi; \
-	  tail -3 /tmp/pve-iso-$$h.log; \
+	  tail -3 "$(LOG_DIR)/pve-iso-$$h.log"; \
 	done; \
 	exit $$rc
 	@# ...and an existing file is not evidence of a successful rebuild: compare
@@ -308,8 +311,8 @@ ha-failover:   #@ hard-kill NODE (default pve4) on its host, watch HA recover it
 	$(SSH) $(ORCH) "BOXMAN_SITE=$(ORCH) PVE_LAB_DIR=$(LAB) bash $(SCRIPTS)/ha-watch.sh $(NODE) 600 $$victims" || watch_rc=$$?; \
 	echo "== bringing $(NODE) back with boxman up on $$site"; \
 	restore_rc=0; \
-	$(call boxman,$$site,up) > /tmp/pve-failover-up.log 2>&1 || restore_rc=$$?; \
-	grep -E "starting VM|infrastructure" /tmp/pve-failover-up.log || true; \
+	$(call boxman,$$site,up) > "$(LOG_DIR)/pve-failover-up.log" 2>&1 || restore_rc=$$?; \
+	grep -E "starting VM|infrastructure" "$(LOG_DIR)/pve-failover-up.log" || true; \
 	ready_rc=0; \
 	$(call run,$(ORCH),wait-first-boot.sh $(NODE)) || ready_rc=$$?; \
 	if [ $$restore_rc -eq 0 ]; then restore_rc=$$ready_rc; fi; \
