@@ -943,22 +943,6 @@ class TestShellQuoting:
     #: the template downloads with download_url since #227
     DOWNLOAD_RUN = "boxman.utils.http_download._shell_run"
 
-    def test_wget_command_quotes_dst_and_url(self, tmp_path: Path):
-        t = _make_template(tmp_path)
-        # wget's download counts on a 2xx it printed (#227)
-        wget_ok = _result(ok=True, stderr="  HTTP/1.1 200 OK\n")
-        with patch(self.DOWNLOAD_RUN, return_value=wget_ok) as run, \
-                patch("boxman.utils.http_download.os.path.isfile",
-                      return_value=True), \
-                patch("boxman.utils.http_download.os.path.getsize",
-                      return_value=10):
-            assert t._download_image(
-                "http://x/y iso.qcow2", "/tmp/d st.img") is True
-        cmd = run.call_args.args[0]
-        assert cmd.startswith("wget ")
-        assert f"-O {shlex.quote('/tmp/d st.img')}" in cmd
-        assert shlex.quote("http://x/y iso.qcow2") in cmd
-
     def test_curl_command_quotes_dst_and_url(self, tmp_path: Path):
         t = _make_template(tmp_path)
         calls: list[str] = []

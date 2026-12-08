@@ -2,13 +2,13 @@
 #216 -- the urllib download fallbacks hand proxy credentials to the proxy
 they belong to, and to no one else.
 
-When wget and curl both fail, ``download_url`` and the cloud-image
-template's own copy of it, ``CloudInitTemplate._download_image``, download
-with urllib. Since #227 the template's is ``download_url`` itself; both are
-still asked. urllib's ProxyHandler adds ``Proxy-Authorization`` (from a
-proxy URL such as ``http://user:secret@proxy:3128``) as an ordinary request
-header, and the stock redirect handler copies every header onto the
-redirected request. So when a proxied mirror redirected, the password went
+When curl fails, ``download_url`` and the cloud-image template's own copy
+of it, ``CloudInitTemplate._download_image``, download with urllib. Since
+#227 the template's is ``download_url`` itself; both are still asked.
+urllib's ProxyHandler adds ``Proxy-Authorization`` (from a proxy URL such
+as ``http://user:secret@proxy:3128``) as an ordinary request header, and
+the stock redirect handler copies every header onto the redirected
+request. So when a proxied mirror redirected, the password went
 along: to a ``no_proxy`` host or an https CDN reached directly, or in the
 CONNECT to another proxy.
 
@@ -16,8 +16,8 @@ Nothing here leaves the host. A "proxy" and an "origin" server run on
 127.0.0.1 ephemeral ports and record the headers of every request they
 get, and looking up any name but 127.0.0.1 fails. The mirror and CDN are
 ``.invalid`` hosts: a proxied request carries its absolute URL to the
-proxy, so the client never looks them up. wget and curl are stubbed to
-fail, so the urllib fallback does every download.
+proxy, so the client never looks them up. curl is stubbed to fail, so
+the urllib fallback does every download.
 """
 
 from __future__ import annotations
@@ -152,7 +152,7 @@ def proxies(monkeypatch):
 
 @pytest.fixture(params=["download_url", "CloudInitTemplate._download_image"])
 def download(request, monkeypatch, tmp_path):
-    """A downloader whose wget and curl fail, so that urllib downloads."""
+    """A downloader whose curl fails, so that urllib downloads."""
     if request.param == "download_url":
         fetch = http_download.download_url
     else:
@@ -172,7 +172,7 @@ def download(request, monkeypatch, tmp_path):
 
     def run(url, dst):
         ok = fetch(url, str(dst))
-        assert tried == ["wget", "curl"]
+        assert tried == ["curl"]
         return ok
 
     return run
