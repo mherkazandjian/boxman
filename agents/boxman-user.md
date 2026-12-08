@@ -350,7 +350,7 @@ template time:
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
 | `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
-| `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
+| `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
 **Selection flags.** Every snapshot, storage and control subcommand takes
 `--vms`; `--cluster` exists only on `snapshot take` / `restore` / `delete` /
@@ -1377,7 +1377,9 @@ command again; both verbs are idempotent. `provision --force` and
 A shut-off VM has a `<workdir>/<vm>.save` from an older boxman. Starting it
 would discard that memory image, and restoring it unasked could apply a stale
 image to a disk that has moved on. Use it with `boxman control start --restore
---vms <vm>`, or delete the file, then `boxman up`.
+--vms <vm>`, or delete the file, then `boxman up`. `--restore` is deprecated:
+it, and support for these files, will be removed in the release after the next
+one, so do one or the other before then.
 
 ### `refusing to create the disk image <path>: a file is already there`
 

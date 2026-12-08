@@ -1030,7 +1030,7 @@ def parse_args():
         '--restore',
         action='store_true',
         default=False,
-        help='restore the saved state before starting. Managed saves are '
+        help='(deprecated) restore the saved state before starting. Managed saves are '
              'restored automatically without this flag; pass it to apply an '
              'external <workdir>/<vm>.save left by an older boxman, which up '
              'refuses to use on its own',
