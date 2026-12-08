@@ -48,6 +48,40 @@ import invoke
 #: the signals :func:`interrupt_on_signals` takes as a Ctrl-C
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
+
+class _Flag:
+    """
+    A flag that a signal handler sets: ``threading.Event`` without its lock.
+
+    ``Event.set()`` and ``Event.clear()`` hold the Event's lock, which is
+    not re-entrant, while Python can still run a signal handler on the main
+    thread. The handlers here begin a stop, and so set the flag: one that
+    ran while the main thread was itself inside either waited for a lock its
+    own thread held, every later signal's handler behind it, and only a
+    SIGKILL ended boxman (#311 review). The flag is one value, stored whole,
+    and needs no lock; whoever waits for it looks again.
+    """
+
+    def __init__(self) -> None:
+        self._set = False
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        self._set = True
+
+    def clear(self) -> None:
+        self._set = False
+
+    def wait(self, timeout: float) -> bool:
+        """Whether it is set, or is within *timeout*."""
+        deadline = time.monotonic() + timeout
+        while not self._set and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return self._set
+
+
 #: set once a stop has begun in this process: by a Ctrl-C, by one of
 #: STOP_SIGNALS, or by code that leaves on a KeyboardInterrupt while threads
 #: of its own run commands (stop_commands). The KeyboardInterrupt reaches the
@@ -55,7 +89,7 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 #: this is set, and starts no other, where a scan's reads, on threads of
 #: their own, ran their commands to the end (#294 review). The main thread
 #: clears it when it starts a command again, the stop being over
-_STOPPING = threading.Event()
+_STOPPING = _Flag()
 
 #: whether that stop was asked for by one of STOP_SIGNALS, not by a Ctrl-C
 #: at the terminal, which has reached a command in boxman's group itself

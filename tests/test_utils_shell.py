@@ -1422,6 +1422,64 @@ with shell.interrupt_on_signals():
         assert (out.split(), code) == (["STOPPED"], 0), err
         assert (tmp_path / "up.sigints").read_text().splitlines() == ["SIGINT"]
 
+    def test_a_signal_as_the_stop_begins_or_ends_is_raised_and_hangs_nothing(self, tmp_path):
+        """The mark of a stop was a ``threading.Event``, whose ``set()`` and
+        ``clear()`` hold a lock that is not re-entrant. A signal whose
+        handler ran while the main thread was inside either -- in another
+        signal's handler, on the way out of a scan (``stop_commands``), or
+        as a command starts, which ends the stop before -- began the stop,
+        set the mark, and waited for that lock for good, as did every signal
+        after it: only a SIGKILL ended boxman (#311 review). Here a signal
+        is raised as each line that runs within those begins, in turn."""
+        calls = ["stop_commands", "_end_stop", "a_ctrl_c", "a_sigterm"]
+        out, err, code = _interrupt(tmp_path, """
+import os, signal, sys, threading, time
+from boxman.utils import shell
+where = []
+def gives_up():
+    time.sleep(20)
+    print("HUNG", *where, flush=True)
+    os._exit(3)
+threading.Thread(target=gives_up, daemon=True).start()
+def signalled_at_each_line(call, number):
+    # *call*, once for each line that runs within it, with *number* raised
+    # as that line begins: how many lines, and how many of them raised
+    at = raised = 0
+    while True:
+        seen, fired = 0, False
+        def line(frame, event, arg):
+            nonlocal seen, fired
+            if event == "line":
+                seen += 1
+                if seen > at and not fired:
+                    fired = True
+                    where[:] = [call.__name__, frame.f_code.co_name, frame.f_lineno]
+                    signal.raise_signal(number)
+            return line
+        sys.settrace(lambda frame, event, arg: line)
+        try:
+            call()
+        except KeyboardInterrupt:
+            raised += fired
+        finally:
+            sys.settrace(None)
+        if not fired:
+            return at, raised
+        at += 1
+def a_ctrl_c():
+    signal.raise_signal(signal.SIGINT)
+def a_sigterm():
+    signal.raise_signal(signal.SIGTERM)
+with shell.interrupt_on_signals():
+    for call in (shell.stop_commands, shell._end_stop, a_ctrl_c, a_sigterm):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            print(call.__name__, *signalled_at_each_line(call, number), flush=True)
+""", [], [])
+        ends = [line.split() for line in out.splitlines()]
+        assert [end[0] for end in ends] == [call for call in calls for _number in range(2)], (out, err)
+        for _call, lines, raised in ends:
+            assert int(lines) >= 2 and raised == lines, (out, err)
+
 
 class TestWhatAStopInterrupts:
 
