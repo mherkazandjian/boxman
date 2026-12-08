@@ -1,5 +1,6 @@
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 from multiprocessing import Lock, Process, Queue
+from multiprocessing.sharedctypes import RawArray
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -72,6 +74,69 @@ _ABSENT = "boxman-source-absent"
 #: what :func:`_absence_probe` prints once it has established that a path
 #: has one
 _PRESENT = "boxman-source-present"
+
+
+class _NamedOnce:
+    """
+    Which in-use scan failures this command has warned of already
+    (:meth:`LibVirtSession._name_blocker`), by a 64-bit hash of the warning.
+
+    Kept in anonymous shared memory made when this module is imported, so
+    the processes the command forks afterwards -- a teardown's per-VM
+    workers (``_run_parallel``) -- share it with it and with each other: a
+    cause is warned of once per command, not once per worker and again by
+    the workspace removal. Under a ``spawn`` or ``forkserver`` start method
+    a worker imports this module anew and shares nothing: once per process,
+    then. When every slot is taken, or the shared memory cannot be had, a
+    warning is given again rather than never.
+    """
+
+    SLOTS = 256
+
+    def __init__(self) -> None:
+        try:
+            self._hashes = RawArray('Q', self.SLOTS)
+            self._lock = Lock()
+        except OSError:
+            self._hashes = None
+            self._lock = threading.Lock()
+            self._local: set[int] = set()
+
+    @staticmethod
+    def _key(message: str) -> int:
+        digest = hashlib.blake2b(message.encode(), digest_size=8).digest()
+        return int.from_bytes(digest, "big") or 1
+
+    def first(self, message: str) -> bool:
+        """Whether *message* is given here for the first time, recording
+        it."""
+        key = self._key(message)
+        with self._lock:
+            if self._hashes is None:
+                seen = key in self._local
+                self._local.add(key)
+                return not seen
+            for slot in range(self.SLOTS):
+                held = self._hashes[slot]
+                if held == key:
+                    return False
+                if held == 0:
+                    self._hashes[slot] = key
+                    return True
+        return True
+
+    def clear(self) -> None:
+        """Forget every message (a test's fresh start)."""
+        with self._lock:
+            if self._hashes is None:
+                self._local.clear()
+            else:
+                for slot in range(self.SLOTS):
+                    self._hashes[slot] = 0
+
+
+#: the in-use scan failures this command has warned of (:class:`_NamedOnce`)
+_NAMED = _NamedOnce()
 
 
 #: a domain's UUID, as ``virsh list --uuid`` prints it
@@ -1316,15 +1381,29 @@ class LibVirtSession(SessionConfigMixin):
         read what failed it: what could not be read, of which domain, why
         (the failing command's error), and how to get past it. It is left
         for the callers that keep files because of it to name, too
-        (:func:`.disk_cleanup.last_scan_failure`).
+        (:func:`.disk_cleanup.last_scan_failure`). A command that scans
+        again, in the same process or in one it forked (a teardown scans
+        once per VM, in a worker each, and again for the workspace), warns
+        of the same failure once (:meth:`_name_blocker`); the callers still
+        name it with the files they keep.
         """
         record_scan_failure(None)
         try:
             return self._scan_in_use(media)
         except _ScanFailedError as failed:
-            self.logger.warning(failed.failure.warning())
+            self._name_blocker(failed.failure.warning())
             record_scan_failure(failed.failure)
             return None
+
+    def _name_blocker(self, message: str) -> None:
+        """
+        Warn *message*, why an in-use scan failed, once per command
+        (:class:`_NamedOnce`); its repeats go to the debug log.
+        """
+        if _NAMED.first(message):
+            self.logger.warning(message)
+        else:
+            self.logger.debug(message)
 
     def _scan_in_use(self, media: dict[str, str] | None) -> FilesInUse:
         """
@@ -1622,27 +1701,40 @@ class LibVirtSession(SessionConfigMixin):
             OSError: The identity cannot be read, other than for naming no
                 file, and no sudo read stands in for it — sudo is not this
                 provider's for ``stat``, or the read through it failed or
-                answered something other than two numbers. Through sudo a
-                file that is not there fails too: a missing file is not told
-                from an unreadable one by ``stat``'s error text.
+                answered something other than two numbers. A missing file
+                is never told from an unreadable one by ``stat``'s error
+                text: where the read through sudo fails, *path* names no
+                file only once the absence probe, run through sudo as well,
+                answers that it is absent (:meth:`_identity_through_sudo`)
+                — a file a snapshot of another user's domain names, deleted
+                from that user's 0700 home.
         """
         try:
             st = os.stat(path)
         except FileNotFoundError:
             return None
         except PermissionError as refused:
-            return path, self._identity_through_sudo(path, refused)
+            identity = self._identity_through_sudo(path, refused)
+            return None if identity is None else (path, identity)
         try:
             name = os.path.realpath(path, strict=True)
         except OSError:
             name = path         # best effort only: the identity decides
         return name, (st.st_dev, st.st_ino)
 
-    def _identity_through_sudo(self, path: str,
-                               refused: PermissionError) -> tuple[int, int]:
+    def _identity_through_sudo(self, path: str, refused: PermissionError
+                               ) -> tuple[int, int] | None:
         """
         :meth:`_identify` for *path*, as it was named, which the boxman
-        process was *refused*: ``sudo -n stat -L``, on this host.
+        process was *refused*: ``sudo -n stat -L``, on this host; ``None``
+        when that read fails and the absence probe, asked through ``sudo``
+        too (:meth:`_probe_source`), answers that *path* is absent.
+
+        Only that probe's positive answer counts: its name is not listed in
+        the nearest directory on its way root may read, or looking it up
+        there fails with ENOENT. A lookup root is refused (a user's FUSE
+        mount without ``allow_root``) tells nothing, and the identity then
+        still cannot be read.
 
         Raises:
             OSError: *refused* itself when sudo may not stand in, or one
@@ -1657,6 +1749,9 @@ class LibVirtSession(SessionConfigMixin):
         answer = (result.stdout or "").strip() if result.ok else ""
         identity = re.fullmatch(r"(\d+) (\d+)", answer)
         if identity is None:
+            if (not result.ok
+                    and self._probe_source(path, sudo=True)[0] == _ABSENT):
+                return None
             why = (f"it answered {answer!r}" if result.ok
                    else (result.stderr or "").strip() or "it failed")
             raise OSError(
@@ -2925,8 +3020,9 @@ class LibVirtSession(SessionConfigMixin):
                 except _DomainRenamedError:
                     return None
                 except _ScanFailedError as failed:
-                    # said once, here, as the first domain listed decides
-                    self.logger.warning(failed.failure.warning(
+                    # said once, here, as the first domain listed decides,
+                    # and once per command (_name_blocker)
+                    self._name_blocker(failed.failure.warning(
                         RECORDED_KEPT))
                     return None
                 if found is None:
