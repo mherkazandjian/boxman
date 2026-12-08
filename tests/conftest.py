@@ -19,6 +19,11 @@ Helpers (plain importable functions, not fixtures):
                        bypassed, so no config files are loaded) with an
                        in-memory config dict and a mocked logger, for unit
                        tests that exercise manager methods in isolation.
+    _result           — what a mocked command returns: an ``invoke.Result``
+                       stand-in with ``stdout``, ``stderr``, ``ok``,
+                       ``failed`` and ``return_code``.
+    _run_cli          — run boxman's ``main()`` with an argv and return its
+                       exit code.
 """
 
 from __future__ import annotations
@@ -28,12 +33,13 @@ import logging
 import os
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -273,6 +279,49 @@ def make_bare_manager(config: dict[str, Any] | None = None) -> BoxmanManager:
     mgr.logger = MagicMock()
     mgr._netlab = None
     return mgr
+
+
+# ---------------------------------------------------------------------------
+# What a mocked command returns, and running the CLI in-process
+# ---------------------------------------------------------------------------
+
+def _result(stdout: str = "", ok: bool = True, stderr: str = "",
+            return_code: int = 0) -> MagicMock:
+    """
+    What a mocked ``virsh``, ``qemu-img`` or shell call returns: a stand-in
+    for an ``invoke.Result``.
+
+    ``return_code`` does not follow *ok*: it is 0 unless given. Test files
+    whose own ``_result`` differs (*ok* as the first argument, a return code
+    derived from *ok*, or no ``return_code`` or ``failed`` at all, which then
+    read as truthy mocks) keep theirs: the code under test can tell.
+    """
+    r = MagicMock(name="invoke.Result")
+    r.stdout = stdout
+    r.stderr = stderr
+    r.ok = ok
+    r.failed = not ok
+    r.return_code = return_code
+    return r
+
+
+def _run_cli(argv: list[str]) -> int:
+    """
+    Run boxman's ``main()`` with *argv* and return its exit code.
+
+    ``main()`` ends in ``sys.exit(N)`` rather than returning, so the code is
+    taken from the ``SystemExit``. One that carries no integer counts as 0:
+    argparse's ``--help`` exits that way.
+    """
+    # imported here, so that loading conftest does not load the CLI
+    from boxman.scripts.app import main
+
+    with patch.object(sys, "argv", ["boxman"] + argv):
+        try:
+            main()
+            return 0
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 0
 
 
 # ---------------------------------------------------------------------------

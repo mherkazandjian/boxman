@@ -12,7 +12,7 @@ import shutil
 import tarfile
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import invoke
 import pytest
@@ -32,20 +32,11 @@ from boxman.providers.libvirt.clone_vm import (
     CloneVM,
 )
 from boxman.providers.libvirt.session import LibVirtSession
+from conftest import _result
 
 # staging goes to a temp dir of each test's own, so _staging_leftovers
 # cannot see another suite's run on the same machine (#231)
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("private_tempdir")]
-
-
-def _result(stdout: str = "", ok: bool = True, stderr: str = "", return_code: int = 0) -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.stdout = stdout
-    r.stderr = stderr
-    r.ok = ok
-    r.failed = not ok
-    r.return_code = return_code
-    return r
 
 
 @pytest.fixture

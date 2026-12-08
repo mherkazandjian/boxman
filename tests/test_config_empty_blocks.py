@@ -16,14 +16,13 @@ stays absent — only a present-but-empty one is normalised.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from boxman.manager import BoxmanManager
-from boxman.scripts.app import main
+from conftest import _run_cli
 
 pytestmark = pytest.mark.unit
 
@@ -145,15 +144,6 @@ APP_CONFIG = {
     'runtime': 'local',
     'providers': {'libvirt': {'uri': 'qemu:///system'}},
 }
-
-
-def _run_cli(argv: list[str]) -> int:
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 0
 
 
 def _run_ps(conf_path: str, *extra: str) -> int:
