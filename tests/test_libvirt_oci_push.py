@@ -49,7 +49,7 @@ class TestPushOciImage:
         qcow2.write_bytes(b"qcow2 data")
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(image_ref="registry.com/repo:tag", qcow2_path=str(qcow2))
         assert fake.last_cmd[:3] == ["oras", "push", "registry.com/repo:tag"]
@@ -67,7 +67,7 @@ class TestPushOciImage:
         metadata.write_text('{"firmware": "uefi"}')
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(
                 image_ref="registry.com/repo:v1.0",
@@ -113,7 +113,7 @@ class TestPushOciImage:
         monkeypatch.chdir(other)
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(
                 image_ref="registry.com/repo:tag",
@@ -143,7 +143,7 @@ class TestPushOciImage:
         link.symlink_to(target)
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(image_ref="registry.com/repo:tag", qcow2_path=str(link))
         cwd = fake.last_kwargs.get("cwd")
@@ -162,7 +162,7 @@ class TestPushOciImage:
         monkeypatch.chdir(data)
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(image_ref="registry.com/repo:tag", qcow2_path="disk.qcow2")
         cwd = fake.last_kwargs.get("cwd")
@@ -200,7 +200,7 @@ class TestPushOciImage:
         (home / "vmimage.json").write_text("{}")
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             push_oci_image(
                 image_ref="registry.com/repo:tag",
@@ -237,7 +237,7 @@ class TestPushOciImage:
         qcow2 = tmp_path / "disk.qcow2"
         qcow2.write_bytes(b"qcow2 data")
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run",
+            "boxman.providers.libvirt.oci_pull.subprocess.run",
             side_effect=FileNotFoundError,
         ):
             with pytest.raises(RuntimeError, match="oras CLI not found"):
@@ -250,7 +250,7 @@ class TestPushOciImage:
         qcow2.write_bytes(b"qcow2 data")
         fake = _FakeRun(returncode=1, stdout="", stderr="authentication failed")
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             with pytest.raises(RuntimeError) as excinfo:
                 push_oci_image(
@@ -274,7 +274,7 @@ class TestPushImageCli:
         )
         fake = _FakeRun(returncode=0)
         with patch(
-            "boxman.providers.libvirt.oci_push.subprocess.run", side_effect=fake
+            "boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake
         ):
             BoxmanManager.push_image(make_bare_manager(), cli_args)
         out = capsys.readouterr().out

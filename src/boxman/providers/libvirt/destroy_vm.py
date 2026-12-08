@@ -5,6 +5,7 @@ from typing import Any
 from boxman import log
 
 from .commands import VirshCommand
+from .virsh_parse import listed_domain_names
 
 
 def wait_until_shut_off(virsh,
@@ -192,14 +193,8 @@ class DestroyVM:
             result = self.virsh.execute("list", "--all", "--name", warn=True)
         except RuntimeError:
             return False
-        if not result.ok:
-            return False
-        names = {
-            line.strip()
-            for line in (result.stdout or "").splitlines()
-            if line.strip()
-        }
-        return self.name not in names
+        names = listed_domain_names(result)
+        return names is not None and self.name not in names
 
     def _confirm_shut_off_or_absent(self) -> bool:
         """

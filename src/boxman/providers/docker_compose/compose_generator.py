@@ -541,12 +541,10 @@ class ComposeGenerator:
             svc = services.get(box_name) or {}
             if svc.get("extends"):
                 continue
-            attached = svc.get("networks")
-            if not attached:
+            attached_names = set(self._attached(svc))
+            if not attached_names:
                 # an override removed the attachment, or a mode took it
                 continue
-            attached_names = set(
-                attached if isinstance(attached, list) else list(attached))
             for ref in sorted(refs):
                 if ref not in attached_names:
                     continue
@@ -600,11 +598,9 @@ class ComposeGenerator:
         services = compose.get("services") or {}
         for box_name, refs in ambiguous_native.items():
             svc = services.get(box_name) or {}
-            attached = svc.get("networks")
-            if not attached:
+            attached_names = set(self._attached(svc))
+            if not attached_names:
                 continue
-            attached_names = set(
-                attached if isinstance(attached, list) else list(attached))
             for ref in sorted(refs):
                 if ref not in attached_names:
                     continue
@@ -620,6 +616,16 @@ class ComposeGenerator:
                     f"one of the two declarations so the attachment says "
                     f"which you meant."
                 )
+
+    @staticmethod
+    def _attached(svc: dict[str, Any]) -> list:
+        """The networks *svc* attaches to, by name: its ``networks:``, which
+        Compose takes as a list of names or as a mapping keyed by them. Empty
+        when it has none."""
+        attached = svc.get("networks")
+        if not attached:
+            return []
+        return attached if isinstance(attached, list) else list(attached)
 
     @staticmethod
     def _unresolved(*values: Any) -> bool:
@@ -651,11 +657,7 @@ class ComposeGenerator:
         for svc in (compose.get("services") or {}).values():
             if not isinstance(svc, dict) or svc.get("profiles"):
                 continue
-            attached = svc.get("networks")
-            if not attached:
-                continue
-            used.update(
-                attached if isinstance(attached, list) else list(attached))
+            used.update(ComposeGenerator._attached(svc))
         return used
 
     def _assert_macvlan_ipam_sane(
@@ -800,11 +802,9 @@ class ComposeGenerator:
         native: dict[str, list[str]] = {}
         for box_name, refs in native_refs.items():
             svc = services.get(box_name) or {}
-            attached = svc.get("networks")
-            if not attached:
+            surviving = set(self._attached(svc))
+            if not surviving:
                 continue
-            surviving = set(
-                attached if isinstance(attached, list) else list(attached))
             kept = [r for r in refs if r in surviving]
             if kept:
                 native[box_name] = kept

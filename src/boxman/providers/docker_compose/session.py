@@ -17,6 +17,7 @@ import copy
 import json
 import os
 import re
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from typing import Any
 
@@ -152,40 +153,19 @@ class DockerComposeSession(SessionConfigMixin):
     def down_cluster(self, cluster_name: str, cluster_cfg: dict[str, Any]) -> bool:
         """boxman deprovision → ``docker compose down`` (remove containers +
         networks, keep named volumes)."""
-        runner, _wd, compose_file = self._teardown_runner(
-            cluster_name, cluster_cfg)
-        blocked = self._resource_removal_blocked(runner, compose_file)
-        if blocked:
-            return self._incomplete_teardown(cluster_name, cluster_cfg, blocked)
-        self.logger.info(f"[{cluster_name}] docker compose down")
-        if self._check(cluster_name, "down", runner.down()):
-            return True
-        return self._incomplete_teardown(
-            cluster_name, cluster_cfg,
-            f"'docker compose down' failed using '{compose_file}'. boxman "
-            f"does not retry by project label, because compose's "
-            f"reconstruction from labels does not carry 'external: true' "
-            f"and would remove resources the configuration says to keep.",
-            attempted=True)
+        removed, _compose_file = self._remove(
+            cluster_name, cluster_cfg, "down", lambda runner: runner.down())
+        return removed is True
 
     def destroy_cluster(self, cluster_name: str, cluster_cfg: dict[str, Any]) -> bool:
         """boxman destroy → ``docker compose down --volumes`` and remove the
         generated compose file (only when the teardown actually succeeded)."""
-        runner, _wd, compose_file = self._teardown_runner(cluster_name, cluster_cfg)
-        blocked = self._resource_removal_blocked(runner, compose_file)
-        if blocked:
-            return self._incomplete_teardown(cluster_name, cluster_cfg, blocked)
-        self.logger.info(f"[{cluster_name}] docker compose down --volumes")
-        ok = self._check(cluster_name, "down --volumes", runner.down_volumes())
-        if not ok:
-            self._incomplete_teardown(
-                cluster_name, cluster_cfg,
-                f"'docker compose down --volumes' failed using "
-                f"'{compose_file}'. boxman does not retry by project label, "
-                f"because compose's reconstruction from labels does not "
-                f"carry 'external: true' and would remove resources the "
-                f"configuration says to keep.",
-                attempted=True)
+        removed, compose_file = self._remove(
+            cluster_name, cluster_cfg, "down --volumes",
+            lambda runner: runner.down_volumes())
+        if removed is None:
+            return False
+        if not removed:
             # keep the on-disk file so a retry can still resolve the project
             self.logger.warning(
                 f"[{cluster_name}] keeping {compose_file} for retry "
@@ -200,6 +180,35 @@ class DockerComposeSession(SessionConfigMixin):
                 f"[{cluster_name}] could not remove {compose_file}: {exc}"
             )
         return True
+
+    def _remove(
+        self, cluster_name: str, cluster_cfg: dict[str, Any], verb: str,
+        remove: Callable[[Any], Any],
+    ) -> tuple[bool | None, str]:
+        """``docker compose <verb>`` on a cluster, as ``down_cluster`` and
+        ``destroy_cluster`` both do it; *remove* runs it on the runner.
+
+        Returns how it went, and the compose file: ``True`` for success,
+        ``False`` for a removal that ran and failed, ``None`` for one that
+        was not run because no file is there to run it with. Either failure
+        has been reported through :meth:`_incomplete_teardown`.
+        """
+        runner, _wd, compose_file = self._teardown_runner(cluster_name, cluster_cfg)
+        blocked = self._resource_removal_blocked(runner, compose_file)
+        if blocked:
+            self._incomplete_teardown(cluster_name, cluster_cfg, blocked)
+            return None, compose_file
+        self.logger.info(f"[{cluster_name}] docker compose {verb}")
+        if self._check(cluster_name, verb, remove(runner)):
+            return True, compose_file
+        self._incomplete_teardown(
+            cluster_name, cluster_cfg,
+            f"'docker compose {verb}' failed using '{compose_file}'. boxman "
+            f"does not retry by project label, because compose's "
+            f"reconstruction from labels does not carry 'external: true' "
+            f"and would remove resources the configuration says to keep.",
+            attempted=True)
+        return False, compose_file
 
     # -- control / access (Phase 6) ----------------------------------------
 
@@ -224,23 +233,14 @@ class DockerComposeSession(SessionConfigMixin):
         result = runner.ps_json()
         if not getattr(result, "ok", False):
             return rows
-        for line in (getattr(result, "stdout", "") or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except ValueError:
-                continue
-            # compose v2 emits NDJSON objects; some builds emit a JSON array
-            for obj in (parsed if isinstance(parsed, list) else [parsed]):
-                rows.append({
-                    "service": obj.get("Service", ""),
-                    "name": obj.get("Name", ""),
-                    "state": obj.get("State", ""),
-                    "health": obj.get("Health", ""),
-                    "ports": _format_ports(obj.get("Publishers")),
-                })
+        for obj in _ps_objects(result):
+            rows.append({
+                "service": obj.get("Service", ""),
+                "name": obj.get("Name", ""),
+                "state": obj.get("State", ""),
+                "health": obj.get("Health", ""),
+                "ports": _format_ports(obj.get("Publishers")),
+            })
         return rows
 
     def exec_command_for(
@@ -301,17 +301,9 @@ class DockerComposeSession(SessionConfigMixin):
                 f"determine container names: "
                 f"{_result_error(result) or 'no error output'}"
             )
-        for line in (getattr(result, "stdout", "") or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except ValueError:
-                continue
-            for obj in (parsed if isinstance(parsed, list) else [parsed]):
-                if obj.get("Service") and obj.get("Name"):
-                    names[obj["Service"]] = obj["Name"]
+        for obj in _ps_objects(result):
+            if obj.get("Service") and obj.get("Name"):
+                names[obj["Service"]] = obj["Name"]
         return names
 
     def snapshot_take_cluster(
@@ -605,6 +597,15 @@ class DockerComposeSession(SessionConfigMixin):
 
     # -- internals ---------------------------------------------------------
 
+    def _runner(self, project: str, **file: Any) -> ComposeRunner:
+        """A runner of *project*, with this session's logger and sudo setting.
+
+        *file* is ``compose_file=`` and ``workdir=``, for a runner that is to
+        use the file. One built without them works by project label alone.
+        """
+        return ComposeRunner(
+            project=project, **file, logger=self.logger, use_sudo=self.use_sudo)
+
     def _compose_context(
         self, cluster_name: str, cluster_cfg: dict[str, Any]
     ) -> tuple[ComposeRunner, str, str]:
@@ -624,13 +625,8 @@ class DockerComposeSession(SessionConfigMixin):
         )
         compose_file = self._write_validated(
             cluster_name, compose, workdir, project)
-        runner = ComposeRunner(
-            project=project,
-            compose_file=compose_file,
-            workdir=workdir,
-            logger=self.logger,
-            use_sudo=self.use_sudo,
-        )
+        runner = self._runner(
+            project, compose_file=compose_file, workdir=workdir)
         return runner, workdir, compose_file
 
     def _write_validated(
@@ -676,10 +672,7 @@ class DockerComposeSession(SessionConfigMixin):
         """
         workdir = os.path.expanduser(workdir)
         final = os.path.join(workdir, "docker-compose.yml")
-        probe = ComposeRunner(
-            project=project, compose_file=final, workdir=workdir,
-            logger=self.logger, use_sudo=self.use_sudo,
-        )
+        probe = self._runner(project, compose_file=final, workdir=workdir)
         # (1) no validation, no publication.
         probe.preflight()
 
@@ -872,18 +865,11 @@ class DockerComposeSession(SessionConfigMixin):
         workdir = self._workdir(cluster_cfg, cluster_name)
         compose_file = os.path.join(workdir, "docker-compose.yml")
         project = self._compose_project(cluster_name)
-        label_only = ComposeRunner(
-            project=project, logger=self.logger, use_sudo=self.use_sudo)
+        label_only = self._runner(project)
         if not os.path.isfile(compose_file):
             return label_only, workdir, compose_file
         runner = _FileFirstRunner(
-            ComposeRunner(
-                project=project,
-                compose_file=compose_file,
-                workdir=workdir,
-                logger=self.logger,
-                use_sudo=self.use_sudo,
-            ),
+            self._runner(project, compose_file=compose_file, workdir=workdir),
             label_only,
             cluster_name,
             compose_file,
@@ -980,8 +966,7 @@ class DockerComposeSession(SessionConfigMixin):
         actually worked, so the caller does not claim it did (#164 NET-C1).
         """
         project = self._compose_project(cluster_name)
-        runner = ComposeRunner(
-            project=project, logger=self.logger, use_sudo=self.use_sudo)
+        runner = self._runner(project)
         self.logger.info(
             f"[{cluster_name}] docker compose stop (by project label)")
         return self._check(cluster_name, "stop", runner.stop())
@@ -1167,6 +1152,24 @@ def compose_project_name(config: dict[str, Any], cluster_name: str) -> str:
     dc = (config.get("provider") or {}).get("docker-compose") or {}
     base = dc.get("project_name") or config.get("project") or "boxman"
     return _sanitize_project_name(f"{base}_{cluster_name}")
+
+def _ps_objects(result: Any) -> Iterator[Any]:
+    """The objects a ``docker compose ps --format json`` printed, in order.
+
+    compose v2 emits NDJSON objects, one a line; some builds emit a JSON
+    array. A line that is not JSON is passed over. What a failed ``ps``
+    means is the caller's to decide before reading it.
+    """
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        yield from (parsed if isinstance(parsed, list) else [parsed])
+
 
 def _result_error(result: Any) -> str:
     """The most useful error text off a shell ``Result`` (stderr, else stdout)."""
