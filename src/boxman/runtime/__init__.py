@@ -32,6 +32,16 @@ class RuntimeSpec:
     #: ever use the name it is registered under.
     aliases: tuple[str, ...] = ()
 
+    @property
+    def shares_host_filesystem(self) -> bool:
+        """See :attr:`RuntimeBase.shares_host_filesystem`."""
+        return self.factory.shares_host_filesystem
+
+    @property
+    def runs_as_root(self) -> bool:
+        """See :attr:`RuntimeBase.runs_as_root`."""
+        return self.factory.runs_as_root
+
 
 #: runtime name -> its spec. The name is the one the runtime reports
 #: (``RuntimeBase.name``) and the one a provider config carries.
@@ -64,6 +74,18 @@ def canonical_runtime_name(name):
         if name in spec.aliases:
             return own
     return name
+
+
+def shares_host_filesystem(name) -> bool:
+    """
+    Whether commands under the runtime *name* asks for see this host's
+    files (:attr:`RuntimeBase.shares_host_filesystem`).
+
+    For code that has the runtime's name and not the runtime. A name no
+    runtime goes by does not share them: it is not taken for the local one.
+    """
+    spec = RUNTIMES.get(canonical_runtime_name(name))
+    return spec is not None and spec.shares_host_filesystem
 
 
 def create_runtime(name: str, **kwargs) -> RuntimeBase:

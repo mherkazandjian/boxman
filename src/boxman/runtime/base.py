@@ -10,7 +10,21 @@ from typing import Any
 class RuntimeBase(ABC):
     """
     A runtime wraps provider commands so they execute in the right place.
+
+    What differs between runtimes beyond the wrapping is declared here, as
+    facts and as hooks that do nothing by default, so that callers ask the
+    runtime instead of testing which one it is.
     """
+
+    #: Whether commands under this runtime see this host's files as boxman
+    #: does. Where they do not, a directory boxman needs has to be made
+    #: where the commands run as well, the project's workdirs have to be
+    #: brought there, and a file only this host has cannot be used.
+    shares_host_filesystem: bool = True
+
+    #: Whether a command under this runtime runs as root whoever runs
+    #: boxman, so that it never needs a ``sudo`` in front.
+    runs_as_root: bool = False
 
     def __init__(self, config: dict[str, Any] | None = None):
         self.config = config or {}
@@ -43,6 +57,26 @@ class RuntimeBase(ABC):
         The default implementation is a no-op (local runtime needs nothing).
         Subclasses like DockerComposeRuntime override this to start
         containers and verify health.
+        """
+
+    def bind_project(self, conf_path: str,  # noqa: B027 - intentional no-op default; the local runtime serves any project
+                     config: dict[str, Any] | None,
+                     allow_recreate: bool | None = None) -> None:
+        """
+        Tell the runtime which project it is to serve, before it is used.
+
+        The default does nothing: a runtime that runs commands on this host
+        has nothing to scope to one project. A runtime that keeps something
+        per project (the docker runtime: a container, volumes, a network)
+        takes what it needs from here.
+
+        Args:
+            conf_path: The project's ``conf.yml``, as given.
+            config: The project's configuration, or None when the command
+                has none (``import-image``).
+            allow_recreate: Whether the command is one that may replace
+                what the runtime keeps for the project while guests run in
+                it. None leaves the runtime's own setting as it is.
         """
 
     def inject_into_provider_config(
