@@ -20,11 +20,11 @@ from boxman.exceptions import ConfigError
 from boxman.providers.libvirt.bare_vm import BareVM
 from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.destroy_vm import DestroyVM
+from fakes.shell import FakeShell
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("private_tempdir")]
 
 NAME = "vm01"
-DIRECT_SHELL_RUN = "boxman.providers.libvirt.direct_vm._shell_run"
 
 
 def _listing(stdout: str | None = "", ok: bool = True) -> MagicMock:
@@ -87,11 +87,17 @@ class _Direct(_Check):
                     info={"disk_size": "1G", "networks": [{"name": "default"}]},
                     provider_config={"use_sudo": False, "uri": "qemu:///system"},
                     workdir=str(tmp_path))
-        with patch(DIRECT_SHELL_RUN, **self._mock(answer)) as asked:
+        with FakeShell() as shell:
+            if isinstance(answer, BaseException):
+                shell.on("virsh", "list", raises=answer)
+            else:
+                shell.on("virsh", "list", stdout=answer.stdout,
+                         code=answer.return_code)
             got = vm._domain_absent()
-        # asked through the module's own runner, not through virsh.execute
-        asked.assert_called_once_with(
-            "virsh -c qemu:///system list --all --name", hide=True, warn=True)
+        # asked through the shell itself, not through virsh.execute
+        (asked,) = shell.calls
+        assert asked.command == "virsh -c qemu:///system list --all --name"
+        assert (asked.kwargs["hide"], asked.kwargs["warn"]) == (True, True)
         return got
 
 
