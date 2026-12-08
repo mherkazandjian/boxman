@@ -24,7 +24,7 @@ from boxman.exceptions import NetworkError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
-from fake_libvirt_host import Result
+from fakes.libvirt_host import Result
 from test_libvirt_net import _installed
 
 pytestmark = pytest.mark.unit
