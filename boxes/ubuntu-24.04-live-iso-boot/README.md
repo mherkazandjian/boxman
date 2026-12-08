@@ -24,7 +24,8 @@ the ISO-boot path itself.
 
 - libvirt/KVM working (`virsh -c qemu:///system list`), and `sudo` for
   `qemu:///system` (the box uses `use_sudo: true`).
-- `wget` or `curl` on `PATH` (boxman uses them to fetch the ISO).
+- `curl` on `PATH` to fetch the ISO; without it, boxman falls back to
+  Python's urllib, which works but shows no progress bar.
 - ~6.2 GB of network + disk for the ISO, plus a few GB for the VM disk. The VM
   gets 4 GB RAM (the Ubuntu desktop live minimum).
 - The **local** runtime (ISO boot is not supported under docker-compose yet).

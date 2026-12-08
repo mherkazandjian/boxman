@@ -134,7 +134,7 @@ never imported.
 | Scheme | Status | Behaviour |
 |---|---|---|
 | `file://` | supported | Local manifest; `xml_path` and `image_path` are resolved relative to the manifest's directory |
-| `http://`, `https://` | supported | Manifest is downloaded (wget → curl → urllib fallback) to a temp file; `xml_path` / `image_path` are resolved **against the manifest's own URI** and fetched |
+| `http://`, `https://` | supported | Manifest is downloaded (curl → urllib fallback) to a temp file; `xml_path` / `image_path` are resolved **against the manifest's own URI** and fetched |
 
 Fully-remote packages work: `xml_path` and `image_path` are resolved
 against the manifest's URI and downloaded. See

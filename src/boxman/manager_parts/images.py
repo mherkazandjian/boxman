@@ -891,7 +891,7 @@ class ImagesMixin:
                     vm_info['base_image'] = _resolve(vm_info.get('base_image'))
 
     def _download_iso(self, url: str, dst_path: str) -> bool:
-        """Download an ISO from a URL, trying wget then curl then urllib.
+        """Download an ISO from a URL with curl, falling back to urllib.
 
         Thin wrapper over :func:`boxman.utils.http_download.download_url`
         (which shell-quotes URL/destination and uses ``curl --fail`` so an
@@ -1264,14 +1264,14 @@ class ImagesMixin:
         Make sure the ISO for *name* sits at *local_path*, and return it.
 
         Never writes over a file that already exists, and never deletes one.
-        The downloader writes straight to its destination — ``wget -O``
-        truncates on open, and the helper removes the file outright when an
-        attempt fails — so fetching over an existing ISO destroys media a
-        running guest may have attached, and evicting a checksum mismatch
-        does exactly the same. That held whether or not the cache was
-        enabled, and scoping resolution to the VMs being created does not
-        help when a new VM and a running one reference the *same* ISO
-        (#164 FB-5).
+        The downloader writes straight to its destination — ``curl -o``
+        and the urllib fallback truncate it on open, and the helper removes
+        the file outright when an attempt fails — so fetching over an
+        existing ISO destroys media a running guest may have attached, and
+        evicting a checksum mismatch does exactly the same. That held
+        whether or not the cache was enabled, and scoping resolution to the
+        VMs being created does not help when a new VM and a running one
+        reference the *same* ISO (#164 FB-5).
 
         A new download goes to a private staging file beside the destination,
         is verified there, and is published with a link that fails rather

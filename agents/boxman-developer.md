@@ -202,8 +202,8 @@ passes on none from boxman's. So never catch a `KeyboardInterrupt` without
 raising it again, and no bare `except:`, `except BaseException` or
 `contextlib.suppress(BaseException)` that does not either:
 `tests/test_utils_shell.py` checks src for them. `run_stoppable` is `run`
-with the command `exec`ed (the downloaders in `utils/http_download.py` use
-it), so pass it a single program and its arguments.
+with the command `exec`ed (`utils/http_download.py` runs curl with it), so
+pass it a single program and its arguments.
 
 `main()` runs inside `interrupt_on_signals()`, which takes a SIGTERM, SIGHUP
 or SIGQUIT as a Ctrl-C (a further one moves the stop on); a signal ignored on
