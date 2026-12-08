@@ -192,17 +192,43 @@ a process-wide flag, and a runner on any other thread (a scan's reads on the
 `scan_pool` threads) stops its command when it sees it, and starts no more;
 code that leaves on a KeyboardInterrupt while threads of its own run
 commands calls `stop_commands()`, as `InOrder` does. The main thread clears
-the flag when it starts a command again. A program that takes over the
+the flag when it starts a command again. The flag takes no lock, because the
+signal handlers set it: a handler that runs while its own thread is inside
+`threading.Event.set()` waits for that Event's lock for good. Keep whatever
+a handler changes to plain values. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
+
+A main thread that waits on threads of its own does it as `InOrder` does
+(`providers/libvirt/scan_pool.py`). It waits a slice at a time (`POLL_S`,
+50 ms), never without a timeout: the kernel may hand a signal to any thread,
+and Python handles it only when the main thread next runs. And it waits
+inside `CtrlCsHeldBack`: a Ctrl-C there begins the stop and is counted
+(`taken`), not raised, as a KeyboardInterrupt raised inside
+`concurrent.futures.wait` can leave a lock held that a thread needs to end.
+The code raises it itself once it holds nothing; read `taken` before the
+hold begins, not inside it, or a Ctrl-C in between is counted and never
+raised. The first Ctrl-C of a scan is raised from the outcome waited for,
+and the way out cancels the items not started and waits for the reads under
+way. A second has the commands of the reads still running killed
+(`hurry_commands()`: their runners send the SIGTERM and the SIGKILL with no
+grace) and waits for that, at most `LEAVE_S` (2 s); a read stuck in Python,
+on a daemon thread, is left to end with boxman. On a scan's thread, each
+signal of a stop also goes to the processes of the command that appear
+after it, looked for every 100 ms, and a read whose command died of SIGINT
+waits up to 0.2 s for the stop to begin, and then starts no other.
 
 What the stop cannot reach: a command run through `docker exec` (the docker
 runtime) goes on inside the container, as docker passes no signal on; a
 command sudo runs as root gets the SIGINT and the SIGTERM, which sudo passes
 on to the program it started, but not to that program's own children, and
 not the SIGKILL, which only kills sudo. A job libvirtd has begun for virsh
-finishes there.
+finishes there. With a terminal, where a command shares boxman's group, a
+process it starts while it is being stopped and leaves behind as it ends is
+not found; without one, that process is still in the command's group, which
+the stop's signals go to. And a scan's second Ctrl-C kills sudo straight
+after its SIGTERM, which may be before sudo has passed that on.
 
 `pass_env` names environment variables the wrapped command needs: the local
 runtime inherits them, the docker runtime forwards each *name* with `-e`. That
