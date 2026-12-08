@@ -95,6 +95,17 @@ _STOPPING = _Flag()
 #: at the terminal, which has reached a command in boxman's group itself
 _stop_by_a_signal = False
 
+#: set once that stop is hurried (hurry_commands): a runner on a thread
+#: other than the main one then kills the command it is stopping, with no
+#: more of its graces. Cleared with _STOPPING
+_HURRY = _Flag()
+
+#: how many commands the runners on threads other than the main one have
+#: under way, which hurry_commands waits for: changed under the lock, by
+#: those threads alone
+_under_way = 0
+_under_way_lock = threading.Lock()
+
 
 def _on_main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
@@ -111,6 +122,7 @@ def _end_stop() -> None:
     global _stop_by_a_signal
     _stop_by_a_signal = False
     _STOPPING.clear()
+    _HURRY.clear()
 
 
 def stop_commands() -> None:
@@ -123,6 +135,33 @@ def stop_commands() -> None:
     already.
     """
     _begin_stop()
+
+
+def hurry_commands(timeout: float) -> None:
+    """Have the commands that other threads of this process are running
+    killed now, and wait until none of them is left, or *timeout* seconds.
+
+    For code that leaves at once while threads of its own are still
+    stopping their commands (a scan's pool, on a second Ctrl-C): its
+    threads end with boxman, and a runner that ends in the middle of a stop
+    leaves its command running -- one that did not end on its SIGINT never
+    has the SIGTERM or the SIGKILL, and with a terminal there is no guardian
+    to end it (#311 review). Each runner sends its command the signals it
+    has not had, the SIGKILL last, with no more of their graces: a scan's
+    reads only read, and lose nothing by that. A thread that is running no
+    command is not waited for.
+    """
+    _begin_stop()
+    _HURRY.set()
+    deadline = time.monotonic() + timeout
+    while _under_way and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def _count_under_way(by: int) -> None:
+    global _under_way
+    with _under_way_lock:
+        _under_way += by
 
 
 #: the main thread's CtrlCsHeldBack, the innermost last
@@ -431,6 +470,18 @@ def _forget_guardian() -> None:
 os.register_at_fork(after_in_child=_forget_guardian)
 
 
+def _forget_other_threads() -> None:
+    """In a forked child: none of the threads that were running commands is
+    in it, so none of their commands is under way there. The lock is a new
+    one, as the guardian's is."""
+    global _under_way, _under_way_lock
+    _under_way_lock = threading.Lock()
+    _under_way = 0
+
+
+os.register_at_fork(after_in_child=_forget_other_threads)
+
+
 class _StoppingLocal(invoke.runners.Local):
     """invoke's local runner, made to stop a command on a Ctrl-C.
 
@@ -458,7 +509,9 @@ class _StoppingLocal(invoke.runners.Local):
 
     On a thread other than the main one, which no KeyboardInterrupt
     reaches, the runner stops its command once a stop has begun in the
-    process (_STOPPING), and starts none after it.
+    process (_STOPPING), and starts none after it; once that stop is hurried
+    (:func:`hurry_commands`), it kills the command with no more of the
+    graces.
     """
 
     #: how long a command has to end after its SIGINT, before its SIGTERM
@@ -685,11 +738,15 @@ class _StoppingLocal(invoke.runners.Local):
     def _wait(self, timeout: float, number: int) -> None:
         """Wait for the command to end, or *timeout*; on another thread,
         sending *number* to each of its processes that has not had it as it
-        appears (:meth:`_follow`)."""
+        appears (:meth:`_follow`), and only until the stop is hurried
+        (:func:`hurry_commands`)."""
         follow = getattr(self, "from_another_thread", False)
+        other = not _on_main_thread()
         now = time.monotonic()
         deadline, followed = now + timeout, now
         while not self._ended() and time.monotonic() < deadline:
+            if other and _HURRY.is_set():
+                return
             if follow and time.monotonic() - followed >= self.FOLLOW_EVERY:
                 followed = time.monotonic()
                 self._follow(number)
@@ -715,8 +772,9 @@ class _StoppingLocal(invoke.runners.Local):
         worker's parent did, or the runner is on another thread; there, each
         signal also goes to every process of the command that has not had it
         as it appears (:meth:`_follow`). Another Ctrl-C, at any step, moves
-        on to the next at once. Either way, the command has ended, and been
-        reaped, when this returns.
+        on to the next at once; on another thread, a stop that is hurried
+        (:func:`hurry_commands`) waits at no step. Either way, the command
+        has ended, and been reaped, when this returns.
         """
         if not self._started():
             return
@@ -746,7 +804,11 @@ class _StoppingLocal(invoke.runners.Local):
 
     def run(self, command: str, **kwargs: Any) -> invoke.runners.Result:
         self.interrupted = False
-        if _on_main_thread():
+        other = not _on_main_thread()
+        if other:
+            # under way from here on, for hurry_commands
+            _count_under_way(+1)
+        else:
             # a command started again: the stop, if there was one, is over
             _end_stop()
         try:
@@ -767,9 +829,13 @@ class _StoppingLocal(invoke.runners.Local):
             self._stop()
             raise
         finally:
-            # ended, or let go of (disown, asynchronous): not the guardian's
-            if getattr(self, "group", None) is not None:
-                _guard(self.group, False)
+            try:
+                # ended, or let go of (disown, asynchronous): not the guardian's
+                if getattr(self, "group", None) is not None:
+                    _guard(self.group, False)
+            finally:
+                if other:
+                    _count_under_way(-1)
         if self.interrupted or (not _on_main_thread() and self._stopped_by_a_ctrl_c(result)):
             raise KeyboardInterrupt
         return result

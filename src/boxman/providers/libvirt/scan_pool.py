@@ -26,7 +26,7 @@ from concurrent.futures import Future
 from concurrent.futures import wait as wait_for
 from typing import Any
 
-from boxman.utils.shell import CtrlCsHeldBack, stop_commands
+from boxman.utils.shell import CtrlCsHeldBack, hurry_commands, stop_commands
 
 #: the provider setting -- ``provider.libvirt`` in conf.yml, or
 #: ``providers.libvirt`` in boxman.yml -- for how many domains a scan reads
@@ -63,6 +63,11 @@ def scan_workers(provider_config: dict[str, Any], logger) -> int:
 #: ended, after the reads had started their next commands (#309)
 POLL_S = 0.05
 
+#: how long a second Ctrl-C waits for the commands of the reads still
+#: running to be killed, before boxman leaves them: a kill takes a moment,
+#: but for a process in an uninterruptible wait
+LEAVE_S = 2.0
+
 
 def _wait_for_all(futures: list[Future], held: CtrlCsHeldBack, enough: int) -> None:
     """Wait for every one of *futures*, a slice at a time (:data:`POLL_S`),
@@ -97,10 +102,9 @@ class _Reads:
     """
     The threads a scan reads its items on: each takes the next item, and
     reads it unless it was cancelled. Daemon threads: a read that a second
-    Ctrl-C leaves running (:meth:`InOrder.__exit__`) does not hold boxman's
-    end up, its commands left to the stop, and to the guardian (#311
-    review). ThreadPoolExecutor's threads are all waited for as Python
-    exits.
+    Ctrl-C leaves running (:meth:`InOrder.__exit__`), its command killed
+    first, does not hold boxman's end up (#311 review).
+    ThreadPoolExecutor's threads are all waited for as Python exits.
     """
 
     def __init__(self, read: Callable[[Any], Any], items: list[Any]) -> None:
@@ -187,8 +191,11 @@ class InOrder:
     (#311 review). The first Ctrl-C is raised from the outcome waited for,
     and the way out then cancels the items not yet started and waits for
     the reads under way. A second, during that wait, ends it once the
-    items are cancelled: the KeyboardInterrupt is raised at once, and the
-    reads still running are left to the stop, which ends their commands.
+    items are cancelled: the commands of the reads still running are
+    killed, which takes a moment and at most :data:`LEAVE_S`
+    (:func:`~boxman.utils.shell.hurry_commands`), and the
+    KeyboardInterrupt is raised. A read still running then, one stuck in
+    Python, is left.
 
     With one worker, or one item, nothing runs on a thread: each item is
     read when its outcome is asked for, as before the pool.
@@ -233,13 +240,18 @@ class InOrder:
             if stopping:
                 stop_commands()
             self._pool.cancel()
-            # until the reads under way end, or a second Ctrl-C: those still
-            # running are then left to the stop. A KeyboardInterrupt that no
-            # wait of the pool's raised is a first Ctrl-C that was not
-            # counted, and one more is the second
+            # until the reads under way end, or a second Ctrl-C. A
+            # KeyboardInterrupt that no wait of the pool's raised is a first
+            # Ctrl-C that was not counted, and one more is the second
             _wait_for_all(self._pool.futures, self._held, 1 if stopping and not before else 2)
             if all(future.done() for future in self._pool.futures):
                 self._pool.join()
+            else:
+                # a second Ctrl-C: the commands of the reads still running
+                # are killed before boxman leaves. Left to their runners,
+                # which end with boxman, one that did not end on its SIGINT
+                # ran on, and with a terminal for good (#311 review)
+                hurry_commands(LEAVE_S)
         if self._held.taken > before and not stopping:
             raise KeyboardInterrupt
 

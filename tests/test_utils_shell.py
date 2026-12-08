@@ -1213,6 +1213,52 @@ except KeyboardInterrupt:
         assert wall < 3.5, (out, err)
         assert cpu < 1.0, (out, err)
 
+    @pytest.mark.parametrize(("how", "terminal"),
+                             [("terminal", True), ("sigterm", True), ("alone", False)],
+                             ids=["ctrl-c-at-the-terminal", "sigterm-with-a-terminal",
+                                  "sigint-without-a-terminal"])
+    def test_a_second_ctrl_c_kills_the_commands_the_reads_still_run(
+            self, how, terminal, tmp_path):
+        """A second Ctrl-C had boxman leave at once, and the reads' threads
+        end with boxman: a runner ended in the middle of its stop, and the
+        command it was stopping, one that had not ended on its SIGINT, never
+        had the SIGTERM or the SIGKILL. With a terminal, where no guardian
+        ends what boxman leaves, it ran on (#311 review). The second Ctrl-C
+        has those commands killed now, and boxman leaves once they have
+        ended. The ones here ignore SIGINT and SIGTERM, and the SIGHUP that
+        the kernel sends them as boxman, which leads its session in this
+        test, ends."""
+        import os
+        import signal
+
+        marks = tmp_path / "marks"
+        marks.mkdir()
+        up = tuple(marks / f"pid-{item}" for item in range(4))
+        timings = {}
+        try:
+            out, err, code = _interrupt(tmp_path, """
+import sys
+from boxman.providers.libvirt.scan_pool import InOrder
+from boxman.utils import shell
+marks = sys.argv[1]
+def read(item):
+    shell.run(f"sh -c 'trap \\"\\" INT TERM HUP; echo $$ > {marks}/pid-{item}; exec sleep 60'",
+              hide=True, warn=True)
+    return item
+with shell.interrupt_on_signals():
+    with InOrder(read, range(4), 4) as outcomes:
+        print([outcome.result() for outcome in outcomes], flush=True)
+""", [marks], [up, 0.3, up], how=[how, how], terminal=terminal, timings=timings)
+            left = [path.name for path in up if _running(path)]
+            assert code == -signal.SIGINT, (out, err)
+            assert not left
+            # at once: none of the stop's graces, ten seconds and two
+            assert timings["ended"] - timings["first"] < 3
+        finally:
+            for path in up:
+                if _running(path):
+                    os.kill(int(path.read_text()), signal.SIGKILL)
+
     def test_with_a_terminal_a_stop_ends_even_when_no_helper_can_be_started(self, tmp_path):
         """The signals of a stop came from a helper process alone, and a
         stop with none to be had, at a limit on processes, never ended
@@ -1479,6 +1525,124 @@ with shell.interrupt_on_signals():
         assert [end[0] for end in ends] == [call for call in calls for _number in range(2)], (out, err)
         for _call, lines, raised in ends:
             assert int(lines) >= 2 and raised == lines, (out, err)
+
+    def test_a_hurried_stop_kills_a_command_on_another_thread_and_waits_for_that(self, tmp_path):
+        """``hurry_commands``, which a scan's way out calls on a second
+        Ctrl-C: a command another thread is running is killed, with none of
+        the stop's graces, and has ended when it returns (#311 review). The
+        one here ignores SIGINT and SIGTERM."""
+        import os
+        import signal
+        import threading
+        import time
+
+        from boxman.utils import shell
+
+        up, ends = tmp_path / "up", []
+
+        def runs():
+            try:
+                ends.append(shell.run(
+                    f"sh -c 'trap \"\" INT TERM; echo $$ > {up}.tmp; mv {up}.tmp {up}; "
+                    "exec sleep 60'", hide=True, warn=True).exited)
+            except KeyboardInterrupt:
+                ends.append("stopped")
+
+        thread = threading.Thread(target=runs)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 30
+            while not up.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            began = time.monotonic()
+            shell.hurry_commands(8)
+            took, left = time.monotonic() - began, _running(up)
+        finally:
+            shell._end_stop()
+            if _running(up):
+                os.kill(int(up.read_text()), signal.SIGKILL)
+            thread.join(30)
+        assert not left
+        # none of the graces, ten seconds and then two
+        assert took < 5
+        assert ends == ["stopped"]
+
+    def test_a_command_started_again_ends_a_hurried_stop_as_any_other(self):
+        from boxman.utils import shell
+
+        shell.hurry_commands(0)
+        try:
+            assert shell._STOPPING.is_set() and shell._HURRY.is_set()
+            assert shell.run("true", hide=True).ok
+            assert not shell._STOPPING.is_set() and not shell._HURRY.is_set()
+        finally:
+            shell._HURRY.clear()
+            shell._end_stop()
+
+    def test_the_commands_under_way_on_other_threads_are_counted_however_they_end(self):
+        """What ``hurry_commands`` waits for: a command left in the count
+        would hold a second Ctrl-C up for the whole of its wait, and one not
+        counted would be left running."""
+        import threading
+        import time
+
+        import invoke
+
+        from boxman.utils import shell
+
+        ends = []
+
+        def runs(command):
+            def target():
+                try:
+                    ends.append(shell.run(command, hide=True).exited)
+                except (invoke.exceptions.Failure, KeyboardInterrupt) as error:
+                    ends.append(type(error).__name__)
+            thread = threading.Thread(target=target)
+            thread.start()
+            return thread
+
+        assert shell._under_way == 0
+        try:
+            under_way = runs("sleep 0.5")
+            deadline = time.monotonic() + 30
+            while not shell._under_way and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert shell._under_way == 1
+            under_way.join(30)
+            assert (ends, shell._under_way) == ([0], 0)
+            # one that failed, and one refused, a stop having begun
+            runs("false").join(30)
+            assert (ends, shell._under_way) == ([0, "UnexpectedExit"], 0)
+            shell.stop_commands()
+            runs("true").join(30)
+            assert (ends, shell._under_way) == ([0, "UnexpectedExit", "KeyboardInterrupt"], 0)
+        finally:
+            shell._end_stop()
+
+    def test_a_forked_child_starts_with_no_command_under_way(self, tmp_path):
+        """A worker process is forked with the main thread alone: none of
+        the commands other threads were running is its own to wait for, and
+        the lock their count is kept under, which one of them may have held
+        at the fork, is a new one there."""
+        out, err, code = _interrupt(tmp_path, """
+import os, threading, time
+from boxman.utils import shell
+ran = threading.Thread(target=lambda: shell.run("sleep 1", hide=True))
+ran.start()
+while not shell._under_way:
+    time.sleep(0.01)
+with shell._under_way_lock:
+    child = os.fork()
+    if not child:
+        free = shell._under_way_lock.acquire(timeout=5)
+        os._exit(shell._under_way + (0 if free else 2))
+status = os.waitpid(child, 0)[1]
+print("FORKED", shell._under_way, os.waitstatus_to_exitcode(status), flush=True)
+ran.join()
+print("ENDED", shell._under_way, flush=True)
+""", [], [])
+        assert (out.split(), code) == (["FORKED", "1", "0", "ENDED", "0"], 0), err
 
 
 class TestWhatAStopInterrupts:
