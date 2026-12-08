@@ -154,6 +154,11 @@ to `manager_parts/vms.py` and the function name instead.
    | `READY` | the runtime prepared for work: bound, given its workdirs, started |
    | `SESSIONS` | a session for every provider the project uses |
 
+   The level also decides how the command ends: once a handler below
+   `SESSIONS` returns, `main()` raises `SystemExit(0)`; after one at `SESSIONS`
+   it returns. A shell sees status 0 either way, and `_run_cli` in
+   `tests/conftest.py` hides the difference from a test.
+
    A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
    of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
    `providers`) are for a handler that differs from its level, and `Verb`'s

@@ -209,6 +209,10 @@ class Needs(enum.IntEnum):
     """
     How far the setup goes before a handler runs. Each level includes the
     ones before it; :func:`_run` has the steps of each.
+
+    The level also says how the command ends once the handler has returned:
+    below :attr:`SESSIONS` with ``sys.exit(0)``, at :attr:`SESSIONS` by
+    returning to :func:`main`'s caller.
     """
     #: a manager, with no project config
     NOTHING = 0
@@ -528,6 +532,10 @@ def _run(args, verbosity: int) -> None:
     :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports, or
     logs the reason and exits there and then.
 
+    After a handler that is given no sessions the command ends here, with
+    ``SystemExit(0)``. A handler given sessions returns, and :func:`main`
+    with it.
+
     Args:
         args: The parsed command line.
         verbosity: How many ``-v`` it carries.
@@ -573,6 +581,12 @@ def _run(args, verbosity: int) -> None:
                         verb.providers(manager, args, boxman_config))
 
     getattr(manager, args.handler)(args, **extra)
+
+    if verb.needs < Needs.SESSIONS:
+        # As each of these handlers' own branches always ended. A shell sees
+        # status 0 either way; a caller that runs main() in-process sees a
+        # SystemExit here and a plain return from a handler given sessions.
+        sys.exit(0)
 
 
 def _project_conf(args, verb: Verb) -> str | None:

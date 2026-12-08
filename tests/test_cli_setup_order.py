@@ -1,6 +1,8 @@
 """
 What every sub-command is given before its handler runs, in order, and how
-the command ends when one of those steps fails.
+the command ends: whether ``main()`` returns to its caller or raises
+``SystemExit``, and with which code, when all goes well and when one of
+those steps fails.
 
 ``main()`` is run in-process for each sub-command, with the handler replaced
 by a recorder. Every step on the way to it is recorded as it is entered: the
@@ -119,6 +121,10 @@ NO_TASKS_SECTION = ("no 'tasks' section found in conf.yml. Define tasks or "
                     "use --cmd for ad-hoc commands.")
 #: the keys every merged provider block ends with
 SUDO_LISTS = {"sudo_skip_commands": [], "force_sudo_commands": []}
+#: The shapes whose handler main() returns from. After any other handler
+#: main() raises SystemExit(0): the same status to a shell, and not the same
+#: thing to a caller that runs main() in-process.
+RETURNS_TO_ITS_CALLER = ("sessions", "destroy", "import-image")
 
 
 @pytest.fixture(autouse=True)
@@ -261,6 +267,12 @@ class Run:
                        if levelno >= logging.ERROR]
         self.warnings = [text for levelno, text in logged.records
                          if levelno == logging.WARNING]
+        #: how main() ended, as its caller sees it: "returned", "exit <code>"
+        #: for a SystemExit, or "raised <exception>" for a traceback
+        self.ending = (
+            "returned" if self.returned
+            else f"raised {type(self.raised).__name__}" if self.raised is not None
+            else f"exit {self.status}")
 
     # -- the recorders ----------------------------------------------------
 
@@ -573,6 +585,16 @@ class Outcome:
     errors: list[str] = field(default_factory=list)
     raised: type | None = None
 
+    def ending(self, case: Case) -> str:
+        """How main() ends for its caller, as :attr:`Run.ending` has it. A
+        command that fails exits with its status; one that succeeds returns
+        or exits 0, by the shape of its setup."""
+        if self.raised is not None:
+            return f"raised {self.raised.__name__}"
+        if self.status == 0 and SHAPE[case.handler] in RETURNS_TO_ITS_CALLER:
+            return "returned"
+        return f"exit {self.status}"
+
 
 def _ok(case, run, runtime="local", **how):
     return Outcome(steps_of(case, runtime, **how))
@@ -782,6 +804,7 @@ class TestEverySubCommandInEveryScenario:
 
         assert run.steps == expected.steps
         assert run.status == expected.status
+        assert run.ending == expected.ending(case)
         assert run.errors == expected.errors
         if expected.raised is None:
             assert run.raised is None
@@ -872,14 +895,27 @@ class TestBeforeAnySubCommand:
 
 
 class TestHowASuccessfulVerbEnds:
+    """A shell sees status 0 either way. A caller that runs main()
+    in-process sees which: it gets main() back, or a SystemExit to catch."""
 
-    @every_case("sessions", "destroy", "import-image")
+    @every_case(*RETURNS_TO_ITS_CALLER)
     def test_a_verb_given_sessions_returns_and_does_not_exit(
             self, tmp_path, case):
         """main() comes back: a caller that runs one of these in-process is
         not thrown a SystemExit."""
         run = Run(tmp_path, list(case.argv), case.handler)
+        assert run.ending == "returned"
         assert (run.status, run.returned) == (0, True)
+
+    @every_case(*RETURNS_TO_ITS_CALLER, but=True)
+    def test_every_other_verb_exits_0_once_its_handler_has_run(
+            self, tmp_path, case):
+        """main() does not come back: it raises SystemExit(0), with the
+        code 0 and not None."""
+        run = Run(tmp_path, list(case.argv), case.handler)
+        assert run.ending == "exit 0"
+        assert (run.status, run.returned) == (0, False)
+        assert run.steps[-1].startswith("handler")
 
     @every_case()
     def test_every_verb_ends_with_status_0(self, tmp_path, case):
@@ -887,6 +923,16 @@ class TestHowASuccessfulVerbEnds:
         run = Run(tmp_path, list(case.argv), case.handler)
         assert run.status == 0
         assert run.raised is None
+
+    def test_ps_json_exits_0_with_the_log_put_back(self, tmp_path):
+        run = _run(tmp_path, "ps --json")
+        assert run.ending == "exit 0"
+        assert run.level_after < logging.CRITICAL
+
+    def test_snapshot_log_returns_with_the_log_still_silenced(self, tmp_path):
+        run = _run(tmp_path, "snapshot log")
+        assert run.ending == "returned"
+        assert run.level_after == logging.CRITICAL + 1
 
     @every_case()
     def test_the_handler_is_handed_the_parsed_arguments_and_nothing_else(
@@ -1089,7 +1135,7 @@ class TestRunWithoutTasks:
     def test_is_let_through_when_it_needs_none(self, tmp_path, more):
         case = Case("run", "run_task", ("run", *more))
         run = Run(tmp_path, list(case.argv), case.handler, conf=NO_TASKS)
-        assert (run.status, run.errors) == (0, [])
+        assert (run.ending, run.errors) == ("exit 0", [])
         assert run.steps == [*PROJECT, "handler"]
 
     def test_is_refused_after_the_empty_project_check(self, tmp_path):
@@ -1117,7 +1163,7 @@ class TestStoragePoolsWithoutAProject:
     def test_runtime_local_on_the_command_line_is_the_same(self, tmp_path):
         run = _run(tmp_path, "storage pools", conf=None,
                    flags=("--runtime", "local"))
-        assert (run.status, run.at_handler.runtime) == (0, "local")
+        assert (run.ending, run.at_handler.runtime) == ("exit 0", "local")
 
     @pytest.mark.parametrize("runtime", ["docker", "docker-compose"])
     def test_another_runtime_on_the_command_line_is_refused_as_it_was_typed(
@@ -1248,6 +1294,7 @@ class TestWhichProvidersAreGivenASession:
 
     def test_every_provider_the_project_names_in_that_order(self, tmp_path):
         run = _run(tmp_path, "up", conf=TWO_PROVIDERS)
+        assert run.ending == "returned"
         assert run.steps == [
             *PROJECT, "read app config", "load_app_config", "runtime = local",
             "create runtime local", "reconcile workdirs",
