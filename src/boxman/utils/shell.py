@@ -260,7 +260,15 @@ def _tree(pid: int) -> dict[int, str]:
     tells it from a process given its PID later. Walked down from *pid*
     through the kernel's lists of children; only where there are none, by
     reading every process (#311 review: a stop that did that on every tick
-    took seconds of CPU)."""
+    took seconds of CPU).
+
+    The kernel calls those lists reliable only while the children are
+    stopped or frozen (proc(5)): a child that ends while one is read can
+    leave another out of it, measured at 3 reads in 892,962 of a parent
+    with three short-lived children, and 20 in 763,743 with forty. A
+    process left out misses the signal being sent: on a scan's thread the
+    next follow-up, 100 ms on, takes it for a new one; elsewhere it has the
+    stop's next signal, if the stop gets that far (#311 review)."""
     if _children_listed():
         # each with the parent it was listed under: a PID listed, then
         # ended and given to another process, has another parent
