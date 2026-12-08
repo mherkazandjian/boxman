@@ -2298,6 +2298,51 @@ print("TAKEN", taken, "HELD", held_locks, "OTHER", len(other), flush=True)
         assert int(counts[1]) > 100, (out, err)
         assert (counts[3], counts[5]) == ("0", "0"), (out, err)
 
+    def test_a_hold_on_a_reads_thread_counts_none_of_the_main_threads_ctrl_cs(self):
+        """A read that reads with a pool of its own -- a domain's backing
+        chains, in ``_files_used_by`` -- holds on its own thread, where no
+        signal is handled, while the main thread holds in its wait for an
+        outcome. The Ctrl-C is the main thread's to raise: counted by the
+        read's hold, the last to begin, it would not end the main thread's
+        wait, and a scan that then left with what it had would go on as if
+        nothing had been pressed."""
+        import threading
+
+        from boxman.utils import shell
+
+        mine, a_reads = shell.CtrlCsHeldBack(), shell.CtrlCsHeldBack()
+        holding, leave = threading.Event(), threading.Event()
+
+        def read():
+            with a_reads:
+                holding.set()
+                leave.wait(30)
+
+        thread = threading.Thread(target=read)
+        with mine:
+            thread.start()
+            try:
+                assert holding.wait(30)
+                # what a handler asks, once it has begun the stop
+                assert shell._held_back()
+            finally:
+                leave.set()
+                thread.join()
+        assert (mine.taken, a_reads.taken) == (1, 0)
+        assert not shell._HOLDING
+
+    def test_a_read_waits_for_the_stop_longer_than_a_slice_of_the_scans_wait(self):
+        """A Ctrl-C the kernel hands a read's thread begins the stop only
+        when the main thread's slice of its wait ends (``scan_pool.POLL_S``),
+        and a read whose command died of that SIGINT waits SIGINT_STOP_WAIT
+        for the stop, then takes the death for a failure and goes on (#309).
+        The two are set in two modules: the wait has to outlast the slice,
+        with room for the handler to run."""
+        from boxman.providers.libvirt import scan_pool
+        from boxman.utils import shell
+
+        assert 2 * scan_pool.POLL_S <= shell._StoppingLocal.SIGINT_STOP_WAIT
+
 
 class TestNoHandlerSwallowsACtrlC:
     """
