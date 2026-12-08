@@ -2,9 +2,18 @@
 Runtime environments for boxman.
 
 A *runtime* controls **where** provider commands are executed:
-  - ``local``          – directly on the host (default)
-  - ``docker``         – inside a boxman docker-compose container
+  - ``local``           – directly on the host (default)
+  - ``docker-compose``  – inside a boxman docker-compose container; also
+                          spelled ``docker``
+
+Each runtime registers a :class:`RuntimeSpec` under the name it goes by
+itself. Code outside ``runtime/`` asks the registry, or the runtime it
+holds; it does not compare names or spell the alias out again.
 """
+
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 from boxman.exceptions import ConfigError
 from boxman.runtime.base import RuntimeBase
@@ -12,12 +21,58 @@ from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
 
 
+@dataclass(frozen=True)
+class RuntimeSpec:
+    """One runtime: its class, and the other names it can be asked for by."""
+
+    #: the runtime's class; called with ``create_runtime``'s keyword arguments
+    factory: type[RuntimeBase]
+
+    #: other spellings a user may give. Sessions and the runtime itself only
+    #: ever use the name it is registered under.
+    aliases: tuple[str, ...] = ()
+
+
+#: runtime name -> its spec. The name is the one the runtime reports
+#: (``RuntimeBase.name``) and the one a provider config carries.
+RUNTIMES: dict[str, RuntimeSpec] = {
+    "local": RuntimeSpec(LocalRuntime),
+    "docker-compose": RuntimeSpec(DockerComposeRuntime, aliases=("docker",)),
+}
+
+#: the runtime used when none is named
+DEFAULT_RUNTIME = "local"
+
+
+def runtime_names() -> list[str]:
+    """Every name a runtime can be asked for by: each runtime's aliases,
+    then its own name."""
+    return [name for own, spec in RUNTIMES.items()
+            for name in (*spec.aliases, own)]
+
+
+def canonical_runtime_name(name):
+    """
+    The name of the runtime *name* asks for.
+
+    An alias gives the runtime's own name. Anything else is returned as it
+    is, whether a runtime goes by it or not, so a name boxman does not know
+    stays recognisable in whatever is said about it. Names are matched as
+    written: ``Docker`` is not ``docker``.
+    """
+    for own, spec in RUNTIMES.items():
+        if name in spec.aliases:
+            return own
+    return name
+
+
 def create_runtime(name: str, **kwargs) -> RuntimeBase:
     """
     Factory: return a runtime instance for the given name.
 
     Args:
-        name: One of 'local', 'docker'.
+        name: A runtime's name or one of its aliases (see
+            :func:`runtime_names`).
         **kwargs: Passed to the runtime constructor.
 
     Returns:
@@ -26,13 +81,9 @@ def create_runtime(name: str, **kwargs) -> RuntimeBase:
     Raises:
         ConfigError: If the runtime name is unknown.
     """
-    runtimes = {
-        "local": LocalRuntime,
-        "docker": DockerComposeRuntime,
-        "docker-compose": DockerComposeRuntime,
-    }
-    if name not in runtimes:
+    spec = RUNTIMES.get(canonical_runtime_name(name))
+    if spec is None:
         raise ConfigError(
-            f"unknown runtime '{name}', supported: {', '.join(runtimes)}"
+            f"unknown runtime '{name}', supported: {', '.join(runtime_names())}"
         )
-    return runtimes[name](**kwargs)
+    return spec.factory(**kwargs)
