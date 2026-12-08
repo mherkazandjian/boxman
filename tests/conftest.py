@@ -39,6 +39,7 @@ import logging
 import os
 import shlex
 import shutil
+import site
 import sys
 import tempfile
 import time
@@ -100,6 +101,43 @@ def _private_boxman_cache_dir(tmp_path_factory: pytest.TempPathFactory,
         "boxman.config_cache.DEFAULT_CACHE_DIR",
         str(tmp_path_factory.getbasetemp() / "boxman-cache"
             / str(next(_cache_dirs))))
+
+
+# ---------------------------------------------------------------------------
+# HOME — never the real one
+# ---------------------------------------------------------------------------
+
+_homes = itertools.count()
+
+#: Where this interpreter's user site-packages are, taken while ``HOME`` is
+#: still the real one: a Python a test starts has to find the same packages.
+_USER_BASE = site.getuserbase() if site.ENABLE_USER_SITE else None
+
+
+@pytest.fixture(autouse=True)
+def _a_home_of_its_own(tmp_path_factory: pytest.TempPathFactory,
+                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Give the test an empty ``HOME`` of its own, and an ``XDG_CONFIG_HOME``
+    inside it.
+
+    boxman keeps its app config in ``~/.config/boxman/boxman.yml``, and
+    writes a default one where there is none. Against the real ``HOME``, a
+    test that ran a command without ``--boxman-conf`` read the developer's
+    file, and passed or failed by what was in it; on a machine without one
+    it left one behind, whose ``virsh_cmd`` was the fake of
+    :class:`HostCommandGuard`. ``invoke`` reads ``~/.invoke.yaml`` for every
+    command it runs, too.
+
+    A test that sets ``HOME`` itself keeps its own: its ``setenv`` comes
+    after this one.
+    """
+    home = tmp_path_factory.getbasetemp() / "home" / str(next(_homes))
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    if _USER_BASE is not None and "PYTHONUSERBASE" not in os.environ:
+        monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
 
 
 @pytest.fixture(autouse=True)
