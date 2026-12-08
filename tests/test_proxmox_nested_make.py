@@ -290,9 +290,11 @@ def test_a_sid_that_is_not_a_sid_is_refused(box, tmp_path):
     assert "not a usable HA resource id" in r.stdout + r.stderr
 
 
-def test_the_failover_drill_reports_a_failed_readiness_check(box, tmp_path):
+@pytest.mark.parametrize("logs", ["logs", "drill logs"])
+def test_the_failover_drill_reports_a_failed_readiness_check(box, tmp_path, logs):
     """`${restore_rc:-1}` substitutes only for unset or empty, so with
-    restore_rc already 0 a failed readiness check was swallowed (#171 B12)."""
+    restore_rc already 0 a failed readiness check was swallowed (#171 B12).
+    The drill's log lands in LOG_DIR, a directory with a space included."""
     ssh = tmp_path / "bin" / "ssh-stub"
     _stub(ssh, """
 for a in "$@"; do
@@ -304,11 +306,13 @@ for a in "$@"; do
 done
 exit 0
 """)
-    r = _make(box, "ha-failover", SSH=str(ssh), ORCH="host1", NODE="pve4")
+    (tmp_path / logs).mkdir(exist_ok=True)
+    r = _make(box, "ha-failover", SSH=str(ssh), ORCH="host1", NODE="pve4",
+              LOG_DIR=str(tmp_path / logs))
     assert r.returncode != 0, (
         f"a node that never became ready reported success:\n{r.stdout}\n{r.stderr}")
     # the drill's `boxman up` log lands in LOG_DIR, here the test's own
-    assert (tmp_path / "logs" / "pve-failover-up.log").is_file()
+    assert (tmp_path / logs / "pve-failover-up.log").is_file()
 
 
 def test_no_recipe_writes_a_fixed_path_under_tmp():
