@@ -19,8 +19,8 @@ from unittest.mock import patch
 import pytest
 
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.manager import BoxmanManager
 from boxman.scripts.app import main
+from conftest import make_bare_manager
 from fakes import libvirt_pools
 from fakes.libvirt_pools import FakePools
 
@@ -70,8 +70,7 @@ def host(_libvirt, tmp_path):
 
 
 def _manager(tmp_path, config=None):
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = config
+    mgr = make_bare_manager(config)
     mgr._libvirt_provider_config = lambda: dict(PROVIDER)
     return mgr
 

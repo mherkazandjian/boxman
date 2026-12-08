@@ -9,15 +9,14 @@ import pytest
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.utils.mac import canonical_mac
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
 
 def _manager_with_config(config: dict) -> BoxmanManager:
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = config
+    mgr = make_bare_manager(config)
     mgr.app_config = {}
-    mgr.logger = MagicMock()
     return mgr
 
 

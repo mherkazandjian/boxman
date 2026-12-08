@@ -1782,8 +1782,7 @@ class TestMemballoonUpdateSummary:
     """
 
     def test_needs_restart_vms_are_called_out_in_the_summary(self, monkeypatch):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {
                 'cluster_1': {
@@ -1791,9 +1790,7 @@ class TestMemballoonUpdateSummary:
                     'vms': {'node01': {'memballoon': {'autodeflate': True}}},
                 },
             },
-        }
-        mgr.provider = MagicMock()
-        mgr.logger = MagicMock()
+        }, session=MagicMock())
         full = 'bprj__demo__bprj_cluster_1_node01'
         for name, replacement in (
                 ('_update_sessions_with_runtime', lambda self: None),

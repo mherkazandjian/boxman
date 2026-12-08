@@ -22,15 +22,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman.manager import BoxmanManager
-from conftest import _run_cli
+from conftest import _run_cli, make_bare_manager
 
 pytestmark = pytest.mark.unit
 
 
 def _manager() -> BoxmanManager:
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.logger = MagicMock()
-    mgr.config_path = None
+    mgr = make_bare_manager()
     mgr.rendered_config_text = None
     return mgr
 

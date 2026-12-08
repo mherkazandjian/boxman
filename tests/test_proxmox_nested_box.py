@@ -18,8 +18,8 @@ import subprocess
 import pytest
 import yaml
 
-from boxman.manager import BoxmanManager
 from boxman.utils.jinja_env import create_jinja_env
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -105,8 +105,7 @@ def test_nodes_use_the_iso_boot_schema(monkeypatch, site):
 
 @pytest.mark.parametrize("site", ["host1", "host2"])
 def test_config_passes_boot_validation(monkeypatch, site):
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = _render(monkeypatch, site)
+    mgr = make_bare_manager(_render(monkeypatch, site))
     mgr.app_config = {}
     mgr.validate_base_images()  # cdroms present, MACs well-formed and unique
 

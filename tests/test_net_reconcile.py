@@ -24,6 +24,7 @@ import pytest
 
 from boxman.providers.libvirt import net_reconcile as nr
 from boxman.providers.libvirt.net import Network
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -459,11 +460,7 @@ class TestRecreateSequence:
 
     @staticmethod
     def _manager(remove=True, define=True, reattach='hot'):
-        from boxman.manager import BoxmanManager
-
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {'project': 'p1', 'clusters': {}}
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager({'project': 'p1', 'clusters': {}})
 
         calls = []
 

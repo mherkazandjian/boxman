@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from boxman.manager import BoxmanManager
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -31,9 +31,7 @@ class Lab:
         self.round = 0
         self.sleeps: list[int] = []
         self.asked: list[tuple[int, str]] = []
-        self.mgr = BoxmanManager.__new__(BoxmanManager)
-        self.mgr.logger = MagicMock()
-        self.mgr.provider = MagicMock()
+        self.mgr = make_bare_manager(session=MagicMock())
         self.mgr._vm_states_if_known = lambda: states(self.round)
         self.mgr.provider.get_vm_ip_addresses.side_effect = self._ip
         self._ips = ips

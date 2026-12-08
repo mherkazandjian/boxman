@@ -124,12 +124,10 @@ class TestRestartOptIn:
         from boxman.manager import BoxmanManager
 
         full = 'bprj__demo__bprj_cluster_1_node01'
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {'cluster_1': {'vms': {'node01': {'cpus': 4}}}},
-        }
-        mgr.logger = MagicMock()
+        })
         captured = {}
 
         def _capture(tasks, op_label='parallel task'):
@@ -162,12 +160,10 @@ class TestRestartOptIn:
         from boxman.manager import BoxmanManager
 
         full = 'bprj__demo__bprj_cluster_1_node01'
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {'cluster_1': {'vms': {'node01': {'cpus': 4}}}},
-        }
-        mgr.logger = MagicMock()
+        })
         captured = {}
 
         def _capture(tasks, op_label='parallel task'):

@@ -264,20 +264,30 @@ def host_commands(request: pytest.FixtureRequest) -> HostCommandGuard:
 # Bare manager — the BoxmanManager.__new__ bypass shared by unit tests
 # ---------------------------------------------------------------------------
 
-def make_bare_manager(config: dict[str, Any] | None = None) -> BoxmanManager:
+def make_bare_manager(config: dict[str, Any] | None = None,
+                      session: Any = None) -> BoxmanManager:
     """
     Return a bare ``BoxmanManager`` with an in-memory config dict.
 
     The constructor is bypassed (``__new__`` only), so no config files are
     loaded and no provider/runtime is created; only the attributes unit
-    tests rely on are populated. Callers set any further attributes
-    (``provider``, …) on the returned instance as needed.
+    tests rely on are populated: ``config``, ``config_path`` (None), a
+    mocked ``logger`` and ``_netlab`` (None). Callers set any further
+    attributes on the returned instance as needed.
+
+    *session*, when given, becomes the manager's session the way a test
+    installs one by hand, ``mgr.provider = session``: the setter also
+    registers it for the project's primary provider type, so
+    ``session_for_cluster`` and ``session_for_vm`` resolve to it. Without
+    one the manager has no session at all, not even a ``None``.
     """
     mgr = BoxmanManager.__new__(BoxmanManager)
     mgr.config = config
     mgr.config_path = None
     mgr.logger = MagicMock()
     mgr._netlab = None
+    if session is not None:
+        mgr.provider = session
     return mgr
 
 
