@@ -72,6 +72,11 @@ def box(tmp_path):
 
 
 def _make(box, *targets, env=None, **overrides):
+    # the logs of long steps go to the test's own directory, never the host's
+    # /tmp, where a test run would overwrite the log of a real drill
+    logs = box.parent.parent.parent / "logs"
+    logs.mkdir(exist_ok=True)
+    overrides.setdefault("LOG_DIR", str(logs))
     args = ["make", "-C", str(box), *targets]
     args += [f"{k}={v}" for k, v in overrides.items()]
     e = dict(os.environ, PATH=f"{box.parent.parent.parent / 'bin'}:{os.environ['PATH']}")
@@ -302,6 +307,21 @@ exit 0
     r = _make(box, "ha-failover", SSH=str(ssh), ORCH="host1", NODE="pve4")
     assert r.returncode != 0, (
         f"a node that never became ready reported success:\n{r.stdout}\n{r.stderr}")
+    # the drill's `boxman up` log lands in LOG_DIR, here the test's own
+    assert (tmp_path / "logs" / "pve-failover-up.log").is_file()
+
+
+def test_no_recipe_writes_a_fixed_path_under_tmp():
+    """A recipe that writes `/tmp/<name>` overwrites that file on the host
+    every time the tests run it, whatever a real run left there: the
+    failover drill's log was emptied by each test run this way. Logs go
+    to $(LOG_DIR), which the tests point at their own directory."""
+    with open(os.path.join(BOX, "Makefile")) as fobj:
+        lines = fobj.read().splitlines()
+    fixed = [f"{n}: {line.strip()}" for n, line in enumerate(lines, 1)
+             if not line.lstrip().startswith("#")
+             and re.search(r"(?<![\w$)}])/tmp/", line)]
+    assert not fixed, "recipes writing a fixed /tmp path:\n" + "\n".join(fixed)
 
 
 # ── HA placement policy comes from terraform, not from arithmetic (D1) ───────
