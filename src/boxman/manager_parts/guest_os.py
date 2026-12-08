@@ -40,6 +40,7 @@ import jinja2
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.providers.libvirt.install_media import INSTALL_ONLY_KEY
 from boxman.providers.libvirt.iso_image import build_iso
+from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.jinja_env import create_jinja_env
 from boxman.utils.shell import run
 
@@ -404,7 +405,8 @@ class GuestOSMixin:
         template_names = set(templates) | {
             tpl.get('name') for tpl in templates.values()
             if isinstance(tpl, dict) and tpl.get('name')}
-        runtime = getattr(self, '_runtime_name', 'local') or 'local'
+        runtime = (getattr(self, '_runtime_name', DEFAULT_RUNTIME)
+                   or DEFAULT_RUNTIME)
         for cluster_name, cluster in (self.config.get('clusters')
                                       or {}).items():
             for vm_name, vm_info in ((cluster or {}).get('vms')
@@ -474,7 +476,7 @@ class GuestOSMixin:
                 f"name no Windows ISO to install from: give it a first "
                 f"cdroms: entry naming an isos: entry (the answer ISO is "
                 f"boxman's to add)")
-        if runtime != 'local':
+        if not shares_host_filesystem(runtime):
             bad.append(f"{loc}: an unattended install needs the local "
                        f"runtime (the answer ISO is built on this host)")
         unknown = sorted(set(block) - UNATTEND_KEYS)

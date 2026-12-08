@@ -40,14 +40,14 @@ src/boxman/
   manager_parts/       # the manager, split by concern (see below)
   abstract/providers.py# ProviderSession protocol
   providers/
-    __init__.py        # PROVIDERS registry + create_session() + config merge
+    __init__.py        # PROVIDERS registry (a ProviderSpec each) + create_session() + config merge
     libvirt/           # the primary provider
     docker_compose/    # container clusters (schema v2.0)
     virtualbox/        # registered but Phase 1: config surface only, stubs raise
     session_base.py    # SessionConfigMixin shared by provider sessions
   runtime/
-    __init__.py        # create_runtime() factory
-    base.py            # RuntimeBase, the abstract runtime
+    __init__.py        # RUNTIMES registry + create_runtime() + canonical_runtime_name()
+    base.py            # RuntimeBase, the abstract runtime, and what a runtime may say of itself
     local.py           # commands run on the host (no-op wrapping)
     docker_compose.py  # commands wrapped with docker exec into a libvirt container
   netlab/              # containerlab integration + host shared bridges
@@ -70,18 +70,33 @@ containers/docker/     # the libvirt container image for the docker runtime
 - **Runtime — *where* a provider command executes.** `LocalRuntime` runs it on
   the host; `DockerComposeRuntime` wraps it with `docker exec` into a libvirt
   container. Chosen by `--runtime` or `runtime:` in the app config, and built
-  by `create_runtime(name, **kwargs)`. Valid names: `local`, `docker`,
-  `docker-compose` (alias for `docker`).
+  by `create_runtime(name, **kwargs)` from the `RUNTIMES` registry. The
+  runtimes are `local` and `docker-compose`; `docker` is an alias of the
+  second, and `canonical_runtime_name()` turns an alias into the runtime's
+  own name.
 - **Provider — *what* a cluster is made of.** `libvirt` (VMs), `docker-compose`
   (containers), `virtualbox` (registered but non-functional). Built by
-  `create_session(provider_type, config)` from the `PROVIDERS` registry. Under
-  schema v2.0 a cluster may declare its own `provider:`; `primary_provider_type()`
-  returns the project-wide default, which is `libvirt` when unset.
+  `create_session(provider_type, config)` from the `PROVIDERS` registry, where
+  each provider has a `ProviderSpec`: its factory, and the facts the rest of
+  the code asks for (`scope`, `unit_key`, `runtimes`, `config_versions`,
+  `app_defaults`). Under schema v2.0 a cluster may declare its own
+  `provider:`; `primary_provider_type()` returns the project-wide default,
+  which is `libvirt` when unset.
 
 These are **independent axes** that unfortunately share the name
 `docker-compose`. The docker-compose *provider* requires the `local` *runtime*
 and says so with an explicit error. Keep the two apart in code, in messages,
 and in docs.
+
+**Ask, do not compare names.** Outside `providers/` and `runtime/`, do not
+write `== 'docker-compose'`, `!= 'local'` or `isinstance(...,
+DockerComposeRuntime)`. Ask the provider's spec (`provider_spec(name)`), the
+runtime (`shares_host_filesystem`, `runs_as_root`, `bind_project()`), or, where
+there is only a runtime's name, the registry (`shares_host_filesystem(name)`,
+`canonical_runtime_name(name)`). Some older checks remain in files that open
+work still edits; do not add to them. A runtime's name as the user typed it
+(`docker` or `docker-compose`) is what is stored in the cache and in a
+workdir's `.boxman-runtime`, so it is not to be made canonical on the way in.
 
 ### `BoxmanManager` and its mixins
 
@@ -137,21 +152,28 @@ to `manager_parts/vms.py` and the function name instead.
 ### A provider
 
 Implement the `ProviderSession` protocol (`abstract/providers.py`), reuse
-`SessionConfigMixin` for the config surface, and register a lazy factory in
-`PROVIDERS`. Factories import their session class **inside** the function so
+`SessionConfigMixin` for the config surface, and register a `ProviderSpec` in
+`PROVIDERS`: a lazy factory, and what is true of the provider today (the
+runtimes it runs under, the key its units are under, the config versions it is
+wired for). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
-stay in sync automatically.
+stay in sync automatically, and the CLI refuses a provider under a runtime its
+spec does not name (add its wording to `_RUNTIME_REFUSALS` in `scripts/app.py`).
 
 ### A runtime
 
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
-the `name` property, register it in the `create_runtime` map. Provider
-commands (`virsh`, `qemu-img`, …) must go through the runtime's wrapping, or
-they will silently run on the wrong side of the container boundary. The
-commands that manage the runtime itself (`docker inspect`, `docker cp`,
-`docker compose …` on the libvirt container) run on the host on purpose and
-are not wrapped.
+the `name` property, and register it in `RUNTIMES` under that name, with any
+aliases. Override what differs from a runtime that runs commands on this
+host: the facts `shares_host_filesystem` and `runs_as_root`, and the hook
+`bind_project()`.
+
+Provider commands (`virsh`, `qemu-img`, …) must go through the runtime's
+wrapping, or they will silently run on the wrong side of the container
+boundary. The commands that manage the runtime itself (`docker inspect`,
+`docker cp`, `docker compose …` on the libvirt container) run on the host on
+purpose and are not wrapped.
 
 Either way, a subprocess goes through `boxman.utils.shell.run`, never
 `invoke.run` directly: the wrapper defaults `in_stream=False` so nothing reads

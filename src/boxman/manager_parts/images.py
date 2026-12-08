@@ -21,6 +21,7 @@ from boxman.providers.libvirt.install_media import (
     is_install_only,
     media_path,
 )
+from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
 from boxman.utils.shell import run
@@ -392,10 +393,10 @@ class ImagesMixin:
         #      the existing file, not just the parent dir.
         self._normalize_ownership(path, sweep_foreign=sweep_foreign)
 
-        # When using a non-local runtime (e.g. docker-compose), also
-        # create the directory inside the container so that commands
+        # When the runtime does not see this host's files (docker-compose),
+        # also create the directory inside the container so that commands
         # executed via 'docker exec' can write to it.
-        if self._runtime_name != 'local':
+        if not shares_host_filesystem(self._runtime_name):
             mkdir_cmd = self.runtime_instance.wrap_command(
                 f"mkdir -p '{path}'"
             )
@@ -1173,13 +1174,15 @@ class ImagesMixin:
         return failures
 
     def _refuse_iso_boot_under_container_runtime(self) -> None:
-        """Raise :class:`ConfigError` unless the runtime is ``local``.
+        """Raise :class:`ConfigError` unless the runtime sees this host's
+        files, which only the ``local`` one does.
 
         ISO boot needs the file visible to the in-container virt-install; the
         host cache dir is not bind-mounted under a containerized runtime.
         """
-        runtime_name = getattr(self, "_runtime_name", "local") or "local"
-        if runtime_name != "local":
+        runtime_name = (getattr(self, "_runtime_name", DEFAULT_RUNTIME)
+                        or DEFAULT_RUNTIME)
+        if not shares_host_filesystem(runtime_name):
             raise ConfigError(
                 f"ISO boot ('isos:') is not yet supported under the "
                 f"'{runtime_name}' runtime; use the local runtime "

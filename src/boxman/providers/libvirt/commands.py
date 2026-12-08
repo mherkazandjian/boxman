@@ -6,6 +6,7 @@ import invoke
 
 from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.runtime import RUNTIMES
 from boxman.runtime.docker_compose import docker_exec_wrap
 from boxman.utils.shell import run as _shell_run
 
@@ -274,8 +275,14 @@ class LibVirtCommandBase:
         process itself. The host euid must therefore never decide a
         docker-runtime command: it would prefix ``sudo`` inside a container
         that is already root and may not even ship a ``sudo`` binary.
+
+        Which it is, is the runtime's own to say
+        (:attr:`boxman.runtime.RuntimeBase.runs_as_root`). The provider
+        config carries the runtime's name, never an alias; a name no
+        runtime goes by is treated as this host.
         """
-        if self.runtime == 'docker-compose':
+        runtime = RUNTIMES.get(self.runtime)
+        if runtime is not None and runtime.runs_as_root:
             return True
         return os.geteuid() == 0
 

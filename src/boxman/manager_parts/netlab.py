@@ -5,6 +5,7 @@ import os
 
 from boxman.exceptions import ConfigError
 from boxman.netlab import shared_bridges
+from boxman.runtime import canonical_runtime_name
 
 
 class NetlabMixin:
@@ -34,7 +35,7 @@ class NetlabMixin:
         # but an adapter naming a shared network directly becomes
         # source_type='bridge' (naming.py) and is attached with
         # `attach-device`, which never reaches that check at all.
-        if self.runtime in ('docker', 'docker-compose'):
+        if canonical_runtime_name(self.runtime) == 'docker-compose':
             raise ConfigError(
                 f"shared_networks is not supported with the docker runtime: "
                 f"the {len(shared)} declared bridge(s) would be created on "
