@@ -1643,6 +1643,39 @@ os._exit(0)
         assert stopped[:2] == ["STOPPED", "2"], (out, err)
         assert float(stopped[2]) < 1.0, (out, err)
 
+    def test_a_ctrl_c_as_the_way_out_begins_to_hold_is_raised_not_lost(self, tmp_path):
+        """The way out read how many Ctrl-Cs had been taken once it held
+        them back: one that landed as that hold began was in the count
+        already, so nothing raised it, and a scan left normally went on as
+        if nothing was pressed, with the stop begun (#311 review). The count
+        is read before the hold begins now."""
+        out, err, code = _interrupt(tmp_path, """
+import signal, time
+from boxman.providers.libvirt.scan_pool import InOrder
+from boxman.utils import shell
+real, armed, landed = shell.CtrlCsHeldBack.__enter__, [], []
+def enter(self):
+    held = real(self)
+    if armed and not landed:
+        # a Ctrl-C, its handler run here, as the way out begins to hold
+        landed.append(True)
+        signal.raise_signal(signal.SIGINT)
+    return held
+shell.CtrlCsHeldBack.__enter__ = enter
+def read(item):
+    time.sleep(0.05)
+    return item
+try:
+    with shell.interrupt_on_signals():
+        with InOrder(read, range(4), 4) as outcomes:
+            got = [outcome.result() for outcome in outcomes]
+            armed.append(True)
+        print("WENT ON", got, flush=True)
+except KeyboardInterrupt:
+    print("STOPPED", len(landed), flush=True)
+""", [], [])
+        assert out.split() == ["STOPPED", "1"], (out, err)
+
     def test_a_ctrl_c_in_the_wait_for_a_read_leaves_no_lock_of_its_held(self, tmp_path):
         """A KeyboardInterrupt raised in ``concurrent.futures.wait``, or in
         ``Future.result`` with a timeout, can leave the main thread holding

@@ -223,17 +223,21 @@ class InOrder:
     def __exit__(self, *exc_info: Any) -> None:
         if self._pool is None:
             return
+        # read before the hold begins, and never written here: whatever the
+        # handler counts from now on is more than this. Read once the hold
+        # had begun, it took in a Ctrl-C that landed in between, which was
+        # then counted and never raised, and boxman went on (#311 review)
+        before = self._held.taken
         with self._held:
             stopping = exc_info[0] is not None and issubclass(exc_info[0], KeyboardInterrupt)
             if stopping:
-                # the first Ctrl-C, however it reached the block
-                self._held.taken = max(self._held.taken, 1)
                 stop_commands()
-            before = self._held.taken
             self._pool.cancel()
             # until the reads under way end, or a second Ctrl-C: those still
-            # running are then left to the stop
-            _wait_for_all(self._pool.futures, self._held, 2)
+            # running are then left to the stop. A KeyboardInterrupt that no
+            # wait of the pool's raised is a first Ctrl-C that was not
+            # counted, and one more is the second
+            _wait_for_all(self._pool.futures, self._held, 1 if stopping and not before else 2)
             if all(future.done() for future in self._pool.futures):
                 self._pool.join()
         if self._held.taken > before and not stopping:
