@@ -134,8 +134,12 @@ to `manager_parts/vms.py` and the function name instead.
 
 1. Add the subparser in `cli_parser.py`. Reuse the shared parents (`common`,
    `vms_parent`, `cluster_parent`, `cluster_env_parent`, `force_parent`,
-   `rebuild_templates_parent`, `recreate_networks_parent`) rather than
-   re-declaring identical arguments — drift between copies has caused real bugs.
+   `rebuild_templates_parent`, `recreate_networks_parent`,
+   `prune_networks_parent`, `auto_accept_parent`) rather than re-declaring
+   identical arguments — drift between copies has caused real bugs. Leave out
+   keyword arguments that only restate argparse's default (`default=None` on an
+   option that stores a value, `default=False` on `store_true`,
+   `required=False`, a `dest=` argparse would derive anyway).
 2. `set_defaults(handler='<name>')`. Dispatch is **name-based**, resolved
    against an allowlist in `app.py`; a handler name not in that allowlist is a
    parser error, so add it there too.
