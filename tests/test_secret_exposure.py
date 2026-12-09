@@ -22,6 +22,7 @@ import yaml
 from boxman.manager import BoxmanManager
 from boxman.runtime.docker_compose import docker_exec_wrap
 from conftest import make_bare_manager
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -110,8 +111,7 @@ class TestThePasswordStaysOffTheArgv:
 
     @staticmethod
     def _capture(mgr, tmp_path):
-        with patch("boxman.manager_parts.ssh.run") as fake_run:
-            fake_run.return_value = MagicMock(ok=False, stdout="", stderr="")
+        with shell_answering(code=1) as shell:
             with patch.object(type(mgr), "_verify_ssh_connection",
                               return_value=True, create=True), \
                  patch("boxman.manager_parts.ssh.time.sleep"):
@@ -120,13 +120,13 @@ class TestThePasswordStaysOffTheArgv:
                     admin_user="admin", admin_pass=ADMIN_PASS,
                     pub_key_path=str(tmp_path / "a key.pub"),
                     ssh_conf_path=str(tmp_path / "ssh_config"))
-        return fake_run.call_args_list
+        return shell.calls
 
     def test_no_call_carries_the_password_in_its_command(self, tmp_path):
         mgr = _manager(tmp_path)
         for call in self._capture(mgr, tmp_path):
-            assert ADMIN_PASS not in call.args[0], call.args[0]
-            assert "sshpass -e" in call.args[0]
+            assert ADMIN_PASS not in call.command, call.command
+            assert "sshpass -e" in call.command
 
     def test_the_password_travels_in_the_environment(self, tmp_path):
         mgr = _manager(tmp_path)
@@ -142,8 +142,7 @@ class TestThePasswordStaysOffTheArgv:
         and raises TypeError on an int -- before authentication is attempted.
         """
         mgr = _manager(tmp_path)
-        with patch("boxman.manager_parts.ssh.run") as fake_run:
-            fake_run.return_value = MagicMock(ok=False, stdout="", stderr="")
+        with shell_answering(code=1) as shell:
             with patch.object(type(mgr), "_verify_ssh_connection",
                               return_value=True, create=True), \
                  patch("boxman.manager_parts.ssh.time.sleep"):
@@ -152,7 +151,7 @@ class TestThePasswordStaysOffTheArgv:
                     admin_user="admin", admin_pass=12345678,
                     pub_key_path=str(tmp_path / "id.pub"),
                     ssh_conf_path=str(tmp_path / "ssh_config"))
-        for call in fake_run.call_args_list:
+        for call in shell.calls:
             value = call.kwargs["env"]["SSHPASS"]
             # the actual failure mode, not a proxy for it
             os.fsencode(value)
@@ -164,7 +163,7 @@ class TestThePasswordStaysOffTheArgv:
         quoted = shlex.quote(str(tmp_path / "a key.pub"))
         assert " " in quoted, "the fixture has to need quoting to prove anything"
         for call in self._capture(mgr, tmp_path):
-            assert quoted in call.args[0], call.args[0]
+            assert quoted in call.command, call.command
 
 
 class TestTheContainerGetsTheSecretOutOfBand:

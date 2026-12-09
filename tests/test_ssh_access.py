@@ -40,6 +40,7 @@ from boxman.exceptions import BoxmanError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
+from fakes.shell_doubles import answered_by
 from fakes.ssh_lab import Lab, _block_in, full
 
 pytestmark = pytest.mark.unit
@@ -828,10 +829,10 @@ class TestTheOtherKeyProblemsAreClassified:
         assert "cluster_1/vm01" in message
 
     def test_a_key_pair_that_cannot_be_generated_fails_the_update(
-            self, tmp_path, monkeypatch, update_flow):
+            self, tmp_path, monkeypatch, update_flow, fake_shell):
         lab = Lab(tmp_path, key_pair=False)
         # ssh-keygen "runs" and makes nothing
-        monkeypatch.setattr("boxman.manager_parts.ssh.run", MagicMock())
+        fake_shell.on("ssh-keygen")
         lab.addresses = {full("vm01"): "192.168.10.5",
                          full("vm02"): "192.168.10.6"}
 
@@ -1215,7 +1216,7 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
 
     @pytest.mark.parametrize("runtime", ["local", "docker-compose"])
     def test_the_key_check_hands_ssh_the_config_path_whole(
-            self, tmp_path, monkeypatch, runtime):
+            self, tmp_path, fake_shell, runtime):
         """A blank in the workspace split the -F path for the shell, so the
         check after each key copy failed, and so did the update."""
         lab = Lab(tmp_path)
@@ -1229,7 +1230,7 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
             commands.append(command)
             return types.SimpleNamespace(ok=True, stdout="vm01\n", stderr="")
 
-        monkeypatch.setattr("boxman.manager_parts.ssh.run", _run)
+        answered_by(fake_shell, _run)
         config_path = str(tmp_path / "work space" / "ssh config")
 
         assert lab.mgr._verify_ssh_connection("cluster_1_vm01", config_path)

@@ -42,6 +42,7 @@ from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
 from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by
 from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
@@ -612,7 +613,7 @@ class TestTheAnswerIso:
 
     def _write(self, tmp_path, tool):
         iso = tmp_path / 'wd' / 'vm-unattend.iso'
-        with patch.object(guest_os, 'run', tool):
+        with shell_answered_by(tool):
             write_answer_iso(str(iso), {'autounattend.xml': '<a/>',
                                         'authorized_keys': 'ssh-ed25519 K\n'},
                              default_answer_files())
@@ -666,6 +667,9 @@ class TestBuildingTheAnswerMedia:
         mgr.get_global_authorized_keys = MagicMock(
             return_value=['ssh-ed25519 GLOBAL'])
         tool = FakeIsoTool()
+        # under guest_os's own name, not through the fake shell, which would
+        # answer the `git` that build_answer_media() asks about the workdir
+        # as well: the work-tree warning below is tested against the real one
         with patch.object(guest_os, 'run', tool):
             mgr.build_answer_media()
         return mgr, tool
