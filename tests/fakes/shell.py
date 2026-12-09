@@ -6,7 +6,10 @@ boxman starts a process in two places:
 * ``boxman.utils.shell._run``, which is under both
   :func:`boxman.utils.shell.run` and :func:`boxman.utils.shell.run_stoppable`,
   whatever name a module imports them by (``run``, ``_shell_run``);
-* ``subprocess.run``, which a few modules call themselves.
+* ``subprocess.run``, which a few modules call themselves. It is read as
+  ``subprocess`` reads it: a list is the command's words; a string is a
+  command line only with ``shell=True``, and otherwise the name of one
+  program.
 
 :class:`FakeShell` stands at both. A test that uses it does not name the
 module whose command it answers, so it stays as it is when that module's
@@ -410,11 +413,8 @@ class FakeShell:
 
     def _shell_run(self, command: str, **kwargs: Any) -> invoke.runners.Result:
         """In place of ``boxman.utils.shell._run``."""
-        try:
-            argv = shlex.split(command)
-        except ValueError:
-            argv = command.split()
-        answer = self._answer(self._call(command, argv, "shell", kwargs))
+        answer = self._answer(
+            self._call(command, self._words(command), "shell", kwargs))
         result = invoke.runners.Result(
             stdout=answer.stdout, stderr=answer.stderr, exited=answer.code,
             command=command)
@@ -435,15 +435,20 @@ class FakeShell:
             return self._real_subprocess_run(*popenargs, **kwargs)
 
         args = popenargs[0] if popenargs else kwargs.pop("args")
+        through_a_shell = bool(kwargs.get("shell"))
         if isinstance(args, (str, bytes, os.PathLike)):
             command = os.fsdecode(args)
-            try:
-                argv = shlex.split(command)
-            except ValueError:
-                argv = command.split()
+            # as subprocess takes it: a command line for a shell, and with
+            # no shell the name of a program, blanks and all
+            argv = self._words(command) if through_a_shell else [command]
         else:
             argv = [os.fsdecode(word) for word in args]
-            command = shlex.join(argv)
+            if through_a_shell:
+                # the shell's command line is the first; the rest are its own
+                command = argv[0] if argv else ""
+                argv = self._words(command)
+            else:
+                command = shlex.join(argv)
         answer = self._answer(self._call(command, argv, "subprocess", kwargs))
 
         text = bool(kwargs.get("text") or kwargs.get("universal_newlines")
@@ -463,6 +468,13 @@ class FakeShell:
         return subprocess.CompletedProcess(args, answer.code, stdout, stderr)
 
     # -- the dispatch --------------------------------------------------------
+
+    @staticmethod
+    def _words(command: str) -> list[str]:
+        try:
+            return shlex.split(command)
+        except ValueError:
+            return command.split()
 
     def _call(self, command: str, argv: list[str], via: str,
               kwargs: dict[str, Any]) -> Call:
@@ -529,6 +541,10 @@ class FakeShell:
         for call in calls:
             inside = f"   [in: {', '.join(call.wrappers)}]" if call.wrappers else ""
             lines.append(f"    {call.command}{inside}")
+            if (call.via == "subprocess" and call.argv == [call.command]
+                    and len(call.command.split()) > 1):
+                lines.append("        (one string and no shell=True: subprocess "
+                             "takes all of it for the program's name)")
             if call.refused is not None:
                 why = type(call.refused).__name__
                 if str(call.refused):

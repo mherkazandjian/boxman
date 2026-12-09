@@ -157,9 +157,14 @@ package, one module each:
   `answered_by(fake_shell, run)` does the same for a test that has the
   fixture. `shell_answering(stdout=, stderr=, code=, raises=)` is a block
   in which every command has that one answer, in place of a patch with a
-  `return_value`. A double that looks at the head of the line does not see
-  through the `exec` that `run_stoppable` adds: give those commands their
-  answer by words (`fake_shell.on("curl", ...)`), which does.
+  `return_value`. Each takes the words of a command first, as `on()` does
+  (`shell_answering("oras", "push", stdout=...)`), and then answers those
+  commands only: anything else boxman runs fails the test. A double written
+  for `subprocess.run` is given the command's words in place of its line
+  with `argv=True`, and they stay the same when its caller moves to
+  boxman's own `run()`. A double that looks at the head of the line does
+  not see through the `exec` that `run_stoppable` adds: give those commands
+  their answer by words (`fake_shell.on("curl", ...)`), which does.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the

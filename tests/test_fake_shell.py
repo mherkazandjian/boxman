@@ -520,6 +520,36 @@ class TestSubprocessRun:
         assert (call.argv, call.sudo) == (["ansible-playbook", "site.yml"], True)
         assert call.kwargs == {"shell": True, "cwd": "/work"}
 
+    def test_a_string_with_no_shell_is_the_name_of_one_program(
+            self, fake_shell):
+        """As ``subprocess`` takes it, blanks and all: an answer for ``ssh``
+        is not for it, and the test is told what it is looking at."""
+        fake_shell.on("ssh")
+        with pytest.raises(pytest.fail.Exception) as raised:
+            _as_boxman("subprocess.run('ssh -F cfg vm01')")
+
+        message = str(raised.value)
+        assert ("    ssh -F cfg vm01\n"
+                "        (one string and no shell=True: subprocess takes all "
+                "of it for the program's name)") in message
+        (call,) = fake_shell.unexpected
+        assert (call.command, call.argv) == (
+            "ssh -F cfg vm01", ["ssh -F cfg vm01"])
+        fake_shell.unexpected.clear()
+
+    def test_a_list_under_shell_true_is_its_first_item(self, fake_shell):
+        """The shell is given the first for its command line; the others
+        are its own arguments, and no words of the command."""
+        fake_shell.on("ssh")
+        _as_boxman("subprocess.run(['ssh', '-F', 'cfg', 'vm01'], shell=True)")
+        call = fake_shell.ran("ssh")
+        assert (call.command, call.argv) == ("ssh", ["ssh"])
+
+        fake_shell.on("ansible")
+        _as_boxman("subprocess.run(['sudo ansible all -m ping'], shell=True)")
+        call = fake_shell.ran("ansible")
+        assert (call.argv, call.sudo) == (["ansible", "all", "-m", "ping"], True)
+
     def test_a_failure_is_returned_unless_it_was_run_with_check(
             self, fake_shell):
         fake_shell.on("skopeo", code=2, stderr="unauthorized\n")
