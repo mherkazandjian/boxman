@@ -30,6 +30,7 @@ from boxman.providers.libvirt.cloudinit import (
     CloudInitTemplate,
 )
 from conftest import _result
+from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
 
@@ -452,12 +453,11 @@ class TestAgentCommand:
     creation with a non-default URI polled the wrong libvirt daemon.
     """
 
-    SHELL_RUN = "boxman.providers.libvirt.commands._shell_run"
-
     def _run_capture(self, t: CloudInitTemplate, payload: str) -> str:
-        with patch(self.SHELL_RUN, return_value=_result()) as run:
+        with FakeShell() as shell:
+            shell.on("virsh", "qemu-agent-command")
             t._agent_command(payload)
-        return run.call_args.args[0]
+        return shell.ran("virsh").command
 
     def test_custom_uri_is_used(self, tmp_path: Path):
         t = _make_template(tmp_path, provider_config={
