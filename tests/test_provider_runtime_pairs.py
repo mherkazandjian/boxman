@@ -37,6 +37,7 @@ from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.scripts import app
 from boxman.scripts.app import main
 from conftest import make_bare_manager
+from fakes.shell_doubles import answered_by
 
 LIBVIRT = """
 project: pairs
@@ -708,7 +709,7 @@ class TestAWorkdirIsAlsoMadeWhereCommandsRun:
     @pytest.mark.parametrize("runtime, shares_files", BY_NAME,
                              ids=[name for name, _shares in BY_NAME])
     def test_and_marked_with_the_runtimes_name_as_spelled(
-            self, tmp_path, monkeypatch, runtime, shares_files):
+            self, tmp_path, fake_shell, runtime, shares_files):
         manager = BoxmanManager()
         manager.logger = MagicMock()
         manager.runtime = runtime
@@ -720,7 +721,7 @@ class TestAWorkdirIsAlsoMadeWhereCommandsRun:
             ran.append(command)
             return types.SimpleNamespace(ok=True, stderr="")
 
-        monkeypatch.setattr("boxman.manager_parts.images.run", run)
+        answered_by(fake_shell, run)
         workdir = tmp_path / "wd"
 
         manager._ensure_writable_dir(str(workdir))

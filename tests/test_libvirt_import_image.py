@@ -7,6 +7,7 @@ Part of Phase 1.2 of the review plan
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,8 @@ import pytest
 from boxman.exceptions import ImageImportError
 from boxman.providers.libvirt.import_image import ImageImporter
 from conftest import _result
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -33,6 +36,15 @@ SAMPLE_VM_XML = """\
   </devices>
 </domain>
 """
+
+
+@contextlib.contextmanager
+def _answering(*words: str, **answer):
+    """A fake shell for the block, in which the command that is *words*
+    answers *answer*. Any other command fails the test."""
+    with FakeShell() as shell:
+        shell.on(*words, **answer)
+        yield shell
 
 
 @pytest.fixture
@@ -133,31 +145,19 @@ class TestEditVmXML:
 class TestCheckVmExists:
 
     def test_true_when_in_list(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(stdout="vm-a\nneedle\nvm-b\n"),
-        ):
+        with _answering("virsh", "list", stdout="vm-a\nneedle\nvm-b\n"):
             assert importer.check_vm_exists("needle") is True
 
     def test_false_when_not_in_list(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(stdout="vm-a\nvm-b\n"),
-        ):
+        with _answering("virsh", "list", stdout="vm-a\nvm-b\n"):
             assert importer.check_vm_exists("needle") is False
 
     def test_false_on_run_failure(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(ok=False),
-        ):
+        with _answering("virsh", "list", code=1):
             assert importer.check_vm_exists("needle") is False
 
     def test_false_on_exception(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            side_effect=RuntimeError("boom"),
-        ):
+        with _answering("virsh", "list", raises=RuntimeError("boom")):
             assert importer.check_vm_exists("needle") is False
 
 
@@ -166,56 +166,38 @@ class TestDefineVM:
     def test_success(self, importer: ImageImporter, tmp_path: Path):
         p = tmp_path / "vm.xml"
         p.write_text(SAMPLE_VM_XML)
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(ok=True),
-        ):
+        with _answering("virsh", "define"):
             assert importer.define_vm(str(p)) is True
 
     def test_failure(self, importer: ImageImporter, tmp_path: Path):
         p = tmp_path / "vm.xml"
         p.write_text(SAMPLE_VM_XML)
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(ok=False, stderr="err"),
-        ):
+        with _answering("virsh", "define", code=1, stderr="err"):
             assert importer.define_vm(str(p)) is False
 
     def test_exception(self, importer: ImageImporter, tmp_path: Path):
         p = tmp_path / "vm.xml"
         p.write_text(SAMPLE_VM_XML)
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            side_effect=RuntimeError("x"),
-        ):
+        with _answering("virsh", "define", raises=RuntimeError("x")):
             assert importer.define_vm(str(p)) is False
 
 
 class TestCopyDiskImageSparse:
 
     def test_success(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(ok=True),
-        ) as run_fn:
+        with _answering("rsync") as shell:
             assert importer.copy_disk_image_sparse("/src.qcow2", "/dst.qcow2") is True
-        cmd = run_fn.call_args.args[0]
+        cmd = shell.ran("rsync").command
         assert "rsync --sparse --progress" in cmd
         assert "/src.qcow2" in cmd
         assert "/dst.qcow2" in cmd
 
     def test_failure(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(ok=False, stderr="nope"),
-        ):
+        with _answering("rsync", code=1, stderr="nope"):
             assert importer.copy_disk_image_sparse("/a", "/b") is False
 
     def test_exception(self, importer: ImageImporter):
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            side_effect=RuntimeError("x"),
-        ):
+        with _answering("rsync", raises=RuntimeError("x")):
             assert importer.copy_disk_image_sparse("/a", "/b") is False
 
 
@@ -341,6 +323,9 @@ class TestLoadManifestFromUri:
         assert captured["url"] == "https://example.com/m.json"
         assert local.endswith("manifest.json")
         assert Path(local).exists()
+        # the directory it is in is the caller's to remove when it is done
+        ImageImporter.remove_downloaded_manifest(local)
+        assert not Path(local).parent.exists()
 
     def test_http_download_failure_raises(self):
         with patch(
@@ -399,14 +384,11 @@ class TestImportImageEndToEnd:
                 return _result(ok=True)
             raise AssertionError(f"unexpected command: {cmd}")
 
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            side_effect=fake_run,
-        ) as run_fn:
+        with shell_answered_by(fake_run) as shell:
             # raises on failure, returns None on success (#164 F1)
             assert importer.import_image() is None
 
-        commands_run = [c.args[0] for c in run_fn.call_args_list]
+        commands_run = shell.commands
         assert any("virsh -c qemu:///system list --all --name" in c for c in commands_run)
         assert any("rsync --sparse" in c for c in commands_run)
         assert any("virsh -c qemu:///system define" in c for c in commands_run)
@@ -414,6 +396,10 @@ class TestImportImageEndToEnd:
         # Disk + edited XML in the destination layout.
         assert (dst_dir / "end2end" / "disk.qcow2").exists()
         assert (dst_dir / "end2end" / "end2end.xml").exists()
+        # and that XML is the one libvirt is given to define
+        assert shell.ran("virsh", "define").argv == [
+            "virsh", "-c", "qemu:///system", "define",
+            str(dst_dir / "end2end" / "end2end.xml")]
 
     def test_aborts_when_vm_already_exists(self, tmp_path: Path):
         manifest_path = self._build_package(tmp_path / "pkg")
@@ -426,10 +412,7 @@ class TestImportImageEndToEnd:
             vm_name="dup",
         )
 
-        with patch(
-            "boxman.providers.libvirt.import_image.run",
-            return_value=_result(stdout="dup\nother\n", ok=True),
-        ):
+        with _answering("virsh", "list", stdout="dup\nother\n"):
             # used to return False, which every caller discarded (#164 F1)
             with pytest.raises(ImageImportError, match="already exists"):
                 importer.import_image()

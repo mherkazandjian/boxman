@@ -20,6 +20,7 @@ from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from conftest import domain_listing
 from fakes.libvirt_host import Result
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -57,8 +58,7 @@ class Shell:
 @pytest.fixture
 def shell():
     fake = Shell()
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=fake):
+    with shell_answered_by(fake):
         yield fake
 
 
@@ -299,8 +299,7 @@ class TestScansReadAfresh:
                                      "-----------------------------\n")
             return Result(stdout="")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), read_cache.kept_here():
+        with shell_answered_by(run), read_cache.kept_here():
             _virsh().execute("domblklist", VM, "--details", "--inactive",
                              warn=True)
             assert session.disk_paths_in_use() == {}
@@ -331,8 +330,7 @@ class TestARestoreKeepsItsReads:
             return Result(stdout="")
 
         manager = SnapshotManager({})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), read_cache.kept_here():
+        with shell_answered_by(run), read_cache.kept_here():
             _overlays, order = manager._strict_overlay_inventory(VM)
             xmls = manager._snapshot_xmls(VM)
 

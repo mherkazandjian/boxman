@@ -5,14 +5,21 @@ Unit tests for boxman.providers.libvirt.bare_vm.BareVM.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from boxman.providers.libvirt.bare_vm import BareVM
-from conftest import _result
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def shell(fake_shell):
+    """What a create runs, each of which works unless the test says
+    otherwise: ``qemu-img create`` for the boot disk, then ``virt-install``."""
+    fake_shell.on("qemu-img", "create")
+    fake_shell.on("virt-install")
+    return fake_shell
 
 
 def _make_bare_vm(tmp_path: Path, **info_overrides) -> BareVM:
@@ -65,53 +72,50 @@ class TestNetworks:
 
 class TestBareVMCreate:
 
-    @patch('boxman.providers.libvirt.direct_vm._shell_run')
-    def test_create_success(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_create_success(self, shell, tmp_path):
         vm = _make_bare_vm(tmp_path)
         result = vm.create()
         assert result is True
-        assert mock_run.call_count == 2
+        assert [call.program for call in shell.calls] == [
+            "qemu-img", "virt-install"]
 
-    @patch('boxman.providers.libvirt.direct_vm._shell_run')
-    def test_create_fails_on_qemu_img_error(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=False, stderr="no space left")
+    def test_create_fails_on_qemu_img_error(self, shell, tmp_path):
+        shell.on("qemu-img", "create", code=1, stderr="no space left")
         vm = _make_bare_vm(tmp_path)
         result = vm.create()
         assert result is False
-        assert mock_run.call_count == 1  # stops after qemu-img failure
+        # stops after qemu-img failure
+        assert [call.program for call in shell.calls] == ["qemu-img"]
 
-    @patch('boxman.providers.libvirt.direct_vm._shell_run')
-    def test_create_fails_on_virt_install_error(self, mock_run, tmp_path):
-        ok_result = _result(ok=True)
-        fail_result = _result(ok=False, stderr="virt-install error")
+    def test_create_fails_on_virt_install_error(self, shell, tmp_path,
+                                                monkeypatch):
+        shell.on("virt-install", code=1, stderr="virt-install error")
         # then `virsh domstate` and `virsh list`, which find no domain left
         # behind; the boot disk then goes, and the pools holding it are
         # refreshed (through this host's libvirt, were it real)
-        mock_run.side_effect = [ok_result, fail_result, _result(ok=False),
-                                _result(ok=True)]
+        shell.on("virsh", "domstate", code=1)
+        shell.on("virsh", "list")
         vm = _make_bare_vm(tmp_path)
-        with patch('boxman.providers.libvirt.direct_vm.refresh_pools_holding'):
-            result = vm.create()
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.direct_vm.refresh_pools_holding",
+            lambda virsh, paths: [])
+        result = vm.create()
         assert result is False
-        assert mock_run.call_count == 4
+        assert [call.program for call in shell.calls] == [
+            "qemu-img", "virt-install", "virsh", "virsh"]
 
-    @patch('boxman.providers.libvirt.direct_vm._shell_run')
-    def test_qemu_img_command_contains_disk_path(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_qemu_img_command_contains_disk_path(self, shell, tmp_path):
         vm = _make_bare_vm(tmp_path, disk_size='30G')
         vm.create()
-        first_call_cmd = mock_run.call_args_list[0][0][0]
+        first_call_cmd = shell.ran("qemu-img").command
         assert "qemu-img create" in first_call_cmd
         assert "30G" in first_call_cmd
         assert "pxe-test01.qcow2" in first_call_cmd
 
-    @patch('boxman.providers.libvirt.direct_vm._shell_run')
-    def test_virt_install_command_contains_pxe_flags(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_virt_install_command_contains_pxe_flags(self, shell, tmp_path):
         vm = _make_bare_vm(tmp_path)
         vm.create()
-        second_call_cmd = mock_run.call_args_list[1][0][0]
+        second_call_cmd = shell.ran("virt-install").command
         assert "--boot=network,hd" in second_call_cmd
         assert "--noautoconsole" in second_call_cmd
         assert "--wait=0" in second_call_cmd
@@ -126,30 +130,24 @@ class TestNetworkMacPinning:
         assert vm._network_specs() == [{'name': 'mgmt', 'mac': '52:54:00:0c:01:01'}]
         assert vm._networks() == ['mgmt']
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_mac_reaches_virt_install(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_mac_reaches_virt_install(self, shell, tmp_path):
         vm = _make_bare_vm(
             tmp_path,
             _resolved_networks=[{'name': 'bprj__p__mgmt', 'mac': '52:54:00:0c:01:01'}])
         vm.create()
-        cmd = mock_run.call_args_list[1][0][0]
+        cmd = shell.ran("virt-install").command
         assert "--network=network=bprj__p__mgmt,model=virtio,mac=52:54:00:0c:01:01" in cmd
 
 
-@patch("boxman.providers.libvirt.direct_vm._shell_run")
-def test_a_pxe_vm_gets_the_guest_agent_channel_too(mock_run, tmp_path):
+def test_a_pxe_vm_gets_the_guest_agent_channel_too(shell, tmp_path):
     """G3 is fixed in DirectInstallVM, so PXE VMs share it."""
-    mock_run.return_value = _result(ok=True)
     _make_bare_vm(tmp_path).create()
     assert ("--channel=unix,target.type=virtio,name=org.qemu.guest_agent.0"
-            in mock_run.call_args_list[1][0][0])
+            in shell.ran("virt-install").command)
 
 
-@patch("boxman.providers.libvirt.direct_vm._shell_run")
-def test_a_pxe_vm_can_name_its_os_variant(mock_run, tmp_path):
+def test_a_pxe_vm_can_name_its_os_variant(shell, tmp_path):
     """There is no install medium to detect a PXE guest's OS from, so
     `os_variant:` is the only way to give virt-install one (G4)."""
-    mock_run.return_value = _result(ok=True)
     _make_bare_vm(tmp_path, os_variant="rocky9").create()
-    assert "--os-variant=rocky9" in mock_run.call_args_list[1][0][0]
+    assert "--os-variant=rocky9" in shell.ran("virt-install").command

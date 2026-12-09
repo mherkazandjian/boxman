@@ -1,17 +1,17 @@
 """Unit tests for OCI image pull/inspect (oci_pull + boxman image inspect CLI).
 
-Counterpart to ``test_libvirt_oci_push.py``. The ``oras`` CLI is stubbed via
-``subprocess.run`` so these tests never touch a real registry.
+Counterpart to ``test_libvirt_oci_push.py``. The ``oras`` CLI is answered by
+the fake shell, so these tests never touch a real registry.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -26,6 +26,8 @@ from boxman.providers.libvirt.oci_pull import (
     pull_oci_image,
 )
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by, shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -35,7 +37,8 @@ _QCOW2 = b"QFI\xfb"
 
 
 class _FakeRun:
-    """A fake ``subprocess.run`` side-effect for the oras CLI.
+    """What the oras CLI does: called with its argv, as ``subprocess.run`` is,
+    through the fake shell.
 
     *handler* (optional) receives the command and may create files (to emulate
     ``oras pull -o <dir>``); it returns the stdout string for that call.
@@ -150,8 +153,24 @@ def _oras_handler(manifests=None, blobs=None, pull_files=None):
 # ── pull_oci_image ────────────────────────────────────────────────────────────
 
 
-def _patch_run(fake):
-    return patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake)
+def _oras_answered_by(fake):
+    """A fake shell for the block, in which *fake* answers ``oras`` and
+    nothing else is answered."""
+    return shell_answered_by(fake, "oras", argv=True)
+
+
+@contextlib.contextmanager
+def _inspecting(manifest: str, metadata: dict | None = None):
+    """A fake shell for an inspect. ``oras manifest fetch`` prints
+    *manifest*; ``oras blob fetch ... --output -`` prints *metadata*, where
+    there is some. No other command has an answer: a blob fetch that does
+    not ask for its blob on stdout is not one boxman could read."""
+    with FakeShell() as shell:
+        shell.on("oras", "manifest", "fetch", stdout=manifest)
+        if metadata is not None:
+            shell.on("oras", "blob", "fetch", "--output", "-",
+                     stdout=json.dumps(metadata))
+        yield shell
 
 
 class TestPullOciImage:
@@ -161,7 +180,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _artifact_manifest(("disk.qcow2",))},
             pull_files={"disk.qcow2": b"qcow2", "vmimage.json": b"{}"}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("oci://reg/repo:tag", str(tmp_path / "out"))
         assert qcow2.endswith("disk.qcow2")
         pulls = [c for c in fake.calls if c[:2] == ["oras", "pull"]]
@@ -171,7 +190,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _artifact_manifest(("ubuntu-24.04.qcow2",))},
             pull_files={"ubuntu-24.04.qcow2": b"qcow2"}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert qcow2.endswith("ubuntu-24.04.qcow2")
 
@@ -180,7 +199,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _artifact_manifest(("disk.qcow2",))},
             pull_files={"readme.txt": b"no disk here"}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="no qcow2 was found"):
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
 
@@ -191,7 +210,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:layer1"])},
             blobs={"reg/repo@sha256:layer1": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(qcow2).name == "ubuntu-24.04.qcow2"
         assert Path(qcow2).read_bytes() == _QCOW2 + b"QCOWDATA"
@@ -204,7 +223,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             disk = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(disk).name == "ubuntu.img"
         assert Path(disk).read_bytes() == _QCOW2 + b"IMGDISK"
@@ -215,7 +234,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             disk = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(disk).name == "downloaded"
         assert Path(disk).read_bytes() == _QCOW2 + b"NOEXTDISK"
@@ -226,7 +245,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             disk = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(disk).name == "ubuntu.img"
         assert Path(disk).read_bytes() == _QCOW2 + b"REAL"
@@ -241,7 +260,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             disk = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(disk).name == "ubuntu.img"
         assert Path(disk).read_bytes() == _QCOW2 + b"REAL"
@@ -259,7 +278,7 @@ class TestPullOciImage:
                 "reg/repo@sha256:amdmanifest": _image_manifest(["sha256:amdlayer"]),
             },
             blobs={"reg/repo@sha256:amdlayer": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(qcow2).read_bytes() == _QCOW2 + b"AMD64DISK"
         # the amd64 platform manifest (not arm64) was resolved
@@ -272,7 +291,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(qcow2).name == "real.qcow2"
         assert Path(qcow2).read_bytes() == _QCOW2 + b"DISK"
@@ -285,7 +304,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:lower", "sha256:upper"])},
             blobs={"reg/repo@sha256:lower": lower, "reg/repo@sha256:upper": upper}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(qcow2).read_bytes() == _QCOW2 + b"NEW"
         # layers are scanned top-down; the upper hit short-circuits the lower
@@ -297,7 +316,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="no VM disk"):
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
 
@@ -309,7 +328,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="not in qcow2 format"):
                 pull_oci_image("reg/repo:tag", str(out_dir))
         # the non-bootable disk must not be left behind in the cache dir
@@ -324,7 +343,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             disk = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(disk).name == "ubuntu.img"
         assert Path(disk).read_bytes() == _QCOW2 + b"X" * 100
@@ -336,7 +355,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": b"\x28\xb5\x2f\xfd not a tar"}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="zstd|could not read OCI layer"):
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
 
@@ -352,7 +371,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": buf.getvalue()}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="no VM disk"):
                 pull_oci_image("reg/repo:tag", str(out_dir))
         assert not (out_dir / "evil.qcow2").exists()
@@ -364,7 +383,7 @@ class TestPullOciImage:
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _image_manifest(["sha256:l"])},
             blobs={"reg/repo@sha256:l": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(out_dir))
         assert Path(qcow2) == out_dir / "evil.qcow2"  # no traversal out of out_dir
         assert Path(qcow2).read_bytes() == _QCOW2 + b"DISKDATA"
@@ -379,7 +398,7 @@ class TestPullOciImage:
                 "reg/repo@sha256:plat": _image_manifest(["sha256:layer"]),
             },
             blobs={"reg/repo@sha256:layer": layer}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             qcow2 = pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         assert Path(qcow2).read_bytes() == _QCOW2 + b"NESTED"
 
@@ -387,7 +406,7 @@ class TestPullOciImage:
         monkeypatch.setattr(oci_pull, "_host_arch", lambda: "amd64")
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": _index_manifest([("sha256:arm", "linux", "arm64")])}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="no manifest for linux/amd64"):
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
 
@@ -398,17 +417,14 @@ class TestPullOciImage:
             pull_oci_image("", "/tmp/whatever")
 
     def test_pull_oras_not_found(self, tmp_path: Path):
-        with patch(
-            "boxman.providers.libvirt.oci_pull.subprocess.run",
-            side_effect=FileNotFoundError,
-        ):
+        with shell_answering("oras", raises=FileNotFoundError):
             with pytest.raises(RuntimeError, match="oras CLI not found"):
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
 
     def test_pull_oras_failure_includes_stderr(self, tmp_path: Path):
         # the first registry call is the manifest fetch, so a bad ref surfaces there
         fake = _FakeRun(returncode=1, stdout="", stderr="manifest unknown")
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError) as excinfo:
                 pull_oci_image("reg/repo:tag", str(tmp_path / "out"))
         msg = str(excinfo.value)
@@ -441,15 +457,8 @@ _MANIFEST = json.dumps({
 
 class TestInspectOciImage:
     def test_inspect_summarizes_manifest_and_metadata(self):
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            if cmd[:3] == ["oras", "blob", "fetch"]:
-                return json.dumps({"firmware": "bios", "net_model": "e1000"})
-            return ""
-
-        fake = _FakeRun(returncode=0, handler=handler)
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _inspecting(_MANIFEST, {"firmware": "bios",
+                                     "net_model": "e1000"}) as shell:
             summary = inspect_oci_image("oci://reg/repo:tag")
 
         assert summary["image_ref"] == "reg/repo:tag"
@@ -460,9 +469,11 @@ class TestInspectOciImage:
         assert isinstance(md, VmImageMetadata)
         assert md.firmware == "bios"
         assert md.net_model == "e1000"
-        # the blob-fetch ref must use repo@digest (tag dropped)
-        blob_calls = [c for c in fake.calls if c[:3] == ["oras", "blob", "fetch"]]
-        assert blob_calls and blob_calls[0][3] == "reg/repo@sha256:bbb"
+        # the manifest of the reference, then the blob of its vmimage.json
+        # layer: by repo@digest (tag dropped), and asked for on stdout
+        assert [call.argv for call in shell.calls] == [
+            ["oras", "manifest", "fetch", "reg/repo:tag"],
+            ["oras", "blob", "fetch", "reg/repo@sha256:bbb", "--output", "-"]]
 
     def test_inspect_without_metadata_layer(self):
         manifest = json.dumps({
@@ -478,11 +489,24 @@ class TestInspectOciImage:
         })
 
         fake = _FakeRun(returncode=0, stdout=manifest)
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _oras_answered_by(fake):
             summary = inspect_oci_image("reg/repo:tag")
         assert summary["metadata"] is None
         # no blob fetch should have been attempted
         assert all(c[:3] != ["oras", "blob", "fetch"] for c in fake.calls)
+
+    def test_inspect_goes_on_when_the_metadata_cannot_be_fetched(self):
+        """The registry refuses the small blob: the summary is given all the
+        same, without the metadata."""
+        with FakeShell() as shell:
+            shell.on("oras", "manifest", "fetch", stdout=_MANIFEST)
+            shell.on("oras", "blob", "fetch", "--output", "-",
+                     code=1, stderr="Error: blob unknown to registry")
+            summary = inspect_oci_image("reg/repo:tag")
+
+        assert summary["metadata"] is None
+        assert [layer["title"] for layer in summary["layers"]] == [
+            "disk.qcow2", "vmimage.json"]
 
     def test_inspect_empty_ref_raises(self):
         with pytest.raises(ValueError, match="image_ref must be a non-empty string"):
@@ -490,25 +514,25 @@ class TestInspectOciImage:
 
     def test_inspect_bad_manifest_json_raises(self):
         fake = _FakeRun(returncode=0, stdout="not json")
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _oras_answered_by(fake):
             with pytest.raises(ValueError, match="could not parse manifest"):
                 inspect_oci_image("reg/repo:tag")
 
     def test_inspect_reports_kind_artifact(self):
         fake = _FakeRun(stdout=_artifact_manifest(("disk.qcow2",)))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             summary = inspect_oci_image("reg/repo:tag")
         assert summary["kind"] == "artifact"
 
     def test_inspect_reports_kind_image(self):
         fake = _FakeRun(stdout=_image_manifest(["sha256:l"]))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             summary = inspect_oci_image("reg/repo:tag")
         assert summary["kind"] == "image"
 
     def test_inspect_reports_kind_image_index(self):
         fake = _FakeRun(stdout=_index_manifest([("sha256:m", "linux", "amd64")]))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             summary = inspect_oci_image("reg/repo:tag")
         assert summary["kind"] == "image-index"
         assert summary["manifests"]  # index entries are surfaced
@@ -586,7 +610,7 @@ class TestInspectImageIndex:
             ],
         })
         fake = _FakeRun(returncode=0, stdout=index)
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _oras_answered_by(fake):
             summary = inspect_oci_image("reg/repo:multi")
         assert summary["layers"] == []
         assert len(summary["manifests"]) == 2
@@ -601,20 +625,11 @@ class TestInspectImageIndex:
 
 class TestInspectDigestRef:
     def test_blob_fetch_drops_ref_digest(self):
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            if cmd[:3] == ["oras", "blob", "fetch"]:
-                return json.dumps({"firmware": "uefi"})
-            return ""
-
-        fake = _FakeRun(returncode=0, handler=handler)
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _inspecting(_MANIFEST, {"firmware": "uefi"}) as shell:
             summary = inspect_oci_image("oci://reg/boxman/ubuntu@sha256:deadbeef")
-        blob_calls = [c for c in fake.calls if c[:3] == ["oras", "blob", "fetch"]]
-        assert blob_calls
         # the repo must drop the ref's @digest; the blob ref uses the LAYER digest
-        assert blob_calls[0][3] == "reg/boxman/ubuntu@sha256:bbb"
+        assert shell.ran("oras", "blob", "fetch").argv[3] == (
+            "reg/boxman/ubuntu@sha256:bbb")
         assert summary["metadata"] is not None
 
 
@@ -652,15 +667,7 @@ class TestFormatInspect:
 class TestInspectImageCli:
     def test_success_prints_summary(self, capsys):
         cli_args = SimpleNamespace(image_ref="oci://reg/repo:tag")
-        fake = _FakeRun(returncode=0, stdout=_MANIFEST)
-
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            return json.dumps({"firmware": "uefi"})
-
-        fake.handler = handler
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _inspecting(_MANIFEST, {"firmware": "uefi"}):
             BoxmanManager.inspect_image(make_bare_manager(), cli_args)
         out = capsys.readouterr().out
         assert "image_ref: reg/repo:tag" in out
@@ -669,7 +676,7 @@ class TestInspectImageCli:
     def test_failure_raises_a_typed_error(self):
         cli_args = SimpleNamespace(image_ref="reg/repo:tag")
         fake = _FakeRun(returncode=1, stdout="", stderr="manifest unknown")
-        with patch("boxman.providers.libvirt.oci_pull.subprocess.run", side_effect=fake):
+        with _oras_answered_by(fake):
             with pytest.raises(ProvisionError, match="error inspecting image"):
                 BoxmanManager.inspect_image(make_bare_manager(), cli_args)
 
@@ -756,6 +763,6 @@ class TestResolveImageManifest:
         # every resolved manifest is itself an index -> exceeds the depth cap
         fake = _FakeRun(handler=_oras_handler(
             manifests={"reg/repo:tag": idx, "reg/repo@sha256:x": idx}))
-        with _patch_run(fake):
+        with _oras_answered_by(fake):
             with pytest.raises(RuntimeError, match="nests deeper"):
                 oci_pull._resolve_image_manifest("reg/repo:tag", json.loads(idx))

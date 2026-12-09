@@ -33,6 +33,7 @@ from boxman.providers.libvirt.clone_vm import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _result
+from fakes.shell_doubles import shell_answering
 
 # staging goes to a temp dir of each test's own, so _staging_leftovers
 # cannot see another suite's run on the same machine (#231)
@@ -612,10 +613,7 @@ class TestSshHostKeys:
     def test_keygen_failure_is_typed_and_leaves_nothing_behind(
         self, clone: CloneVM
     ):
-        with patch(
-            "boxman.providers.libvirt.clone_vm._shell_run",
-            return_value=_result(ok=False, stderr="disk full"),
-        ):
+        with shell_answering(code=1, stderr="disk full"):
             with pytest.raises(CloneSanitizerError, match="ssh host key"):
                 clone.generate_ssh_host_keys()
         assert _staging_leftovers(clone.new_vm_name) == []
@@ -674,8 +672,7 @@ class TestStagingFailures:
         assert _staging_leftovers(vm.new_vm_name) == []
 
     def test_a_runner_exception_during_keygen_is_typed(self, clone: CloneVM):
-        with patch("boxman.providers.libvirt.clone_vm._shell_run",
-                   side_effect=RuntimeError("runner exploded")):
+        with shell_answering(raises=RuntimeError("runner exploded")):
             with pytest.raises(CloneSanitizerError, match="runner exploded"):
                 clone.run_identity_pass(clone.build_identity_plan())
         assert _staging_leftovers(clone.new_vm_name) == []
@@ -719,9 +716,7 @@ class TestHostPrerequisitesAreTyped:
     virt-sysprep is a host prerequisite, not a guest problem."""
 
     def test_missing_ssh_keygen_is_unavailable(self, clone: CloneVM):
-        with patch("boxman.providers.libvirt.clone_vm._shell_run",
-                   return_value=_result(ok=False, return_code=127,
-                                        stderr="sh: ssh-keygen: not found")):
+        with shell_answering(code=127, stderr="sh: ssh-keygen: not found"):
             with pytest.raises(CloneSanitizerUnavailableError,
                                match="ssh-keygen is not installed"):
                 clone.generate_ssh_host_keys()
@@ -836,9 +831,7 @@ class TestDegradationRecord:
         """From Codex's review of #204: the real error path, end to end."""
         collected: list = []
         clone.info[CLONE_DEGRADATIONS_KEY] = collected
-        with patch("boxman.providers.libvirt.clone_vm._shell_run",
-                   return_value=_result(ok=False, return_code=127,
-                                        stderr="sh: ssh-keygen: not found")):
+        with shell_answering(code=127, stderr="sh: ssh-keygen: not found"):
             clone.apply_identity_policies()
         assert collected[0].reason == (
             "a required host tool is missing or not permitted")

@@ -20,6 +20,8 @@ from boxman.netlab.containerlab import (
     ContainerlabNotInstalled,
 )
 from boxman.utils.jinja_env import create_jinja_env
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by, shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -222,50 +224,74 @@ class TestDeployDestroyInspect:
     def test_deploy_shells_out(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
         mgr.render_topology()
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result()) as run:
+        with shell_answering() as shell:
             mgr.deploy()
-        assert run.call_count == 1
-        cmd = run.call_args.args[0]
+        assert len(shell.calls) == 1
+        cmd = shell.commands[-1]
         assert "containerlab deploy -t" in cmd
         assert str(mgr.topology_path) in cmd
+
+    def test_a_deploy_that_fails_is_a_typed_error(self, simple_lab_config,
+                                                  tmp_path):
+        """Not the runner's own: it names the lab, says why in
+        containerlab's last line, and what clears a half-made lab."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        mgr.render_topology()
+        with shell_answering(
+                "containerlab", "deploy", code=1,
+                stderr="INFO creating lab\nError: bridge br-x not found\n"):
+            with pytest.raises(ProvisionError) as raised:
+                mgr.deploy()
+        assert str(raised.value).startswith(
+            "containerlab deploy failed for lab 'netlab' "
+            "(Error: bridge br-x not found). ")
+        assert "`boxman netlab destroy`" in str(raised.value)
+
+    @pytest.mark.parametrize("rendered", [True, False],
+                             ids=["by its topology", "by its name"])
+    def test_a_destroy_that_fails_does_not_raise(self, simple_lab_config,
+                                                 tmp_path, rendered):
+        """A lab that is already gone, or half gone, is what a destroy is
+        asked to clear: the teardown it is part of goes on."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        if rendered:
+            mgr.render_topology()
+        with shell_answering("containerlab", "destroy", code=1,
+                             stderr="Error: no containers found\n") as shell:
+            mgr.destroy()
+        assert len(shell.calls) == 1
 
     def test_destroy_uses_topology_when_present(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
         mgr.render_topology()
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result()) as run:
+        with shell_answering() as shell:
             mgr.destroy()
-        cmd = run.call_args.args[0]
+        cmd = shell.commands[-1]
         assert "containerlab destroy -t" in cmd
         assert "--cleanup" in cmd
 
     def test_destroy_falls_back_to_name(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result()) as run:
+        with shell_answering() as shell:
             mgr.destroy()
-        cmd = run.call_args.args[0]
+        cmd = shell.commands[-1]
         assert "containerlab destroy --name netlab" in cmd
         assert "--cleanup" in cmd
 
     def test_inspect_parses_json(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
         sample = {"containers": [{"name": "clab-netlab-sw1", "state": "running"}]}
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result(stdout=json.dumps(sample))):
+        with shell_answering(stdout=json.dumps(sample)):
             assert mgr.inspect() == sample
 
     def test_inspect_returns_empty_on_failure(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result(stdout="", ok=False)):
+        with shell_answering(code=1):
             assert mgr.inspect() == {}
 
     def test_inspect_returns_empty_on_non_json(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
-        with patch("boxman.netlab.containerlab.run",
-                   return_value=_result(stdout="not json at all", ok=True)):
+        with shell_answering(stdout="not json at all"):
             assert mgr.inspect() == {}
 
 
@@ -283,7 +309,7 @@ class TestEnsureUp:
                 return _result(stdout="", ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             mgr.ensure_up()
 
         joined = " | ".join(calls)
@@ -305,10 +331,10 @@ class TestEnsureUp:
                 return _result(stdout=docker_out, ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run) as run:
+        with shell_answered_by(fake_run) as shell:
             mgr.ensure_up()
 
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any("docker ps" in c for c in cmds)
         assert not any("containerlab deploy" in c for c in cmds)
         assert not any("docker start" in c for c in cmds)
@@ -326,13 +352,33 @@ class TestEnsureUp:
                 return _result(stdout=docker_out, ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run) as run:
+        with shell_answered_by(fake_run) as shell:
             mgr.ensure_up()
 
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any("docker start clab-netlab-r1" in c for c in cmds)
         assert not any("docker start clab-netlab-sw1" in c for c in cmds)
         assert not any("containerlab deploy" in c for c in cmds)
+        # What it asked docker first. -a: a stopped container is one, and
+        # without it the lab would be deployed over the ones that are there.
+        assert shell.calls[0].argv == [
+            "docker", "ps", "-a", "--filter", "label=containerlab=netlab",
+            "--format", "{{.Names}} {{.State}}"]
+
+    def test_a_container_that_will_not_start_does_not_raise(
+            self, simple_lab_config, tmp_path):
+        """Each stopped one is tried; the others are not given up for it."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        with FakeShell() as shell:
+            shell.on("docker", "ps", stdout="clab-netlab-sw1 exited\n"
+                                            "clab-netlab-r1 exited\n")
+            shell.on("docker", "start", code=1,
+                     stderr="Error response from daemon: no such image\n")
+            mgr.ensure_up()
+
+        assert [call.argv for call in shell.runs("docker", "start")] == [
+            ["docker", "start", "clab-netlab-sw1"],
+            ["docker", "start", "clab-netlab-r1"]]
 
     def test_filter_uses_exact_containerlab_label(self, simple_lab_config, tmp_path):
         """Regression (#85 item 19): docker's ``name=`` filter is a SUBSTRING
@@ -346,11 +392,10 @@ class TestEnsureUp:
                 return _result(stdout="clab-netlab-sw1 running\n", ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run) as run:
+        with shell_answered_by(fake_run) as shell:
             mgr.ensure_up()
 
-        ps_cmd = next(c.args[0] for c in run.call_args_list
-                      if "docker ps" in c.args[0])
+        ps_cmd = next(c for c in shell.commands if "docker ps" in c)
         assert "--filter label=containerlab=netlab" in ps_cmd
         assert "--filter name=" not in ps_cmd
 
@@ -371,7 +416,7 @@ class TestEnsureUp:
                 return _result(stdout="", ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             mgr.ensure_up()
 
         assert not any("docker start" in c for c in calls)
@@ -387,10 +432,10 @@ class TestEnsureUp:
                 return _result(stdout="", ok=True)
             return _result(ok=True)
 
-        with patch("boxman.netlab.containerlab.run", side_effect=fake_run) as run:
+        with shell_answered_by(fake_run) as shell:
             mgr.ensure_up()
 
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         ps_cmd = next(c for c in cmds if "docker ps" in c)
         assert "label=containerlab='net;lab'" in ps_cmd
         deploy_cmd = next(c for c in cmds if "containerlab deploy" in c)

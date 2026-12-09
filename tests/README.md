@@ -53,17 +53,124 @@ the call and exits 1, and the test then fails at teardown with the calls it
 made. The real commands act on the machine running the tests — its
 containers, its libvirt domains and networks, or as root — so a default-tier
 test that reached them passed or failed depending on the host, and some
-could stop a container or write to a domain (#214). Mock the call (the
-command-dispatch stand-ins in `test_runtime.py` and
-`test_libvirt_state_migration.py` are examples), or mark the test
-`integration`. A test that runs a fake on purpose takes the calls back with
-the `host_commands` fixture.
+could stop a container or write to a domain (#214). Answer the command with
+`fake_shell` (below), or mark the test `integration`. A test that runs a fake
+on purpose takes the calls back with the `host_commands` fixture.
+
+## The commands boxman runs: `fake_shell`
+
+boxman starts a process in two places: `boxman.utils.shell._run`, which is
+under `run()` and `run_stoppable()` whatever name a module imports them by
+(`run`, `_shell_run`), and `subprocess.run`. The `fake_shell` fixture
+(`fakes/shell.py`) stands at both. A test gives a command's answer by the
+words of its argv and reads back what was run:
+
+```python
+def test_the_disk_is_made_before_the_install(fake_shell):
+    fake_shell.on("qemu-img", "create")
+    fake_shell.on("virt-install", stderr="no kvm here", code=1)
+
+    assert vm.create() is False
+
+    assert [call.program for call in fake_shell.calls] == [
+        "qemu-img", "virt-install"]
+    assert fake_shell.ran("qemu-img").command.endswith(" 20G")
+```
+
+- `on(*words, stdout=, stderr=, code=, raises=, does=, when=)` is for the
+  commands whose program is the first word and that have the other words in
+  that order: `on("virsh", "domstate")` is for
+  `virsh -c qemu:///system domstate vm01`. Of two answers for one command,
+  the one given with more words wins, then the one given last, so a test
+  can give another answer than its file's default. In a `with` block, the
+  answer is withdrawn at its end. `when=` narrows an answer: it is asked
+  about one command at a time, with `call.argv` that command, so on a line
+  of several it is asked about the command the words are, not the first.
+- What a command prints (`stdout=`, `stderr=`, or what `does=` returns) is
+  text, or the bytes themselves. Bytes come back as the real call hands
+  them back: unchanged from a `subprocess.run` that did not ask for text;
+  decoded with the call's `encoding` and `errors`, and every newline made
+  `\n`, from one that did; and from boxman's own runner as invoke decodes
+  them, which replaces what does not decode.
+- What wraps a command is taken off before it is matched and kept on the
+  call (`call.wrappers`, `call.sudo`, `call.container`): `exec`, `sudo`,
+  `docker exec <container>`, `sh -c`. A command is found inside a line of
+  several (`cd dir && guard || exit 97; qemu-img create ...`).
+- `calls` has every call in order; `ran(*words)` is the one call that
+  matches, `runs(*words)` all of them. A call has `command` (the line as
+  boxman built it), `argv`, `program`, `kwargs` and `via`.
+- A command no answer was given for fails the test at once, naming it. It
+  is not run, and it is never answered as though it had worked. If the
+  code under test swallows the failure, the test fails when it ends.
+- An answer can refuse its command: an `AssertionError`, or `pytest.fail`,
+  out of what `does=` calls, or given as `raises=`. It is raised where the
+  command was run, and the call is kept in `unexpected` with what refused it
+  (`call.refused`), so the test fails when it ends even if the code under
+  test caught it. Any other exception an answer raises is what running the
+  command raised: an `OSError` for a program that is not there, a timeout.
+- It fails as the real runner does: `invoke.exceptions.UnexpectedExit`
+  unless the command was run with `warn=True`, `CalledProcessError` with
+  `check=True`.
+- `subprocess.run` is answered for calls from boxman's modules only. The
+  test's own, pytest's and a library's are really run.
+- A helper that has no fixture to ask for uses `with FakeShell() as shell:`.
+
+Do not patch a module's own name for the shell function
+(`boxman.providers.libvirt.direct_vm._shell_run`,
+`boxman.providers.libvirt.import_image.run`): such a test breaks when src
+renames or merges the name, which says nothing about what it tests. Many
+files still do. A test that still patches `invoke.run` keeps its stand-in
+for `run()`, so a file can be moved over a test at a time.
+
+## `HOME` is the test's own
+
+`conftest.py` gives every test outside the integration tier an empty `HOME`
+of its own, and an `XDG_CONFIG_HOME` inside it. boxman keeps its app config
+in `~/.config/boxman/boxman.yml` and writes a default one where there is
+none, so a test that ran a command without `--boxman-conf` used to read the
+developer's file, and on a machine without one left one behind. A test that
+needs something under `~` writes it there first; one that sets `HOME`
+itself keeps its own. Nothing a test does may depend on, or change, the
+real home, the directory pytest was started from, or the machine's temp
+directory.
+
+The `HOME` is set before any of the test's fixtures is set up, as the fake
+`docker`, `virsh` and `sudo` are, so a class- or module-scoped fixture does
+not see the real one either: it is set up under the `HOME` of the test that
+is first to ask for it. It is still shared, and the next test that uses it
+has another `HOME`, so a fixture wider than a test keeps its files under
+`tmp_path_factory`, not under `~`.
+
+A test marked `integration` keeps the `HOME` it was started with, from the
+setup of its widest fixture to that fixture's teardown. That tier provisions
+real VMs and containers under `~/workspaces`, `~/boxman-templates` and
+`~/.cache/boxman`, on the disposable test-runner VM, and its tests find what
+a fixture provisioned by expanding the same `~`.
 
 ## Shared test doubles: `tests/fakes/`
 
 A double that more than one test file uses lives in the `tests/fakes/`
 package, one module each:
 
+- `fakes.shell` — `FakeShell` and the `fake_shell` fixture: the commands
+  boxman runs, answered by the test (above).
+- `fakes.shell_doubles` — `shell_answered_by(run)`: stands a test's own
+  double that takes a command line and returns what it prints and exits
+  with (`FakeHost.run`, or one a file keeps for itself) at the fake shell,
+  for a block. Use it in place of a patch of a module's `_shell_run`. A
+  double refuses a command it does not know with an `AssertionError`, which
+  fails the test even where the code under test catches it.
+  `answered_by(fake_shell, run)` does the same for a test that has the
+  fixture. `shell_answering(stdout=, stderr=, code=, raises=)` is a block
+  in which every command has that one answer, in place of a patch with a
+  `return_value`. Each takes the words of a command first, as `on()` does
+  (`shell_answering("oras", "push", stdout=...)`), and then answers those
+  commands only: anything else boxman runs fails the test. A double written
+  for `subprocess.run` is given the command's words in place of its line
+  with `argv=True`, and they stay the same when its caller moves to
+  boxman's own `run()`. A double that looks at the head of the line does
+  not see through the `exec` that `run_stoppable` adds: give those commands
+  their answer by words (`fake_shell.on("curl", ...)`), which does.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the

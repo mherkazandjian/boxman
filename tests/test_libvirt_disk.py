@@ -20,6 +20,7 @@ import pytest
 
 from boxman.providers.libvirt.disk import DiskManager
 from conftest import _result
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -80,11 +81,24 @@ class TestDeadErrorBranches:
                                               tmp_path: Path):
         # the command runs through the shell runner as it is (#215), with
         # warn, so a failure is a result, not a RuntimeError
-        with patch("boxman.providers.libvirt.disk._shell_run",
-                   return_value=_result(ok=False, stderr="x",
-                                        return_code=1)) as run:
+        with shell_answering(code=1, stderr="x") as shell:
             assert dm.create_disk(str(tmp_path / "d.qcow2"), 1024) is None
-        assert run.call_args.kwargs.get("warn") is True
+        assert shell.calls[-1].kwargs.get("warn") is True
+
+    def test_a_disk_is_attached_for_good_unless_told_otherwise(
+            self, dm: DiskManager):
+        """``--persistent``: without it the disk is gone from the VM at its
+        next start."""
+        with shell_answering("virsh", "attach-device") as shell:
+            assert dm.attach_disk("/tmp/d.qcow2", "vdb") is True
+            assert dm.attach_disk("/tmp/d.qcow2", "vdc",
+                                  persistent=False) is True
+
+        kept, for_now = (call.argv for call in shell.calls)
+        assert kept[:5] == for_now[:5] == [
+            "virsh", "-c", "qemu:///system", "attach-device", "vm01"]
+        # after the device's XML, which is a file of a name of its own
+        assert (kept[6:], for_now[6:]) == (["--persistent"], [])
 
     def test_attach_disk_failure_returns_false(self, dm: DiskManager):
         with patch.object(dm.virsh, "execute",

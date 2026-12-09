@@ -32,6 +32,7 @@ from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
 from conftest import domain_listing, domain_uuid, make_bare_manager
 from fakes.libvirt_host import FakeHost
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -2829,8 +2830,7 @@ class TestTeardownWithoutSudo:
         if scan:
             t.session.disk_paths_in_use.side_effect = (
                 session.disk_paths_in_use)
-        with patch('boxman.providers.libvirt.commands._shell_run',
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             yield
 
     def _deprovision(self, t, host, scan=False):

@@ -455,6 +455,14 @@ class FakeHost:
         if rows is None:
             return Result(stderr=f"error: failed to get domain '{args[0]}'\n",
                           code=1)
+        if "--details" not in args:
+            # as virsh prints it without the flag: where each drive is, and
+            # not what it is
+            table = (" Target   Source\n"
+                     "-----------------\n")
+            table += "".join(f" {target}   {source}\n"
+                             for _kind, _device, target, source in rows)
+            return Result(stdout=table + "\n")
         table = (" Type   Device   Target   Source\n"
                  "------------------------------------\n")
         table += "".join(f" {kind}   {device}   {target}   {source}\n"

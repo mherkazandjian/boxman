@@ -29,6 +29,12 @@ SUPPORTED_PROVIDERS = ("libvirt",)
 REQUIRED_MANIFEST_KEYS = ("xml_path", "image_path", "provider")
 
 
+#: The temporary directories :meth:`ImageImporter.load_manifest_from_uri`
+#: made for the manifests it downloaded, and that are still there. Only
+#: these are ever removed by :meth:`ImageImporter.remove_downloaded_manifest`,
+#: so a path that is the user's own cannot be.
+_DOWNLOADED_MANIFEST_DIRS: set[str] = set()
+
 #: schemes a manifest reference may resolve to. A remote manifest must not
 #: be able to steer the importer at the local filesystem (file://) or at an
 #: arbitrary protocol handler.
@@ -201,6 +207,12 @@ class ImageImporter:
         or a freshly-downloaded temp file for HTTP URIs). Callers use the
         local path to resolve manifest-relative ``xml_path`` / ``image_path``.
 
+        A downloaded manifest is alone in a temporary directory, which has
+        to outlive this call for that. The caller hands ``local_path`` to
+        :meth:`remove_downloaded_manifest` once the import it asked for has
+        ended, whether it worked or not. When this raises there is no path
+        to hand back, and the directory is already gone.
+
         Raises ``ValueError`` for unsupported schemes, download failures,
         bad JSON, or schema-validation failures.
         """
@@ -208,18 +220,47 @@ class ImageImporter:
             local_path = os.path.expanduser(uri[len("file://"):])
             if not os.path.exists(local_path):
                 raise ValueError(f"manifest file not found: {local_path}")
-        elif uri.startswith("http://") or uri.startswith("https://"):
-            tmp_dir = tempfile.mkdtemp(prefix="boxman-manifest-")
-            local_path = os.path.join(tmp_dir, "manifest.json")
-            log.info(f"fetching remote manifest {uri} -> {local_path}")
-            if not download_url(uri, local_path):
-                raise ValueError(f"failed to download manifest from {uri}")
-        else:
+            return cls._read_manifest(local_path, uri), local_path
+        if not (uri.startswith("http://") or uri.startswith("https://")):
             raise ValueError(
                 f"unsupported manifest URI scheme: {uri!r} "
                 "(supported: file://, http://, https://)"
             )
 
+        tmp_dir = tempfile.mkdtemp(prefix="boxman-manifest-")
+        _DOWNLOADED_MANIFEST_DIRS.add(tmp_dir)
+        local_path = os.path.join(tmp_dir, "manifest.json")
+        try:
+            log.info(f"fetching remote manifest {uri} -> {local_path}")
+            if not download_url(uri, local_path):
+                raise ValueError(f"failed to download manifest from {uri}")
+            return cls._read_manifest(local_path, uri), local_path
+        except BaseException:
+            # a Ctrl-C during the download included
+            cls.remove_downloaded_manifest(local_path)
+            raise
+
+    @staticmethod
+    def remove_downloaded_manifest(local_path: str | None = None) -> None:
+        """
+        Remove the temporary directory of a manifest that
+        :meth:`load_manifest_from_uri` downloaded: the one *local_path* is
+        in, or every one that is still there when no path is given.
+
+        Anything else is left alone: a ``file://`` manifest and the
+        directory it is in, and a path this was already given.
+        """
+        tmp_dirs = (list(_DOWNLOADED_MANIFEST_DIRS) if local_path is None
+                    else [os.path.dirname(local_path)])
+        for tmp_dir in tmp_dirs:
+            if tmp_dir in _DOWNLOADED_MANIFEST_DIRS:
+                _DOWNLOADED_MANIFEST_DIRS.discard(tmp_dir)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @classmethod
+    def _read_manifest(cls, local_path: str, uri: str) -> dict[str, Any]:
+        """Parse and validate the manifest at *local_path*, which came from
+        *uri*. Raises ``ValueError`` as :meth:`load_manifest_from_uri` does."""
         try:
             with open(local_path) as fobj:
                 manifest = json.load(fobj)
@@ -233,7 +274,7 @@ class ImageImporter:
             raise ValueError(f"could not read the manifest at {uri}: {exc}") from exc
 
         cls._validate_manifest(manifest, uri)
-        return manifest, local_path
+        return manifest
 
     def edit_vm_xml(self,
                     xml_path: str,

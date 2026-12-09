@@ -206,7 +206,10 @@ purpose and are not wrapped.
 Either way, a subprocess goes through `boxman.utils.shell.run`, never
 `invoke.run` directly: the wrapper defaults `in_stream=False` so nothing reads
 the test runner's or CI's stdin, and `tests/test_utils_shell.py` fails on any
-`invoke.run(` outside `utils/shell.py`.
+`invoke.run(` outside `utils/shell.py`. The wrapper builds its invoke config
+with `lazy=True`, so neither `/etc/invoke.yaml` nor the user's
+`~/.invoke.yaml` is read: a `run.warn: true` there would otherwise turn every
+failing command into a success.
 
 A Ctrl-C stops whatever command `run` is running, and `run` raises
 `KeyboardInterrupt` once the command has ended and been reaped, whatever
@@ -242,17 +245,43 @@ a process-wide flag, and a runner on any other thread (a scan's reads on the
 `scan_pool` threads) stops its command when it sees it, and starts no more;
 code that leaves on a KeyboardInterrupt while threads of its own run
 commands calls `stop_commands()`, as `InOrder` does. The main thread clears
-the flag when it starts a command again. A program that takes over the
+the flag when it starts a command again. The flag takes no lock, because the
+signal handlers set it: a handler that runs while its own thread is inside
+`threading.Event.set()` waits for that Event's lock for good. Keep whatever
+a handler changes to plain values. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
+
+A main thread that waits on threads of its own does it as `InOrder` does
+(`providers/libvirt/scan_pool.py`). It waits a slice at a time (`POLL_S`,
+50 ms), never without a timeout: the kernel may hand a signal to any thread,
+and Python handles it only when the main thread next runs. And it waits
+inside `CtrlCsHeldBack`: a Ctrl-C there begins the stop and is counted
+(`taken`), not raised, as a KeyboardInterrupt raised inside
+`concurrent.futures.wait` can leave a lock held that a thread needs to end.
+The code raises it itself once it holds nothing; read `taken` before the
+hold begins, not inside it, or a Ctrl-C in between is counted and never
+raised. The first Ctrl-C of a scan is raised from the outcome waited for,
+and the way out cancels the items not started and waits for the reads under
+way. A second has the commands of the reads still running killed
+(`hurry_commands()`: their runners send the SIGTERM and the SIGKILL with no
+grace) and waits for that, at most `LEAVE_S` (2 s); a read stuck in Python,
+on a daemon thread, is left to end with boxman. On a scan's thread, each
+signal of a stop also goes to the processes of the command that appear
+after it, looked for every 100 ms, and a read whose command died of SIGINT
+waits up to 0.2 s for the stop to begin, and then starts no other.
 
 What the stop cannot reach: a command run through `docker exec` (the docker
 runtime) goes on inside the container, as docker passes no signal on; a
 command sudo runs as root gets the SIGINT and the SIGTERM, which sudo passes
 on to the program it started, but not to that program's own children, and
 not the SIGKILL, which only kills sudo. A job libvirtd has begun for virsh
-finishes there.
+finishes there. With a terminal, where a command shares boxman's group, a
+process it starts while it is being stopped and leaves behind as it ends is
+not found; without one, that process is still in the command's group, which
+the stop's signals go to. And a scan's second Ctrl-C kills sudo straight
+after its SIGTERM, which may be before sudo has passed that on.
 
 `pass_env` names environment variables the wrapped command needs: the local
 runtime inherits them, the docker runtime forwards each *name* with `-e`. That
@@ -506,12 +535,29 @@ Never fire one off silently; ask, or run it in the background and say so.
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and an autouse fixture points boxman's per-user cache dir at a
-  per-test temp dir. No test may reach the real `~/.config/boxman/cache`;
-  patch `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific dir.
+  methods, and every test outside the integration tier gets an empty `HOME`
+  of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
+  fixtures is set up, and a per-user cache dir of its own. No such test may
+  read or write the real `~/.config/boxman`, neither `boxman.yml` nor the
+  cache, nor anything else under the developer's home: a test that needs a
+  file there writes it into its own `HOME` first, and a class- or
+  module-scoped fixture keeps its files under `tmp_path_factory`. An
+  `integration` test keeps the `HOME` it was started with. Patch
+  `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific cache dir.
 - A test double more than one file uses lives in `tests/fakes/`, imported by
   bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
   lists them.
+- A test that runs a command asks for the `fake_shell` fixture. It gives each
+  command its answer by the words of its argv
+  (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
+  what ran (`fake_shell.ran("virt-install").command`). A command the test gave
+  no answer for fails it, and so does one its answer refuses with an
+  `AssertionError`, even where the code under test catches the exception;
+  any other exception an answer raises is what running the command raised.
+  Do not patch a module's own name for the shell
+  function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
+  the name is renamed or merged. Many older files still do; move one over when
+  you change it. `tests/README.md` has the details.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a

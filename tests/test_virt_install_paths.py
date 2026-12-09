@@ -21,12 +21,11 @@ from boxman.providers.libvirt import commands
 from boxman.providers.libvirt.bare_vm import BareVM
 from boxman.providers.libvirt.cloudinit import CloudInitTemplate
 from boxman.providers.libvirt.iso_boot_vm import IsoBootVM
+from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
 
 PROVIDER_CONFIG = {"use_sudo": False, "uri": "qemu:///system"}
-DIRECT_SHELL_RUN = "boxman.providers.libvirt.direct_vm._shell_run"
-CLOUDINIT_SHELL_RUN = "boxman.providers.libvirt.cloudinit._shell_run"
 
 
 def _result(ok: bool = True) -> MagicMock:
@@ -35,6 +34,15 @@ def _result(ok: bool = True) -> MagicMock:
     r.failed = not ok
     r.stdout = r.stderr = ""
     return r
+
+
+@pytest.fixture
+def shell(fake_shell):
+    """What a create runs, both of which work: ``qemu-img create`` for the
+    boot disk, then ``virt-install``."""
+    fake_shell.on("qemu-img", "create")
+    fake_shell.on("virt-install")
+    return fake_shell
 
 
 def _virt_install_reads(optstr: str) -> list[tuple[str, str | None]]:
@@ -127,40 +135,36 @@ class TestAnIsoBootVMsPathsReachVirtInstallWhole:
             iso_path=boot,
         )
 
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
-    def test_a_comma_in_a_cdroms_source(self, run, tmp_path):
+    def test_a_comma_in_a_cdroms_source(self, shell, tmp_path):
         boot = _iso(tmp_path, "boot.iso")
         drivers = _iso(tmp_path / "lab,v2", "drivers.iso")
         assert self._vm(tmp_path, boot, drivers).create() is True
-        assert _disk_paths(run.call_args_list[1].args[0])[1:] == [drivers]
+        assert _disk_paths(shell.ran("virt-install").command)[1:] == [drivers]
 
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
-    def test_a_comma_in_the_boot_iso_and_the_workdir(self, run, tmp_path):
+    def test_a_comma_in_the_boot_iso_and_the_workdir(self, shell, tmp_path):
         work = tmp_path / "lab,v2"
         boot = _iso(work, "boot.iso")
         assert self._vm(tmp_path, boot, workdir=work).create() is True
-        argv = _argv(run.call_args_list[1].args[0])
+        argv = _argv(shell.ran("virt-install").command)
         assert f"--cdrom={boot}" in argv
-        assert _disk_paths(run.call_args_list[1].args[0]) == [
+        assert _disk_paths(shell.ran("virt-install").command) == [
             str(work / "iso01.qcow2")]
 
     @pytest.mark.parametrize("char", ["'", '"', "&"])
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
     def test_a_quote_in_a_cdroms_source_is_refused_before_the_boot_disk(
-            self, run, char, tmp_path):
+            self, shell, char, tmp_path):
         boot = _iso(tmp_path, "boot.iso")
         answer = _iso(tmp_path / f"it{char}s", "answer.iso")
         with pytest.raises(ProvisionError, match="vm iso01") as raised:
             self._vm(tmp_path, boot, answer).create()
         assert answer in str(raised.value)
-        assert run.call_count == 0   # neither qemu-img nor virt-install
+        assert shell.commands == []   # neither qemu-img nor virt-install
 
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
-    def test_a_quote_in_the_boot_iso_is_refused(self, run, tmp_path):
+    def test_a_quote_in_the_boot_iso_is_refused(self, shell, tmp_path):
         boot = _iso(tmp_path / "it's", "boot.iso")
         with pytest.raises(ProvisionError, match="vm iso01"):
             self._vm(tmp_path, boot).create()
-        assert run.call_count == 0
+        assert shell.commands == []
 
 
 class TestAVMsOwnDiskReachesVirtInstallWhole:
@@ -172,21 +176,18 @@ class TestAVMsOwnDiskReachesVirtInstallWhole:
         return BareVM(vm_name="pxe01", info={"networks": ["default"]},
                       provider_config=PROVIDER_CONFIG, workdir=str(workdir))
 
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
-    def test_a_comma_in_the_workdir(self, run, tmp_path):
+    def test_a_comma_in_the_workdir(self, shell, tmp_path):
         work = tmp_path / "lab,v2"
         assert self._vm(work).create() is True
-        assert _disk_paths(run.call_args_list[1].args[0]) == [
+        assert _disk_paths(shell.ran("virt-install").command) == [
             str(work / "pxe01.qcow2")]
 
-    @patch(DIRECT_SHELL_RUN, return_value=_result())
-    def test_a_quote_in_the_workdir_is_refused_before_qemu_img(self, run,
-                                                               tmp_path):
+    def test_a_quote_in_the_workdir_is_refused_before_qemu_img(self, shell, tmp_path):
         work = tmp_path / 'say "hi"'
         with pytest.raises(ProvisionError, match="vm pxe01") as raised:
             self._vm(work).create()
         assert str(work / "pxe01.qcow2") in str(raised.value)
-        assert run.call_count == 0   # neither qemu-img nor virt-install
+        assert shell.commands == []   # neither qemu-img nor virt-install
 
 
 class TestATemplatesDiskAndSeedReachVirtInstallWhole:
@@ -212,9 +213,10 @@ class TestATemplatesDiskAndSeedReachVirtInstallWhole:
         work = tmp_path / "lab,v2"
         t = self._template(work)
         with patch.object(t.virsh, "execute", return_value=_result()), \
-                patch(CLOUDINIT_SHELL_RUN, return_value=_result()) as run:
+                FakeShell() as shell:
+            shell.on("virt-install")
             assert t.create_template() is True
-        assert _disk_paths(run.call_args.args[0]) == [
+        assert _disk_paths(shell.ran("virt-install").command) == [
             str(work / "tmpl" / "tmpl.qcow2"), str(work / "tmpl" / "seed.iso")]
 
     def test_a_quote_in_the_workdir_fails_it_before_the_base_image_is_had(
@@ -222,9 +224,9 @@ class TestATemplatesDiskAndSeedReachVirtInstallWhole:
         work = tmp_path / "it's"
         t = self._template(work)
         with patch.object(t.virsh, "execute", return_value=_result()), \
-                patch(CLOUDINIT_SHELL_RUN, return_value=_result()) as run:
+                FakeShell() as shell:
             assert t.create_template() is False
-        run.assert_not_called()
+        assert shell.commands == []
         t.copy_base_image.assert_not_called()
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "cannot create template 'tmpl'" in errors

@@ -21,6 +21,7 @@ from boxman.providers.libvirt.virsh_edit import VirshEdit
 from boxman.providers.libvirt.virsh_parse import DomblkRow, parse_domblklist
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
 
@@ -698,10 +699,10 @@ class TestDiskManagerResize:
         to, which libvirt made root and 0600 (#294, finding 5)."""
         dm = _make_disk_manager()
         dm.provider_config = {'uri': 'qemu:///system', 'use_sudo': use_sudo}
-        with patch('boxman.providers.libvirt.commands._shell_run',
-                   return_value=MagicMock(ok=True)) as run:
+        with FakeShell() as shell:
+            shell.on('qemu-img', 'resize')
             assert dm.resize_disk_offline('/w/vm_disk01.s1', 4096) is True
-        assert run.call_args.args[0] == command
+        assert shell.commands == [command]
 
     @patch('boxman.providers.libvirt.disk.LibVirtCommandBase')
     def test_resize_disk_offline_failure(self, mock_cmd_cls):

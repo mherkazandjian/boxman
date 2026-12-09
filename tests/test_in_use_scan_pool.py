@@ -17,7 +17,6 @@ import os
 import signal
 import threading
 import time
-from unittest.mock import patch
 
 import pytest
 
@@ -27,6 +26,7 @@ from boxman.providers.libvirt.scan_pool import InOrder, OnceEach
 from boxman.providers.libvirt.session import LibVirtSession, _ChainReads
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -113,8 +113,7 @@ def _session(workers=None) -> LibVirtSession:
 
 
 def _scan(host: Host, workers=None, method="disk_paths_in_use", **kwargs):
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         return getattr(_session(workers), method)(**kwargs)
 
 
@@ -137,6 +136,32 @@ class _Overlap:
 
         host.before[(command, first)] = waiting
         host.before[(command, then)] = self.started.set
+
+
+class TestEveryDomainIsAskedForWhatItsDrivesAre:
+
+    def test_domblklist_is_asked_with_details(self):
+        """Without ``--details`` virsh prints where a drive is and not what
+        it is, and the scan reads no drive out of that listing: every disk
+        of the domain would count as one nothing uses."""
+        host = _host(("vm-a", ["/ws/a.qcow2"]), ("vm-b", ["/ws/b.qcow2"]))
+
+        assert _scan(host) == {"/ws/a.qcow2": "vm-a", "/ws/b.qcow2": "vm-b"}
+
+        asked = host.asked("domblklist")
+        assert len(asked) >= 2
+        assert all("--details" in args for args in asked), asked
+
+    def test_the_fake_host_answers_without_it_as_virsh_does(self):
+        """So a scan that left it out would find no disk here either."""
+        host = _host(("vm-a", ["/ws/a.qcow2"]))
+        plain = host.run("virsh -c qemu:///system domblklist vm-a").stdout
+        detailed = host.run(
+            "virsh -c qemu:///system domblklist vm-a --details").stdout
+        assert plain.split() == ["Target", "Source", "-" * 17, "vda",
+                                 "/ws/a.qcow2"]
+        assert detailed.split()[:4] == ["Type", "Device", "Target", "Source"]
+        assert detailed.split()[-4:] == ["file", "disk", "vda", "/ws/a.qcow2"]
 
 
 class TestMergedInListingOrder:
@@ -372,8 +397,7 @@ class TestAFailedScanSaysWhy:
 
     @staticmethod
     def _scan(host: Host, provider: dict | None = None):
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             return LibVirtSession(config={"provider": {
                 "libvirt": provider or {}}}).disk_paths_in_use()
 
@@ -588,8 +612,7 @@ class TestAFailedScanSaysWhy:
         record for the caller that keeps the files to name."""
         host = self._host("vm-foreign")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             assert _session().files_in_use([str(tmp_path / "x")]) is None
 
         assert "domain vm-foreign" in str(last_scan_failure())
@@ -895,8 +918,7 @@ class TestFilesInUse:
     def test_many_files_are_asked_about_in_one_scan(self, tmp_path):
         host, files = self._host(tmp_path)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             why = _session().files_in_use(list(files.values()))
 
         listings = [args for args in host.asked("list") if "--all" in args]
@@ -907,8 +929,7 @@ class TestFilesInUse:
     def test_a_file_no_domain_uses_or_that_is_not_there_may_go(self, tmp_path):
         host, files = self._host(tmp_path)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             why = _session().files_in_use([files["free"], files["absent"]])
 
         assert why == {}
@@ -917,8 +938,7 @@ class TestFilesInUse:
         host, files = self._host(tmp_path)
         host.fail.add("domblklist")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             assert _session().files_in_use([files["free"]]) is None
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
@@ -929,8 +949,7 @@ class TestFilesInUse:
         (locked / "overlay").write_bytes(b"x")
         locked.chmod(0)
         try:
-            with patch("boxman.providers.libvirt.commands._shell_run",
-                       side_effect=host.run):
+            with shell_answered_by(host.run):
                 why = _session().files_in_use([str(locked / "overlay")])
         finally:
             locked.chmod(0o700)

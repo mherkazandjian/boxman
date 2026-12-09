@@ -67,6 +67,7 @@ from boxman.providers.libvirt.snapshot_prune import (
 )
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
+from fakes.shell_doubles import shell_answered_by
 from test_libvirt_snapshot import (
     _files_in_use,
     _restore,
@@ -843,8 +844,7 @@ def _snapshot(name: str, *, disks=(), revert=(), domain=(), inactive=(),
 
 
 def _scan(host: _Host, method: str, *args, provider=None):
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         session = LibVirtSession(config={"provider": {
             "libvirt": provider or {}}})
         return getattr(session, method)(*args)
@@ -899,8 +899,10 @@ class TestWhatEverySnapshotNames:
 
     def test_each_domain_is_read_by_its_uuid(self, host):
         _scan(host, "snapshot_references")
-        assert host.asked("snapshot-list") == [
-            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")]
+        # sorted: the scan reads the domains from a pool of threads
+        # (scan_pool), which do not start their reads in a fixed order
+        assert sorted(host.asked("snapshot-list")) == sorted([
+            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")])
 
     def test_a_volume_is_named_by_its_path(self, host):
         host.volumes[("default", "x.qcow2")] = "/pool/x.qcow2"

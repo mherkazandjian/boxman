@@ -55,6 +55,7 @@ import pytest
 from boxman.image_cache import ImageCache
 from boxman.providers.libvirt import cloudinit
 from boxman.utils import http_download
+from fakes.shell import Answer
 
 pytestmark = [
     pytest.mark.unit,
@@ -364,18 +365,6 @@ def test_a_transfer_that_ends_on_http_is_held_to_a_2xx(downloader, start, monkey
             if r.agent.startswith("boxman/")] == fallback_route
 
 
-def _fail_curl(monkeypatch, module):
-    """Make *module*'s curl fail, so that urllib downloads."""
-    ran = []
-
-    def shell_run(command, **_kwargs):
-        ran.append(command.split()[0])
-        return SimpleNamespace(ok=False)
-
-    monkeypatch.setattr(module, "_shell_run", shell_run)
-    return ran
-
-
 def test_a_body_cut_short_of_its_length_is_refused(downloader, monkeypatch, tmp_path):
     """#227: the urllib fallback read to the end of what came and took that.
 
@@ -408,22 +397,22 @@ def test_a_body_cut_short_is_not_cached(monkeypatch, tmp_path):
     assert (ok, cached, _left_at(dst)) == (False, {}, None)
 
 
-def test_the_urllib_fallback_takes_a_whole_body(downloader, monkeypatch, tmp_path):
-    module, download = downloader
-    ran = _fail_curl(monkeypatch, module)
+def test_the_urllib_fallback_takes_a_whole_body(downloader, fake_shell, tmp_path):
+    _module, download = downloader
+    fake_shell.on("curl", code=1)   # curl fails, so that urllib downloads
     dst = tmp_path / "distro.qcow2"
 
     with _serving(200, PAYLOAD) as server:
         ok = download(_url(server), str(dst))
 
     assert (ok, _left_at(dst)) == (True, PAYLOAD)
-    assert ran == ["curl"]
+    assert [call.program for call in fake_shell.calls] == ["curl"]
     assert _asked_by(server) == ["boxman"]
 
 
 @pytest.mark.parametrize("exited", [-signal.SIGINT, 128 + signal.SIGINT])
 def test_a_downloader_stopped_by_ctrl_c_ends_the_download(
-        downloader, exited, monkeypatch, tmp_path):
+        downloader, exited, monkeypatch, fake_shell, tmp_path):
     """invoke swallows a Ctrl-C and returns the command's death by SIGINT.
 
     Read as a failure, it sent the download on to the next downloader, so a
@@ -433,16 +422,16 @@ def test_a_downloader_stopped_by_ctrl_c_ends_the_download(
     dst = tmp_path / "distro.qcow2"
     ran = []
 
-    def shell_run(command, **_kwargs):
-        ran.append(command.split()[0])
+    def curl(call):
+        ran.append(call.program)
         dst.write_bytes(PAYLOAD[:CUT])  # it leaves part of the image
-        return SimpleNamespace(ok=False, exited=exited, stdout="", stderr="")
+        return Answer(code=exited)
 
     def urllib_fallback():
         ran.append("urllib")
         raise OSError("the urllib fallback began")
 
-    monkeypatch.setattr(module, "_shell_run", shell_run)
+    fake_shell.on("curl", does=curl)
     monkeypatch.setattr(module, "build_opener", urllib_fallback)
 
     with pytest.raises(KeyboardInterrupt):
