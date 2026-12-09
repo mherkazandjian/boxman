@@ -22,7 +22,6 @@ All external calls are mocked — no VBoxManage is invoked on any host.
 from __future__ import annotations
 
 import shlex
-import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -35,6 +34,8 @@ from boxman.providers.virtualbox.session import (
     VirtualBoxNotImplementedError,
     VirtualBoxSession,
 )
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -52,11 +53,6 @@ SHOWVMINFO_FIXTURE = (
     'VMState="running"\n'
     'memory=2048\n'
 )
-
-
-def _completed(stdout: str = "", returncode: int = 0):
-    return subprocess.CompletedProcess(
-        args=["VBoxManage"], returncode=returncode, stdout=stdout, stderr="")
 
 
 # --- protocol ---------------------------------------------------------------
@@ -81,17 +77,18 @@ class TestConstructionSideEffectFree:
     def test_init_does_not_shell_out(self):
         """The legacy __init__ eagerly ran ``vboxmanage natnetwork list``.
         The rewritten one must touch nothing external."""
-        with patch("subprocess.run") as mock_run, \
-                patch("subprocess.Popen") as mock_popen:
+        # the fake shell stands wherever boxman runs a command to its end,
+        # by its own runner or by subprocess.run; not at Popen, which is
+        # still under its own name
+        with FakeShell() as shell, patch("subprocess.Popen") as mock_popen:
             VirtualBoxSession(config={"provider": {"virtualbox": {}}})
-            mock_run.assert_not_called()
+            assert shell.calls == []
             mock_popen.assert_not_called()
 
     def test_command_construction_does_not_shell_out(self):
-        with patch(
-                "boxman.providers.virtualbox.commands.subprocess.run") as mock_run:
+        with FakeShell() as shell:
             VBoxManageCommand(provider_config={})
-            mock_run.assert_not_called()
+            assert shell.calls == []
 
     def test_init_accepts_none_config(self):
         session = VirtualBoxSession()
@@ -185,31 +182,23 @@ class TestVBoxManageCommand:
         """The single most important fix vs the legacy runner: stdout is
         actually populated (legacy left it None)."""
         cmd = VBoxManageCommand(provider_config={})
-        with patch(
-                "boxman.providers.virtualbox.commands.subprocess.run",
-                return_value=_completed(stdout=LIST_VMS_FIXTURE)) as mock_run:
+        with shell_answering("VBoxManage", stdout=LIST_VMS_FIXTURE) as shell:
             result = cmd.run("list", "vms")
 
+        # capture must be requested explicitly, and as text: the fake shell
+        # hands what a command printed only to a call that asked for it
         assert result.stdout == LIST_VMS_FIXTURE
         assert result.stdout is not None
-        # capture must be requested explicitly
-        _, kwargs = mock_run.call_args
-        assert kwargs["capture_output"] is True
-        assert kwargs["text"] is True
         # command was split into argv
-        args, _ = mock_run.call_args
-        assert args[0] == ["VBoxManage", "list", "vms"]
+        assert shell.ran("VBoxManage").argv == ["VBoxManage", "list", "vms"]
 
     def test_run_preserves_quoted_command_path_and_values_as_argv(self):
         binary = "/opt/VirtualBox Tools/VBoxManage"
         cmd = VBoxManageCommand(provider_config={"vboxmanage_cmd": binary})
-        with patch(
-                "boxman.providers.virtualbox.commands.subprocess.run",
-                return_value=_completed()) as mock_run:
+        with shell_answering("VBoxManage") as shell:
             cmd.run("showvminfo", "node 01; echo nope", machinereadable=True)
 
-        args, _ = mock_run.call_args
-        assert args[0] == [
+        assert shell.ran("VBoxManage").argv == [
             binary,
             "showvminfo",
             "node 01; echo nope",
@@ -218,17 +207,13 @@ class TestVBoxManageCommand:
 
     def test_run_check_raises_on_nonzero(self):
         cmd = VBoxManageCommand(provider_config={})
-        with patch(
-                "boxman.providers.virtualbox.commands.subprocess.run",
-                return_value=_completed(stdout="", returncode=1)):
+        with shell_answering("VBoxManage", code=1):
             with pytest.raises(RuntimeError):
                 cmd.run("startvm", "nope", check=True)
 
     def test_list_vms_parses_canned_fixture(self):
         cmd = VBoxManageCommand(provider_config={})
-        with patch(
-                "boxman.providers.virtualbox.commands.subprocess.run",
-                return_value=_completed(stdout=LIST_VMS_FIXTURE)):
+        with shell_answering("VBoxManage", stdout=LIST_VMS_FIXTURE):
             vms = cmd.list_vms()
         assert vms == {
             "ubuntu-20.04-vanilla": "8234b7cf-fc60-48ea-96e7-67aed359cca8",

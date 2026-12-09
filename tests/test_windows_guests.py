@@ -42,7 +42,7 @@ from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
 from fakes.shell import FakeShell
-from fakes.shell_doubles import shell_answered_by
+from fakes.shell_doubles import shell_answered_by, shell_answering
 from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
@@ -722,8 +722,7 @@ class TestBuildingTheAnswerMedia:
         mgr.logger.warning.assert_not_called()
 
     def test_no_git_is_no_warning(self, tmp_path):
-        with patch.object(guest_os.subprocess, 'run',
-                          side_effect=FileNotFoundError('git')):
+        with shell_answering('git', raises=FileNotFoundError('git')):
             assert guest_os._git_work_tree(str(tmp_path)) is None
 
     def test_update_checks_a_new_vms_password_before_anything_else(

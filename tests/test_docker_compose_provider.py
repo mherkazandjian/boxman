@@ -1825,13 +1825,15 @@ class TestPhase6CliParity:
         sess.exec_command_for.return_value = ["docker", "compose", "exec", "web", "sh"]
         m._dc_session = lambda c: sess
         args = SimpleNamespace(target="services.web", cmd=[], shell=None)
-        with mock.patch("subprocess.run",
-                        return_value=SimpleNamespace(returncode=0)) as sp:
+        with shell_answering("docker", "compose", "exec") as shell:
             m.exec_container(args)
         assert sess.exec_command_for.call_args.args[:3] == ("services", m.config["clusters"]["services"], "web")
-        # runs the argv LIST with shell=False (no shell=True kwarg)
-        assert sp.call_args.args[0] == ["docker", "compose", "exec", "web", "sh"]
-        assert sp.call_args.kwargs.get("shell") in (None, False)
+        # runs the argv LIST with shell=False (no shell=True kwarg). The fake
+        # shell reads the call as subprocess does: one string, or a list under
+        # shell=True, would not be these words
+        ran = shell.ran("docker", "compose", "exec")
+        assert ran.argv == ["docker", "compose", "exec", "web", "sh"]
+        assert ran.kwargs.get("shell") in (None, False)
 
     # -- control -------------------------------------------------------
     def test_control_suspend_pauses_dc(self):
