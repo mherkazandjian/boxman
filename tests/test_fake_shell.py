@@ -8,7 +8,9 @@ answer refused.
 from __future__ import annotations
 
 import importlib
+import os
 import pkgutil
+import shlex
 import subprocess
 import sys
 
@@ -20,6 +22,7 @@ import boxman.utils.shell as boxman_shell
 import conftest
 from boxman.providers.libvirt.import_image import ImageImporter
 from fakes.shell import Answer, FakeShell, _parse, _unwrap
+from fakes.shell_doubles import answered_by
 
 pytest_plugins = ["pytester"]
 
@@ -572,6 +575,206 @@ class TestSubprocessRun:
         with pytest.raises(pytest.fail.Exception, match="skopeo login"):
             _as_boxman("subprocess.run(['skopeo', 'login', 'r.example'])")
         fake_shell.unexpected.clear()
+
+
+#: A program that prints the bytes it is given in hex, the first on stdout
+#: and the second on stderr, each in one write, and exits with the third.
+_PRINTS = ("import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1])); "
+           "sys.stderr.buffer.write(bytes.fromhex(sys.argv[2])); "
+           "raise SystemExit(int(sys.argv[3]))")
+#: its name, as the fake shell is told of it
+_PRINTER = os.path.basename(sys.executable)
+
+
+def _printing(out: bytes, err: bytes, code: int = 0) -> list[str]:
+    return [sys.executable, "-c", _PRINTS, out.hex(), err.hex(), str(code)]
+
+
+def _with_on(shell, out, err, code):
+    shell.on(_PRINTER, stdout=out, stderr=err, code=code)
+
+
+def _with_does(shell, out, err, code):
+    shell.on(_PRINTER, does=lambda call: Answer(out, err, code))
+
+
+def _with_a_double(shell, out, err, code):
+    answered_by(
+        shell,
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, code, out, err),
+        _PRINTER, argv=True)
+
+
+#: every way a test says what a command printed
+GIVEN = {"on()": _with_on, "does=": _with_does, "a double": _with_a_double}
+
+PRINTED = {
+    "ascii": b"plain\n",
+    "utf-8": "h\u00e9llo \u2713\n".encode(),
+    "invalid-with-a-nul": b"\xff\x00\x89PNG",
+    "newlines": b"a\r\nb\rc\n",
+    "cut-short": b"ok \xe2\x82",
+}
+#: for invoke, which decodes each read of a thousand bytes on its own
+PRINTED_AT_LENGTH = {
+    **PRINTED,
+    "shared-by-two-reads": b"a" * 999 + "\u00e9".encode() + b"z",
+    "within-the-third-read": b"x" * 2500 + "\u00e9".encode(),
+}
+SUBPROCESS_CALLS = {
+    "bytes": {"capture_output": True},
+    "text": {"capture_output": True, "text": True},
+    "universal-newlines": {"capture_output": True, "universal_newlines": True},
+    "utf-8": {"capture_output": True, "encoding": "utf-8"},
+    "utf-8-replace": {"capture_output": True, "encoding": "utf-8",
+                      "errors": "replace"},
+    "errors-alone": {"capture_output": True, "errors": "replace"},
+    "latin-1": {"capture_output": True, "encoding": "latin-1"},
+    "stdout-alone": {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
+                     "encoding": "utf-8"},
+}
+RUNNER_CALLS = {"locale": {}, "latin-1": {"encoding": "latin-1"}}
+
+
+def _came_to(call):
+    """What *call* came to: what it handed back of each stream, or what it
+    raised over them."""
+    try:
+        done = call()
+    except UnicodeDecodeError as error:
+        return ("raised", type(error).__name__, error.args)
+    except subprocess.CalledProcessError as error:
+        return ("raised", type(error).__name__, error.returncode,
+                error.stdout, error.stderr)
+    return ("returned", done.stdout, done.stderr)
+
+
+def _subprocess_run_from_boxman(argv, how):
+    return _as_boxman("done = subprocess.run(argv, **how)",
+                      argv=argv, how=how)["done"]
+
+
+class TestBytesACommandPrints:
+    """
+    Given as bytes, what a command prints comes back as the real call hands
+    it back. Each case is run for real, by a program that prints the bytes,
+    and through the fake shell, and what the two came to is compared.
+
+    Not matched, since the fake shell has no program to read from:
+
+    * A program that prints in pieces. invoke's reads then end where the
+      pieces do, and a character is replaced only where two reads share it.
+      The fake shell has the reads of a program that prints all at once.
+    * ``pty=True``. The terminal makes each ``\\n`` a ``\\r\\n`` and gives
+      stderr as stdout. The fake shell does neither, for text or for bytes.
+    * Text given as an answer. A text call reads it as it is, with no
+      newline translated.
+    """
+
+    @pytest.mark.parametrize("how", SUBPROCESS_CALLS.values(),
+                             ids=list(SUBPROCESS_CALLS))
+    @pytest.mark.parametrize("printed", PRINTED.values(), ids=list(PRINTED))
+    def test_subprocess_run_hands_them_back_as_the_real_one(
+            self, printed, how):
+        """Unchanged, unless the call asked for text: then decoded as it
+        says, or raised over, and every newline made ``\\n``."""
+        argv = _printing(printed, printed)
+        real = _came_to(lambda: subprocess.run(argv, **how))
+
+        for given, give in GIVEN.items():
+            with FakeShell() as shell:
+                give(shell, printed, printed, 0)
+                fake = _came_to(lambda: _subprocess_run_from_boxman(argv, how))
+            assert fake == real, f"given with {given}"
+
+    def test_bytes_on_stderr_that_do_not_decode_raise_too(self):
+        argv = _printing(b"fine\n", b"\xff")
+        how = {"capture_output": True, "encoding": "utf-8"}
+        real = _came_to(lambda: subprocess.run(argv, **how))
+
+        with FakeShell() as shell:
+            shell.on(_PRINTER, stdout=b"fine\n", stderr=b"\xff")
+            fake = _came_to(lambda: _subprocess_run_from_boxman(argv, how))
+
+        assert fake == real == (
+            "raised", "UnicodeDecodeError",
+            ("utf-8", b"\xff", 0, 1, "invalid start byte"))
+
+    def test_what_a_call_did_not_capture_is_not_decoded(self):
+        argv = _printing(b"\xff", b"\xff")
+        how = {"text": True, "stdout": subprocess.DEVNULL,
+               "stderr": subprocess.DEVNULL}
+        real = _came_to(lambda: subprocess.run(argv, **how))
+
+        with FakeShell() as shell:
+            shell.on(_PRINTER, stdout=b"\xff", stderr=b"\xff")
+            fake = _came_to(lambda: _subprocess_run_from_boxman(argv, how))
+
+        assert fake == real == ("returned", None, None)
+
+    @pytest.mark.parametrize("how", [
+        {"capture_output": True},
+        {"capture_output": True, "encoding": "utf-8", "errors": "replace"},
+    ], ids=["bytes", "utf-8-replace"])
+    def test_a_command_that_failed_under_check_carries_them(self, how):
+        printed = PRINTED["invalid-with-a-nul"]
+        argv = _printing(printed, printed, 3)
+        how = {**how, "check": True}
+        real = _came_to(lambda: subprocess.run(argv, **how))
+        assert real[:3] == ("raised", "CalledProcessError", 3)
+
+        for given, give in GIVEN.items():
+            with FakeShell() as shell:
+                give(shell, printed, printed, 3)
+                fake = _came_to(lambda: _subprocess_run_from_boxman(argv, how))
+            assert fake == real, f"given with {given}"
+
+    def test_bytes_out_of_does_are_what_the_command_printed(self, fake_shell):
+        fake_shell.on("oras", does=lambda call: b"\xff\x00")
+        done = _subprocess_run_from_boxman(
+            ["oras", "blob", "fetch"], {"capture_output": True})
+        assert (done.stdout, done.stderr) == (b"\xff\x00", b"")
+
+    @pytest.mark.parametrize("how", RUNNER_CALLS.values(),
+                             ids=list(RUNNER_CALLS))
+    @pytest.mark.parametrize("printed", PRINTED_AT_LENGTH.values(),
+                             ids=list(PRINTED_AT_LENGTH))
+    def test_boxmans_runner_hands_them_back_as_invoke_does(
+            self, printed, how):
+        """Always text: each read decoded on its own, what does not decode
+        replaced, and no newline translated."""
+        command = shlex.join(_printing(printed, printed))
+        real = boxman_shell.run(command, hide=True, warn=True, **how)
+
+        for given, give in GIVEN.items():
+            with FakeShell() as shell:
+                give(shell, printed, printed, 0)
+                fake = boxman_shell.run(command, hide=True, warn=True, **how)
+            assert (fake.stdout, fake.stderr) == (real.stdout, real.stderr), (
+                f"given with {given}")
+
+    def test_what_is_not_bytes_is_handed_back_as_it_was_given(
+            self, fake_shell):
+        """Text, with its newlines as they are; and the ``None`` of a test
+        whose command gave no output at all, which boxman has to read too
+        (``test_domain_absence_checks.py``)."""
+        fake_shell.on("virsh", "list", stdout=None, stderr="warned\r\n")
+        got = boxman_shell.run("virsh list --all --name", hide=True)
+        assert (got.stdout, got.stderr) == (None, "warned\r\n")
+
+        fake_shell.on("oras", stdout="a\r\nb\n", stderr=None)
+        done = _subprocess_run_from_boxman(
+            ["oras", "pull"], {"capture_output": True, "text": True})
+        assert (done.stdout, done.stderr) == ("a\r\nb\n", None)
+
+    def test_a_character_two_reads_share_is_replaced_as_invoke_does(
+            self, fake_shell):
+        """What the comparison above shows for the real runner, said once
+        in so many words."""
+        fake_shell.on("virsh", stdout=b"a" * 999 + "\u00e9".encode() + b"z")
+        got = boxman_shell.run("virsh dumpxml vm01", hide=True,
+                               encoding="utf-8")
+        assert got.stdout == "a" * 999 + "\ufffd\ufffd" + "z"
 
 
 class TestACommandWithNoAnswer:

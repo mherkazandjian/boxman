@@ -86,6 +86,12 @@ def test_the_disk_is_made_before_the_install(fake_shell):
   answer is withdrawn at its end. `when=` narrows an answer: it is asked
   about one command at a time, with `call.argv` that command, so on a line
   of several it is asked about the command the words are, not the first.
+- What a command prints (`stdout=`, `stderr=`, or what `does=` returns) is
+  text, or the bytes themselves. Bytes come back as the real call hands
+  them back: unchanged from a `subprocess.run` that did not ask for text;
+  decoded with the call's `encoding` and `errors`, and every newline made
+  `\n`, from one that did; and from boxman's own runner as invoke decodes
+  them, which replaces what does not decode.
 - What wraps a command is taken off before it is matched and kept on the
   call (`call.wrappers`, `call.sudo`, `call.container`): `exec`, `sudo`,
   `docker exec <container>`, `sh -c`. A command is found inside a line of

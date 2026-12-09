@@ -32,12 +32,11 @@ def _every_command(_call: Call) -> bool:
     return True
 
 
-def _text(printed: Any) -> str:
-    """What a double's result says the command printed; a mock that was not
-    told says nothing."""
-    if isinstance(printed, bytes):
-        return printed.decode()
-    return printed if isinstance(printed, str) else ""
+def _printed(printed: Any) -> str | bytes:
+    """What a double's result says the command printed, as text or as bytes,
+    whichever it says; a mock that was not told says nothing. The fake shell
+    hands bytes back as the real call would (``fakes.shell``)."""
+    return printed if isinstance(printed, (str, bytes)) else ""
 
 
 def _exit_status(result: Any) -> int:
@@ -55,8 +54,8 @@ def _answer_of(run: Callable[..., Any], argv: bool
     """*run*, as what ``FakeShell.on(does=)`` takes."""
     def answer(call: Call) -> Answer:
         result = run(call.argv if argv else call.command, **call.kwargs)
-        return Answer(_text(getattr(result, "stdout", "")),
-                      _text(getattr(result, "stderr", "")),
+        return Answer(_printed(getattr(result, "stdout", "")),
+                      _printed(getattr(result, "stderr", "")),
                       _exit_status(result))
     return answer
 
@@ -71,10 +70,10 @@ def shell_answered_by(run: Callable[..., Any], *words: str,
     Args:
         run: Called with the command line as boxman built it and the keyword
             arguments it was run with. What it returns says how the command
-            ended, as far as it says: ``stdout``, ``stderr``, and
-            ``return_code``, ``returncode`` or ``ok``. A command it says
-            nothing of succeeded and printed nothing. Or it raises, as a
-            command that cannot be run does.
+            ended, as far as it says: ``stdout`` and ``stderr``, as text or
+            as bytes, and ``return_code``, ``returncode`` or ``ok``. A
+            command it says nothing of succeeded and printed nothing. Or it
+            raises, as a command that cannot be run does.
         words: As for ``FakeShell.on``: the program, then words of its argv.
         argv: Give *run* the command's words (``call.argv``) in place of its
             line: for a double written for ``subprocess.run``. They are the
@@ -101,8 +100,8 @@ def answered_by(shell: FakeShell, run: Callable[..., Any], *words: str,
 
 
 @contextlib.contextmanager
-def shell_answering(*words: str, stdout: str = "", stderr: str = "",
-                    code: int = 0,
+def shell_answering(*words: str, stdout: str | bytes = "",
+                    stderr: str | bytes = "", code: int = 0,
                     raises: BaseException | type[BaseException] | None = None
                     ) -> Iterator[FakeShell]:
     """

@@ -240,6 +240,13 @@ class TestOneAnswerForEveryCommand:
         assert shell.commands == ["docker compose ps", "sudo virsh list"]
         assert boxman_shell._run.__module__ == "boxman.utils.shell"
 
+    def test_what_every_command_prints_can_be_bytes(self):
+        with shell_answering(stdout=b"\xff\x00", stderr=b"\x89"):
+            done = _as_boxman(
+                "done = subprocess.run(['oras', 'pull'],"
+                " capture_output=True)")["done"]
+        assert (done.stdout, done.stderr) == (b"\xff\x00", b"\x89")
+
     def test_with_nothing_given_every_command_succeeds(self):
         with shell_answering() as shell:
             got = boxman_shell.run("anything at all")
@@ -348,3 +355,16 @@ class TestADoubleWrittenForSubprocessRun:
             done = _as_boxman(
                 "done = subprocess.run(['uname'], capture_output=True)")["done"]
         assert (done.stdout, done.stderr) == (b"out\n", b"")
+
+    def test_bytes_that_are_not_text_come_back_unchanged(self):
+        """As it was found on #330: they were decoded on their way through
+        the fake shell, which raised where the real call returns them."""
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, b"\xff\x00\x89PNG", b"")
+
+        with shell_answered_by(run, "oras", argv=True):
+            done = _as_boxman(
+                "done = subprocess.run(['oras', 'blob', 'fetch', 'r@d',"
+                " '--output', '-'], capture_output=True)")["done"]
+        assert (done.stdout, done.stderr) == (b"\xff\x00\x89PNG", b"")

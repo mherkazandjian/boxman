@@ -53,6 +53,13 @@ The fake fails as the real runner does. A command that exits non-zero raises
 ``invoke.exceptions.UnexpectedExit`` unless it was run with ``warn=True``,
 and ``subprocess.CalledProcessError`` when it was run with ``check=True``.
 
+What a command prints is given as text, or as the bytes themselves. Bytes
+come back as the real call hands them back. ``subprocess.run`` gives them
+unchanged unless it was asked for text; then it decodes them as the call
+says, raises where they do not decode, and makes every newline ``\\n``.
+boxman's runner always gives text, as invoke decodes it: what does not
+decode is replaced.
+
 Not covered: a test that still patches ``invoke.run`` keeps its stand-in for
 :func:`~boxman.utils.shell.run`, which asks ``invoke.run`` first when it is
 patched; and a command run in another process (a ``multiprocessing`` worker)
@@ -61,6 +68,7 @@ is answered there, but not recorded here.
 
 from __future__ import annotations
 
+import locale
 import os
 import shlex
 import subprocess
@@ -95,10 +103,60 @@ REFUSALS = (AssertionError, pytest.fail.Exception)
 
 @dataclass(frozen=True)
 class Answer:
-    """What a command prints, and what it exits with."""
-    stdout: str = ""
-    stderr: str = ""
+    """What a command prints, as text or as the bytes themselves, and what
+    it exits with."""
+    stdout: str | bytes = ""
+    stderr: str | bytes = ""
     code: int = 0
+
+
+def _as_subprocess_reads(printed: str | bytes, kwargs: dict[str, Any]
+                         ) -> str | bytes:
+    """
+    *printed*, as ``subprocess.run`` hands it back to a call made with
+    *kwargs* that captured it.
+
+    A call that did not ask for text gets the bytes as they are. One that
+    did (``text``, ``universal_newlines``, ``encoding`` or ``errors``) gets
+    them decoded with its ``encoding``, the locale's by default, and its
+    ``errors``, strict by default, and then every newline made ``\\n``.
+    Bytes that do not decode raise ``UnicodeDecodeError``, there as here.
+
+    Only bytes are read so. Text given for an answer is what a text call
+    reads, as it is, and a call that did not ask for text gets it encoded.
+    """
+    text = bool(kwargs.get("text") or kwargs.get("universal_newlines")
+                or kwargs.get("encoding") or kwargs.get("errors"))
+    if not isinstance(printed, bytes):
+        return printed if text else printed.encode()
+    if not text:
+        return printed
+    decoded = printed.decode(
+        kwargs.get("encoding") or locale.getpreferredencoding(False),
+        kwargs.get("errors") or "strict")
+    return decoded.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _as_invoke_reads(printed: str | bytes, kwargs: dict[str, Any]) -> str:
+    """
+    *printed*, as invoke's runner hands it back to a call made with
+    *kwargs*: always text.
+
+    invoke decodes each read of a command's output on its own, a thousand
+    bytes at a time, with the call's ``encoding`` or the locale's, and
+    replaces what does not decode. So a character that two reads share
+    comes out as replacement characters. It translates no newline. The
+    reads here are those of a program that prints everything at once.
+
+    Only bytes are read so. Anything else is handed back as it was given:
+    text, and the ``None`` of a test whose command gave no output at all.
+    """
+    if not isinstance(printed, bytes):
+        return printed
+    encoding = kwargs.get("encoding") or invoke.runners.default_encoding()
+    size = invoke.runners.Runner.read_chunk_size
+    return "".join(printed[at:at + size].decode(encoding, "replace")
+                   for at in range(0, len(printed), size))
 
 
 @dataclass
@@ -310,8 +368,8 @@ class FakeShell:
 
     # -- what a command answers ----------------------------------------------
 
-    def on(self, *words: str, stdout: str = "", stderr: str = "",
-           code: int = 0,
+    def on(self, *words: str, stdout: str | bytes = "",
+           stderr: str | bytes = "", code: int = 0,
            raises: BaseException | type[BaseException] | None = None,
            does: Callable[[Call], Any] | None = None,
            when: Callable[[Call], bool] | None = None) -> _Rule:
@@ -326,15 +384,17 @@ class FakeShell:
         Args:
             words: The program and words of its argv. None at all, with
                 *when*, for any program.
-            stdout: What it prints.
-            stderr: What it prints on stderr.
+            stdout: What it prints: text, or the bytes themselves, which a
+                call gets as the real one hands them back (the module
+                docstring says how).
+            stderr: What it prints on stderr, likewise.
             code: Its exit status.
             raises: An exception the call raises instead of returning: a
                 timeout, a program that is not installed.
             does: Called with the :class:`Call` in place of a fixed answer,
                 for one that depends on the command or on what ran before.
                 It returns None for *stdout*, *stderr* and *code* as given
-                here, a string for what the command prints, or an
+                here, a string or bytes for what the command prints, or an
                 :class:`Answer`. What it raises, the call raises.
             when: Called with the :class:`Call`; the answer is for the
                 commands it is true of. It is asked about one command at a
@@ -416,8 +476,9 @@ class FakeShell:
         answer = self._answer(
             self._call(command, self._words(command), "shell", kwargs))
         result = invoke.runners.Result(
-            stdout=answer.stdout, stderr=answer.stderr, exited=answer.code,
-            command=command)
+            stdout=_as_invoke_reads(answer.stdout, kwargs),
+            stderr=_as_invoke_reads(answer.stderr, kwargs),
+            exited=answer.code, command=command)
         if answer.code != 0 and not kwargs.get("warn"):
             raise invoke.exceptions.UnexpectedExit(result)
         return result
@@ -451,14 +512,12 @@ class FakeShell:
                 command = shlex.join(argv)
         answer = self._answer(self._call(command, argv, "subprocess", kwargs))
 
-        text = bool(kwargs.get("text") or kwargs.get("universal_newlines")
-                    or kwargs.get("encoding") or kwargs.get("errors"))
         captured = bool(kwargs.get("capture_output"))
 
-        def stream(name: str, printed: str) -> str | bytes | None:
+        def stream(name: str, printed: str | bytes) -> str | bytes | None:
             if not captured and kwargs.get(name) != subprocess.PIPE:
                 return None
-            return printed if text else printed.encode()
+            return _as_subprocess_reads(printed, kwargs)
 
         stdout, stderr = (stream("stdout", answer.stdout),
                           stream("stderr", answer.stderr))
@@ -505,7 +564,7 @@ class FakeShell:
             raise
         if outcome is None:
             return rule.answer
-        if isinstance(outcome, str):
+        if isinstance(outcome, (str, bytes)):
             return Answer(stdout=outcome)
         if isinstance(outcome, Answer):
             return outcome
