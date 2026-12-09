@@ -596,6 +596,31 @@ class TestCreateTemplateSafeguards:
             assert t.create_template() is False
         t.copy_base_image.assert_not_called()
 
+    def test_the_template_is_installed_by_this_virt_install(
+            self, tmp_path: Path):
+        """The whole command: each word of it decides what the template VM
+        is made of. It has two ``--disk`` options, the image and the seed
+        as a CD-ROM, which is why it is not built from keywords."""
+        t = _make_template(tmp_path)
+        self._stub_success_path(t)
+        t._check_vm_exists = MagicMock(return_value=False)
+        with patch.object(t.virsh, "execute", return_value=_result()), \
+                shell_answering("virt-install") as shell:
+            assert t.create_template() is True
+
+        there = Path(t.workdir) / "ubuntu-template"
+        assert shell.ran("virt-install").argv == [
+            "virt-install", "--connect=qemu:///system",
+            "--name=ubuntu-template", "--memory=2048", "--vcpus=2",
+            "--os-variant=generic", "--import",
+            f"--disk=path={there / 'ubuntu-template.qcow2'},format=qcow2,"
+            f"bus=virtio,discard=unmap",
+            f"--disk=path={there / 'seed.iso'},device=cdrom",
+            "--network=bridge=virbr0,model=virtio",
+            "--graphics=vnc", "--video=virtio",
+            "--channel=unix,target_type=virtio,name=org.qemu.guest_agent.0",
+            "--noautoconsole"]
+
     def test_explicit_bridge_skips_the_dhcp_check(self, tmp_path: Path):
         t = _make_template(tmp_path, bridge="virbr0")
         self._stub_success_path(t)
