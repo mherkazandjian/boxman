@@ -306,8 +306,9 @@ class TestVirtualBoxNeedsTheLocalRuntime:
 
     @pytest.mark.parametrize("runtime", LOCAL, ids=_ids(LOCAL))
     def test_locally_its_session_is_built(self, tmp_path, runtime):
-        run = Run(tmp_path, VIRTUALBOX, ["snapshot", "list"], "snapshot_list",
-                  runtime)
+        # a verb that needs no capability: the provider has none yet, and
+        # one that does is refused once the session is built
+        run = Run(tmp_path, VIRTUALBOX, ["down"], "down", runtime)
         assert (run.code, run.errors) == (0, [])
         assert run.built == [("virtualbox", {
             "runtime": "local", "use_sudo": False,

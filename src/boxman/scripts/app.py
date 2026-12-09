@@ -15,7 +15,7 @@ import yaml
 
 import boxman
 from boxman import log
-from boxman.exceptions import BoxmanError, ConfigError
+from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
 from boxman.loggers.logger import set_quiet, set_verbosity, suppressed
 from boxman.manager import BoxmanManager
 from boxman.providers import (
@@ -332,6 +332,10 @@ class Verb:
         providers: Called with the manager, the arguments and the app config
             once the runtime is ready. Returns the providers to build a
             session for.
+        capability: What the provider of a cluster must have for the handler
+            to work on it, one of :data:`boxman.providers.CAPABILITIES`;
+            None for a handler that needs none. What follows from it is in
+            :func:`_refuse_what_no_cluster_can_do`.
     """
     needs: Needs
     project: str = 'required'
@@ -340,6 +344,7 @@ class Verb:
     precheck: Callable | None = None
     extra: Callable | None = None
     providers: Callable = _providers_of_the_project
+    capability: str | None = None
 
 
 #: What each handler the CLI dispatches to is given, by the name the parser
@@ -381,21 +386,22 @@ VERBS: dict[str, Verb] = {
                          providers=_provider_of_the_image),
     'provision': Verb(Needs.SESSIONS),
     'up': Verb(Needs.SESSIONS),
-    'update': Verb(Needs.SESSIONS),
+    'update': Verb(Needs.SESSIONS, capability='update'),
     'down': Verb(Needs.SESSIONS),
     'deprovision': Verb(Needs.SESSIONS),
-    'snapshot_take': Verb(Needs.SESSIONS),
-    'snapshot_list': Verb(Needs.SESSIONS),
-    'snapshot_log': Verb(Needs.SESSIONS),
-    'snapshot_restore': Verb(Needs.SESSIONS),
-    'snapshot_delete': Verb(Needs.SESSIONS),
-    'snapshot_collapse': Verb(Needs.SESSIONS),
-    'snapshot_prune': Verb(Needs.SESSIONS),
-    'storage_df': Verb(Needs.SESSIONS),
-    'storage_trim': Verb(Needs.SESSIONS),
-    'storage_compact': Verb(Needs.SESSIONS),
-    'storage_optimize': Verb(Needs.SESSIONS),
-    'storage_compress_snapshots': Verb(Needs.SESSIONS),
+    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'storage_df': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_trim': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_compact': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_optimize': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_compress_snapshots': Verb(Needs.SESSIONS,
+                                       capability='storage'),
     'suspend_vm': Verb(Needs.SESSIONS),
     'resume_vm': Verb(Needs.SESSIONS),
     'save_vm': Verb(Needs.SESSIONS),
@@ -585,6 +591,9 @@ def _run(args, verbosity: int) -> None:
         _build_sessions(manager, boxman_config,
                         verb.providers(manager, args, boxman_config))
 
+    if verb.capability is not None:
+        _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
     getattr(manager, args.handler)(args, **extra)
 
     if verb.needs < Needs.SESSIONS:
@@ -676,6 +685,54 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
     if 'ensure_ready' not in verb.skip:
         # ensure the runtime environment is up and ready before proceeding
         manager.runtime_instance.ensure_ready()
+
+
+def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
+                                   capability: str) -> None:
+    """
+    End a sub-command that needs *capability* when the provider of no
+    selected cluster has it, and say which clusters it leaves out when only
+    some lack it.
+
+    A fact of each cluster's provider decides
+    (:attr:`boxman.providers.ProviderSpec.capabilities`), not the sessions
+    that were built: a project of docker-compose clusters with no
+    ``provider:`` section has a libvirt session as well.
+
+    ``--cluster`` selects one cluster, and without it every cluster of the
+    project is selected. One the project does not have is the handler's to
+    refuse.
+
+    A cluster is said to be skipped only when the handler is given none of
+    its VMs. ``_select_vm_targets`` leaves out a docker-compose cluster
+    and no other, so a VM cluster without the capability, beside one that
+    has it, still meets the handler, as it did before there was this check.
+
+    Raises:
+        CapabilityError: No selected cluster has it.
+    """
+    clusters = (manager.config or {}).get('clusters') or {}
+    named = getattr(args, 'cluster', None)
+    if named is not None and named not in clusters:
+        return
+    selected = {name: manager.provider_type_for_cluster(name)
+                for name in (clusters if named is None else [named])}
+    without = {name: provider for name, provider in selected.items()
+               if capability not in getattr(provider_spec(provider),
+                                            'capabilities', ())}
+    # the sub-command as it was typed: ``storage df``
+    typed = ' '.join(word for word in (
+        args.command, getattr(args, 'subcommand', None)) if word)
+    if selected and len(without) == len(selected):
+        raise CapabilityError(
+            f"'{typed}' needs {capability}, which no selected cluster has "
+            f"({', '.join(f'{n}: {p}' for n, p in selected.items())})")
+    given = ({cluster for _vm, cluster, *_ in manager._select_vm_targets(args)}
+             if without else set())
+    for name, provider in without.items():
+        if name not in given:
+            log.warning(f"'{typed}' needs {capability}, which {name} "
+                        f"({provider}) does not have: skipped")
 
 
 def _build_sessions(manager: BoxmanManager, boxman_config: dict,
