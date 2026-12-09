@@ -899,8 +899,10 @@ class TestWhatEverySnapshotNames:
 
     def test_each_domain_is_read_by_its_uuid(self, host):
         _scan(host, "snapshot_references")
-        assert host.asked("snapshot-list") == [
-            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")]
+        # sorted: the scan reads the domains from a pool of threads
+        # (scan_pool), which do not start their reads in a fixed order
+        assert sorted(host.asked("snapshot-list")) == sorted([
+            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")])
 
     def test_a_volume_is_named_by_its_path(self, host):
         host.volumes[("default", "x.qcow2")] = "/pool/x.qcow2"
