@@ -213,8 +213,10 @@ class TestVBoxManageCommand:
 
     def test_list_vms_parses_canned_fixture(self):
         cmd = VBoxManageCommand(provider_config={})
-        with shell_answering("VBoxManage", stdout=LIST_VMS_FIXTURE):
+        with shell_answering("VBoxManage", "list", "vms",
+                             stdout=LIST_VMS_FIXTURE) as shell:
             vms = cmd.list_vms()
+        assert shell.ran("VBoxManage").argv == ["VBoxManage", "list", "vms"]
         assert vms == {
             "ubuntu-20.04-vanilla": "8234b7cf-fc60-48ea-96e7-67aed359cca8",
             "centos8-minimal-base": "64e766ca-6630-4bfb-9aa9-c6b4c4c6c899",

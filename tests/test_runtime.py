@@ -992,11 +992,13 @@ class TestManagerDestroyRuntimeCleanup:
 
         # shutil.rmtree called twice: initial attempt + after docker cleanup
         assert mock_rmtree.call_count == 2
-        # docker run called with alpine rm -rf
-        docker_cmd = fake_shell.ran("docker", "run").argv
-        assert "docker" == docker_cmd[0]
-        assert "alpine" in docker_cmd
-        assert "/cleanup/*" in docker_cmd[-1]
+        # docker run called with alpine rm -rf: the whole command, since
+        # each word of it decides what is removed, and from where. The line
+        # for sh takes the hidden entries too, and never fails the cleanup.
+        assert fake_shell.ran("docker", "run").argv == [
+            "docker", "run", "--rm",
+            "-v", f"{os.path.realpath('/tmp/proj/.boxman')}:/cleanup",
+            "alpine", "sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* || true"]
 
     @patch("boxman.manager_parts.flows.shutil.rmtree")
     @patch("boxman.manager_parts.flows.FlowsMixin._lookup")

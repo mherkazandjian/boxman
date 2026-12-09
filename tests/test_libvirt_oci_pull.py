@@ -6,6 +6,7 @@ the fake shell, so these tests never touch a real registry.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import tarfile
@@ -25,6 +26,7 @@ from boxman.providers.libvirt.oci_pull import (
     pull_oci_image,
 )
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by, shell_answering
 
 pytestmark = pytest.mark.unit
@@ -155,6 +157,20 @@ def _oras_answered_by(fake):
     """A fake shell for the block, in which *fake* answers ``oras`` and
     nothing else is answered."""
     return shell_answered_by(fake, "oras", argv=True)
+
+
+@contextlib.contextmanager
+def _inspecting(manifest: str, metadata: dict | None = None):
+    """A fake shell for an inspect. ``oras manifest fetch`` prints
+    *manifest*; ``oras blob fetch ... --output -`` prints *metadata*, where
+    there is some. No other command has an answer: a blob fetch that does
+    not ask for its blob on stdout is not one boxman could read."""
+    with FakeShell() as shell:
+        shell.on("oras", "manifest", "fetch", stdout=manifest)
+        if metadata is not None:
+            shell.on("oras", "blob", "fetch", "--output", "-",
+                     stdout=json.dumps(metadata))
+        yield shell
 
 
 class TestPullOciImage:
@@ -441,15 +457,8 @@ _MANIFEST = json.dumps({
 
 class TestInspectOciImage:
     def test_inspect_summarizes_manifest_and_metadata(self):
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            if cmd[:3] == ["oras", "blob", "fetch"]:
-                return json.dumps({"firmware": "bios", "net_model": "e1000"})
-            return ""
-
-        fake = _FakeRun(returncode=0, handler=handler)
-        with _oras_answered_by(fake):
+        with _inspecting(_MANIFEST, {"firmware": "bios",
+                                     "net_model": "e1000"}) as shell:
             summary = inspect_oci_image("oci://reg/repo:tag")
 
         assert summary["image_ref"] == "reg/repo:tag"
@@ -460,9 +469,11 @@ class TestInspectOciImage:
         assert isinstance(md, VmImageMetadata)
         assert md.firmware == "bios"
         assert md.net_model == "e1000"
-        # the blob-fetch ref must use repo@digest (tag dropped)
-        blob_calls = [c for c in fake.calls if c[:3] == ["oras", "blob", "fetch"]]
-        assert blob_calls and blob_calls[0][3] == "reg/repo@sha256:bbb"
+        # the manifest of the reference, then the blob of its vmimage.json
+        # layer: by repo@digest (tag dropped), and asked for on stdout
+        assert [call.argv for call in shell.calls] == [
+            ["oras", "manifest", "fetch", "reg/repo:tag"],
+            ["oras", "blob", "fetch", "reg/repo@sha256:bbb", "--output", "-"]]
 
     def test_inspect_without_metadata_layer(self):
         manifest = json.dumps({
@@ -601,20 +612,11 @@ class TestInspectImageIndex:
 
 class TestInspectDigestRef:
     def test_blob_fetch_drops_ref_digest(self):
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            if cmd[:3] == ["oras", "blob", "fetch"]:
-                return json.dumps({"firmware": "uefi"})
-            return ""
-
-        fake = _FakeRun(returncode=0, handler=handler)
-        with _oras_answered_by(fake):
+        with _inspecting(_MANIFEST, {"firmware": "uefi"}) as shell:
             summary = inspect_oci_image("oci://reg/boxman/ubuntu@sha256:deadbeef")
-        blob_calls = [c for c in fake.calls if c[:3] == ["oras", "blob", "fetch"]]
-        assert blob_calls
         # the repo must drop the ref's @digest; the blob ref uses the LAYER digest
-        assert blob_calls[0][3] == "reg/boxman/ubuntu@sha256:bbb"
+        assert shell.ran("oras", "blob", "fetch").argv[3] == (
+            "reg/boxman/ubuntu@sha256:bbb")
         assert summary["metadata"] is not None
 
 
@@ -652,15 +654,7 @@ class TestFormatInspect:
 class TestInspectImageCli:
     def test_success_prints_summary(self, capsys):
         cli_args = SimpleNamespace(image_ref="oci://reg/repo:tag")
-        fake = _FakeRun(returncode=0, stdout=_MANIFEST)
-
-        def handler(cmd):
-            if cmd[:3] == ["oras", "manifest", "fetch"]:
-                return _MANIFEST
-            return json.dumps({"firmware": "uefi"})
-
-        fake.handler = handler
-        with _oras_answered_by(fake):
+        with _inspecting(_MANIFEST, {"firmware": "uefi"}):
             BoxmanManager.inspect_image(make_bare_manager(), cli_args)
         out = capsys.readouterr().out
         assert "image_ref: reg/repo:tag" in out
