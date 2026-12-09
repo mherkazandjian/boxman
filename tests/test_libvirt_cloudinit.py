@@ -31,6 +31,7 @@ from boxman.providers.libvirt.cloudinit import (
 )
 from conftest import _result
 from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -512,7 +513,6 @@ class TestCreateTemplateSafeguards:
     """
 
     SLEEP = "boxman.providers.libvirt.cloudinit.time.sleep"
-    SHELL_RUN = "boxman.providers.libvirt.cloudinit._shell_run"
 
     @staticmethod
     def _stub_success_path(t: CloudInitTemplate) -> None:
@@ -543,7 +543,7 @@ class TestCreateTemplateSafeguards:
 
         with patch.object(t.virsh, "execute", side_effect=fake_execute), \
                 patch(self.SLEEP), \
-                patch(self.SHELL_RUN, return_value=_result()):
+                shell_answering():
             assert t.create_template(force=True) is True
         assert calls.index("destroy") < calls.index("domstate") < calls.index("undefine")
         # two "running" polls + one "shut off" before undefine
@@ -562,9 +562,9 @@ class TestCreateTemplateSafeguards:
             return _result()
 
         with patch.object(t.virsh, "execute", side_effect=fake_execute), \
-                patch(self.SLEEP), patch(self.SHELL_RUN) as shell:
+                patch(self.SLEEP), FakeShell() as shell:
             assert t.create_template(force=True) is False
-        shell.assert_not_called()   # no virt-install
+        assert shell.calls == []   # no virt-install
         # what was built for the replacement is not left behind
         template_dir = Path(t.workdir) / t.template_name
         assert not list(template_dir.glob(f"*{t.STAGED_SUFFIX}"))
@@ -601,7 +601,7 @@ class TestCreateTemplateSafeguards:
         self._stub_success_path(t)
         t._check_vm_exists = MagicMock(return_value=False)
         with patch.object(t.virsh, "execute", return_value=_result()), \
-                patch(self.SHELL_RUN, return_value=_result()):
+                shell_answering():
             assert t.create_template() is True
         t._verify_dhcp_on_network.assert_not_called()
 
@@ -617,7 +617,6 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
     """
 
     SLEEP = "boxman.providers.libvirt.cloudinit.time.sleep"
-    SHELL_RUN = "boxman.providers.libvirt.cloudinit._shell_run"
 
     @staticmethod
     def _forced(tmp_path: Path, **overrides):
@@ -712,7 +711,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         getattr(self, fail)(t, template_dir)
         try:
             with patch(self.SLEEP), \
-                    patch(self.SHELL_RUN, return_value=_result()) as shell:
+                    FakeShell() as shell:
                 assert t.create_template(force=True) is False
         finally:
             (template_dir / "nocloud").exists() and \
@@ -720,7 +719,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
 
         commands = [e[0] for e in events]
         assert "destroy" not in commands and "undefine" not in commands
-        shell.assert_not_called()   # no virt-install
+        assert shell.calls == []   # no virt-install
         assert (template_dir / f"{t.template_name}.qcow2").read_bytes() \
             == b"old image"
         assert (template_dir / "seed.iso").read_bytes() == b"old seed"
@@ -737,7 +736,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         t._resize_disk_image = MagicMock(return_value=True)
         disk = template_dir / f"{t.template_name}.qcow2"
         with patch(self.SLEEP), \
-                patch(self.SHELL_RUN, return_value=_result()) as shell:
+                shell_answering() as shell:
             assert t.create_template(force=True) is True
 
         order = [e[0] for e in events]
@@ -755,7 +754,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         assert (template_dir / "seed.iso").read_bytes() == b"new seed"
         assert self._files(template_dir) == sorted(
             [disk.name, "seed.iso"])
-        install = shell.call_args.args[0]
+        install = shell.commands[-1]
         assert f"--disk=path={disk}," in install
         assert f"--disk=path={template_dir / 'seed.iso'},device=cdrom" in install
         # a success claims neither outcome of a failure
@@ -778,7 +777,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
             return True
 
         t.verify_and_shutdown = MagicMock(side_effect=verify)
-        with patch(self.SLEEP), patch(self.SHELL_RUN, return_value=_result()):
+        with patch(self.SLEEP), shell_answering():
             assert t.create_template(force=True) is True
         assert all(p.read_bytes() == b"another run's" for p in others)
 
@@ -787,8 +786,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         t, template_dir, events = self._forced(tmp_path)
         # virt-install failed: no domain of that name afterwards
         with patch(self.SLEEP), \
-                patch(self.SHELL_RUN,
-                      return_value=_result(ok=False, stderr="no space")):
+                shell_answering(code=1, stderr="no space"):
             assert t.create_template(force=True) is False
         assert "undefine" in [e[0] for e in events]
         errors = " ".join(r.getMessage() for r in captured_logs.records)
@@ -804,7 +802,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         t, template_dir, events = self._forced(tmp_path)
         t.listings = [_result(stdout=f"{t.template_name}\n")]
         t.verify_and_shutdown.return_value = False
-        with patch(self.SLEEP), patch(self.SHELL_RUN, return_value=_result()):
+        with patch(self.SLEEP), shell_answering():
             assert t.create_template(force=True) is False
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "was removed" in errors
@@ -821,7 +819,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         t.listings = [_result(stdout=f"{t.template_name}\n"),
                       _result(ok=False, stderr="libvirt connection unavailable")]
         t.verify_and_shutdown.return_value = False
-        with patch(self.SLEEP), patch(self.SHELL_RUN, return_value=_result()):
+        with patch(self.SLEEP), shell_answering():
             assert t.create_template(force=True) is False
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "was removed" in errors
@@ -858,10 +856,10 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
             return real_replace(src, dst)
 
         with patch(self.SLEEP), \
-                patch(self.SHELL_RUN, return_value=_result()) as shell, \
+                FakeShell() as shell, \
                 patch.object(cloudinit.os, "replace", side_effect=replace):
             assert t.create_template(force=True) is False
-        shell.assert_not_called()   # no virt-install
+        assert shell.calls == []   # no virt-install
         assert not list(template_dir.glob(f"*{t.STAGED_SUFFIX}"))
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "No space left" in errors and "was removed" in errors
@@ -877,7 +875,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
             stale = template_dir / f"{name}{t.STAGED_SUFFIX}"
             stale.write_bytes(b"stale")
             stale.chmod(0o444)
-        with patch(self.SLEEP), patch(self.SHELL_RUN, return_value=_result()):
+        with patch(self.SLEEP), shell_answering():
             assert t.create_template(force=True) is True
         assert (template_dir / "seed.iso").read_bytes() == b"new seed"
         assert self._files(template_dir) == sorted(
@@ -888,7 +886,7 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         t, template_dir, events = self._forced(tmp_path)
         t._check_vm_exists.return_value = False
         self._fail_seed(t, template_dir)
-        with patch(self.SLEEP), patch(self.SHELL_RUN, return_value=_result()):
+        with patch(self.SLEEP), shell_answering():
             assert t.create_template(force=True) is False
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "left as it was" not in errors and "was removed" not in errors
@@ -900,8 +898,6 @@ class TestShellQuoting:
     shlex-quoted (#85 item 6): a space or quote in a workdir, ISO path or
     template name must not split or break the command.
     """
-
-    SHELL_RUN = "boxman.providers.libvirt.cloudinit._shell_run"
 
     def test_seed_iso_paths_are_quoted(self, tmp_path: Path):
         t = _make_template(tmp_path)
@@ -940,26 +936,19 @@ class TestShellQuoting:
         assert shlex.quote("/tmp/a b.qcow2") in cmd
         assert shlex.quote("/tmp/c d.qcow2") in cmd
 
-    #: the template downloads with download_url since #227
-    DOWNLOAD_RUN = "boxman.utils.http_download._shell_run"
-
     def test_curl_command_quotes_dst_and_url(self, tmp_path: Path):
         t = _make_template(tmp_path)
-        calls: list[str] = []
 
-        def fake_run(cmd, **_kw):
-            calls.append(cmd)
-            # curl's download counts only on the 2xx it prints with -w (#224)
-            return _result(ok="curl" in cmd, stdout="200")
-
-        with patch(self.DOWNLOAD_RUN, side_effect=fake_run), \
+        with FakeShell() as shell, \
                 patch("boxman.utils.http_download.os.path.isfile",
                       return_value=True), \
                 patch("boxman.utils.http_download.os.path.getsize",
                       return_value=10):
+            # curl's download counts only on the 2xx it prints with -w (#224)
+            shell.on("curl", stdout="200")
             assert t._download_image(
                 "http://x/y iso.qcow2", "/tmp/d st.img") is True
-        curl = next(c for c in calls if c.startswith("curl "))
+        curl = shell.ran("curl").command
         assert f"-o {shlex.quote('/tmp/d st.img')}" in curl
         assert shlex.quote("http://x/y iso.qcow2") in curl
 
@@ -968,9 +957,9 @@ class TestShellQuoting:
         t._check_vm_exists = MagicMock(return_value=False)
         TestCreateTemplateSafeguards._stub_success_path(t)
         with patch.object(t.virsh, "execute", return_value=_result()), \
-                patch(self.SHELL_RUN, return_value=_result()) as run:
+                shell_answering() as shell:
             assert t.create_template() is True
-        cmd = run.call_args.args[0]
+        cmd = shell.commands[-1]
         assert "--name='my tmpl'" in cmd
         dst_image = os.path.join(t.workdir, "my tmpl", "my tmpl.qcow2")
         assert f"path={shlex.quote(dst_image)}" in cmd
