@@ -112,8 +112,8 @@ for `run()`, so a file can be moved over a test at a time.
 
 ## `HOME` is the test's own
 
-An autouse fixture gives every test an empty `HOME` under pytest's temp
-directory, and an `XDG_CONFIG_HOME` inside it. boxman keeps its app config
+`conftest.py` gives every test outside the integration tier an empty `HOME`
+of its own, and an `XDG_CONFIG_HOME` inside it. boxman keeps its app config
 in `~/.config/boxman/boxman.yml` and writes a default one where there is
 none, so a test that ran a command without `--boxman-conf` used to read the
 developer's file, and on a machine without one left one behind. A test that
@@ -121,6 +121,19 @@ needs something under `~` writes it there first; one that sets `HOME`
 itself keeps its own. Nothing a test does may depend on, or change, the
 real home, the directory pytest was started from, or the machine's temp
 directory.
+
+The `HOME` is set before any of the test's fixtures is set up, as the fake
+`docker`, `virsh` and `sudo` are, so a class- or module-scoped fixture does
+not see the real one either: it is set up under the `HOME` of the test that
+is first to ask for it. It is still shared, and the next test that uses it
+has another `HOME`, so a fixture wider than a test keeps its files under
+`tmp_path_factory`, not under `~`.
+
+A test marked `integration` keeps the `HOME` it was started with, from the
+setup of its widest fixture to that fixture's teardown. That tier provisions
+real VMs and containers under `~/workspaces`, `~/boxman-templates` and
+`~/.cache/boxman`, on the disposable test-runner VM, and its tests find what
+a fixture provisioned by expanding the same `~`.
 
 ## Shared test doubles: `tests/fakes/`
 

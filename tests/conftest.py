@@ -108,22 +108,18 @@ def _private_boxman_cache_dir(tmp_path_factory: pytest.TempPathFactory,
 
 
 # ---------------------------------------------------------------------------
-# HOME — never the real one
+# HOME — never the real one, outside the integration tier
 # ---------------------------------------------------------------------------
-
-_homes = itertools.count()
 
 #: Where this interpreter's user site-packages are, taken while ``HOME`` is
 #: still the real one: a Python a test starts has to find the same packages.
 _USER_BASE = site.getuserbase() if site.ENABLE_USER_SITE else None
 
 
-@pytest.fixture(autouse=True)
-def _a_home_of_its_own(tmp_path_factory: pytest.TempPathFactory,
-                       monkeypatch: pytest.MonkeyPatch) -> None:
+class Homes:
     """
-    Give the test an empty ``HOME`` of its own, and an ``XDG_CONFIG_HOME``
-    inside it.
+    An empty ``HOME`` of its own for every test that is not marked
+    ``integration``, and an ``XDG_CONFIG_HOME`` inside it.
 
     boxman keeps its app config in ``~/.config/boxman/boxman.yml``, and
     writes a default one where there is none. Against the real ``HOME``, a
@@ -133,15 +129,62 @@ def _a_home_of_its_own(tmp_path_factory: pytest.TempPathFactory,
     :class:`HostCommandGuard`. ``invoke`` reads ``~/.invoke.yaml`` for every
     command it runs, too.
 
-    A test that sets ``HOME`` itself keeps its own: its ``setenv`` comes
-    after this one.
+    The ``HOME`` is set before any of the test's fixtures is set up, and put
+    back after the last of them is torn down, as the fakes of
+    :class:`HostCommandGuard` are. A function-scoped fixture set it once,
+    which was too late for the class- and module-scoped fixtures of the
+    same test: pytest sets those up first, so they ran under the ``HOME``
+    of the process and the test's body under another.
+
+    So a class- or module-scoped fixture is set up under the ``HOME`` of the
+    test that is first to ask for it, never under the real one. It is still
+    shared: the next test that uses it has a ``HOME`` of its own, and what
+    the fixture kept under ``~`` is not there. A fixture wider than a test
+    keeps its files under ``tmp_path_factory``.
+
+    A test of the integration tier keeps the ``HOME`` it was started with,
+    from the setup of its widest fixture to that fixture's teardown. That
+    tier provisions real VMs and containers through ``~/workspaces``,
+    ``~/boxman-templates`` and ``~/.cache/boxman``, on a machine made to be
+    thrown away, and its tests find what a fixture provisioned by expanding
+    the same ``~``.
+
+    A test that sets ``HOME`` itself keeps its own.
     """
-    home = tmp_path_factory.getbasetemp() / "home" / str(next(_homes))
-    home.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-    if _USER_BASE is not None and "PYTHONUSERBASE" not in os.environ:
-        monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
+
+    #: what a test is given, or keeps as its interpreter had it
+    NAMES = ("HOME", "XDG_CONFIG_HOME", "PYTHONUSERBASE")
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="boxman-tests-home-"))
+        self._made = itertools.count()
+        self._replaced: dict[str, str | None] | None = None
+
+    def enter(self) -> Path:
+        """Give the test that is about to be set up a ``HOME`` of its own."""
+        self.leave()
+        home = self.root / str(next(self._made))
+        home.mkdir()
+        self._replaced = {name: os.environ.get(name) for name in self.NAMES}
+        os.environ["HOME"] = str(home)
+        os.environ["XDG_CONFIG_HOME"] = str(home / ".config")
+        if _USER_BASE is not None and "PYTHONUSERBASE" not in os.environ:
+            os.environ["PYTHONUSERBASE"] = _USER_BASE
+        return home
+
+    def leave(self) -> None:
+        """Put back what :meth:`enter` replaced, if it replaced anything."""
+        if self._replaced is None:
+            return
+        replaced, self._replaced = self._replaced, None
+        for name, value in replaced.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+_HOMES = pytest.StashKey[Homes]()
 
 
 @pytest.fixture(autouse=True)
@@ -260,9 +303,17 @@ _HOST_COMMANDS = pytest.StashKey[HostCommandGuard]()
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_HOST_COMMANDS] = HostCommandGuard()
+    config.stash[_HOMES] = Homes()
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    homes = config.stash.get(_HOMES, None)
+    if homes is not None:
+        # as for the guard below: a session aborted mid-test left it entered
+        try:
+            homes.leave()
+        finally:
+            shutil.rmtree(homes.root, ignore_errors=True)
     guard = config.stash.get(_HOST_COMMANDS, None)
     if guard is not None:
         # A session aborted mid-test (Ctrl-C, ``pytest.exit()``) skips that
@@ -276,9 +327,11 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_setup(item: pytest.Item):
-    # before the item's fixtures, which the inner hooks set up
+    # before the item's fixtures, which the inner hooks set up: the class-
+    # and module-scoped ones this item is the first to ask for included
     if item.get_closest_marker("integration") is None:
         item.config.stash[_HOST_COMMANDS].install()
+        item.config.stash[_HOMES].enter()
     return (yield)
 
 
@@ -288,6 +341,7 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
         return (yield)
     finally:
         # after the item's fixtures are torn down, which may run them too
+        item.config.stash[_HOMES].leave()
         calls = item.config.stash[_HOST_COMMANDS].uninstall()
         if calls:
             pytest.fail(

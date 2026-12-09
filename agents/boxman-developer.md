@@ -508,11 +508,14 @@ Never fire one off silently; ask, or run it in the background and say so.
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and autouse fixtures give every test an empty `HOME` of its own
-  (with `XDG_CONFIG_HOME` inside it) and a per-user cache dir of its own. No
-  test may read or write the real `~/.config/boxman`, neither `boxman.yml`
-  nor the cache, nor anything else under the developer's home: a test that
-  needs a file there writes it into its own `HOME` first. Patch
+  methods, and every test outside the integration tier gets an empty `HOME`
+  of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
+  fixtures is set up, and a per-user cache dir of its own. No such test may
+  read or write the real `~/.config/boxman`, neither `boxman.yml` nor the
+  cache, nor anything else under the developer's home: a test that needs a
+  file there writes it into its own `HOME` first, and a class- or
+  module-scoped fixture keeps its files under `tmp_path_factory`. An
+  `integration` test keeps the `HOME` it was started with. Patch
   `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific cache dir.
 - A test double more than one file uses lives in `tests/fakes/`, imported by
   bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
