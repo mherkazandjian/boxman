@@ -73,6 +73,38 @@ class TestCompatibleUnderPytestCapture:
         assert result.ok
 
 
+class TestInvokesOwnConfigFilesAreNotRead:
+    """
+    invoke reads ``/etc/invoke.yaml`` and ``~/.invoke.yaml`` into every
+    config it builds unless told not to. boxman's commands must behave the
+    same on every machine: a ``run.warn: true`` there made a failing command
+    return instead of raising, so every step that counts on the raise went on
+    as if the command had worked.
+    """
+
+    @pytest.fixture
+    def a_user_invoke_yaml_that_warns(self, tmp_path, monkeypatch):
+        (tmp_path / ".invoke.yaml").write_text("run:\n  warn: true\n")
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+    @pytest.mark.parametrize("entry", ["run", "run_stoppable"])
+    def test_a_failing_command_still_raises(self, entry,
+                                            a_user_invoke_yaml_that_warns):
+        import invoke
+
+        from boxman.utils import shell
+
+        with pytest.raises(invoke.exceptions.UnexpectedExit):
+            getattr(shell, entry)("false", hide=True)
+
+    def test_neither_the_system_nor_the_user_file_is_loaded(self):
+        import invoke
+
+        with patch.object(invoke.Config, "load_base_conf_files") as load:
+            assert shell_run("true", hide=True).ok
+        load.assert_not_called()
+
+
 class TestCommandsMigrationStatic:
     """
     Guard against anyone re-introducing a raw ``invoke.run(`` call in
