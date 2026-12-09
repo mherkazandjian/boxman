@@ -740,6 +740,14 @@ class TestBuildingTheAnswerMedia:
         with shell_answering('git', raises=FileNotFoundError('git')):
             assert guest_os._git_work_tree(str(tmp_path)) is None
 
+    def test_a_git_that_does_not_answer_in_time_is_no_warning(self, tmp_path):
+        """git is given a time limit, so one that hangs (a dead network
+        mount) does not hang the build; running out of it warns of nothing."""
+        with shell_answering(
+                'git', raises=subprocess.TimeoutExpired('git', 30)) as shell:
+            assert guest_os._git_work_tree(str(tmp_path)) is None
+        assert shell.ran('git').kwargs['timeout'] > 0
+
     def test_update_checks_a_new_vms_password_before_anything_else(
             self, tmp_path):
         # review of #271: in update it came after the network reconcile,

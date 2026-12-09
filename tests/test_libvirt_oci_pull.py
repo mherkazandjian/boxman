@@ -495,6 +495,19 @@ class TestInspectOciImage:
         # no blob fetch should have been attempted
         assert all(c[:3] != ["oras", "blob", "fetch"] for c in fake.calls)
 
+    def test_inspect_goes_on_when_the_metadata_cannot_be_fetched(self):
+        """The registry refuses the small blob: the summary is given all the
+        same, without the metadata."""
+        with FakeShell() as shell:
+            shell.on("oras", "manifest", "fetch", stdout=_MANIFEST)
+            shell.on("oras", "blob", "fetch", "--output", "-",
+                     code=1, stderr="Error: blob unknown to registry")
+            summary = inspect_oci_image("reg/repo:tag")
+
+        assert summary["metadata"] is None
+        assert [layer["title"] for layer in summary["layers"]] == [
+            "disk.qcow2", "vmimage.json"]
+
     def test_inspect_empty_ref_raises(self):
         with pytest.raises(ValueError, match="image_ref must be a non-empty string"):
             inspect_oci_image("")

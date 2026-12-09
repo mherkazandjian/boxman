@@ -233,6 +233,18 @@ class TestForceRmtree:
         with pytest.raises(ProvisionError, match="could not remove"):
             BoxmanManager._force_rmtree(str(workspace))
 
+    def test_a_fallback_that_cannot_run_is_that_error_too(
+            self, tmp_path, monkeypatch, fake_shell):
+        """docker failing to start the container at all (exit 125: no
+        daemon, no image) is the same one-line error, not a traceback."""
+        workspace = tmp_path / "workspaces" / "demo"
+        workspace.mkdir(parents=True)
+        monkeypatch.setattr("boxman.manager_parts.flows.shutil.rmtree",
+                            lambda *a, **k: None)
+        fake_shell.on("docker", "run", code=125)
+        with pytest.raises(ProvisionError, match="could not remove"):
+            BoxmanManager._force_rmtree(str(workspace))
+
 
 # --------------------------------------------------------------------------
 # FB-4 — disks are removed only on a confirmed undefine
@@ -2280,6 +2292,21 @@ class TestForceRmtreeExcept:
             self, tmp_path, fake_shell):
         workspace, tree = self._locked(tmp_path)
         fake_shell.on("docker", "run")
+        try:
+            with pytest.raises(ProvisionError, match="could not remove"):
+                BoxmanManager._force_rmtree_except(str(workspace), tree)
+        finally:
+            (workspace / "c1").chmod(0o755)
+
+        assert (workspace / "c1" / "keep.qcow2").exists()
+
+    @unless_root
+    def test_a_fallback_that_fails_is_that_error_too(
+            self, tmp_path, fake_shell):
+        """Its rm exiting non-zero, or docker itself: the same one-line
+        error over what is still there, not a traceback."""
+        workspace, tree = self._locked(tmp_path)
+        fake_shell.on("docker", "run", code=1)
         try:
             with pytest.raises(ProvisionError, match="could not remove"):
                 BoxmanManager._force_rmtree_except(str(workspace), tree)
