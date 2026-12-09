@@ -154,6 +154,12 @@ package, one module each:
   for a block. Use it in place of a patch of a module's `_shell_run`. A
   double refuses a command it does not know with an `AssertionError`, which
   fails the test even where the code under test catches it.
+  `answered_by(fake_shell, run)` does the same for a test that has the
+  fixture. `shell_answering(stdout=, stderr=, code=, raises=)` is a block
+  in which every command has that one answer, in place of a patch with a
+  `return_value`. A double that looks at the head of the line does not see
+  through the `exec` that `run_stoppable` adds: give those commands their
+  answer by words (`fake_shell.on("curl", ...)`), which does.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the
