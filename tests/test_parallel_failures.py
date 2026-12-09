@@ -47,7 +47,14 @@ def _raising_worker():
 
 def _sleeping_worker(seconds):
     import time
-    time.sleep(seconds)
+    # In slices, as a worker waits on a command. A SIGTERM that is handled
+    # just before time.sleep() enters its system call does not interrupt it,
+    # so one long sleep can outlive the deadline of stop_workers(): with a
+    # single sleep(30), the interrupt test took 17 s in 6 of 391 runs (about
+    # 1.5 in 100).
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        time.sleep(0.01)
     return "late"
 
 
