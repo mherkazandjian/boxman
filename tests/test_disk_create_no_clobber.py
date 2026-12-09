@@ -52,6 +52,8 @@ from boxman.providers.libvirt.disk_ownership import (
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from boxman.utils.shell import run as shell_run
+from fakes.shell import FakeShell
+from fakes.shell_doubles import answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -1566,7 +1568,7 @@ class TestTheImageIsWrittenInItsOwnDirectory:
         pytest.param(["cd", "stat"], "", id="cd-and-stat"),
     ])
     def test_the_prefix_goes_to_qemu_img_alone(
-            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forced,
+            self, tmp_path: Path, fake_shell: FakeShell, forced,
             prefix):
         commands = []
 
@@ -1574,7 +1576,7 @@ class TestTheImageIsWrittenInItsOwnDirectory:
             commands.append(cmd)
             return _result()
 
-        monkeypatch.setattr("boxman.providers.libvirt.disk._shell_run", run)
+        answered_by(fake_shell, run)
         target = tmp_path / "wd" / "vm01_data.qcow2"
         # use_sudo as well: create_disk has always kept it off qemu-img
         dm = _dm(use_sudo=True, force_sudo_commands=forced)

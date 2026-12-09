@@ -20,6 +20,7 @@ import pytest
 
 from boxman.providers.libvirt.disk import DiskManager
 from conftest import _result
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -80,11 +81,9 @@ class TestDeadErrorBranches:
                                               tmp_path: Path):
         # the command runs through the shell runner as it is (#215), with
         # warn, so a failure is a result, not a RuntimeError
-        with patch("boxman.providers.libvirt.disk._shell_run",
-                   return_value=_result(ok=False, stderr="x",
-                                        return_code=1)) as run:
+        with shell_answering(code=1, stderr="x") as shell:
             assert dm.create_disk(str(tmp_path / "d.qcow2"), 1024) is None
-        assert run.call_args.kwargs.get("warn") is True
+        assert shell.calls[-1].kwargs.get("warn") is True
 
     def test_attach_disk_failure_returns_false(self, dm: DiskManager):
         with patch.object(dm.virsh, "execute",

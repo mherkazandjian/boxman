@@ -32,6 +32,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from fakes.shell_doubles import shell_answered_by
+
 pytestmark = pytest.mark.unit
 
 DOCKER_DIR = Path(__file__).resolve().parents[1] / "containers" / "docker"
@@ -631,8 +633,7 @@ class TestTheRuntimeSurfacesAStartupFailure:
         rt = self._runtime(tmp_path)
         rt.ready_timeout = 60
         clock = iter(range(1000))
-        with patch("boxman.runtime.docker_compose._shell_run",
-                   side_effect=self._docker(self.DIAGNOSIS)), \
+        with shell_answered_by(self._docker(self.DIAGNOSIS)), \
                 patch("time.sleep") as sleep, \
                 patch("time.monotonic", side_effect=lambda: next(clock)):
             with pytest.raises(RuntimeUnavailable) as err:
@@ -648,8 +649,7 @@ class TestTheRuntimeSurfacesAStartupFailure:
         rt = self._runtime(tmp_path)
         rt.ready_timeout = 1
         clock = iter(x * 0.3 for x in range(100))
-        with patch("boxman.runtime.docker_compose._shell_run",
-                   side_effect=self._docker(None)), \
+        with shell_answered_by(self._docker(None)), \
                 patch("time.sleep"), \
                 patch("time.monotonic", side_effect=lambda: next(clock)):
             with pytest.raises(RuntimeError, match="did not become responsive"):

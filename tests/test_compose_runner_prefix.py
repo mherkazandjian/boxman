@@ -9,15 +9,14 @@ tests pin both for every shape of runner, and that they say the same thing.
 from __future__ import annotations
 
 import shlex
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from boxman.providers.docker_compose.compose_runner import ComposeRunner
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
-
-RUN = "boxman.providers.docker_compose.compose_runner.run"
 
 #: the runner's arguments, its prefix as argv and as a string
 SHAPES = {
@@ -104,9 +103,12 @@ class TestThePrefix:
     def test_a_command_is_the_string_form_and_what_follows(
             self, shape, call, tail, kwargs):
         runner, _argv, base = shape
-        with patch(RUN) as run:
+        with shell_answering() as shell:
             call(runner)
-        run.assert_called_once_with(base + tail, **kwargs)
+        (ran,) = shell.calls
+        assert ran.command == base + tail
+        # as the runner was given it, and the default of boxman's own run()
+        assert ran.kwargs == {**kwargs, "in_stream": False}
 
 
 class TestThePrefixAgainstAnotherFile:
@@ -142,8 +144,8 @@ class TestThePrefixAgainstAnotherFile:
     def test_validation_runs_against_the_candidate(self, call, tail):
         runner = ComposeRunner("proj_stack", "/wd/docker-compose.yml", "/wd",
                                logger=MagicMock())
-        with patch(RUN, return_value=MagicMock(ok=True, stdout="{}")) as run:
+        with shell_answering(stdout="{}") as shell:
             call(runner, "/wd/.candidate")
-        assert run.call_args.args[0] == (
+        assert shell.commands[-1] == (
             "env COMPOSE_PROJECT_NAME= docker compose -p proj_stack "
             "-f /wd/.candidate --project-directory /wd" + tail)

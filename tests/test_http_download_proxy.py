@@ -151,7 +151,7 @@ def proxies(monkeypatch):
 
 
 @pytest.fixture(params=["download_url", "CloudInitTemplate._download_image"])
-def download(request, monkeypatch, tmp_path):
+def download(request, fake_shell, tmp_path):
     """A downloader whose curl fails, so that urllib downloads."""
     if request.param == "download_url":
         fetch = http_download.download_url
@@ -162,17 +162,11 @@ def download(request, monkeypatch, tmp_path):
             provider_config={"use_sudo": False, "uri": "qemu:///system"})
         # download_url since #227, so the same shell
         fetch = template._download_image
-    tried = []
-
-    def downloader_fails(command, **_kwargs):
-        tried.append(command.split()[0])
-        return SimpleNamespace(ok=False)
-
-    monkeypatch.setattr(http_download, "_shell_run", downloader_fails)
+    fake_shell.on("curl", code=1)
 
     def run(url, dst):
         ok = fetch(url, str(dst))
-        assert tried == ["curl"]
+        assert [call.program for call in fake_shell.calls] == ["curl"]
         return ok
 
     return run

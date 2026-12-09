@@ -17,6 +17,8 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError
 from boxman.netlab import shared_bridges
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -111,16 +113,16 @@ def _carries_prefix(cmd: str) -> bool:
 class TestEnsure:
 
     def test_noop_when_empty(self):
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             shared_bridges.ensure(None)
             shared_bridges.ensure({})
-            run.assert_not_called()
+            assert shell.calls == []
 
     def test_creates_missing_bridge(self):
         calls, fake_run = _recorder()          # bridge absent -> created
 
         cfg = {"lab_mgmt": {"bridge": "shared_lab_mgmt"}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=False):
                 shared_bridges.ensure(cfg)
 
@@ -135,7 +137,7 @@ class TestEnsure:
         calls, fake_run = _recorder(bridge_exists=True)
 
         cfg = {"lab_mgmt": {"bridge": "shared_lab_mgmt"}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=False):
                 shared_bridges.ensure(cfg)
 
@@ -148,7 +150,7 @@ class TestEnsure:
         calls, fake_run = _recorder(bridge_exists=True)
 
         cfg = {"lab_mgmt": {"bridge": "br_stp", "stp": True}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=False):
                 shared_bridges.ensure(cfg)
 
@@ -162,12 +164,11 @@ class TestEnsure:
         project sharing the bridge (#162).
         """
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
 
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "stp_state" not in all_cmds
 
     def test_stp_initialised_off_on_a_bridge_boxman_creates(self):
@@ -175,7 +176,7 @@ class TestEnsure:
         calls, fake_run = _recorder()         # absent -> created by this run
 
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
 
@@ -184,12 +185,11 @@ class TestEnsure:
     def test_stp_false_declared_is_still_applied(self):
         """An explicit `stp: false` is an opinion and must be written."""
         cfg = {"lab_mgmt": {"bridge": "br1", "stp": False}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
 
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "stp_state 0" in all_cmds
 
     @pytest.mark.parametrize("value,expected", [
@@ -213,22 +213,21 @@ class TestEnsure:
         surrounding whitespace.
         """
         cfg = {"lab_mgmt": {"bridge": "br1", "stp": value}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
 
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert f"stp_state {expected}" in all_cmds
 
     @pytest.mark.parametrize("value", ["enabled", "maybe", 2, "", []])
     def test_invalid_stp_rejected_before_touching_the_host(self, value):
         """A typo is rejected, and rejected before anything is mutated."""
         cfg = {"lab_mgmt": {"bridge": "br1", "stp": value}}
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             with pytest.raises(ConfigError, match="'stp' must be on or off"):
                 shared_bridges.ensure(cfg)
-            run.assert_not_called()
+            assert shell.calls == []
 
     @staticmethod
     def _fake_run(rule_present=False, docker_user=False):
@@ -255,11 +254,10 @@ class TestEnsure:
         ACCEPT rule is inserted into FORWARD, and the host-global sysctl is
         left untouched."""
         cfg = {"lab_mgmt": {"bridge": "br1"}}  # default disable_netfilter=False
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert ("iptables -t filter -I FORWARD 1 -i br1 -o br1 "
                 "-m physdev --physdev-is-bridged -j ACCEPT") in all_cmds
         assert "bridge-nf-call-iptables" not in all_cmds
@@ -268,41 +266,37 @@ class TestEnsure:
     def test_scoped_rule_idempotent_when_already_present(self):
         """When ``iptables -C`` reports the rule exists, no ``-I`` insert runs."""
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run(rule_present=True)) as run:
+        with shell_answered_by(self._fake_run(rule_present=True)) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "-C FORWARD" in all_cmds       # checked
         assert "-I FORWARD" not in all_cmds   # but not re-inserted
 
     def test_scoped_rule_added_to_docker_user_when_chain_exists(self):
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run(docker_user=True)) as run:
+        with shell_answered_by(self._fake_run(docker_user=True)) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "-I DOCKER-USER 1 -i br1 -o br1" in all_cmds
 
     def test_scoped_rule_skips_docker_user_when_chain_absent(self):
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run(docker_user=False)) as run:
+        with shell_answered_by(self._fake_run(docker_user=False)) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "-I DOCKER-USER" not in all_cmds
 
     def test_disable_netfilter_opt_in_sets_global_and_warns(self, captured_logs):
         """Explicit disable_netfilter: true → host-global sysctl=0, a loud
         warning, and NO scoped FORWARD rule."""
         cfg = {"lab_mgmt": {"bridge": "br1", "disable_netfilter": True}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "bridge-nf-call-iptables" in all_cmds and "echo 0" in all_cmds
         assert "-I FORWARD" not in all_cmds  # global disable, no scoped rule
         assert any("HOST-WIDE" in r.message for r in captured_logs.records)
@@ -319,7 +313,7 @@ class TestEnsure:
         """
         calls, fake_run = _recorder(bridge_exists=True)
         cfg = {"lab_mgmt": {"bridge": "br1", "disable_netfilter": True}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             shared_bridges.ensure(cfg)          # must not raise
 
@@ -336,11 +330,10 @@ class TestEnsure:
         opposite. Same input-class bug as a quoted `stp: "off"`.
         """
         cfg = {"lab_mgmt": {"bridge": "br1", "disable_netfilter": "false"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "bridge-nf-call-iptables" not in all_cmds
         assert "-I FORWARD" in all_cmds          # scoped rule instead
 
@@ -350,22 +343,21 @@ class TestEnsure:
     ])
     def test_disable_netfilter_truthy_spellings_disable(self, value):
         cfg = {"lab_mgmt": {"bridge": "br1", "disable_netfilter": value}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert "bridge-nf-call-iptables" in all_cmds
 
     @pytest.mark.parametrize("value", ["maybe", 2, "", []])
     def test_invalid_disable_netfilter_rejected_before_touching_the_host(
             self, value):
         cfg = {"lab_mgmt": {"bridge": "br1", "disable_netfilter": value}}
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             with pytest.raises(ConfigError,
                                match="'disable_netfilter' must be on or off"):
                 shared_bridges.ensure(cfg)
-            run.assert_not_called()
+            assert shell.calls == []
 
     @pytest.mark.parametrize("key,message", [
         ("stp", "'stp' must be on or off"),
@@ -380,10 +372,10 @@ class TestEnsure:
         do on omission.
         """
         cfg = {"lab_mgmt": {"bridge": "br1", key: None}}
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             with pytest.raises(ConfigError, match=message):
                 shared_bridges.ensure(cfg)
-            run.assert_not_called()
+            assert shell.calls == []
 
     def test_missing_bridge_key_raises(self):
         cfg = {"lab_mgmt": {"stp": False}}  # no 'bridge'
@@ -398,10 +390,10 @@ class TestEnsure:
     ])
     def test_invalid_bridge_names_rejected(self, name):
         cfg = {"lab_mgmt": {"bridge": name}}
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             with pytest.raises(ConfigError, match="invalid bridge name"):
                 shared_bridges.ensure(cfg)
-            run.assert_not_called()  # rejected before any shell-out
+            assert shell.calls == []  # rejected before any shell-out
 
     @pytest.mark.parametrize("name", [
         "a" * 15,               # exactly at the IFNAMSIZ limit
@@ -413,7 +405,7 @@ class TestEnsure:
         _calls, fake_run = _recorder(bridge_exists=True)
 
         cfg = {"lab_mgmt": {"bridge": name}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=False):
                 shared_bridges.ensure(cfg)  # must not raise
 
@@ -423,7 +415,7 @@ class TestEnsure:
         calls, fake_run = _recorder(bridge_exists=True)
 
         cfg = {"lab_mgmt": {"bridge": "br1", "mtu": 9500}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run):
+        with shell_answered_by(fake_run):
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
 
@@ -432,20 +424,19 @@ class TestEnsure:
 
     def test_mtu_not_touched_when_absent(self):
         cfg = {"lab_mgmt": {"bridge": "br1"}}
-        with patch("boxman.netlab.shared_bridges.run",
-                   side_effect=self._fake_run()) as run:
+        with shell_answered_by(self._fake_run()) as shell:
             with patch("pathlib.Path.exists", return_value=True):
                 shared_bridges.ensure(cfg)
-        all_cmds = " | ".join(c.args[0] for c in run.call_args_list)
+        all_cmds = " | ".join(shell.commands)
         assert " mtu " not in all_cmds
 
     @pytest.mark.parametrize("mtu", ["9500", 0, -1, True, 1.5])
     def test_invalid_mtu_rejected(self, mtu):
         cfg = {"lab_mgmt": {"bridge": "br1", "mtu": mtu}}
-        with patch("boxman.netlab.shared_bridges.run") as run:
+        with FakeShell() as shell:
             with pytest.raises(ConfigError, match="'mtu' must be a positive"):
                 shared_bridges.ensure(cfg)
-            run.assert_not_called()
+            assert shell.calls == []
 
 
 class TestHelpers:
@@ -503,7 +494,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         calls, fake_run = _recorder(**recorder_kwargs)
 
         cfg = {"lab": {"bridge": "br_lab", **(entry or {})}}
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("boxman.netlab.shared_bridges._needs_sudo",
                       return_value=needs_sudo), \
                 patch("pathlib.Path.exists", return_value=True):
@@ -570,8 +561,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         for euid, expect_sudo in ((0, False), (1000, True)):
             calls, fake_run = _recorder()
 
-            with patch("boxman.netlab.shared_bridges.run",
-                       side_effect=fake_run), \
+            with shell_answered_by(fake_run), \
                     patch("boxman.netlab.shared_bridges._needs_sudo",
                           _REAL_NEEDS_SUDO), \
                     patch("boxman.netlab.shared_bridges.os.geteuid",
@@ -677,7 +667,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         recorder started honouring `warn`.
         """
         calls, fake_run = _recorder(fails=("ip link add",))
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             with pytest.raises(UnexpectedExit):
                 shared_bridges.ensure({"lab": {"bridge": "br_lab"}})
@@ -693,7 +683,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         would let a failed `tee` complete silently -- passed the whole suite.
         """
         calls, fake_run = _recorder(fails=("tee",))
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=True):
             with pytest.raises(UnexpectedExit):
                 shared_bridges.ensure(
@@ -707,7 +697,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         raising probe would abort before anything could be inserted.
         """
         calls, fake_run = _recorder()          # rule_present=False
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             shared_bridges.ensure({"lab": {"bridge": "br_lab"}})   # must not raise
         bases = [self._base(c) for c in calls]
@@ -727,7 +717,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
             "c": {"bridge": "br_c"},
         }
         calls, fake_run = _recorder()          # all three absent -> created
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             shared_bridges.ensure(cfg)
 
@@ -748,7 +738,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         first one having worked."""
         cfg = {"a": {"bridge": "br_a"}, "b": {"bridge": "br_b"}}
         calls, fake_run = _recorder(fails=("ip link add name br_b",))
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             with pytest.raises(UnexpectedExit):
                 shared_bridges.ensure(cfg)
@@ -811,7 +801,7 @@ class TestDockerRuntimeIsRefused:
 
         calls, fake_run = _recorder()
 
-        with patch("boxman.netlab.shared_bridges.run", side_effect=fake_run), \
+        with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
             mgr.ensure_shared_bridges()   # _needs_sudo -> True via the fixture
 

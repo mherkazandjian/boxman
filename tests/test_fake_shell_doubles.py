@@ -1,6 +1,7 @@
 """
-``fakes.shell_doubles.shell_answered_by``: a test's own double for a host,
-stood where boxman starts a process.
+``fakes.shell_doubles``: a test's own double for a host, stood where boxman
+starts a process (``shell_answered_by``, ``answered_by``), and one answer
+for every command (``shell_answering``).
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ import boxman.utils.shell as boxman_shell
 import conftest
 from boxman.providers.libvirt.import_image import ImageImporter
 from fakes.libvirt_host import FakeHost, Result
-from fakes.shell_doubles import shell_answered_by
+from fakes.shell_doubles import (
+    answered_by,
+    shell_answered_by,
+    shell_answering,
+)
 
 pytest_plugins = ["pytester"]
 
@@ -52,6 +57,22 @@ def test_what_the_command_exits_with_is_the_doubles_answer(result, code):
     with shell_answered_by(lambda command, **kwargs: result):
         got = boxman_shell.run("virsh domstate vm01", warn=True)
     assert (got.return_code, got.ok) == (code, code == 0)
+
+
+@pytest.mark.parametrize("result, ok", [
+    (None, True),
+    (types.SimpleNamespace(), True),
+    (types.SimpleNamespace(ok=True), True),
+    (MagicMock(), True),
+    (types.SimpleNamespace(ok=False), False),
+], ids=["nothing", "an-object-that-says-nothing", "only-ok",
+        "a-mock-told-nothing", "only-ok-false"])
+def test_what_the_double_does_not_say_is_a_command_that_printed_nothing(
+        result, ok):
+    """Many doubles return only what the code under test reads."""
+    with shell_answered_by(lambda command, **kwargs: result):
+        got = boxman_shell.run("virsh list", warn=True)
+    assert (got.ok, got.stdout, got.stderr) == (ok, "", "")
 
 
 def test_a_failure_raises_unless_the_command_was_run_with_warn():
@@ -166,3 +187,73 @@ def test_a_test_whose_double_refused_a_command_fails(pytester):
     assert "FAILED" in text and "::test_with_a_double_that_refuses" in text
     assert ("the fake host cannot run: "
             "virsh -c qemu:///system list --all --name") in text
+
+
+class TestWithTheFixture:
+    """``answered_by``: the same, for a test that has ``fake_shell``."""
+
+    def test_the_double_answers_every_command(self, fake_shell):
+        asked = []
+
+        def run(command, **kwargs):
+            asked.append((command, kwargs.get("warn")))
+            return Result(stdout="vm01\n")
+
+        answered_by(fake_shell, run)
+
+        got = boxman_shell.run("virsh list --name", warn=True)
+
+        assert got.stdout == "vm01\n"
+        assert asked == [("virsh list --name", True)]
+        assert fake_shell.commands == ["virsh list --name"]
+
+    def test_an_answer_given_by_words_comes_before_the_double(
+            self, fake_shell):
+        answered_by(fake_shell,
+                    lambda command, **kwargs: Result(stdout="the double\n"))
+        fake_shell.on("virsh", "list", stdout="the test\n")
+
+        assert boxman_shell.run("virsh list").stdout == "the test\n"
+        assert boxman_shell.run("virsh domstate vm01").stdout == "the double\n"
+
+    def test_a_refusal_is_kept_there_too(self, fake_shell):
+        answered_by(fake_shell, _refuse)
+        assert _importer().check_vm_exists("vm1") is False
+
+        (call,) = fake_shell.unexpected
+        assert isinstance(call.refused, AssertionError)
+        fake_shell.unexpected.clear()
+
+
+class TestOneAnswerForEveryCommand:
+    """``shell_answering``: for the test that gave every command one result,
+    whatever the command was."""
+
+    def test_every_command_prints_and_exits_as_given(self):
+        with shell_answering(stdout="{}", stderr="careful\n") as shell:
+            first = boxman_shell.run("docker compose ps")
+            second = boxman_shell.run("sudo virsh list")
+
+        assert [(got.stdout, got.stderr, got.ok)
+                for got in (first, second)] == [("{}", "careful\n", True)] * 2
+        assert shell.commands == ["docker compose ps", "sudo virsh list"]
+        assert boxman_shell._run.__module__ == "boxman.utils.shell"
+
+    def test_with_nothing_given_every_command_succeeds(self):
+        with shell_answering() as shell:
+            got = boxman_shell.run("anything at all")
+        assert (got.ok, got.stdout, got.stderr) == (True, "", "")
+        assert shell.unexpected == []
+
+    def test_a_failure_raises_unless_the_command_was_run_with_warn(self):
+        with shell_answering(code=3, stderr="no space\n"):
+            got = boxman_shell.run("qemu-img create x", warn=True)
+            with pytest.raises(invoke.exceptions.UnexpectedExit):
+                boxman_shell.run("qemu-img create x")
+        assert (got.return_code, got.stderr) == (3, "no space\n")
+
+    def test_an_exception_for_every_command(self):
+        with shell_answering(raises=OSError("no shell")) as shell:
+            with pytest.raises(OSError, match="no shell"):
+                boxman_shell.run("virsh list", warn=True)
+        assert shell.unexpected == []
