@@ -34,6 +34,7 @@ from boxman.providers.libvirt.guest_clock import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -552,8 +553,7 @@ class TestUnderTheDockerRuntime:
                     "state='connected'/></channel></devices></domain>")
             return _result("Time: 1000\n")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run):
+        with shell_answered_by(run):
             set_guest_clock(virsh, VM, came_back_from="a pause",
                             logger=MagicMock())
 

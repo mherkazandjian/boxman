@@ -17,7 +17,6 @@ import os
 import signal
 import threading
 import time
-from unittest.mock import patch
 
 import pytest
 
@@ -27,6 +26,7 @@ from boxman.providers.libvirt.scan_pool import InOrder, OnceEach
 from boxman.providers.libvirt.session import LibVirtSession, _ChainReads
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -113,8 +113,7 @@ def _session(workers=None) -> LibVirtSession:
 
 
 def _scan(host: Host, workers=None, method="disk_paths_in_use", **kwargs):
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         return getattr(_session(workers), method)(**kwargs)
 
 
@@ -372,8 +371,7 @@ class TestAFailedScanSaysWhy:
 
     @staticmethod
     def _scan(host: Host, provider: dict | None = None):
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             return LibVirtSession(config={"provider": {
                 "libvirt": provider or {}}}).disk_paths_in_use()
 
@@ -588,8 +586,7 @@ class TestAFailedScanSaysWhy:
         record for the caller that keeps the files to name."""
         host = self._host("vm-foreign")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             assert _session().files_in_use([str(tmp_path / "x")]) is None
 
         assert "domain vm-foreign" in str(last_scan_failure())
@@ -895,8 +892,7 @@ class TestFilesInUse:
     def test_many_files_are_asked_about_in_one_scan(self, tmp_path):
         host, files = self._host(tmp_path)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             why = _session().files_in_use(list(files.values()))
 
         listings = [args for args in host.asked("list") if "--all" in args]
@@ -907,8 +903,7 @@ class TestFilesInUse:
     def test_a_file_no_domain_uses_or_that_is_not_there_may_go(self, tmp_path):
         host, files = self._host(tmp_path)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             why = _session().files_in_use([files["free"], files["absent"]])
 
         assert why == {}
@@ -917,8 +912,7 @@ class TestFilesInUse:
         host, files = self._host(tmp_path)
         host.fail.add("domblklist")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             assert _session().files_in_use([files["free"]]) is None
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
@@ -929,8 +923,7 @@ class TestFilesInUse:
         (locked / "overlay").write_bytes(b"x")
         locked.chmod(0)
         try:
-            with patch("boxman.providers.libvirt.commands._shell_run",
-                       side_effect=host.run):
+            with shell_answered_by(host.run):
                 why = _session().files_in_use([str(locked / "overlay")])
         finally:
             locked.chmod(0o700)

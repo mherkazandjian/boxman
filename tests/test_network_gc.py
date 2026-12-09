@@ -16,7 +16,7 @@ attached to it are not mentioned in the config that dropped it.
 from __future__ import annotations
 
 import shlex
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -25,6 +25,7 @@ from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
 from fakes.libvirt_host import Result
+from fakes.shell_doubles import shell_answered_by
 from test_libvirt_net import _installed
 
 pytestmark = pytest.mark.unit
@@ -338,7 +339,6 @@ class TestANetworkLibvirtNoLongerHas:
 # it is on a real host -- a non-zero exit with an error on stderr -- and it
 # travels through VirshCommand.execute's own handling of it.
 
-SHELL_RUN = "boxman.providers.libvirt.commands._shell_run"
 GONE = f"{PREFIX}gone"
 
 
@@ -476,7 +476,7 @@ def _live_manager(provisioned: dict | None = None) -> BoxmanManager:
 
 
 def _prune(mgr: BoxmanManager, host: NetHost) -> dict[str, str]:
-    with patch(SHELL_RUN, side_effect=host.run):
+    with shell_answered_by(host.run):
         return mgr._prune_orphaned_networks(prune=True)
 
 
@@ -579,7 +579,7 @@ def _ask(host: NetHost, call: str, *args):
     session = LibVirtSession(config={"provider": {"libvirt": {
         "use_sudo": False, "uri": "qemu:///system"}}})
     session.manager = MagicMock()
-    with patch(SHELL_RUN, side_effect=host.run):
+    with shell_answered_by(host.run):
         return getattr(session, call)(*args)
 
 
@@ -617,7 +617,7 @@ class TestWhatTheSessionSaysIsAttached:
         through the default, which still answers what it could read."""
         host = NetHost()
         host.fail.add("list")
-        with patch(SHELL_RUN, side_effect=host.run):
+        with shell_answered_by(host.run):
             network = Network(GONE, info={"bridge": {"name": "virbr2"}},
                               assign_new_bridge=False,
                               provider_config={"use_sudo": False})

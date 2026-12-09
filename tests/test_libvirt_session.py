@@ -44,6 +44,7 @@ from boxman.providers.libvirt.session import (
 from conftest import _result, domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -2022,8 +2023,7 @@ class TestAbsenceProbe:
                 return _result(stdout=user_says, ok=user_ok)
             return _result(ok=False, stderr="Could not open")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run):
+        with shell_answered_by(run):
             chains = _session(provider).backing_chains(["/ws/seed.iso"])
         return chains, seen
 
@@ -2493,8 +2493,7 @@ def _overlay_host() -> FakeHost:
 def _chains(host: FakeHost, sources: list[str],
             provider: dict | None = None):
     """``backing_chains(sources)`` with every command answered by *host*."""
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         return _session(provider).backing_chains(sources)
 
 
@@ -2734,8 +2733,7 @@ class TestChainReadThroughLibvirt:
                     code=0 if ok else 1)
             return run(command)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             chains = _session({}).backing_chains([TOP])
         assert chains == ({TOP: [TOP, BASE]} if fallback else None)
         assert bool(_libvirt_asked(host)) is fallback
@@ -2807,8 +2805,7 @@ class TestInUseScanThroughLibvirt:
 
     @staticmethod
     def _scan(host: FakeHost):
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             return _session({}).disk_paths_in_use()
 
     def test_an_unreadable_disk_and_its_base_are_mapped(self):
@@ -3268,8 +3265,7 @@ class TestSnapshotMemoryInUseThroughVirsh:
         """The scan, each overlay's chain read as the overlay alone: the
         fake host answers virsh, not qemu-img."""
         session = _session({})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run), \
+        with shell_answered_by(host.run), \
              patch.object(session, "backing_chains",
                           side_effect=lambda sources: {s: [s]
                                                        for s in sources}):
