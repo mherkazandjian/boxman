@@ -1067,7 +1067,24 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 | `control suspend` / `resume` | `pause` / `unpause` | — |
 | `control start` | `start` | — |
 | `control save` | *(none)* | explains and skips |
+| `snapshot take` / `list` / `restore` / `delete`, `restore` | `commit` and friends (see **Snapshots** below) | not part of a snapshot |
+| `update`, `snapshot log` / `collapse` / `prune`, `storage df` / `trim` / `compact` / `optimize` / `compress-snapshots` | *(none)* | **refused**: one line, exit 2 |
 
+- **What containers cannot do is refused, not passed over in silence.** The
+  sub-commands in the last row work on VMs. On a project whose clusters are
+  all docker-compose each ends at once, before it runs any command, with one
+  line and exit 2:
+
+  ```
+  'storage df' needs storage, which no selected cluster has (web: docker-compose)
+  ```
+
+  In a project that also has VM clusters they go on for the VMs and say one
+  warning for each docker-compose cluster they leave out (`'storage df' needs
+  storage, which web (docker-compose) does not have: skipped`). `snapshot
+  log` prints no log line at all, so it does not print that one. `snapshot
+  prune --cluster <a docker-compose cluster>` is refused as above. To change
+  containers, edit `conf.yml` and run `boxman up`; `update` is for VMs.
 - **Volumes:** a relative `host_path` resolves against the directory holding
   `conf.yml`, and boxman pre-creates it **as you** (left to docker, the daemon
   would create it root-owned). `workdir: <path>` on a box is shorthand for a
@@ -1451,6 +1468,17 @@ Install `oras` and put it on `PATH`.
 The PXE server did not pick up the install. Check the NIC MAC is registered
 there, that the libvirt network is the one its DHCP/TFTP serves, and that
 `--expected-ip` matches the reservation.
+
+### `'<sub-command>' needs <capability>, which no selected cluster has (…)`
+
+The sub-command works only on clusters whose provider can do it, and the
+project (or the cluster named with `--cluster`) has none: the line lists each
+selected cluster with its provider. Nothing was run. `update`, `snapshot
+log` / `collapse` / `prune` and the `storage` verbs (all but `pools`) need a
+VM cluster; for docker-compose clusters use `boxman up` to apply a change and
+`snapshot take` / `list` / `restore` / `delete` for snapshots. A script that
+ran one of these on a containers-only project used to get exit 0 and no
+effect; it now gets exit 2.
 
 ### cloud-init password login fails on Python 3.13 / conda
 
