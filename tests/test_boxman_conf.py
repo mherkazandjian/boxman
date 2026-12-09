@@ -819,7 +819,8 @@ class TestNormalizeOwnership:
         # the whole command: the directory itself, to this user, and with
         # -h, so that a symlink put there is not followed to what it names
         assert fake_shell.ran("chown").command == (
-            f"sudo -n chown -h {os.getuid()}:{os.getgid()} {tmp_path}")
+            f"sudo -n chown -h {os.getuid()}:{os.getgid()} "
+            f"{shlex.quote(str(tmp_path))}")
 
     def test_no_sweep_never_inspects_the_directory_contents(
         self, tmp_path, monkeypatch, fake_shell
