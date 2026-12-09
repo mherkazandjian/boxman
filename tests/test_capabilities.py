@@ -64,6 +64,9 @@ COMPOSE_NAMED = COMPOSE.replace("clusters:\n", "provider:\n  docker-compose: {}\
 TWO_VM_PROVIDERS = (LIBVIRT.replace("clusters:\n", "  virtualbox: {}\nclusters:\n")
                     + _VMS.replace("UNITS", "vms").replace("c1", "c2").replace(
                         "  c2:\n", "  c2:\n    provider: virtualbox\n"))
+#: the same, and VirtualBox's c3 with one VM
+THREE_VM_CLUSTERS = TWO_VM_PROVIDERS + _VMS.replace("UNITS", "vms").replace(
+    "c1", "c3").replace("  c3:\n", "  c3:\n    provider: virtualbox\n")
 #: libvirt's c1 with one VM, docker-compose's c2 with one box
 MIXED = ("version: '2.0'\n" + _HEAD + _LIBVIRT_BLOCK + "clusters:\n"
          + _VMS.replace("UNITS", "boxes") + _BOXES.replace("NAME", "c2"))
@@ -95,6 +98,8 @@ ROWS = [
 ]
 #: the rows docker-compose cannot do
 NOT_COMPOSE = [row for row in ROWS if row.capability != "snapshots"]
+#: the rows that take ``--vms``
+WITH_VMS = [row for row in ROWS if "--vms" in row.flags]
 
 
 def _ids(rows):
@@ -248,16 +253,13 @@ class TestAVMClusterWithoutItBesideOneThatHasIt:
 
     def test_each_cluster_without_it_is_named(
             self, tmp_path, monkeypatch, fake_shell, captured_logs):
-        three = TWO_VM_PROVIDERS + _VMS.replace("UNITS", "vms").replace(
-            "c1", "c3").replace("  c3:\n", "  c3:\n    provider: virtualbox\n")
         row = next(row for row in ROWS if row.typed == "storage df")
-        assert _boxman(tmp_path, monkeypatch, three, row) == 2
+        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row) == 2
         assert _said(captured_logs, logging.ERROR) == [
             "'storage df' needs storage, which c2 (virtualbox), c3 "
             "(virtualbox) do not have: leave them out with --vms"]
 
-    @pytest.mark.parametrize("row", [row for row in ROWS if "--vms" in row.flags],
-                             ids=_ids([row for row in ROWS if "--vms" in row.flags]))
+    @pytest.mark.parametrize("row", WITH_VMS, ids=_ids(WITH_VMS))
     def test_with_the_vms_of_the_other_named_it_is_left_out_and_said_to_be(
             self, tmp_path, monkeypatch, fake_shell, captured_logs, handled, row):
         assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row,
@@ -303,6 +305,47 @@ class TestAVMClusterWithoutItBesideOneThatHasIt:
         assert handled == [row.handler]
         assert _said(captured_logs, logging.WARNING) == []
         assert fake_shell.calls == []
+
+
+class TestTwoVMClustersWithoutItBesideOneThatHasIt:
+    """libvirt's c1, and VirtualBox's c2 and c3. Of the two without it, one
+    can be among the handler's VMs while the other is left out."""
+
+    @pytest.mark.parametrize("row", WITH_VMS, ids=_ids(WITH_VMS))
+    def test_the_one_whose_vm_is_named_is_refused_and_no_other_is_named(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, row):
+        """c3 being left out does not let the handler have c2's VM."""
+        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row,
+                       "--vms", "c2_vm01") == 2
+        assert _said(captured_logs, logging.ERROR) == [
+            f"'{row.typed}' needs {row.capability}, which c2 (virtualbox) "
+            f"does not have: leave it out with {' or '.join(row.flags)}"]
+        assert _said(captured_logs, logging.WARNING) == []
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("row", WITH_VMS, ids=_ids(WITH_VMS))
+    def test_with_the_vm_of_the_one_that_has_it_named_each_other_is_said_once(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, handled, row):
+        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row,
+                       "--vms", "c1_vm01") == 0
+        assert handled == [row.handler]
+        # snapshot log lets no line of the log through
+        warned = [] if row.typed == "snapshot log" else [
+            f"'{row.typed}' needs {row.capability}, which {name} (virtualbox) "
+            f"does not have: skipped" for name in ("c2", "c3")]
+        assert _said(captured_logs, logging.WARNING) == warned
+        assert fake_shell.calls == []
+
+    def test_with_the_vm_of_the_one_that_has_it_named_the_handler_works_on_it_alone(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """The real handler: every command it runs is for the VM of c1."""
+        fake_shell.on("virsh", "snapshot-list")
+        row = next(row for row in ROWS if row.typed == "storage df")
+        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row,
+                       "--vms", "c1_vm01") == 0
+        assert [call.argv[-3:] for call in fake_shell.calls] == [
+            ["snapshot-list", "bprj__pairs__bprj_c1_vm01", "--name"]] * 2
+        assert len(_said(captured_logs, logging.WARNING)) == 2
 
 
 class TestSomeSelectedClusterHasIt:
