@@ -710,8 +710,23 @@ class TestBuildingTheAnswerMedia:
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
         mgr, _tool = self._built(tmp_path)
         warning = mgr.logger.warning.call_args.args[0]
-        assert "is inside the git work tree" in warning
-        assert str(tmp_path) in warning
+        # the top of the work tree, as git names it
+        assert (f"is inside the git work tree "
+                f"{os.path.realpath(tmp_path)};") in warning
+
+    @pytest.mark.skipif(shutil.which('git') is None, reason='needs git')
+    def test_a_git_dir_in_the_environment_names_no_work_tree(
+            self, tmp_path, monkeypatch):
+        """boxman run from a git hook, or with GIT_DIR exported: git would
+        answer for that repository whatever the path it is asked about."""
+        repo = tmp_path / 'repo'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        monkeypatch.setenv('GIT_DIR', str(repo / '.git'))
+        monkeypatch.setenv('GIT_WORK_TREE', str(repo))
+
+        assert guest_os._git_work_tree(str(elsewhere)) is None
 
     def test_an_empty_dot_git_directory_is_no_work_tree(self, tmp_path):
         # review of #271: /tmp/.git, an empty directory on the test host,

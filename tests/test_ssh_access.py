@@ -1268,6 +1268,28 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
         at = ran.argv.index("-F")
         assert ran.argv[at + 1:at + 4] == [config_path, "-t", "cluster_1_vm01"]
         assert ran.kwargs.get("shell", False) is False
+        # from the workspace, with its environment
+        assert ran.kwargs["cwd"] == str(tmp_path)
+        assert ran.kwargs["env"] == {"SSH_CONFIG": config_path}
+
+    def test_boxman_ssh_with_no_ssh_config_is_ssh_t_and_the_host(
+            self, tmp_path):
+        """A workspace whose environment names no SSH_CONFIG: ssh's own
+        configuration, and still a terminal and the host."""
+        from boxman.task_runner import TaskRunner
+
+        runner = TaskRunner({
+            "workspace": {"workdir": str(tmp_path)},
+            "clusters": {"cluster_1": {"workdir": str(tmp_path),
+                                       "vms": {"vm01": {}}}},
+        }, cluster_name="cluster_1")
+        runner._env = {}
+        runner._workspace_vars = {}
+
+        with shell_answering("ssh") as shell:
+            assert runner.ssh_to_host("cluster_1_vm01") == 0
+
+        assert shell.ran("ssh").argv == ["ssh", "-t", "cluster_1_vm01"]
 
 
 class TestTheContainersOwnSshConfig:

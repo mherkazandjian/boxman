@@ -16,10 +16,11 @@ from fakes.shell_doubles import shell_answering
 
 
 def _answer_a_task_run(shell: FakeShell) -> None:
-    """Have every command of a task run succeed and print nothing: the
-    sourcing of the workspace's env file, which then sets nothing, and the
-    task's own command, which is whatever the test's config makes it."""
-    shell.on(when=lambda call: True)
+    """Answers for the two commands a task run starts here, and for no
+    other: the workspace's env file is sourced, and sets nothing; the
+    task's own command, an ``ansible``, succeeds."""
+    shell.on("source")
+    shell.on("ansible")
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +312,10 @@ class TestTaskRunner:
         assert exit_code == 0
         called_cmd = fake_shell.commands[-1]
         assert called_cmd == 'ansible all -m ansible.builtin.shell -a whoami'
+        # run from the workspace, with what its env file gives ansible
+        ran = fake_shell.calls[-1]
+        assert ran.kwargs["cwd"] == str(tmp_path)
+        assert ran.kwargs["env"] == runner.env
 
     def test_run_command_adhoc_with_ansible_flags(self, fake_shell, basic_config, tmp_path):
         _answer_a_task_run(fake_shell)
@@ -438,7 +443,9 @@ class TestTaskRunnerFlagsPassing:
         config["tasks"][name] = {"description": name, "command": command}
 
     def _run(self, config, task_name, extra_args=None, task_flags=None):
-        with shell_answering() as shell:     # as _answer_a_task_run()
+        # every command succeeds and prints nothing: the sourcing of the
+        # env file, and the task's own, which is whatever the config makes it
+        with shell_answering() as shell:
             runner = TaskRunner(config)
             runner.run(task_name, extra_args=extra_args, task_flags=task_flags)
             return shell.commands[-1]
@@ -750,7 +757,8 @@ class TestRunTaskArgparseMisclassification:
 
     def _run_task(self, manager, cli_args):
         """Invoke run_task and return the command string passed to subprocess."""
-        with shell_answering() as shell:     # as _answer_a_task_run()
+        # every command succeeds, as in TestTaskRunnerFlagsPassing._run()
+        with shell_answering() as shell:
             manager.run_task(cli_args)
             return shell.commands[-1]
 

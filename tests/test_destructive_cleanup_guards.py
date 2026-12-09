@@ -2270,8 +2270,8 @@ class TestForceRmtreeExcept:
 
         assert _left(workspace) == ["c1", "c1/keep.qcow2"]
         [argv] = asked
-        assert argv[:6] == ["docker", "run", "--rm", "-v",
-                            f"{real}:/cleanup", "alpine"]
+        assert argv[:9] == ["docker", "run", "--rm", "-v",
+                            f"{real}:/cleanup", "alpine", "rm", "-rf", "--"]
         assert sorted(argv[argv.index("--") + 1:]) == [
             "/cleanup/c1/drop.qcow2", "/cleanup/c1/sub"]
 

@@ -152,6 +152,10 @@ class TestVBoxManageCommand:
             "clonevm", "src", name="dst", register=True, uuid=None, live=False)
         # --name dst present, --register bare, uuid/live skipped
         assert built == "VBoxManage clonevm src --name dst --register"
+        # an underscore in a keyword is the dash of the flag
+        assert cmd.build_command("snapshot", "vm1", "take", "s1",
+                                 live_snapshot=True) == (
+            "VBoxManage snapshot vm1 take s1 --live-snapshot")
 
     def test_build_command_quotes_all_data_tokens_once(self):
         binary = "/opt/VirtualBox Tools/VBoxManage"
