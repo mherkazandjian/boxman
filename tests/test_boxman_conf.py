@@ -16,6 +16,7 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError
 from boxman.manager import BoxmanManager
 from boxman.scripts.app import load_boxman_config
+from fakes.shell_doubles import answered_by
 
 
 class TestBoxmanConfOverride:
@@ -725,7 +726,7 @@ class TestNormalizeOwnership:
     fixes stale root-owned entries inside otherwise-user-writable
     workdirs without escalating to sudo when not strictly needed."""
 
-    def test_clean_user_owned_tree_is_a_noop(self, tmp_path, monkeypatch):
+    def test_clean_user_owned_tree_is_a_noop(self, tmp_path, fake_shell):
         """No foreign entries → no unlink, no sudo, nothing logged."""
         (tmp_path / "a.txt").write_text("hi")
         (tmp_path / "sub").mkdir()
@@ -734,8 +735,7 @@ class TestNormalizeOwnership:
         mgr = BoxmanManager()
 
         run_calls: list = []
-        monkeypatch.setattr("boxman.manager_parts.images.run",
-                            _fake_run(calls=run_calls))
+        answered_by(fake_shell, _fake_run(calls=run_calls))
         mgr._normalize_ownership(str(tmp_path))
 
         # No sudo invoked.
@@ -745,7 +745,7 @@ class TestNormalizeOwnership:
         assert (tmp_path / "sub" / "b.txt").exists()
 
     def test_foreign_owned_file_is_unlinked_no_sudo(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """Stale root-owned file inside user-writable dir → unlinked
         directly, no sudo escalation."""
@@ -755,8 +755,7 @@ class TestNormalizeOwnership:
         mgr = BoxmanManager()
 
         run_calls: list = []
-        monkeypatch.setattr("boxman.manager_parts.images.run",
-                            _fake_run(calls=run_calls))
+        answered_by(fake_shell, _fake_run(calls=run_calls))
 
         # Pretend the file is owned by uid=0 (root) by patching scandir
         # to return an entry whose stat reports st_uid=0.
@@ -794,7 +793,7 @@ class TestNormalizeOwnership:
         assert all("sudo" not in c for c in run_calls), run_calls
 
     def test_unwritable_dir_is_repaired_without_recursing(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """An unwritable workdir is repaired by chowning the directory
         itself, never recursively: ``chown -R`` would rewrite the ownership
@@ -803,8 +802,7 @@ class TestNormalizeOwnership:
 
         run_calls: list = []
 
-        monkeypatch.setattr("boxman.manager_parts.images.run",
-                            _fake_run(calls=run_calls))
+        answered_by(fake_shell, _fake_run(calls=run_calls))
         # Pretend the dir is not writable.
         monkeypatch.setattr(
             "boxman.manager_parts.images.os.access",
@@ -820,7 +818,7 @@ class TestNormalizeOwnership:
         assert not any("-R" in c for c in run_calls), run_calls
 
     def test_no_sweep_never_inspects_the_directory_contents(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """``sweep_foreign=False`` is the CLI startup pre-create pass: it
         must not scan the workdir at all, let alone remove anything from
@@ -834,8 +832,7 @@ class TestNormalizeOwnership:
         def _explode(_path):
             raise AssertionError("the directory contents must not be scanned")
 
-        monkeypatch.setattr("boxman.manager_parts.images.run",
-                            _fake_run(calls=run_calls))
+        answered_by(fake_shell, _fake_run(calls=run_calls))
         monkeypatch.setattr(
             "boxman.manager_parts.images.os.scandir", _explode)
         # Not writable, so the directory-only repair still has to run.
@@ -851,15 +848,14 @@ class TestNormalizeOwnership:
         assert not any("-R" in c for c in run_calls), run_calls
 
     def test_sudo_failure_raises_with_actionable_message(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """When the cheap path can't run AND sudo fails, the user gets
         a copy-pasteable fix command in the exception."""
         mgr = BoxmanManager()
 
-        monkeypatch.setattr(
-            "boxman.manager_parts.images.run",
-            _fake_run(fail=True, stderr="sudo: a password is required\n"))
+        answered_by(fake_shell, _fake_run(
+            fail=True, stderr="sudo: a password is required\n"))
         monkeypatch.setattr(
             "boxman.manager_parts.images.os.access",
             lambda p, mode: False,
@@ -919,7 +915,7 @@ class TestNormalizeOwnership:
             "boxman.manager_parts.images.os.scandir", _fake_scandir)
 
     def test_foreign_disk_is_preserved_not_unlinked(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """The FB-1 regression: a root-owned VM disk must survive the sweep.
 
@@ -935,8 +931,7 @@ class TestNormalizeOwnership:
         mgr = BoxmanManager()
         run_calls: list = []
 
-        monkeypatch.setattr("boxman.manager_parts.images.run",
-                            _fake_run(calls=run_calls))
+        answered_by(fake_shell, _fake_run(calls=run_calls))
         self._scandir_reports_everything_foreign(monkeypatch)
 
         mgr._normalize_ownership(str(tmp_path))
@@ -948,7 +943,7 @@ class TestNormalizeOwnership:
         assert not any("-R" in c for c in run_calls), run_calls
 
     def test_foreign_directory_and_its_disks_are_preserved(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """A foreign-owned *directory* is never removed recursively.
 
@@ -962,7 +957,7 @@ class TestNormalizeOwnership:
 
         mgr = BoxmanManager()
 
-        monkeypatch.setattr("boxman.manager_parts.images.run", _fake_run())
+        answered_by(fake_shell, _fake_run())
         self._scandir_reports_everything_foreign(monkeypatch)
 
         mgr._normalize_ownership(str(tmp_path))
@@ -970,7 +965,7 @@ class TestNormalizeOwnership:
         assert subdir.is_dir(), "the foreign directory was removed"
         assert nested_disk.exists(), "a disk inside it was removed"
 
-    def test_stale_seed_iso_is_still_removed(self, tmp_path, monkeypatch):
+    def test_stale_seed_iso_is_still_removed(self, tmp_path, monkeypatch, fake_shell):
         """The allowlisted build artifacts are still swept, so genisoimage
         can recreate a seed ISO it would otherwise fail to truncate."""
         stale = tmp_path / "seed.iso"
@@ -982,7 +977,7 @@ class TestNormalizeOwnership:
 
         mgr = BoxmanManager()
 
-        monkeypatch.setattr("boxman.manager_parts.images.run", _fake_run())
+        answered_by(fake_shell, _fake_run())
         self._scandir_reports_everything_foreign(monkeypatch)
 
         mgr._normalize_ownership(str(tmp_path))
@@ -991,7 +986,7 @@ class TestNormalizeOwnership:
         assert not rendered.exists()
         assert disk.exists()
 
-    def test_failed_chown_leaves_the_disk_intact(self, tmp_path, monkeypatch):
+    def test_failed_chown_leaves_the_disk_intact(self, tmp_path, monkeypatch, fake_shell):
         """If the ownership repair fails there is still no deletion: the
         entry is left exactly as it was."""
         disk = tmp_path / "node01.qcow2"
@@ -999,9 +994,8 @@ class TestNormalizeOwnership:
 
         mgr = BoxmanManager()
 
-        monkeypatch.setattr(
-            "boxman.manager_parts.images.run",
-            _fake_run(fail=True, stderr="sudo: a password is required\n"))
+        answered_by(fake_shell, _fake_run(
+            fail=True, stderr="sudo: a password is required\n"))
         self._scandir_reports_everything_foreign(monkeypatch)
 
         # The directory itself is writable, so only the entry repair fails —
@@ -1011,7 +1005,7 @@ class TestNormalizeOwnership:
         assert disk.exists()
         assert disk.read_bytes() == b"disk"
 
-    def test_only_regular_files_are_ever_unlinked(self, tmp_path, monkeypatch):
+    def test_only_regular_files_are_ever_unlinked(self, tmp_path, monkeypatch, fake_shell):
         """Carrying an allowlisted *name* is not enough — the entry also has
         to be a regular file. A symlink, fifo or socket named ``seed.iso``
         must be preserved, not unlinked."""
@@ -1025,7 +1019,7 @@ class TestNormalizeOwnership:
 
         mgr = BoxmanManager()
 
-        monkeypatch.setattr("boxman.manager_parts.images.run", _fake_run())
+        answered_by(fake_shell, _fake_run())
         self._scandir_reports_everything_foreign(monkeypatch)
 
         mgr._normalize_ownership(str(tmp_path))
@@ -1035,7 +1029,7 @@ class TestNormalizeOwnership:
         assert disk.exists()
 
     def test_an_entry_that_cannot_be_inspected_is_preserved(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, fake_shell
     ):
         """If the kind of an entry cannot be established, it is preserved —
         an unreadable entry must never be treated as a disposable file."""
@@ -1044,7 +1038,7 @@ class TestNormalizeOwnership:
 
         mgr = BoxmanManager()
 
-        monkeypatch.setattr("boxman.manager_parts.images.run", _fake_run())
+        answered_by(fake_shell, _fake_run())
         self._scandir_reports_everything_foreign(
             monkeypatch, unstattable={"seed.iso"})
 
@@ -1060,7 +1054,7 @@ class TestEnsureWritableDir:
     sites above: not a stub that never raised, but no test at all (#182)."""
 
     def test_sudo_mkdir_failure_raises_with_actionable_message(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, monkeypatch, fake_shell):
         """A parent nobody can write to, and sudo refused too: the caller
         gets a PermissionError naming the directory, not invoke's
         UnexpectedExit escaping through the typed-error boundary."""
@@ -1072,10 +1066,9 @@ class TestEnsureWritableDir:
 
         monkeypatch.setattr("boxman.manager_parts.images.os.makedirs", _refuse)
         run_calls: list = []
-        monkeypatch.setattr(
-            "boxman.manager_parts.images.run",
-            _fake_run(fail=True, stderr="sudo: a password is required\n",
-                      calls=run_calls))
+        answered_by(fake_shell, _fake_run(
+            fail=True, stderr="sudo: a password is required\n",
+            calls=run_calls))
 
         with pytest.raises(PermissionError, match="even with sudo") as exc_info:
             mgr._ensure_writable_dir(target)
@@ -1085,7 +1078,7 @@ class TestEnsureWritableDir:
         assert target in str(exc_info.value)
 
     def test_in_container_mkdir_failure_is_a_warning_not_an_error(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         """Under a non-local runtime the directory is also created inside
         the container. That mkdir failing is logged and stepped over — the
         host directory is usable — rather than aborting the command."""
@@ -1097,10 +1090,9 @@ class TestEnsureWritableDir:
             f"docker exec boxman-libvirt bash -c {shlex.quote(cmd)}")
         mgr._runtime_instance = runtime
         run_calls: list = []
-        monkeypatch.setattr(
-            "boxman.manager_parts.images.run",
-            _fake_run(fail=True, stderr="mkdir: cannot create directory\n",
-                      calls=run_calls))
+        answered_by(fake_shell, _fake_run(
+            fail=True, stderr="mkdir: cannot create directory\n",
+            calls=run_calls))
 
         mgr._ensure_writable_dir(str(tmp_path))   # must not raise
 
