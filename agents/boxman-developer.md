@@ -524,7 +524,10 @@ Never fire one off silently; ask, or run it in the background and say so.
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
   what ran (`fake_shell.ran("virt-install").command`). A command the test gave
-  no answer for fails it. Do not patch a module's own name for the shell
+  no answer for fails it, and so does one its answer refuses with an
+  `AssertionError`, even where the code under test catches the exception;
+  any other exception an answer raises is what running the command raised.
+  Do not patch a module's own name for the shell
   function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
   the name is renamed or merged. Many older files still do; move one over when
   you change it. `tests/README.md` has the details.

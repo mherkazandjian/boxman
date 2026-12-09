@@ -30,8 +30,11 @@ def shell_answered_by(run: Callable[..., Any]) -> Iterator[FakeShell]:
             and ``stderr`` and ``return_code`` or ``ok`` as far as it has
             them; or raises, as a command that cannot be run does.
 
-    The double decides what a command it does not know does: the ones here
-    fail the test.
+    A double refuses a command it does not know with an ``AssertionError``,
+    as the ones here do. The fake shell keeps a refusal (``fakes.shell``,
+    ``REFUSALS``), so the test fails at the end of the block even when the
+    code under test caught it. Anything else *run* raises is what running
+    the command raised: an ``OSError`` for a program that is not there.
     """
     def answer(call: Call) -> Answer:
         result = run(call.command, **call.kwargs)

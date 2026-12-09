@@ -96,6 +96,12 @@ def test_the_disk_is_made_before_the_install(fake_shell):
 - A command no answer was given for fails the test at once, naming it. It
   is not run, and it is never answered as though it had worked. If the
   code under test swallows the failure, the test fails when it ends.
+- An answer can refuse its command: an `AssertionError`, or `pytest.fail`,
+  out of what `does=` calls, or given as `raises=`. It is raised where the
+  command was run, and the call is kept in `unexpected` with what refused it
+  (`call.refused`), so the test fails when it ends even if the code under
+  test caught it. Any other exception an answer raises is what running the
+  command raised: an `OSError` for a program that is not there, a timeout.
 - It fails as the real runner does: `invoke.exceptions.UnexpectedExit`
   unless the command was run with `warn=True`, `CalledProcessError` with
   `check=True`.
@@ -145,7 +151,9 @@ package, one module each:
 - `fakes.shell_doubles` — `shell_answered_by(run)`: stands a test's own
   double that takes a command line and returns what it prints and exits
   with (`FakeHost.run`, or one a file keeps for itself) at the fake shell,
-  for a block. Use it in place of a patch of a module's `_shell_run`.
+  for a block. Use it in place of a patch of a module's `_shell_run`. A
+  double refuses a command it does not know with an `AssertionError`, which
+  fails the test even where the code under test catches it.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the
