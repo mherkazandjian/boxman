@@ -42,7 +42,7 @@ from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
 from fakes.shell import FakeShell
-from fakes.shell_doubles import shell_answered_by
+from fakes.shell_doubles import shell_answered_by, shell_answering
 from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
@@ -710,8 +710,23 @@ class TestBuildingTheAnswerMedia:
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
         mgr, _tool = self._built(tmp_path)
         warning = mgr.logger.warning.call_args.args[0]
-        assert "is inside the git work tree" in warning
-        assert str(tmp_path) in warning
+        # the top of the work tree, as git names it
+        assert (f"is inside the git work tree "
+                f"{os.path.realpath(tmp_path)};") in warning
+
+    @pytest.mark.skipif(shutil.which('git') is None, reason='needs git')
+    def test_a_git_dir_in_the_environment_names_no_work_tree(
+            self, tmp_path, monkeypatch):
+        """boxman run from a git hook, or with GIT_DIR exported: git would
+        answer for that repository whatever the path it is asked about."""
+        repo = tmp_path / 'repo'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        monkeypatch.setenv('GIT_DIR', str(repo / '.git'))
+        monkeypatch.setenv('GIT_WORK_TREE', str(repo))
+
+        assert guest_os._git_work_tree(str(elsewhere)) is None
 
     def test_an_empty_dot_git_directory_is_no_work_tree(self, tmp_path):
         # review of #271: /tmp/.git, an empty directory on the test host,
@@ -722,9 +737,16 @@ class TestBuildingTheAnswerMedia:
         mgr.logger.warning.assert_not_called()
 
     def test_no_git_is_no_warning(self, tmp_path):
-        with patch.object(guest_os.subprocess, 'run',
-                          side_effect=FileNotFoundError('git')):
+        with shell_answering('git', raises=FileNotFoundError('git')):
             assert guest_os._git_work_tree(str(tmp_path)) is None
+
+    def test_a_git_that_does_not_answer_in_time_is_no_warning(self, tmp_path):
+        """git is given a time limit, so one that hangs (a dead network
+        mount) does not hang the build; running out of it warns of nothing."""
+        with shell_answering(
+                'git', raises=subprocess.TimeoutExpired('git', 30)) as shell:
+            assert guest_os._git_work_tree(str(tmp_path)) is None
+        assert shell.ran('git').kwargs['timeout'] > 0
 
     def test_update_checks_a_new_vms_password_before_anything_else(
             self, tmp_path):

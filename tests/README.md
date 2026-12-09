@@ -86,6 +86,12 @@ def test_the_disk_is_made_before_the_install(fake_shell):
   answer is withdrawn at its end. `when=` narrows an answer: it is asked
   about one command at a time, with `call.argv` that command, so on a line
   of several it is asked about the command the words are, not the first.
+- What a command prints (`stdout=`, `stderr=`, or what `does=` returns) is
+  text, or the bytes themselves. Bytes come back as the real call hands
+  them back: unchanged from a `subprocess.run` that did not ask for text;
+  decoded with the call's `encoding` and `errors`, and every newline made
+  `\n`, from one that did; and from boxman's own runner as invoke decodes
+  them, which replaces what does not decode.
 - What wraps a command is taken off before it is matched and kept on the
   call (`call.wrappers`, `call.sudo`, `call.container`): `exec`, `sudo`,
   `docker exec <container>`, `sh -c`. A command is found inside a line of
@@ -157,9 +163,14 @@ package, one module each:
   `answered_by(fake_shell, run)` does the same for a test that has the
   fixture. `shell_answering(stdout=, stderr=, code=, raises=)` is a block
   in which every command has that one answer, in place of a patch with a
-  `return_value`. A double that looks at the head of the line does not see
-  through the `exec` that `run_stoppable` adds: give those commands their
-  answer by words (`fake_shell.on("curl", ...)`), which does.
+  `return_value`. Each takes the words of a command first, as `on()` does
+  (`shell_answering("oras", "push", stdout=...)`), and then answers those
+  commands only: anything else boxman runs fails the test. A double written
+  for `subprocess.run` is given the command's words in place of its line
+  with `argv=True`, and they stay the same when its caller moves to
+  boxman's own `run()`. A double that looks at the head of the line does
+  not see through the `exec` that `run_stoppable` adds: give those commands
+  their answer by words (`fake_shell.on("curl", ...)`), which does.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the

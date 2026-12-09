@@ -6,6 +6,7 @@ for every command (``shell_answering``).
 
 from __future__ import annotations
 
+import subprocess
 import types
 from unittest.mock import MagicMock
 
@@ -239,6 +240,13 @@ class TestOneAnswerForEveryCommand:
         assert shell.commands == ["docker compose ps", "sudo virsh list"]
         assert boxman_shell._run.__module__ == "boxman.utils.shell"
 
+    def test_what_every_command_prints_can_be_bytes(self):
+        with shell_answering(stdout=b"\xff\x00", stderr=b"\x89"):
+            done = _as_boxman(
+                "done = subprocess.run(['oras', 'pull'],"
+                " capture_output=True)")["done"]
+        assert (done.stdout, done.stderr) == (b"\xff\x00", b"\x89")
+
     def test_with_nothing_given_every_command_succeeds(self):
         with shell_answering() as shell:
             got = boxman_shell.run("anything at all")
@@ -257,3 +265,106 @@ class TestOneAnswerForEveryCommand:
             with pytest.raises(OSError, match="no shell"):
                 boxman_shell.run("virsh list", warn=True)
         assert shell.unexpected == []
+
+
+def _as_boxman(source: str) -> dict:
+    """Run *source* as a module of boxman would."""
+    scope = {"__name__": "boxman.providers.libvirt.somewhere",
+             "subprocess": subprocess}
+    exec(source, scope)
+    return scope
+
+
+class TestOnlyTheCommandsThatAreTheWords:
+    """Given the words of a command, as ``FakeShell.on`` takes them, each
+    helper answers those commands and no other."""
+
+    @staticmethod
+    def _pushed(command, **kwargs):
+        return Result(stdout="pushed\n")
+
+    def test_a_double_for_a_block(self):
+        with pytest.raises(pytest.fail.Exception, match="skopeo login"):
+            with shell_answered_by(self._pushed, "oras", "push"):
+                assert boxman_shell.run("oras push r/i d.qcow2").stdout == "pushed\n"
+                boxman_shell.run("skopeo login r.example")
+
+    def test_a_double_for_the_fixture(self, fake_shell):
+        answered_by(fake_shell, self._pushed, "oras", "push")
+        assert boxman_shell.run("oras push r/i d.qcow2").stdout == "pushed\n"
+        with pytest.raises(pytest.fail.Exception, match="oras pull r/i"):
+            boxman_shell.run("oras pull r/i")
+        fake_shell.unexpected.clear()
+
+    def test_one_answer(self):
+        with pytest.raises(pytest.fail.Exception, match="skopeo login"):
+            with shell_answering("oras", "push", stdout="pushed\n") as shell:
+                assert boxman_shell.run("oras push r/i d.qcow2").stdout == "pushed\n"
+                assert shell.ran("oras", "push").argv[-1] == "d.qcow2"
+                boxman_shell.run("skopeo login r.example")
+
+
+class TestADoubleWrittenForSubprocessRun:
+    """``argv=True``: it is given the command's words, and says what the
+    command exited with as ``subprocess`` does."""
+
+    @staticmethod
+    def _oras(asked, returncode=0, stdout="out", stderr="err"):
+        def run(argv, **kwargs):
+            asked.append((argv, kwargs))
+            return types.SimpleNamespace(
+                returncode=returncode, stdout=stdout, stderr=stderr)
+        return run
+
+    def test_it_is_given_the_words_and_how_the_command_was_run(self):
+        asked = []
+        with shell_answered_by(self._oras(asked, returncode=3), "oras",
+                               argv=True):
+            done = _as_boxman(
+                "done = subprocess.run(['oras', 'pull', 'r/i'],"
+                " capture_output=True, text=True)")["done"]
+
+        assert (done.returncode, done.stdout, done.stderr) == (3, "out", "err")
+        assert asked == [(["oras", "pull", "r/i"],
+                          {"capture_output": True, "text": True})]
+
+    def test_the_words_are_the_same_when_the_command_goes_through_the_shell(
+            self):
+        """So the double stays as it is when its caller moves from
+        ``subprocess.run`` to boxman's own ``run()``."""
+        asked = []
+        with shell_answered_by(self._oras(asked), "oras", argv=True):
+            got = boxman_shell.run("sudo oras pull 'r/my image'", hide=True)
+
+        assert [argv for argv, _kwargs in asked] == [
+            ["oras", "pull", "r/my image"]]
+        assert (got.return_code, got.stdout) == (0, "out")
+
+    def test_with_the_fixture(self, fake_shell):
+        asked = []
+        answered_by(fake_shell, self._oras(asked), "docker", "run", argv=True)
+        _as_boxman("subprocess.run(['docker', 'run', '--rm', 'alpine'])")
+        assert [argv for argv, _kwargs in asked] == [
+            ["docker", "run", "--rm", "alpine"]]
+
+    def test_bytes_it_says_the_command_printed_are_what_it_printed(self):
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, b"out\n", b"")
+
+        with shell_answered_by(run, argv=True):
+            done = _as_boxman(
+                "done = subprocess.run(['uname'], capture_output=True)")["done"]
+        assert (done.stdout, done.stderr) == (b"out\n", b"")
+
+    def test_bytes_that_are_not_text_come_back_unchanged(self):
+        """As it was found on #330: they were decoded on their way through
+        the fake shell, which raised where the real call returns them."""
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, b"\xff\x00\x89PNG", b"")
+
+        with shell_answered_by(run, "oras", argv=True):
+            done = _as_boxman(
+                "done = subprocess.run(['oras', 'blob', 'fetch', 'r@d',"
+                " '--output', '-'], capture_output=True)")["done"]
+        assert (done.stdout, done.stderr) == (b"\xff\x00\x89PNG", b"")

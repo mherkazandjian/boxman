@@ -958,11 +958,10 @@ class TestManagerDestroyRuntimeCleanup:
 
     # the path is made up: whether it is there is scripted as the one strict
     # lookup that answers every gate (#221 review R4, R4a)
-    @patch("boxman.manager_parts.flows.subprocess.run")
     @patch("boxman.manager_parts.flows.shutil.rmtree")
     @patch("boxman.manager_parts.flows.FlowsMixin._lookup")
     def test_docker_fallback_when_boxman_dir_survives_rmtree(
-        self, mock_lookup, mock_rmtree, mock_subprocess_run
+        self, mock_lookup, mock_rmtree, fake_shell
     ):
         """When shutil.rmtree leaves root-owned dirs behind, the manager
         should use a throwaway docker container to clean them up."""
@@ -987,23 +986,24 @@ class TestManagerDestroyRuntimeCleanup:
         # 3. _force_rmtree post-shutil.rmtree check → still there
         # 4. _force_rmtree final check → gone (docker cleaned it)
         mock_lookup.side_effect = [_A_DIRECTORY] * 3 + [None]
+        fake_shell.on("docker", "run")
 
         mgr.destroy_runtime(self._make_cli_args())
 
         # shutil.rmtree called twice: initial attempt + after docker cleanup
         assert mock_rmtree.call_count == 2
-        # docker run called with alpine rm -rf
-        mock_subprocess_run.assert_called_once()
-        docker_cmd = mock_subprocess_run.call_args[0][0]
-        assert "docker" == docker_cmd[0]
-        assert "alpine" in docker_cmd
-        assert "/cleanup/*" in docker_cmd[-1]
+        # docker run called with alpine rm -rf: the whole command, since
+        # each word of it decides what is removed, and from where. The line
+        # for sh takes the hidden entries too, and never fails the cleanup.
+        assert fake_shell.ran("docker", "run").argv == [
+            "docker", "run", "--rm",
+            "-v", f"{os.path.realpath('/tmp/proj/.boxman')}:/cleanup",
+            "alpine", "sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* || true"]
 
-    @patch("boxman.manager_parts.flows.subprocess.run")
     @patch("boxman.manager_parts.flows.shutil.rmtree")
     @patch("boxman.manager_parts.flows.FlowsMixin._lookup")
     def test_no_docker_fallback_when_rmtree_succeeds(
-        self, mock_lookup, mock_rmtree, mock_subprocess_run
+        self, mock_lookup, mock_rmtree, fake_shell
     ):
         """When shutil.rmtree fully removes .boxman, no docker fallback."""
         from boxman.manager import BoxmanManager
@@ -1030,7 +1030,7 @@ class TestManagerDestroyRuntimeCleanup:
         mgr.destroy_runtime(self._make_cli_args())
 
         assert mock_rmtree.call_count == 1
-        mock_subprocess_run.assert_not_called()
+        assert fake_shell.calls == []
 
     @patch("builtins.input", return_value="n")
     def test_prompt_aborts_on_no(self, mock_input):
