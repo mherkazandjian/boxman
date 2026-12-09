@@ -1480,6 +1480,21 @@ VM cluster; for docker-compose clusters use `boxman up` to apply a change and
 ran one of these on a containers-only project used to get exit 0 and no
 effect; it now gets exit 2.
 
+The line has a second form, when some VM cluster can do it and another,
+with VMs among those selected, cannot (a VirtualBox cluster beside a libvirt
+one):
+
+```
+'storage df' needs storage, which c2 (virtualbox) does not have: leave it out with --vms
+```
+
+Nothing was run there either: the sub-command would have worked on that
+cluster's VMs too. Name the VMs to act on, cluster-qualified (`--vms
+c1_vm01`; a bare `vm01` matches in every cluster), and the cluster left out
+gets one warning; or, where the line offers it, `--cluster c1`. The line
+names only the flags the sub-command takes. `update` and `restore` take
+neither and say so: they cannot run on such a project.
+
 ### cloud-init password login fails on Python 3.13 / conda
 
 Recent boxman hashes cloud-init passwords with `passlib`; older versions used

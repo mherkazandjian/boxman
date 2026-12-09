@@ -691,8 +691,8 @@ def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
                                    capability: str) -> None:
     """
     End a sub-command that needs *capability* when the provider of no
-    selected cluster has it, and say which clusters it leaves out when only
-    some lack it.
+    selected cluster has it, or when a cluster without it would be handed
+    to the handler all the same; say which clusters are left out otherwise.
 
     A fact of each cluster's provider decides
     (:attr:`boxman.providers.ProviderSpec.capabilities`), not the sessions
@@ -703,13 +703,16 @@ def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
     project is selected. One the project does not have is the handler's to
     refuse.
 
-    A cluster is said to be skipped only when the handler is given none of
-    its VMs. ``_select_vm_targets`` leaves out a docker-compose cluster
-    and no other, so a VM cluster without the capability, beside one that
-    has it, still meets the handler, as it did before there was this check.
+    Of the selected clusters without the capability, one is left out when
+    the handler is given none of its VMs: ``_select_vm_targets`` leaves out
+    every docker-compose cluster, and the VMs that ``--vms`` does not name.
+    It gets one warning. One with a VM among the handler's targets is not
+    left out, and the handler would work on that VM: it ends the
+    sub-command, with the flags this sub-command has to leave it out.
 
     Raises:
-        CapabilityError: No selected cluster has it.
+        CapabilityError: No selected cluster has it, or one without it has
+            a VM among the handler's targets.
     """
     clusters = (manager.config or {}).get('clusters') or {}
     named = getattr(args, 'cluster', None)
@@ -729,10 +732,21 @@ def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
             f"({', '.join(f'{n}: {p}' for n, p in selected.items())})")
     given = ({cluster for _vm, cluster, *_ in manager._select_vm_targets(args)}
              if without else set())
+    reached = [f"{name} ({provider})" for name, provider in without.items()
+               if name in given]
+    if reached:
+        one = len(reached) == 1
+        flags = ' or '.join(f'--{flag}' for flag in ('vms', 'cluster')
+                            if hasattr(args, flag))
+        raise CapabilityError(
+            f"'{typed}' needs {capability}, which {', '.join(reached)} "
+            f"{'does' if one else 'do'} not have: "
+            + (f"leave {'it' if one else 'them'} out with {flags}" if flags
+               else f"this sub-command has no flag to leave "
+                    f"{'it' if one else 'them'} out"))
     for name, provider in without.items():
-        if name not in given:
-            log.warning(f"'{typed}' needs {capability}, which {name} "
-                        f"({provider}) does not have: skipped")
+        log.warning(f"'{typed}' needs {capability}, which {name} "
+                    f"({provider}) does not have: skipped")
 
 
 def _build_sessions(manager: BoxmanManager, boxman_config: dict,

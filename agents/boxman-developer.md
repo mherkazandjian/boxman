@@ -177,11 +177,13 @@ to `manager_parts/vms.py` and the function name instead.
    - when no selected cluster's provider has the capability it raises
      `CapabilityError`: one line naming the sub-command, the capability and
      each selected cluster with its provider; exit 2, nothing run;
-   - when some have it, the handler runs, after one warning for each cluster
-     it will leave out. That is a docker-compose cluster today: a VM cluster
-     without the capability is still among `_select_vm_targets`' VMs, so
-     nothing is said of it and the handler meets that provider's own
-     refusal, as before.
+   - when a cluster without it has a VM among `_select_vm_targets(args)`,
+     the handler would work on that VM, so this is a `CapabilityError` too:
+     the line names the cluster and the flags this sub-command has to leave
+     it out (`--vms`, `--cluster`, read from `args`), or says it has none;
+   - otherwise the handler runs, after one warning for each selected cluster
+     without it: a docker-compose cluster, which that selector always leaves
+     out, or a VM cluster none of whose VMs `--vms` named.
 
    It asks the specs, never the sessions: a docker-compose project with no
    `provider:` section has a libvirt session too. `--cluster` selects one
