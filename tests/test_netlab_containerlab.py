@@ -20,6 +20,7 @@ from boxman.netlab.containerlab import (
     ContainerlabNotInstalled,
 )
 from boxman.utils.jinja_env import create_jinja_env
+from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by, shell_answering
 
 pytestmark = pytest.mark.unit
@@ -230,6 +231,36 @@ class TestDeployDestroyInspect:
         assert "containerlab deploy -t" in cmd
         assert str(mgr.topology_path) in cmd
 
+    def test_a_deploy_that_fails_is_a_typed_error(self, simple_lab_config,
+                                                  tmp_path):
+        """Not the runner's own: it names the lab, says why in
+        containerlab's last line, and what clears a half-made lab."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        mgr.render_topology()
+        with shell_answering(
+                "containerlab", "deploy", code=1,
+                stderr="INFO creating lab\nError: bridge br-x not found\n"):
+            with pytest.raises(ProvisionError) as raised:
+                mgr.deploy()
+        assert str(raised.value).startswith(
+            "containerlab deploy failed for lab 'netlab' "
+            "(Error: bridge br-x not found). ")
+        assert "`boxman netlab destroy`" in str(raised.value)
+
+    @pytest.mark.parametrize("rendered", [True, False],
+                             ids=["by its topology", "by its name"])
+    def test_a_destroy_that_fails_does_not_raise(self, simple_lab_config,
+                                                 tmp_path, rendered):
+        """A lab that is already gone, or half gone, is what a destroy is
+        asked to clear: the teardown it is part of goes on."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        if rendered:
+            mgr.render_topology()
+        with shell_answering("containerlab", "destroy", code=1,
+                             stderr="Error: no containers found\n") as shell:
+            mgr.destroy()
+        assert len(shell.calls) == 1
+
     def test_destroy_uses_topology_when_present(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
         mgr.render_topology()
@@ -328,6 +359,26 @@ class TestEnsureUp:
         assert any("docker start clab-netlab-r1" in c for c in cmds)
         assert not any("docker start clab-netlab-sw1" in c for c in cmds)
         assert not any("containerlab deploy" in c for c in cmds)
+        # What it asked docker first. -a: a stopped container is one, and
+        # without it the lab would be deployed over the ones that are there.
+        assert shell.calls[0].argv == [
+            "docker", "ps", "-a", "--filter", "label=containerlab=netlab",
+            "--format", "{{.Names}} {{.State}}"]
+
+    def test_a_container_that_will_not_start_does_not_raise(
+            self, simple_lab_config, tmp_path):
+        """Each stopped one is tried; the others are not given up for it."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        with FakeShell() as shell:
+            shell.on("docker", "ps", stdout="clab-netlab-sw1 exited\n"
+                                            "clab-netlab-r1 exited\n")
+            shell.on("docker", "start", code=1,
+                     stderr="Error response from daemon: no such image\n")
+            mgr.ensure_up()
+
+        assert [call.argv for call in shell.runs("docker", "start")] == [
+            ["docker", "start", "clab-netlab-sw1"],
+            ["docker", "start", "clab-netlab-r1"]]
 
     def test_filter_uses_exact_containerlab_label(self, simple_lab_config, tmp_path):
         """Regression (#85 item 19): docker's ``name=`` filter is a SUBSTRING

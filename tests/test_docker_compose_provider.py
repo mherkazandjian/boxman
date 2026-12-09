@@ -774,6 +774,20 @@ class TestComposeRunner:
         assert any(c.endswith(" pause web") for c in cmds)
         assert any(c.endswith(" unpause") for c in cmds)
 
+    def test_a_command_that_fails_is_handed_back_not_raised(self):
+        """Each of these is for its caller to read: a session that pauses,
+        resumes or snapshots a project says which box it failed for."""
+        r = self._runner()
+        with shell_answering(code=1, stderr="no such service: web") as shell:
+            handed_back = [
+                r.pause(), r.unpause(), r.start(),
+                r.commit("proj_stack-web-1", "boxman/proj_stack_web:v1"),
+                r.image_rm("boxman/proj_stack_web:v1")]
+
+        assert [(got.ok, got.stderr) for got in handed_back] == [
+            (False, "no such service: web")] * 5
+        assert len(shell.calls) == 5
+
     def test_ps_json_command(self):
         r = self._runner()
         with shell_answering(stdout="{}") as shell:
