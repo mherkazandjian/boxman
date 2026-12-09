@@ -44,6 +44,7 @@ from boxman.providers.libvirt.session import (
 from conftest import _result, domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
+from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
@@ -2304,6 +2305,38 @@ class TestTheProbeOnARealFuseMount:
             result = commands._shell_run(
                 f"sudo -n sh -c {shlex.quote(probe)}", hide=True, warn=True)
             assert result.ok and result.stdout.strip() == "", name
+
+
+class TestEjectSeedCdrom:
+    """``eject_cdrom`` empties the drives that hold the cloud-init seed, and
+    leaves the others as they are."""
+
+    DRIVES = (" Type   Device   Target   Source\n"
+              "------------------------------------\n"
+              " file   disk     vda      /ws/vm01.qcow2\n"
+              " file   cdrom    sda      /ws/seed.iso\n"
+              " file   cdrom    sdb      /isos/tools.iso\n"
+              " file   cdrom    sdc      -\n")
+
+    def test_it_asks_what_each_drive_is_and_ejects_the_seed_only(self):
+        """It asks with ``--details``: without it virsh does not say which
+        drives are CD-ROMs, and none would be ejected."""
+        with FakeShell() as shell:
+            shell.on("virsh", "domblklist", "--details", stdout=self.DRIVES)
+            shell.on("virsh", "change-media")
+            _session({}).eject_cdrom("vm01")
+
+        assert [call.argv[3:] for call in shell.calls] == [
+            ["domblklist", "vm01", "--details"],
+            ["change-media", "vm01", "sda", "--eject", "--force", "--live",
+             "--config"]]
+
+    def test_a_listing_that_fails_ejects_nothing(self):
+        with FakeShell() as shell:
+            shell.on("virsh", "domblklist", code=1,
+                     stderr="error: failed to get domain 'vm01'\n")
+            _session({}).eject_cdrom("vm01")
+        assert [call.argv[3] for call in shell.calls] == ["domblklist"]
 
 
 class TestCommandError:

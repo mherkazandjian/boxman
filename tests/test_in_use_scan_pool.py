@@ -138,6 +138,32 @@ class _Overlap:
         host.before[(command, then)] = self.started.set
 
 
+class TestEveryDomainIsAskedForWhatItsDrivesAre:
+
+    def test_domblklist_is_asked_with_details(self):
+        """Without ``--details`` virsh prints where a drive is and not what
+        it is, and the scan reads no drive out of that listing: every disk
+        of the domain would count as one nothing uses."""
+        host = _host(("vm-a", ["/ws/a.qcow2"]), ("vm-b", ["/ws/b.qcow2"]))
+
+        assert _scan(host) == {"/ws/a.qcow2": "vm-a", "/ws/b.qcow2": "vm-b"}
+
+        asked = host.asked("domblklist")
+        assert len(asked) >= 2
+        assert all("--details" in args for args in asked), asked
+
+    def test_the_fake_host_answers_without_it_as_virsh_does(self):
+        """So a scan that left it out would find no disk here either."""
+        host = _host(("vm-a", ["/ws/a.qcow2"]))
+        plain = host.run("virsh -c qemu:///system domblklist vm-a").stdout
+        detailed = host.run(
+            "virsh -c qemu:///system domblklist vm-a --details").stdout
+        assert plain.split() == ["Target", "Source", "-" * 17, "vda",
+                                 "/ws/a.qcow2"]
+        assert detailed.split()[:4] == ["Type", "Device", "Target", "Source"]
+        assert detailed.split()[-4:] == ["file", "disk", "vda", "/ws/a.qcow2"]
+
+
 class TestMergedInListingOrder:
     """What every domain uses is merged as the domains were listed, however
     the reads ended."""
