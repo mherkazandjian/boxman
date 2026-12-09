@@ -157,6 +157,20 @@ class TestThePasswordStaysOffTheArgv:
             os.fsencode(value)
             assert value == "12345678"
 
+    def test_the_key_is_copied_by_this_command(self, tmp_path):
+        """Every word of it, the password aside: which key, to whom, and
+        that a host met for the first time is not asked about."""
+        mgr = _manager(tmp_path)
+        calls = self._capture(mgr, tmp_path)
+        assert calls
+        for call in calls:
+            assert call.argv == [
+                "sshpass", "-e", "ssh-copy-id", "-i",
+                str(tmp_path / "a key.pub"),
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "admin@192.168.11.91"]
+
     def test_the_remaining_arguments_are_quoted(self, tmp_path):
         # a path with a space used to split into two arguments
         mgr = _manager(tmp_path)

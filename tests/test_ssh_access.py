@@ -842,6 +842,11 @@ class TestTheOtherKeyProblemsAreClassified:
         assert "key pair could not be generated" in message
         # the ssh config is still written: it used to be skipped outright
         assert lab.block("cluster_1_vm01") is not None
+        # what ssh-keygen was asked for: the kind of key, how many rounds
+        # protect it, where it goes, and no passphrase
+        assert {tuple(call.argv) for call in fake_shell.runs("ssh-keygen")} == {
+            ("ssh-keygen", "-t", "ed25519", "-a", "100",
+             "-f", str(tmp_path / "id_ed25519_boxman"), "-q", "-N", "")}
 
     def test_an_ssh_config_that_cannot_be_written_fails_the_update(
             self, tmp_path, monkeypatch, update_flow):
