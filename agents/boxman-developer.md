@@ -182,7 +182,10 @@ purpose and are not wrapped.
 Either way, a subprocess goes through `boxman.utils.shell.run`, never
 `invoke.run` directly: the wrapper defaults `in_stream=False` so nothing reads
 the test runner's or CI's stdin, and `tests/test_utils_shell.py` fails on any
-`invoke.run(` outside `utils/shell.py`.
+`invoke.run(` outside `utils/shell.py`. The wrapper builds its invoke config
+with `lazy=True`, so neither `/etc/invoke.yaml` nor the user's
+`~/.invoke.yaml` is read: a `run.warn: true` there would otherwise turn every
+failing command into a success.
 
 A Ctrl-C stops whatever command `run` is running, and `run` raises
 `KeyboardInterrupt` once the command has ended and been reaped, whatever

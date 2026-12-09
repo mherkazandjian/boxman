@@ -997,7 +997,10 @@ _INVOKE_RUN = invoke.run
 
 
 def _run(command: str, **kwargs: Any) -> invoke.runners.Result:
-    config = invoke.Config(overrides={"runners": {"local": _StoppingLocal}})
+    # lazy: without it, invoke reads /etc/invoke.yaml and ~/.invoke.yaml, so
+    # a user's run.warn there turned every failing command into a success.
+    config = invoke.Config(overrides={"runners": {"local": _StoppingLocal}},
+                           lazy=True)
     return invoke.Context(config).run(command, **kwargs)
 
 
