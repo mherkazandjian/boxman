@@ -85,6 +85,21 @@ class TestDeadErrorBranches:
             assert dm.create_disk(str(tmp_path / "d.qcow2"), 1024) is None
         assert shell.calls[-1].kwargs.get("warn") is True
 
+    def test_a_disk_is_attached_for_good_unless_told_otherwise(
+            self, dm: DiskManager):
+        """``--persistent``: without it the disk is gone from the VM at its
+        next start."""
+        with shell_answering("virsh", "attach-device") as shell:
+            assert dm.attach_disk("/tmp/d.qcow2", "vdb") is True
+            assert dm.attach_disk("/tmp/d.qcow2", "vdc",
+                                  persistent=False) is True
+
+        kept, for_now = (call.argv for call in shell.calls)
+        assert kept[:5] == for_now[:5] == [
+            "virsh", "-c", "qemu:///system", "attach-device", "vm01"]
+        # after the device's XML, which is a file of a name of its own
+        assert (kept[6:], for_now[6:]) == (["--persistent"], [])
+
     def test_attach_disk_failure_returns_false(self, dm: DiskManager):
         with patch.object(dm.virsh, "execute",
                           return_value=_result(ok=False, stderr="x")) as exe:

@@ -2338,6 +2338,20 @@ class TestEjectSeedCdrom:
             _session({}).eject_cdrom("vm01")
         assert [call.argv[3] for call in shell.calls] == ["domblklist"]
 
+    def test_an_eject_that_fails_is_warned_of_and_no_more(
+            self, captured_logs):
+        """The seed staying in its drive is no reason to stop what the
+        eject is a step of."""
+        with FakeShell() as shell:
+            shell.on("virsh", "domblklist", "--details", stdout=self.DRIVES)
+            shell.on("virsh", "change-media", code=1,
+                     stderr="error: The disk device 'sda' is locked\n")
+            _session({}).eject_cdrom("vm01")
+
+        assert shell.ran("virsh", "change-media").argv[4:6] == ["vm01", "sda"]
+        assert ("failed to eject cdrom sda from vm01: "
+                "error: The disk device 'sda' is locked") in captured_logs.text
+
 
 class TestCommandError:
     """Why a command failed, as a failed in-use scan names it (#294,

@@ -396,6 +396,10 @@ class TestImportImageEndToEnd:
         # Disk + edited XML in the destination layout.
         assert (dst_dir / "end2end" / "disk.qcow2").exists()
         assert (dst_dir / "end2end" / "end2end.xml").exists()
+        # and that XML is the one libvirt is given to define
+        assert shell.ran("virsh", "define").argv == [
+            "virsh", "-c", "qemu:///system", "define",
+            str(dst_dir / "end2end" / "end2end.xml")]
 
     def test_aborts_when_vm_already_exists(self, tmp_path: Path):
         manifest_path = self._build_package(tmp_path / "pkg")
