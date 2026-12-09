@@ -142,6 +142,10 @@ package, one module each:
 
 - `fakes.shell` — `FakeShell` and the `fake_shell` fixture: the commands
   boxman runs, answered by the test (above).
+- `fakes.shell_doubles` — `shell_answered_by(run)`: stands a test's own
+  double that takes a command line and returns what it prints and exits
+  with (`FakeHost.run`, or one a file keeps for itself) at the fake shell,
+  for a block. Use it in place of a patch of a module's `_shell_run`.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
   reaches the shell: backing chains, pools, the host-wide in-use scan.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the
