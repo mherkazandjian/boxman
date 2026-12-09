@@ -4,7 +4,6 @@ Tests for boxman.utils.env_loader and boxman.task_runner.
 
 import os
 import types
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -12,6 +11,16 @@ from boxman.exceptions import BoxmanError, ConfigError
 from boxman.task_runner import TaskRunner
 from boxman.utils.env_loader import load_workspace_env, source_env_file
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answering
+
+
+def _answer_a_task_run(shell: FakeShell) -> None:
+    """Have every command of a task run succeed and print nothing: the
+    sourcing of the workspace's env file, which then sets nothing, and the
+    task's own command, which is whatever the test's config makes it."""
+    shell.on(when=lambda call: True)
+
 
 # ---------------------------------------------------------------------------
 # env_loader tests
@@ -295,32 +304,29 @@ class TestTaskRunner:
         exit_code = runner.run("echo_args", extra_args=["hello", "world"])
         assert exit_code == 0
 
-    @patch("boxman.task_runner.subprocess.run")
-    def test_run_command_adhoc(self, mock_run, basic_config, tmp_path):
-        mock_run.return_value = MagicMock(returncode=0)
+    def test_run_command_adhoc(self, fake_shell, basic_config, tmp_path):
+        _answer_a_task_run(fake_shell)
         runner = TaskRunner(basic_config)
         exit_code = runner.run_command("whoami")
         assert exit_code == 0
-        called_cmd = mock_run.call_args[0][0]
+        called_cmd = fake_shell.commands[-1]
         assert called_cmd == 'ansible all -m ansible.builtin.shell -a whoami'
 
-    @patch("boxman.task_runner.subprocess.run")
-    def test_run_command_adhoc_with_ansible_flags(self, mock_run, basic_config, tmp_path):
-        mock_run.return_value = MagicMock(returncode=0)
+    def test_run_command_adhoc_with_ansible_flags(self, fake_shell, basic_config, tmp_path):
+        _answer_a_task_run(fake_shell)
         runner = TaskRunner(basic_config)
         exit_code = runner.run_command("whoami", ansible_flags="--limit node01")
         assert exit_code == 0
-        called_cmd = mock_run.call_args[0][0]
+        called_cmd = fake_shell.commands[-1]
         assert called_cmd == 'ansible all -m ansible.builtin.shell -a whoami --limit node01'
 
-    @patch("boxman.task_runner.subprocess.run")
-    def test_run_command_adhoc_quotes_command(self, mock_run, basic_config):
+    def test_run_command_adhoc_quotes_command(self, fake_shell, basic_config):
         """The user command is shlex-quoted so embedded quotes/spaces
         can't break out of the ansible -a argument."""
-        mock_run.return_value = MagicMock(returncode=0)
+        _answer_a_task_run(fake_shell)
         runner = TaskRunner(basic_config)
         runner.run_command('echo "hi"; rm -rf /')
-        called_cmd = mock_run.call_args[0][0]
+        called_cmd = fake_shell.commands[-1]
         assert called_cmd == (
             "ansible all -m ansible.builtin.shell -a 'echo \"hi\"; rm -rf /'"
         )
@@ -354,9 +360,8 @@ class TestTaskRunner:
         assert TaskRunner.extract_placeholders("echo hello") == []
         assert TaskRunner.extract_placeholders("{a} {b} {c}") == ["a", "b", "c"]
 
-    @patch("boxman.task_runner.subprocess.run")
-    def test_run_with_task_flags(self, mock_run, basic_config):
-        mock_run.return_value = MagicMock(returncode=0)
+    def test_run_with_task_flags(self, fake_shell, basic_config):
+        _answer_a_task_run(fake_shell)
         basic_config["tasks"]["cmd"] = {
             "description": "run a shell command",
             "command": "ansible all {flags} -m ansible.builtin.shell {more_flags} -a",
@@ -368,15 +373,14 @@ class TestTaskRunner:
             task_flags={"flags": "--limit node01", "more_flags": "--become"},
         )
         assert exit_code == 0
-        called_cmd = mock_run.call_args[0][0]
+        called_cmd = fake_shell.commands[-1]
         assert called_cmd == (
             "ansible all --limit node01 -m ansible.builtin.shell --become -a hostname"
         )
 
-    @patch("boxman.task_runner.subprocess.run")
-    def test_run_with_missing_task_flags(self, mock_run, basic_config):
+    def test_run_with_missing_task_flags(self, fake_shell, basic_config):
         """Unfilled placeholders are removed cleanly."""
-        mock_run.return_value = MagicMock(returncode=0)
+        _answer_a_task_run(fake_shell)
         basic_config["tasks"]["cmd"] = {
             "description": "run a shell command",
             "command": "ansible all {flags} -m ansible.builtin.shell -a",
@@ -384,7 +388,7 @@ class TestTaskRunner:
         runner = TaskRunner(basic_config)
         exit_code = runner.run("cmd", extra_args=["hostname"])
         assert exit_code == 0
-        called_cmd = mock_run.call_args[0][0]
+        called_cmd = fake_shell.commands[-1]
         assert called_cmd == "ansible all -m ansible.builtin.shell -a hostname"
 
     def test_task_workdir(self, basic_config, tmp_path):
@@ -434,11 +438,10 @@ class TestTaskRunnerFlagsPassing:
         config["tasks"][name] = {"description": name, "command": command}
 
     def _run(self, config, task_name, extra_args=None, task_flags=None):
-        with patch("boxman.task_runner.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
+        with shell_answering() as shell:     # as _answer_a_task_run()
             runner = TaskRunner(config)
             runner.run(task_name, extra_args=extra_args, task_flags=task_flags)
-            return mock_run.call_args[0][0]
+            return shell.commands[-1]
 
     # ------------------------------------------------------------------
     # 1. Both {flags} and {more_flags} filled
@@ -747,10 +750,9 @@ class TestRunTaskArgparseMisclassification:
 
     def _run_task(self, manager, cli_args):
         """Invoke run_task and return the command string passed to subprocess."""
-        with patch("boxman.task_runner.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
+        with shell_answering() as shell:     # as _answer_a_task_run()
             manager.run_task(cli_args)
-            return mock_run.call_args[0][0]
+            return shell.commands[-1]
 
     # ------------------------------------------------------------------
     # 1. Value contains a space → argparse puts it in extra_args

@@ -3,7 +3,6 @@ Tests for file provisioning, deprovision (removal), env.sh skip behaviour,
 and extra_args_mode in TaskRunner.
 """
 
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -11,6 +10,7 @@ from boxman.manager import BoxmanManager
 from boxman.task_runner import TaskRunner
 from boxman.utils.io import write_files
 from conftest import make_bare_manager
+from fakes.shell_doubles import shell_answering
 
 # ---------------------------------------------------------------------------
 # write_files: env.sh skip behaviour
@@ -358,11 +358,12 @@ class TestExtraArgsMode:
         }
 
     def _run(self, config, task_name, extra_args=None):
-        with patch("boxman.task_runner.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
+        # every command succeeds and prints nothing: the sourcing of the
+        # workspace's env file, which then sets nothing, and the task's own
+        with shell_answering() as shell:
             runner = TaskRunner(config)
             runner.run(task_name, extra_args=extra_args)
-            return mock_run.call_args[0][0]
+            return shell.commands[-1]
 
     def test_quoted_mode_joins_args(self, config):
         config["tasks"]["cmd"] = {

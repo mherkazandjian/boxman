@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import types
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -40,7 +40,7 @@ from boxman.exceptions import BoxmanError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
-from fakes.shell_doubles import answered_by
+from fakes.shell_doubles import answered_by, shell_answering
 from fakes.ssh_lab import Lab, _block_in, full
 
 pytestmark = pytest.mark.unit
@@ -1256,19 +1256,18 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
         runner._env = {"SSH_CONFIG": config_path}
         runner._workspace_vars = {}
 
-        with patch("boxman.task_runner.subprocess.run") as ssh:
-            ssh.return_value.returncode = 0
+        with shell_answering("ssh") as shell:
             assert runner.ssh_to_host("cluster_1_vm01") == 0
 
-        command = ssh.call_args.args[0]
-        # what ssh is handed, whether through a shell or not
-        argv = shlex.split(command) if isinstance(command, str) else command
-        at = argv.index("-F")
-        assert argv[at + 1:at + 4] == [config_path, "-t", "cluster_1_vm01"]
-        # and no shell runs the list: under shell=True the list's first item
-        # is the whole command and the rest go to the shell, not to ssh
-        assert isinstance(command, list)
-        assert ssh.call_args.kwargs.get("shell", False) is False
+        # what ssh is handed. The fake shell reads the call as subprocess
+        # does: a list under shell=True has only its first item for the
+        # command and the rest go to the shell, not to ssh, and a string
+        # with no shell is the name of one program. Neither is `ssh` with
+        # these words after it.
+        ran = shell.ran("ssh")
+        at = ran.argv.index("-F")
+        assert ran.argv[at + 1:at + 4] == [config_path, "-t", "cluster_1_vm01"]
+        assert ran.kwargs.get("shell", False) is False
 
 
 class TestTheContainersOwnSshConfig:
