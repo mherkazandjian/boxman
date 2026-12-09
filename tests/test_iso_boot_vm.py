@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -27,13 +27,20 @@ def _no_pool_refresh(monkeypatch):
                         lambda virsh, paths: [])
 
 
-def _result(ok: bool = True, stderr: str = "", stdout: str = "") -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.ok = ok
-    r.stdout = stdout
-    r.stderr = stderr
-    r.failed = not ok
-    return r
+@pytest.fixture
+def shell(fake_shell):
+    """What a create runs, each of which works unless the test says
+    otherwise: ``qemu-img create`` for the boot disk, then ``virt-install``."""
+    fake_shell.on("qemu-img", "create")
+    fake_shell.on("virt-install")
+    return fake_shell
+
+
+def _no_domain_was_left(shell) -> None:
+    """libvirt has no domain by the VM's name: ``virsh domstate`` fails, and
+    ``virsh list`` does not show it."""
+    shell.on("virsh", "domstate", code=1)
+    shell.on("virsh", "list")
 
 
 def _iso_file(tmp_path: Path, name: str = "talos.iso") -> str:
@@ -114,66 +121,55 @@ class TestNetworks:
 
 
 class TestIsoBootVMCreate:
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_create_success(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_create_success(self, shell, tmp_path):
         vm = _make_iso_vm(tmp_path)
         assert vm.create() is True
-        assert mock_run.call_count == 2
+        assert [call.program for call in shell.calls] == [
+            "qemu-img", "virt-install"]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_virt_install_cmd_contains_cdrom_and_boot(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_virt_install_cmd_contains_cdrom_and_boot(self, shell, tmp_path):
         iso = _iso_file(tmp_path)
         vm = _make_iso_vm(tmp_path, iso_path=iso)
         vm.create()
-        virt_install_call = mock_run.call_args_list[1][0][0]
+        virt_install_call = shell.ran("virt-install").command
         assert f"--cdrom={iso}" in virt_install_call
         # hd first so an installed disk is preferred over re-running the installer
         assert "--boot=hd,cdrom" in virt_install_call
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_uses_resolved_network_name(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_uses_resolved_network_name(self, shell, tmp_path):
         full = "bprj__p__bprj__clstr__talos__clstr__talos-net"
         vm = _make_iso_vm(tmp_path, _resolved_networks=[full])
         vm.create()
-        virt_install_call = mock_run.call_args_list[1][0][0]
+        virt_install_call = shell.ran("virt-install").command
         assert f"--network=network={full},model=virtio" in virt_install_call
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_iso_path_with_space_is_shell_quoted(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_iso_path_with_space_is_shell_quoted(self, shell, tmp_path):
         iso = _iso_file(tmp_path, "my isos/talos.iso")
         vm = _make_iso_vm(tmp_path, iso_path=iso)
         vm.create()
-        virt_install_call = mock_run.call_args_list[1][0][0]
+        virt_install_call = shell.ran("virt-install").command
         assert f"--cdrom='{iso}'" in virt_install_call
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_disk_size_in_qemu_img_cmd(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_disk_size_in_qemu_img_cmd(self, shell, tmp_path):
         vm = _make_iso_vm(tmp_path, disk_size="50G")
         vm.create()
-        qemu_img_call = mock_run.call_args_list[0][0][0]
+        qemu_img_call = shell.ran("qemu-img").command
         assert qemu_img_call.endswith(" 50G")
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_create_fails_on_qemu_img_error(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=False, stderr="no space left")
+    def test_create_fails_on_qemu_img_error(self, shell, tmp_path):
+        shell.on("qemu-img", "create", code=1, stderr="no space left")
         vm = _make_iso_vm(tmp_path)
         assert vm.create() is False
-        assert mock_run.call_count == 1
+        assert [call.program for call in shell.calls] == ["qemu-img"]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_create_fails_on_virt_install_error(self, mock_run, tmp_path):
-        # qemu-img, virt-install, then `virsh domstate` and `virsh list`: no
-        # domain was left
-        mock_run.side_effect = [_result(ok=True),
-                                _result(ok=False, stderr="permission denied"),
-                                _result(ok=False), _result(ok=True)]
+    def test_create_fails_on_virt_install_error(self, shell, tmp_path):
+        shell.on("virt-install", code=1, stderr="permission denied")
+        _no_domain_was_left(shell)
         vm = _make_iso_vm(tmp_path)
         assert vm.create() is False
+        # qemu-img, virt-install, then the two lookups of the domain
+        assert [call.program for call in shell.calls] == [
+            "qemu-img", "virt-install", "virsh", "virsh"]
 
 
 class TestNetworkMacPinning:
@@ -202,23 +198,19 @@ class TestNetworkMacPinning:
         vm = _make_iso_vm(tmp_path, networks=[], _resolved_networks=[])
         assert vm._network_specs() == [{"name": "default", "mac": None}]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_mac_is_passed_to_virt_install(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_mac_is_passed_to_virt_install(self, shell, tmp_path):
         full = "bprj__p__bprj__clstr__pve__clstr__pvenet"
         vm = _make_iso_vm(
             tmp_path, _resolved_networks=[{"name": full, "mac": "52:54:00:77:00:11"}])
         vm.create()
-        virt_install_call = mock_run.call_args_list[1][0][0]
+        virt_install_call = shell.ran("virt-install").command
         assert (f"--network=network={full},model=virtio,mac=52:54:00:77:00:11"
                 in virt_install_call)
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_no_mac_keeps_plain_network_arg(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_no_mac_keeps_plain_network_arg(self, shell, tmp_path):
         vm = _make_iso_vm(tmp_path, _resolved_networks=[{"name": "n1", "mac": None}])
         vm.create()
-        virt_install_call = mock_run.call_args_list[1][0][0]
+        virt_install_call = shell.ran("virt-install").command
         assert "--network=network=n1,model=virtio" in virt_install_call
         assert ",mac=" not in virt_install_call
 
@@ -254,16 +246,13 @@ class TestDeclaredButUnresolvableNetworks:
                           _resolved_networks=[])
         assert vm._networks() == ["talos-net"]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_no_disk_is_created_when_the_networks_are_refused(self, mock_run, tmp_path):
+    def test_no_disk_is_created_when_the_networks_are_refused(self, shell, tmp_path):
         """The refusal has to come before qemu-img, or a rejected VM still
         leaves a boot disk behind."""
-        mock_run.return_value = _result(ok=True)
         vm = _make_iso_vm(tmp_path, networks=[""])
         with pytest.raises(ProvisionError):
             vm.create()
-        assert mock_run.call_count == 0, (
-            f"{mock_run.call_count} shell command(s) ran before the refusal")
+        assert shell.commands == [], "ran before the refusal"
 
 
 class TestTheBootDiskIsDeclaredQcow2:
@@ -273,26 +262,22 @@ class TestTheBootDiskIsDeclaredQcow2:
     `driver.type=qcow2` states it outright. Nothing covered it.
     """
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_virt_install_is_told_the_driver_type(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_virt_install_is_told_the_driver_type(self, shell, tmp_path):
         vm = _make_iso_vm(tmp_path)
         assert vm.create() is True
 
-        cmd = " ".join(str(c.args[0]) for c in mock_run.call_args_list)
+        cmd = " ".join(shell.commands)
         disk_args = [a for a in cmd.split() if a.startswith("--disk=")]
         assert disk_args, cmd
         assert "driver.type=qcow2" in disk_args[0], disk_args[0]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_the_image_is_created_as_qcow2_too(self, mock_run, tmp_path):
+    def test_the_image_is_created_as_qcow2_too(self, shell, tmp_path):
         """The two have to agree: declaring qcow2 over a raw file is the same
         class of mismatch, pointing the other way."""
-        mock_run.return_value = _result(ok=True)
         vm = _make_iso_vm(tmp_path)
         vm.create()
 
-        qemu_img = str(mock_run.call_args_list[0].args[0])
+        qemu_img = shell.ran("qemu-img").command
         assert "qemu-img create" in qemu_img
         assert "-f qcow2" in qemu_img, qemu_img
 
@@ -316,53 +301,45 @@ class TestEveryCdromReachesTheInstaller:
                             cdroms=[{"name": "boot", "source": boot}, *extra])
 
     @staticmethod
-    def _virt_install(mock_run):
-        return mock_run.call_args_list[1][0][0]
+    def _virt_install(shell):
+        return shell.ran("virt-install").command
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_extra_cdroms_go_to_virt_install_in_declared_order(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_extra_cdroms_go_to_virt_install_in_declared_order(self, shell, tmp_path):
         drivers = self._iso(tmp_path, "drivers.iso")
         answer = self._iso(tmp_path, "answer.iso")
         vm = self._vm(tmp_path, {"name": "drivers", "source": drivers},
                       {"source": answer})
         assert vm.create() is True
-        cmd = self._virt_install(mock_run)
+        cmd = self._virt_install(shell)
         positions = [cmd.index(arg) for arg in (
             "--cdrom=",
             f"--disk=path={drivers},device=cdrom,readonly=on",
             f"--disk=path={answer},device=cdrom,readonly=on")]
         assert positions == sorted(positions)
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_the_boot_iso_is_not_attached_twice(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_the_boot_iso_is_not_attached_twice(self, shell, tmp_path):
         vm = self._vm(tmp_path)
         vm.create()
-        cmd = self._virt_install(mock_run)
+        cmd = self._virt_install(shell)
         assert cmd.count(vm.iso_path) == 1
         assert "device=cdrom" not in cmd
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_an_explicit_target_and_its_bus_are_passed(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_an_explicit_target_and_its_bus_are_passed(self, shell, tmp_path):
         sata = self._iso(tmp_path, "sata.iso")
         ide = self._iso(tmp_path, "ide.iso")
         vm = self._vm(tmp_path, {"source": sata, "target": "sdc"},
                       {"source": ide, "target": "hdd"})
         vm.create()
-        cmd = self._virt_install(mock_run)
+        cmd = self._virt_install(shell)
         assert f"path={sata},device=cdrom,readonly=on,target.dev=sdc,target.bus=sata" in cmd
         assert f"path={ide},device=cdrom,readonly=on,target.dev=hdd,target.bus=ide" in cmd
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_a_missing_iso_is_refused_before_the_boot_disk_is_made(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_a_missing_iso_is_refused_before_the_boot_disk_is_made(self, shell, tmp_path):
         vm = self._vm(tmp_path, {"name": "drivers",
                                  "source": str(tmp_path / "absent.iso")})
         with pytest.raises(ProvisionError, match="absent.iso"):
             vm.create()
-        assert mock_run.call_count == 0
+        assert shell.commands == []
 
     def test_an_unresolved_entry_is_refused(self, tmp_path):
         vm = self._vm(tmp_path, {"name": "drivers"})
@@ -408,20 +385,16 @@ class TestTheGuestAgentChannel:
 
     CHANNEL = "--channel=unix,target.type=virtio,name=org.qemu.guest_agent.0"
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_every_direct_install_vm_gets_one(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_every_direct_install_vm_gets_one(self, shell, tmp_path):
         vm = _make_iso_vm(tmp_path)
         vm.create()
-        assert mock_run.call_args_list[1][0][0].count(self.CHANNEL) == 1
+        assert shell.ran("virt-install").command.count(self.CHANNEL) == 1
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_one_the_box_adds_itself_is_not_doubled(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_one_the_box_adds_itself_is_not_doubled(self, shell, tmp_path):
         own = "--channel unix,target_type=virtio,name=org.qemu.guest_agent.0"
         vm = _make_iso_vm(tmp_path, virt_install_extra_args=[own])
         vm.create()
-        cmd = mock_run.call_args_list[1][0][0]
+        cmd = shell.ran("virt-install").command
         assert cmd.count("org.qemu.guest_agent.0") == 1
         assert own in cmd
 
@@ -432,22 +405,17 @@ class TestThereIsNoInstallPhase:
     boxman's --wait=0 nothing restarted it, so the guest stayed off after
     its installer's first reboot (Windows Setup's, 85 s in)."""
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_virt_install_is_told_not_to_run_one(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_virt_install_is_told_not_to_run_one(self, shell, tmp_path):
         _make_iso_vm(tmp_path).create()
-        assert "--install=no_install=yes" in mock_run.call_args_list[1][0][0]
+        assert "--install=no_install=yes" in shell.ran("virt-install").command
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_the_iso_stays_a_cdrom_so_the_os_is_still_detected(self, mock_run,
-                                                                tmp_path):
+    def test_the_iso_stays_a_cdrom_so_the_os_is_still_detected(self, shell, tmp_path):
         """virt-install detects the OS only from `--cdrom`/`--location`
         media; the same ISO as a CD-ROM `--disk` lost the OS id, and with it
         Windows' localtime clock (virt-install dry run)."""
-        mock_run.return_value = _result(ok=True)
         iso = _iso_file(tmp_path)
         _make_iso_vm(tmp_path, iso_path=iso).create()
-        cmd = mock_run.call_args_list[1][0][0]
+        cmd = shell.ran("virt-install").command
         assert f"--cdrom={iso}" in cmd
         assert "--os-variant=detect=on,require=off" in cmd
         assert "device=cdrom" not in cmd
@@ -458,19 +426,15 @@ class TestOsVariant:
     hosts read the same Windows Server 2022 ISO as 2022 and as 2025.
     `os_variant:` names it, as a template's does."""
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_one_given_is_passed_instead_of_detection(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_one_given_is_passed_instead_of_detection(self, shell, tmp_path):
         _make_iso_vm(tmp_path, os_variant="win2k22").create()
-        cmd = mock_run.call_args_list[1][0][0]
+        cmd = shell.ran("virt-install").command
         assert "--os-variant=win2k22" in cmd
         assert "detect=on" not in cmd
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_it_is_shell_quoted(self, mock_run, tmp_path):
-        mock_run.return_value = _result(ok=True)
+    def test_it_is_shell_quoted(self, shell, tmp_path):
         _make_iso_vm(tmp_path, os_variant="win2k22; true").create()
-        assert "--os-variant='win2k22; true'" in mock_run.call_args_list[1][0][0]
+        assert "--os-variant='win2k22; true'" in shell.ran("virt-install").command
 
 
 class TestAFailedInstallThatLeftItsDomain:
@@ -482,41 +446,33 @@ class TestAFailedInstallThatLeftItsDomain:
     TIMED_OUT = ("Installation has exceeded specified time limit. "
                  "Exiting application.")
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_it_raises_with_virt_install_s_own_words(self, mock_run, tmp_path):
-        # qemu-img, virt-install, then `virsh domstate`: the domain is there
-        mock_run.side_effect = [_result(ok=True),
-                                _result(ok=False, stderr=self.FAILED),
-                                _result(ok=True)]
+    def test_it_raises_with_virt_install_s_own_words(self, shell, tmp_path):
+        shell.on("virt-install", code=1, stderr=self.FAILED)
+        # the domain is there
+        shell.on("virsh", "domstate")
         with pytest.raises(PartialInstallError) as exc:
             _make_iso_vm(tmp_path).create()
         assert self.FAILED in str(exc.value)
         assert "boxman destroy" in str(exc.value)
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_a_timeout_reported_on_stdout_is_in_the_message(self, mock_run,
-                                                            tmp_path):
+    def test_a_timeout_reported_on_stdout_is_in_the_message(self, shell, tmp_path):
         """virt-install prints why a --wait gave up to stdout; stderr held
         only osinfo warnings (seen on a real `--wait=1`)."""
-        mock_run.side_effect = [
-            _result(ok=True),
-            _result(ok=False, stdout=self.TIMED_OUT,
-                    stderr="WARNING  Using --osinfo generic"),
-            _result(ok=True)]
+        shell.on("virt-install", code=1, stdout=self.TIMED_OUT,
+                 stderr="WARNING  Using --osinfo generic")
+        shell.on("virsh", "domstate")
         with pytest.raises(PartialInstallError, match="exceeded specified time"):
             _make_iso_vm(tmp_path).create()
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_the_domain_is_looked_up_by_the_vm_s_name(self, mock_run, tmp_path):
-        # then `virsh list`, which shows no domain by that name either
-        mock_run.side_effect = [_result(ok=True),
-                                _result(ok=False, stderr=self.FAILED),
-                                _result(ok=False), _result(ok=True)]
+    def test_the_domain_is_looked_up_by_the_vm_s_name(self, shell, tmp_path):
+        shell.on("virt-install", code=1, stderr=self.FAILED)
+        # nor does `virsh list` show a domain by that name
+        _no_domain_was_left(shell)
         # no domain: an ordinary failure, which the caller may retry
         assert _make_iso_vm(tmp_path).create() is False
-        lookup = mock_run.call_args_list[2][0][0]
-        assert " domstate " in lookup
-        assert lookup.endswith(" iso-test01")
+        lookup = shell.ran("virsh", "domstate")
+        assert lookup is shell.calls[2]
+        assert lookup.argv[-1] == "iso-test01"
 
     def test_it_is_not_retried(self, monkeypatch):
         from boxman.manager_parts import vms
@@ -547,25 +503,22 @@ class TestANameTakenBeforeVirtInstallRan:
               "  virsh --connect qemu:///system start iso-test01\n"
               "otherwise, please restart your installation.")
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_it_raises_saying_so(self, mock_run, tmp_path):
-        mock_run.side_effect = [_result(ok=True),
-                                _result(ok=False, stderr=self.IN_USE)]
+    def test_it_raises_saying_so(self, shell, tmp_path):
+        shell.on("virt-install", code=1, stderr=self.IN_USE)
         with pytest.raises(DomainExistsError) as exc:
             _make_iso_vm(tmp_path).create()
         assert "already defined" in str(exc.value)
         assert "Guest name 'iso-test01' is already in use" in str(exc.value)
         # qemu-img and virt-install only: no domain lookup is needed
-        assert mock_run.call_count == 2
+        assert [call.program for call in shell.calls] == [
+            "qemu-img", "virt-install"]
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
     def test_virt_install_s_advice_to_start_the_domain_is_left_out(
-            self, mock_run, tmp_path):
+            self, shell, tmp_path):
         """The domain may be another run's: the message says when to
         destroy it, and passes on no advice to start it."""
-        mock_run.side_effect = [
-            _result(ok=True),
-            _result(ok=False, stderr=f"{self.IN_USE}\n{self.ADVICE}")]
+        shell.on("virt-install", code=1,
+                 stderr=f"{self.IN_USE}\n{self.ADVICE}")
         vm = _make_iso_vm(tmp_path)
         vm.logger = MagicMock()
         with pytest.raises(DomainExistsError) as exc:
@@ -578,13 +531,11 @@ class TestANameTakenBeforeVirtInstallRan:
         # nor is it logged on the way
         vm.logger.error.assert_not_called()
 
-    @patch("boxman.providers.libvirt.direct_vm._shell_run")
-    def test_a_disk_in_use_is_not_taken_for_it(self, mock_run, tmp_path):
-        mock_run.side_effect = [
-            _result(ok=True),
-            _result(ok=False, stderr="ERROR    Disk /x.iso is already in "
-                                     "use by other guests ['other']."),
-            _result(ok=False), _result(ok=True)]
+    def test_a_disk_in_use_is_not_taken_for_it(self, shell, tmp_path):
+        shell.on("virt-install", code=1,
+                 stderr="ERROR    Disk /x.iso is already in use by other "
+                        "guests ['other'].")
+        _no_domain_was_left(shell)
         assert _make_iso_vm(tmp_path).create() is False
 
     def test_it_is_not_retried(self, monkeypatch):

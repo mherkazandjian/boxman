@@ -341,6 +341,9 @@ class TestLoadManifestFromUri:
         assert captured["url"] == "https://example.com/m.json"
         assert local.endswith("manifest.json")
         assert Path(local).exists()
+        # the directory it is in is the caller's to remove when it is done
+        ImageImporter.remove_downloaded_manifest(local)
+        assert not Path(local).parent.exists()
 
     def test_http_download_failure_raises(self):
         with patch(

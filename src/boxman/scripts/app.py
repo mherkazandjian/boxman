@@ -261,6 +261,11 @@ def _cli():
         logging.getLogger('boxman').setLevel(logging.ERROR)
         log.error(str(exc))
         sys.exit(2)
+    finally:
+        # `import-image` downloads a remote manifest to learn its provider,
+        # into a directory of its own. The import is over, however the
+        # command ended.
+        ImageImporter.remove_downloaded_manifest()
 
 
 def _main():

@@ -511,12 +511,26 @@ Never fire one off silently; ask, or run it in the background and say so.
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and an autouse fixture points boxman's per-user cache dir at a
-  per-test temp dir. No test may reach the real `~/.config/boxman/cache`;
-  patch `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific dir.
+  methods, and every test outside the integration tier gets an empty `HOME`
+  of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
+  fixtures is set up, and a per-user cache dir of its own. No such test may
+  read or write the real `~/.config/boxman`, neither `boxman.yml` nor the
+  cache, nor anything else under the developer's home: a test that needs a
+  file there writes it into its own `HOME` first, and a class- or
+  module-scoped fixture keeps its files under `tmp_path_factory`. An
+  `integration` test keeps the `HOME` it was started with. Patch
+  `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific cache dir.
 - A test double more than one file uses lives in `tests/fakes/`, imported by
   bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
   lists them.
+- A test that runs a command asks for the `fake_shell` fixture. It gives each
+  command its answer by the words of its argv
+  (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
+  what ran (`fake_shell.ran("virt-install").command`). A command the test gave
+  no answer for fails it. Do not patch a module's own name for the shell
+  function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
+  the name is renamed or merged. Many older files still do; move one over when
+  you change it. `tests/README.md` has the details.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a

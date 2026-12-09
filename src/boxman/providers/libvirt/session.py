@@ -581,7 +581,8 @@ class LibVirtSession(SessionConfigMixin):
         :raises: whatever ImageImporter raises on failure — this never
                  returns a status, so callers must not test one.
         """
-        if manifest_local_path is None:
+        fetched_here = manifest_local_path is None
+        if fetched_here:
             # Only the inferred-provider path in app.py translated this; with
             # an explicit --provider the ValueError escaped as a traceback
             # (#164 F1 review).
@@ -591,19 +592,25 @@ class LibVirtSession(SessionConfigMixin):
             except ValueError as exc:
                 raise ImageImportError(str(exc)) from exc
 
-        image_importer = ImageImporter(
-            manifest_path=manifest_local_path,
-            # the defaulting accessor, not manager.config['uri'] --
-            # a boxman.yml without a libvirt 'uri' raised KeyError (#164 F1)
-            uri=self.uri,
-            disk_dir=vm_dir,
-            vm_name=vm_name,
-            keep_uuid=False,
-            # so manifest-relative xml_path / image_path can be resolved
-            # against the manifest's own origin (#164 F1)
-            manifest_uri=manifest_uri)
+        try:
+            image_importer = ImageImporter(
+                manifest_path=manifest_local_path,
+                # the defaulting accessor, not manager.config['uri'] --
+                # a boxman.yml without a libvirt 'uri' raised KeyError (#164 F1)
+                uri=self.uri,
+                disk_dir=vm_dir,
+                vm_name=vm_name,
+                keep_uuid=False,
+                # so manifest-relative xml_path / image_path can be resolved
+                # against the manifest's own origin (#164 F1)
+                manifest_uri=manifest_uri)
 
-        image_importer.import_image()
+            image_importer.import_image()
+        finally:
+            if fetched_here:
+                # a manifest downloaded for this import, which has ended;
+                # one the caller fetched is the caller's to remove
+                ImageImporter.remove_downloaded_manifest(manifest_local_path)
 
     def define_network(self,
                        name: str = None,

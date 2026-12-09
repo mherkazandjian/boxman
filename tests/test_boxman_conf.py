@@ -61,24 +61,20 @@ class TestBoxmanConfOverride:
         conf_path = tmp_path / "boxman_sentinel.yml"
         conf_path.write_text(yaml.dump(custom_config))
 
+        # a default config that says otherwise, in this test's own HOME
+        default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
+        os.makedirs(os.path.dirname(default_path))
+        with open(default_path, "w") as fobj:
+            yaml.dump({"providers": {"libvirt": {"uri": "qemu:///default"}}},
+                      fobj)
+
         loaded = load_boxman_config(str(conf_path))
 
         assert loaded["providers"]["libvirt"]["uri"] == sentinel
 
-        # cross-check: the default config (if it exists) should not contain
-        # our sentinel
-        default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
-        if os.path.isfile(default_path):
-            default_loaded = load_boxman_config(default_path)
-            default_uri = (
-                default_loaded
-                .get("providers", {})
-                .get("libvirt", {})
-                .get("uri", "")
-            )
-            assert default_uri != sentinel, (
-                "default config unexpectedly contains the sentinel value"
-            )
+        # cross-check: the default config is still what it was
+        default_loaded = load_boxman_config(default_path)
+        assert default_loaded["providers"]["libvirt"]["uri"] == "qemu:///default"
 
     def test_missing_conf_raises(self):
         """Verify that a non-existent *custom* config path raises an error."""

@@ -41,6 +41,7 @@ from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
+from fakes.shell import FakeShell
 from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
@@ -1100,11 +1101,11 @@ class TestTheClock:
         vm = IsoBootVM('win01', {'memory': 4096, 'vcpus': 2, **info},
                        {'use_sudo': False, 'uri': 'qemu:///system'},
                        str(tmp_path), str(iso))
-        with patch('boxman.providers.libvirt.direct_vm._shell_run') as run:
-            run.return_value = types.SimpleNamespace(ok=True, stdout='',
-                                                     stderr='')
+        with FakeShell() as shell:
+            shell.on('qemu-img', 'create')
+            shell.on('virt-install')
             vm.create()
-        return run.call_args_list[-1].args[0]
+        return shell.ran('virt-install').command
 
     def test_a_windows_domain_gets_a_utc_rtc(self, tmp_path):
         assert '--clock=offset=utc' in self._virt_install(tmp_path,
