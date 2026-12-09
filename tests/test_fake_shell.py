@@ -312,6 +312,79 @@ class TestALineOfSeveralCommands:
         assert call.program == "cd"
         fake_shell.unexpected.clear()
 
+    def test_a_condition_is_asked_about_the_command_the_words_are(
+            self, fake_shell):
+        """Not about the first command of the line: an answer for
+        ``qemu-img create`` of 20G is for a line that gets to it through a
+        ``cd``."""
+        fake_shell.on("qemu-img", "create")
+        fake_shell.on("qemu-img", "create", stderr="no space left", code=1,
+                      when=lambda call: call.argv[-1] == "20G")
+
+        result = boxman_shell.run(
+            "cd /tmp; qemu-img create -f qcow2 d.qcow2 20G", warn=True)
+        assert (result.failed, result.stderr) == (True, "no space left")
+        assert boxman_shell.run(self.BOOT_DISK, warn=True).failed
+
+        other = boxman_shell.run(
+            "cd /tmp; qemu-img create -f qcow2 d.qcow2 10G", warn=True)
+        assert other.ok
+
+    def test_a_condition_picks_among_the_commands_that_are_the_words(
+            self, fake_shell):
+        asked = []
+
+        def of_the_second_disk(call):
+            asked.append(list(call.argv))
+            return call.argv[-2] == "b.qcow2"
+
+        fake_shell.on("qemu-img", "create", stdout="made b\n",
+                      when=of_the_second_disk)
+        line = ("qemu-img create a.qcow2 1G && sudo qemu-img create b.qcow2 2G"
+                " && qemu-img info b.qcow2")
+        assert boxman_shell.run(line).stdout == "made b\n"
+
+        # asked about each `qemu-img create` in turn, and about no other
+        assert asked[:2] == [["qemu-img", "create", "a.qcow2", "1G"],
+                             ["qemu-img", "create", "b.qcow2", "2G"]]
+        assert ["qemu-img", "info", "b.qcow2"] not in asked
+        assert fake_shell.ran("qemu-img", "create").argv == [
+            "qemu-img", "create", "b.qcow2", "2G"]
+
+    def test_a_condition_with_no_words_is_asked_about_every_command(
+            self, fake_shell):
+        fake_shell.on(when=lambda call: call.program == "qemu-img",
+                      stdout="made\n")
+        assert boxman_shell.run(self.BOOT_DISK).stdout == "made\n"
+
+        call = fake_shell.ran(when=lambda call: call.program == "qemu-img")
+        assert call.program == "qemu-img"
+        assert call.argv[-1] == "20G"
+
+    def test_a_condition_that_is_true_of_no_command_is_no_answer(
+            self, fake_shell):
+        fake_shell.on("qemu-img", "create",
+                      when=lambda call: call.argv[-1] == "99G")
+        with pytest.raises(pytest.fail.Exception, match="qemu-img create"):
+            boxman_shell.run(self.BOOT_DISK)
+
+        # and the call is left as it was: its first command
+        (call,) = fake_shell.unexpected
+        assert call.program == "cd"
+        fake_shell.unexpected.clear()
+
+    def test_a_condition_sees_the_whole_line_too(self, fake_shell):
+        fake_shell.on("qemu-img", "create", stdout="guarded\n",
+                      when=lambda call: ["exit", "97"] in call.simple
+                      and call.sudo)
+        assert boxman_shell.run(self.BOOT_DISK).stdout == "guarded\n"
+
+    def test_a_line_with_no_command_in_it_can_be_answered_by_a_condition(
+            self, fake_shell):
+        fake_shell.on(when=lambda call: call.command == ";", stdout="nothing\n")
+        assert boxman_shell.run(";").stdout == "nothing\n"
+        assert fake_shell.calls[0].argv == []
+
     def test_a_redirection_is_words_of_its_command(self, fake_shell):
         fake_shell.on("docker", "cp")
         boxman_shell.run("docker cp c1:/etc/libvirt - > '/tmp/a b/etc.tar'")

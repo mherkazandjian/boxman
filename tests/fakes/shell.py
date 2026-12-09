@@ -92,8 +92,9 @@ class Call:
     #: the command line as boxman built it
     command: str
     #: The words of the command, once :attr:`wrappers` are taken off. Of a
-    #: line of several commands, the one the answer was given for; the first
-    #: until then, and when the answer was for no command in particular.
+    #: line of several commands, the one the answer was given for, and the
+    #: first for a call that got no answer. While a ``when=`` is being
+    #: asked, it is the command the question is about.
     argv: list[str]
     #: every command of the line, each as :attr:`argv` is
     simple: list[list[str]]
@@ -215,19 +216,29 @@ class _Rule:
 
     def command_of(self, call: Call) -> list[str] | None:
         """The command of *call* this is for, or None when it is for none
-        of them."""
-        if self.when is not None and not self.when(call):
-            return None
-        if not self.words:
-            return call.simple[0] if call.simple else []
-        for argv in call.simple:
-            if os.path.basename(argv[0]) != self.words[0]:
-                continue
-            rest = iter(argv[1:])
-            # each word in turn, somewhere after the one before it
-            if all(word in rest for word in self.words[1:]):
+        of them: the first one that is :attr:`words` and that
+        :attr:`when` is true of."""
+        # a line with no command in it is still asked about, as one of none
+        for argv in call.simple or [[]]:
+            if self.words:
+                if not argv or os.path.basename(argv[0]) != self.words[0]:
+                    continue
+                rest = iter(argv[1:])
+                # each word in turn, somewhere after the one before it
+                if not all(word in rest for word in self.words[1:]):
+                    continue
+            if self.when is None or self._when_asked_of(call, argv):
                 return argv
         return None
+
+    def _when_asked_of(self, call: Call, argv: list[str]) -> bool:
+        """What :attr:`when` says of *call* as the command *argv* of it."""
+        seen = call.argv
+        call.argv = argv
+        try:
+            return bool(self.when(call))
+        finally:
+            call.argv = seen
 
     def matches(self, call: Call) -> bool:
         return self.command_of(call) is not None
@@ -308,7 +319,11 @@ class FakeShell:
                 here, a string for what the command prints, or an
                 :class:`Answer`.
             when: Called with the :class:`Call`; the answer is for the
-                commands it is true of.
+                commands it is true of. It is asked about one command at a
+                time, with ``call.argv`` that command: each command of the
+                line that is *words*, in turn, until it is true of one. With
+                no *words*, each command of the line. It may be asked more
+                than once about a call, so it only looks.
 
         Of two answers for one command, the one given with more words is
         used, and of two with as many, the one given last: a test can give

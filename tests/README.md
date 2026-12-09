@@ -83,7 +83,9 @@ def test_the_disk_is_made_before_the_install(fake_shell):
   `virsh -c qemu:///system domstate vm01`. Of two answers for one command,
   the one given with more words wins, then the one given last, so a test
   can give another answer than its file's default. In a `with` block, the
-  answer is withdrawn at its end.
+  answer is withdrawn at its end. `when=` narrows an answer: it is asked
+  about one command at a time, with `call.argv` that command, so on a line
+  of several it is asked about the command the words are, not the first.
 - What wraps a command is taken off before it is matched and kept on the
   call (`call.wrappers`, `call.sudo`, `call.container`): `exec`, `sudo`,
   `docker exec <container>`, `sh -c`. A command is found inside a line of
