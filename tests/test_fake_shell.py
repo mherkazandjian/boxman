@@ -1,7 +1,8 @@
 """
 The fake shell of ``tests/fakes/shell.py``: it stands where boxman starts a
 process, answers by the words of a command, fails as the real runner fails,
-and fails the test for a command it was given no answer for.
+and fails the test for a command it was given no answer for, or that its
+answer refused.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import pytest
 import boxman
 import boxman.utils.shell as boxman_shell
 import conftest
+from boxman.providers.libvirt.import_image import ImageImporter
 from fakes.shell import Answer, FakeShell, _parse, _unwrap
 
 pytest_plugins = ["pytester"]
@@ -626,3 +628,173 @@ def test_without_the_fixture_nothing_is_stood_in_for():
         # second time when the test ends
         assert "ERROR at teardown of test_a_command_with_no_answer" not in text
         assert "ERROR at teardown of test_one_that_the_code_swallowed" in text
+
+
+def _must_not_run(call):
+    raise AssertionError(f"must not be run here: {call.command}")
+
+
+def _importer() -> ImageImporter:
+    """An importer with only what ``check_vm_exists`` reads. It catches
+    ``Exception`` around the command it runs, and answers False."""
+    importer = ImageImporter.__new__(ImageImporter)
+    importer.uri = "qemu:///system"
+    importer._log_warning = lambda message: None
+    return importer
+
+
+class TestAnAnswerThatRefuses:
+    """An answer that raises an ``AssertionError``, or calls ``pytest.fail``,
+    is the test refusing the command. Code that catches ``Exception``
+    swallows an ``AssertionError``, so the refusal is kept as a command with
+    no answer is, and fails the test when it ends."""
+
+    @pytest.mark.parametrize("answer, kind, why", [
+        ({"does": _must_not_run}, AssertionError,
+         "AssertionError: must not be run here: sudo virsh destroy vm01"),
+        ({"raises": AssertionError("must not be run here")}, AssertionError,
+         "AssertionError: must not be run here"),
+        ({"raises": AssertionError}, AssertionError, "AssertionError"),
+        ({"does": lambda call: pytest.fail("must not be run here")},
+         pytest.fail.Exception, "Failed: must not be run here"),
+    ], ids=["does-asserts", "raises-an-assertion", "raises-the-class",
+            "does-calls-pytest-fail"])
+    def test_it_is_raised_where_the_command_was_run_and_kept(
+            self, fake_shell, answer, kind, why):
+        fake_shell.on("virsh", "destroy", **answer)
+        with pytest.raises(kind):
+            boxman_shell.run("sudo virsh destroy vm01", warn=True)
+
+        (call,) = fake_shell.unexpected
+        assert (call.program, call.sudo) == ("virsh", True)
+        assert isinstance(call.refused, kind)
+        assert fake_shell.calls == [call]
+
+        with pytest.raises(pytest.fail.Exception) as raised:
+            fake_shell.verify()
+        message = str(raised.value)
+        assert "this test's own answer for it refused" in message
+        assert ("    sudo virsh destroy vm01   [in: sudo]\n"
+                f"        {why}") in message
+        assert "gave no answer for" not in message
+        fake_shell.unexpected.clear()
+
+    def test_code_that_catches_exception_does_not_hide_it(self):
+        """``check_vm_exists`` answers False for a ``virsh list`` that was
+        refused, as it does for one that failed. The block still fails."""
+        with pytest.raises(pytest.fail.Exception,
+                           match="must not be run here: virsh -c"):
+            with FakeShell() as shell:
+                shell.on("virsh", "list", does=_must_not_run)
+                assert _importer().check_vm_exists("vm1") is False
+        assert [call.program for call in shell.unexpected] == ["virsh"]
+
+    @pytest.mark.parametrize("how", ["raises", "does"])
+    @pytest.mark.parametrize("raised", [
+        OSError(2, "No such file or directory", "virsh"),
+        PermissionError(13, "Permission denied"),
+        RuntimeError("the runner broke"),
+        subprocess.TimeoutExpired("virsh list", 5),
+        KeyError("vm01"),
+    ], ids=lambda raised: type(raised).__name__)
+    def test_any_other_exception_is_what_running_the_command_raised(
+            self, fake_shell, raised, how):
+        """A program that is not there, a timeout, a runner that broke: the
+        test is saying what happened, not that the command must not run."""
+        def does(call):
+            raise raised
+
+        fake_shell.on("virsh", "list",
+                      **({"raises": raised} if how == "raises"
+                         else {"does": does}))
+        with pytest.raises(type(raised)) as got:
+            boxman_shell.run("virsh list", warn=True)
+
+        assert got.value is raised
+        assert fake_shell.unexpected == []
+        fake_shell.verify()
+
+    def test_a_command_that_cannot_be_run_fails_no_test_that_handles_it(
+            self, fake_shell):
+        """The same ``check_vm_exists``, the same False, and nothing kept."""
+        fake_shell.on("virsh", "list",
+                      raises=OSError(2, "No such file or directory", "virsh"))
+        assert _importer().check_vm_exists("vm1") is False
+        assert fake_shell.unexpected == []
+
+    def test_it_is_one_through_subprocess_run_too(self, fake_shell):
+        fake_shell.on("skopeo", "login", does=_must_not_run)
+        with pytest.raises(AssertionError, match="must not be run here"):
+            _as_boxman("subprocess.run(['skopeo', 'login', 'r.example'])")
+
+        (call,) = fake_shell.unexpected
+        assert (call.via, type(call.refused)) == ("subprocess", AssertionError)
+        fake_shell.unexpected.clear()
+
+    def test_verify_says_which_were_refused_and_which_had_no_answer(self):
+        shell = FakeShell()
+        shell.on("virsh", "destroy", does=_must_not_run)
+        for command in ("virsh destroy vm01", "virsh undefine vm01"):
+            try:
+                shell._shell_run(command)
+            except BaseException:
+                pass
+        assert [call.refused is None for call in shell.unexpected] == [
+            False, True]
+
+        with pytest.raises(pytest.fail.Exception) as raised:
+            shell.verify()
+        no_answer, refused = str(raised.value).split("\n\n")
+        assert "gave no answer for" in no_answer
+        assert "    virsh undefine vm01\n" in no_answer
+        assert "vm01" not in no_answer.replace("virsh undefine vm01", "")
+        assert "this test's own answer for it refused" in refused
+        assert refused.endswith(
+            "    virsh destroy vm01\n"
+            "        AssertionError: must not be run here: virsh destroy vm01")
+
+    _SESSION = """
+import boxman.utils.shell as boxman_shell
+
+
+def must_not_run(call):
+    raise AssertionError(f"must not be run here: {call.command}")
+
+
+def test_a_refusal_that_reaches_the_test(fake_shell):
+    fake_shell.on("virsh", "destroy", does=must_not_run)
+    boxman_shell.run("virsh destroy vm01")
+
+
+def test_one_that_the_code_swallowed(fake_shell):
+    fake_shell.on("virsh", "destroy", does=must_not_run)
+    try:
+        boxman_shell.run("virsh destroy vm02")
+    except Exception:
+        pass
+
+
+def test_a_command_that_cannot_be_run_and_is_handled(fake_shell):
+    fake_shell.on("virsh", "destroy", raises=OSError(2, "No such file"))
+    try:
+        boxman_shell.run("virsh destroy vm03")
+    except Exception:
+        pass
+"""
+
+    def test_it_fails_the_test_once_whether_or_not_it_reached_the_test(
+            self, pytester):
+        pytester.makepyfile(self._SESSION)
+        result = pytester.runpytest_inprocess("-p", "no:randomly",
+                                              plugins=[conftest])
+
+        # as for a command with no answer: the one that was swallowed is a
+        # pass of its call and an error of its teardown
+        result.assert_outcomes(passed=2, failed=1, errors=1)
+        text = result.stdout.str()
+        assert "ERROR at teardown of test_a_refusal_that_reaches_the_test" not in text
+        assert "ERROR at teardown of test_one_that_the_code_swallowed" in text
+        assert ("    virsh destroy vm02\n"
+                "        AssertionError: must not be run here: "
+                "virsh destroy vm02") in text
+        assert "vm03" not in text

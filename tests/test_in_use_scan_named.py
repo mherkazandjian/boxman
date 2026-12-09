@@ -44,6 +44,7 @@ from boxman.providers.libvirt.session import (
     _ChainReads,
 )
 from conftest import domain_listing
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -163,8 +164,7 @@ def _scan(provider, domains, shell, running=(), times=1, calls=None):
     answered by *shell*; the last answer."""
     session = _session(provider)
     with patch("boxman.providers.libvirt.session.VirshCommand") as virsh, \
-         patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=shell):
+         shell_answered_by(shell):
         virsh.return_value.execute.side_effect = _virsh(
             domains, running, calls)
         for _ in range(times):
@@ -300,8 +300,7 @@ class TestDeletedDiskWithSudo:
         session = _session(self.PROVIDER)
         domains = {"mine01": [OWN], "foreign01": [FOREIGN]}
         with patch("boxman.providers.libvirt.session.VirshCommand") as virsh, \
-             patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+             shell_answered_by(shell):
             plain = _virsh(domains, running=("foreign01",))
 
             def execute(*args, **kwargs):
@@ -339,8 +338,7 @@ class TestIdentityOfAMissingFileThroughSudo:
         home.chmod(0o700)
 
     def _identify(self, path, shell):
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             return _session({"use_sudo": True})._identify(path)
 
     def test_proved_absent_it_names_no_file(self, hidden):
@@ -365,8 +363,7 @@ class TestChainsThroughSudo:
 
     def test_backing_chains_leaves_out_a_disk_absent_for_root(self):
         shell = FakeShell(chains={OWN: OWN_CHAIN}, absent_as_root={FOREIGN})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             chains = _session({"use_sudo": True}).backing_chains(
                 [OWN, FOREIGN])
         assert chains == {OWN: [OWN]}
@@ -374,8 +371,7 @@ class TestChainsThroughSudo:
     def test_chain_or_none_of_a_file_absent_for_root(self):
         shell = FakeShell(absent_as_root={FOREIGN})
         provider = {"use_sudo": True}
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             session = _session(provider)
             assert session._chain_or_none(_ChainReads(provider),
                                           FOREIGN) == []
@@ -383,8 +379,7 @@ class TestChainsThroughSudo:
     def test_chain_or_none_unproved_names_why(self):
         shell = FakeShell()
         provider = {"use_sudo": True}
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             reads = _ChainReads(provider)
             session = _session(provider)
             assert session._chain_or_none(reads, FOREIGN) is None
@@ -398,8 +393,7 @@ class TestChainsThroughSudo:
         a file a managed save or a backup job holds."""
         shell = FakeShell()
         provider = {"use_sudo": True}
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             assert not _session(provider)._hold_files(
                 _ChainReads(provider), MagicMock(), "a managed save of x",
                 [FOREIGN])

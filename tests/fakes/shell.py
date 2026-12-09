@@ -29,6 +29,14 @@ A command no answer was given for fails the test at once, naming it. It is
 not run, and it is never answered as though it had worked. If the code under
 test swallows that failure, the test fails when it ends instead.
 
+An answer can refuse its command as well. An ``AssertionError``, or
+``pytest.fail``, out of what ``does=`` calls, or given as ``raises=``, is the
+test saying that the command must not be run. It is raised where the command
+was run, and it is kept: code that catches ``Exception`` swallows an
+``AssertionError``, so the test fails when it ends here too. Any other
+exception an answer raises is what running the command raised: an
+``OSError`` for a program that is not there, a timeout.
+
 What wraps a command is taken off before it is matched, and kept on the
 call: ``exec``, ``sudo``, ``docker exec <container>``, ``sh -c``. So the
 answer for ``virsh list`` is the same whether boxman runs it as itself, with
@@ -77,6 +85,10 @@ _BETWEEN_COMMANDS = ("&&", "||", ";", "|", "&")
 #: ``fake_shell`` fixture.
 CALL_FAILED = pytest.StashKey[bool]()
 
+#: What an answer raises to refuse its command. Anything else it raises is
+#: what running the command raised.
+REFUSALS = (AssertionError, pytest.fail.Exception)
+
 
 @dataclass(frozen=True)
 class Answer:
@@ -107,6 +119,8 @@ class Call:
     #: the keyword arguments it was run with: ``warn``, ``hide``, ``env``,
     #: ``timeout``; or ``check``, ``capture_output``, ``cwd``, ``input``
     kwargs: dict[str, Any]
+    #: what its answer refused it with, if it did (:data:`REFUSALS`)
+    refused: BaseException | None = None
 
     @property
     def program(self) -> str:
@@ -271,7 +285,8 @@ class FakeShell:
     def __init__(self) -> None:
         #: every command that was run, in order
         self.calls: list[Call] = []
-        #: those of them no answer was given for
+        #: those of them no answer was given for, or whose answer refused
+        #: them
         self.unexpected: list[Call] = []
         self._rules: list[_Rule] = []
         self._lock = threading.Lock()
@@ -317,7 +332,7 @@ class FakeShell:
                 for one that depends on the command or on what ran before.
                 It returns None for *stdout*, *stderr* and *code* as given
                 here, a string for what the command prints, or an
-                :class:`Answer`.
+                :class:`Answer`. What it raises, the call raises.
             when: Called with the :class:`Call`; the answer is for the
                 commands it is true of. It is asked about one command at a
                 time, with ``call.argv`` that command: each command of the
@@ -328,6 +343,13 @@ class FakeShell:
         Of two answers for one command, the one given with more words is
         used, and of two with as many, the one given last: a test can give
         another answer than its file's default.
+
+        An answer that raises an ``AssertionError`` or calls ``pytest.fail``,
+        through *does* or as *raises*, refuses the command. The call is kept
+        in :attr:`unexpected`, with :attr:`Call.refused`, and the test fails
+        when it ends if nothing else has failed it: the code under test may
+        have caught the refusal. Any other exception is what running the
+        command raised, and is not kept.
 
         Returns:
             The answer, which is withdrawn at the end of a ``with`` block
@@ -380,8 +402,9 @@ class FakeShell:
         monkeypatch.setattr(subprocess, "run", self._subprocess_run)
 
     def verify(self) -> None:
-        """Fail if a command ran that no answer was given for, in case the
-        failure it raised then did not reach the test."""
+        """Fail if a command ran that no answer was given for, or that its
+        answer refused, in case the failure it raised then did not reach the
+        test."""
         if self.unexpected:
             pytest.fail(self._refusal(self.unexpected), pytrace=False)
 
@@ -458,11 +481,16 @@ class FakeShell:
         if rule is None:
             pytest.fail(self._refusal([call]))
         call.argv = rule.command_of(call) or call.argv
-        if rule.raises is not None:
-            raise rule.raises
-        if rule.does is None:
-            return rule.answer
-        outcome = rule.does(call)
+        try:
+            if rule.raises is not None:
+                raise rule.raises
+            outcome = None if rule.does is None else rule.does(call)
+        except REFUSALS as refusal:
+            # kept for verify(): what ran the command may catch it
+            with self._lock:
+                call.refused = refusal
+                self.unexpected.append(call)
+            raise
         if outcome is None:
             return rule.answer
         if isinstance(outcome, str):
@@ -474,14 +502,26 @@ class FakeShell:
             f"what the command prints, or an Answer")
 
     def _refusal(self, calls: list[Call]) -> str:
-        known = sorted({str(rule) for rule in self._rules})
-        return (
-            "boxman ran a command this test gave no answer for. It was not "
-            "run, and the fake shell does not answer for it as if it had "
-            "worked:\n" + self._listed(calls)
-            + "\nAnswers were given for: " + ("; ".join(known) or "nothing")
-            + ".\nGive its answer with fake_shell.on(...), by the program "
-            "and words of its argv.")
+        unanswered = [call for call in calls if call.refused is None]
+        refused = [call for call in calls if call.refused is not None]
+        said = []
+        if unanswered:
+            known = sorted({str(rule) for rule in self._rules})
+            said.append(
+                "boxman ran a command this test gave no answer for. It was "
+                "not run, and the fake shell does not answer for it as if it "
+                "had worked:\n" + self._listed(unanswered)
+                + "\nAnswers were given for: "
+                + ("; ".join(known) or "nothing")
+                + ".\nGive its answer with fake_shell.on(...), by the "
+                "program and words of its argv.")
+        if refused:
+            said.append(
+                "boxman ran a command that this test's own answer for it "
+                "refused. It was not run. The refusal was raised where the "
+                "command was run and did not fail the test, so what ran the "
+                "command caught it:\n" + self._listed(refused))
+        return "\n\n".join(said)
 
     @staticmethod
     def _listed(calls: list[Call]) -> str:
@@ -489,6 +529,11 @@ class FakeShell:
         for call in calls:
             inside = f"   [in: {', '.join(call.wrappers)}]" if call.wrappers else ""
             lines.append(f"    {call.command}{inside}")
+            if call.refused is not None:
+                why = type(call.refused).__name__
+                if str(call.refused):
+                    why += f": {call.refused}"
+                lines += [f"        {line}" for line in why.splitlines()]
         return "\n".join(lines) or "    (nothing)"
 
 
@@ -497,7 +542,8 @@ def fake_shell(request: pytest.FixtureRequest,
                monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeShell]:
     """
     The commands boxman runs, answered by the test: see
-    :mod:`fakes.shell`. A command the test gave no answer for fails it.
+    :mod:`fakes.shell`. A command the test gave no answer for fails it, and
+    so does one that its answer refused.
     """
     shell = FakeShell()
     shell.install(monkeypatch)

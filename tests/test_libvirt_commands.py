@@ -11,6 +11,7 @@ real shell constructs (pipes, redirects, ``&&``) must go through
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ from boxman.providers.libvirt.commands import (
     VirtInstallCommand,
     VirtSysprepCommand,
 )
+from fakes.shell import FakeShell
 
 SHELL_RUN = "boxman.providers.libvirt.commands._shell_run"
 
@@ -134,9 +136,10 @@ class TestExecutePassesQuotedCommandToShell:
 
     def test_execute_quotes_before_shell_run(self):
         v = VirshCommand()
-        with patch(SHELL_RUN, return_value=_result()) as run:
+        with FakeShell() as shell:
+            shell.on("virsh", "change-media")
             v.execute("change-media", "vm01", "hd c", "/iso/a b.iso")
-        command = run.call_args.args[0]
+        command = shell.ran("virsh").command
         tokens = shlex.split(command)
         assert tokens[:4] == ["virsh", "-c", "qemu:///system", "change-media"]
         assert "vm01" in tokens
@@ -145,18 +148,19 @@ class TestExecutePassesQuotedCommandToShell:
 
     def test_timeout_is_runner_control_not_command_option(self):
         v = VirtSysprepCommand()
-        with patch(SHELL_RUN, return_value=_result()) as run:
+        with FakeShell() as shell:
+            shell.on("timeout")
             v.execute(
                 domain="vm01", operations="machine-id",
                 execution_timeout=300, timeout=315)
-        command = run.call_args.args[0]
+        command = shell.ran("timeout").command
         tokens = shlex.split(command)
         assert tokens[:5] == [
             "timeout", "--signal=TERM", "--kill-after=10s", "300s",
             "virt-sysprep",
         ]
         assert "--execution-timeout=300" not in tokens
-        assert run.call_args.kwargs["timeout"] == 315
+        assert shell.ran("timeout").kwargs["timeout"] == 315
 
 
 class TestCallSiteAudit:
@@ -173,9 +177,10 @@ class TestCallSiteAudit:
             provider_config={"use_sudo": False, "uri": "qemu:///system"},
         )
         payload = '{"execute":"guest-exec","arguments":{"path":"/bin/cat"}}'
-        with patch(SHELL_RUN, return_value=_result()) as run:
+        with FakeShell() as shell:
+            shell.on("virsh", "qemu-agent-command")
             t._agent_command(payload)
-        command = run.call_args.args[0]
+        command = shell.ran("virsh").command
         assert shlex.split(command)[-1] == payload
         assert shlex.quote(shlex.quote(payload)) not in command
 
@@ -187,10 +192,11 @@ class TestCallSiteAudit:
         description = "taken before 'big' upgrade; rm -rf /"
         with patch.object(sm, "_flatten_cdrom_overlays"), \
              patch.object(sm, "_cdrom_diskspec_args", return_value=[]), \
-             patch(SHELL_RUN, return_value=_result()) as run:
+             FakeShell() as shell:
+            shell.on("virsh")
             assert sm.create_snapshot(
                 "vm01", str(tmp_path), "snap1", description) is True
-        command = run.call_args.args[0]
+        command = shell.calls[-1].command
         tokens = shlex.split(command)
         assert tokens[:4] == ["virsh", "-c", "qemu:///system",
                               "snapshot-create-as"]
@@ -294,11 +300,13 @@ class TestPrivilegedShellCommands:
     def _issued(provider_config: dict, euid: int,
                 command: str = "iptables -S INPUT") -> str:
         v = VirshCommand(provider_config=provider_config)
-        with patch(SHELL_RUN, return_value=_result()) as run, \
+        with FakeShell() as shell, \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=euid):
+            # whatever the command is given as: these tests are about that
+            shell.on(when=lambda call: True)
             v.execute_shell(command, warn=True, privileged=True)
-        return run.call_args.args[0]
+        return shell.calls[-1].command
 
     @pytest.mark.parametrize("provider_config",
                              [{}, {"use_sudo": False}, {"use_sudo": True}])
@@ -334,11 +342,12 @@ class TestPrivilegedShellCommands:
     def test_an_unprivileged_command_still_follows_use_sudo(self):
         # the contract for everything else is untouched
         v = VirshCommand(provider_config={"use_sudo": False})
-        with patch(SHELL_RUN, return_value=_result()) as run, \
+        with FakeShell() as shell, \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=1000):
+            shell.on("cat")
             v.execute_shell("cat /sys/class/net/br0/flags", warn=True)
-        assert run.call_args.args[0] == "cat /sys/class/net/br0/flags"
+        assert shell.commands == ["cat /sys/class/net/br0/flags"]
 
 
 class TestWhatBuildCommandWrites:
@@ -446,30 +455,50 @@ class TestWhatAFailedCommandSays:
     def way(self, request):
         return self.WAYS[request.param]
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _shell(**answer):
+        """A fake shell for the block, where the command of either way
+        answers *answer*."""
+        with FakeShell() as shell:
+            shell.on("virsh", "domstate", **answer)
+            shell.on("qemu-img", "info", **answer)
+            yield shell
+
+    @staticmethod
+    def _asked(call) -> dict:
+        """How *call* was run, as ``execute`` asked: without what
+        ``utils.shell.run`` adds to every command."""
+        return {key: value for key, value in call.kwargs.items()
+                if key != "in_stream"}
+
     def test_it_is_run_hidden_and_strict_with_no_timeout(self, way):
         run_it, command, *_ = way
         v = self._virsh()
-        result = _result(stdout="ok")
-        with patch(SHELL_RUN, return_value=result) as run:
-            assert run_it(v) is result
-        run.assert_called_once_with(command, hide=True, warn=False)
+        with self._shell(stdout="ok") as shell:
+            assert run_it(v).stdout == "ok"
+        (call,) = shell.calls
+        assert call.command == command
+        assert self._asked(call) == {"hide": True, "warn": False}
         v.logger.info.assert_not_called()
         v.logger.error.assert_not_called()
 
     def test_hide_and_warn_reach_the_runner(self, way):
         run_it, command, *_ = way
         v = self._virsh()
-        with patch(SHELL_RUN, return_value=_result()) as run:
+        with self._shell() as shell:
             run_it(v, hide=False, warn=True)
-        run.assert_called_once_with(command, hide=False, warn=True)
+        (call,) = shell.calls
+        assert call.command == command
+        assert self._asked(call) == {"hide": False, "warn": True}
 
     def test_verbose_announces_the_command_first(self, way):
         run_it, command, announce, _failed, _error = way
         v = self._virsh(verbose=True)
         calls = []
         v.logger.info.side_effect = lambda message: calls.append(("log", message))
-        with patch(SHELL_RUN, side_effect=lambda *a, **k: (
-                calls.append(("run", a[0])), _result())[1]):
+        with self._shell(
+                does=lambda call: calls.append(("run", call.command))):
             run_it(v)
         assert calls == [("log", f"{announce}: {command}"), ("run", command)]
 
@@ -482,6 +511,9 @@ class TestWhatAFailedCommandSays:
                    "Exit code: 7\n"
                    "Stdout: the out\n"
                    "Stderr: the err")
+        # On the function's own name, not the fake shell: a run without
+        # warn=True that returns a failed result is what a mock does. The
+        # real runner raises instead, and so does the fake.
         with patch(SHELL_RUN, return_value=result):
             with pytest.raises(RuntimeError) as raised:
                 run_it(v)
@@ -492,9 +524,9 @@ class TestWhatAFailedCommandSays:
     def test_a_failed_exit_under_warn_is_returned_unlogged(self, way):
         run_it, *_ = way
         v = self._virsh()
-        result = _result(ok=False)
-        with patch(SHELL_RUN, return_value=result):
-            assert run_it(v, warn=True) is result
+        with self._shell(code=1, stderr="the err"):
+            result = run_it(v, warn=True)
+        assert (result.failed, result.stderr) == (True, "the err")
         v.logger.error.assert_not_called()
 
     def test_a_runner_error_is_logged_and_raised_in_these_words(self, way):
@@ -506,7 +538,7 @@ class TestWhatAFailedCommandSays:
                    "Exit code: 3\n"
                    "Stdout: the out\n"
                    "Stderr: the err")
-        with patch(SHELL_RUN, side_effect=exc):
+        with self._shell(raises=exc):
             with pytest.raises(RuntimeError) as raised:
                 run_it(v)
         assert str(raised.value) == message
@@ -517,32 +549,33 @@ class TestWhatAFailedCommandSays:
         run_it, *_ = way
         v = self._virsh()
         exc = _unexpected_exit()
-        with patch(SHELL_RUN, side_effect=exc):
+        with self._shell(raises=exc):
             assert run_it(v, warn=True) is exc.result
         v.logger.error.assert_not_called()
 
     def test_any_other_error_of_the_runner_is_not_caught(self, way):
         run_it, *_ = way
-        with patch(SHELL_RUN, side_effect=OSError("no shell")):
+        with self._shell(raises=OSError("no shell")):
             with pytest.raises(OSError, match="no shell"):
                 run_it(self._virsh(), warn=True)
 
     def test_only_execute_takes_a_timeout(self):
         v = self._virsh()
-        with patch(SHELL_RUN, return_value=_result()) as run:
+        with self._shell() as shell:
             v.execute("domstate", "vm01", timeout=9)
-        run.assert_called_once_with(
-            "virsh -c qemu:///system domstate vm01", hide=True, warn=False,
-            timeout=9)
+        (call,) = shell.calls
+        assert call.command == "virsh -c qemu:///system domstate vm01"
+        assert self._asked(call) == {"hide": True, "warn": False, "timeout": 9}
         with pytest.raises(TypeError):
             v.execute_shell("true", timeout=9)
 
     def test_a_shell_command_drops_the_reads_kept_before_it(self):
         from boxman.providers.libvirt import read_cache
         v = self._virsh()
-        with patch(SHELL_RUN, return_value=_result()), \
+        with FakeShell() as shell, \
              patch.object(read_cache, "through",
                           wraps=read_cache.through) as through:
+            shell.on("true")
             v.execute_shell("true")
         assert [c.args[:2] for c in through.call_args_list] == [
             ("", read_cache.CHANGE)]

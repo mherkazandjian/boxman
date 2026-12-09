@@ -23,6 +23,7 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError, NetworkError
 from boxman.providers.libvirt.net import Network, NetworkInterface
 from conftest import _result
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -1553,8 +1554,7 @@ class TestIsolationPrivilege:
             return _result()
 
         net.virsh.execute = MagicMock(return_value=_result(stdout=""))
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), \
+        with shell_answered_by(run), \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=euid):
             assert net.apply_route_iptables_rule() is True
@@ -1782,8 +1782,7 @@ class TestLaunchersAreNotIptables:
     def test_a_refused_sudo_is_a_failure_not_an_answer(self):
         net = self._net()   # use_sudo absent: the provider default
         issued, run = self._shell({})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), \
+        with shell_answered_by(run), \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=1000):
             with pytest.raises(NetworkError, match="a password is required"):
@@ -1804,8 +1803,7 @@ class TestLaunchersAreNotIptables:
             issued.append(command)
             return Result(command=command, exited=1, stderr=self.DEAD)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run):
+        with shell_answered_by(run):
             assert net.remove_route_iptables_rule() is False
             with pytest.raises(NetworkError, match="not running"):
                 net._rule_is_present("INPUT -i virbr9 -j DROP")
@@ -1822,8 +1820,7 @@ class TestLaunchersAreNotIptables:
                          stdout=self.INSTALLED if verb == "remove" else
                          "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n")
         issued, run = self._shell({"sudo iptables -S": listing})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), \
+        with shell_answered_by(run), \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=1000):
             if verb == "remove":
@@ -1846,8 +1843,7 @@ class TestLaunchersAreNotIptables:
                        stdout="-P INPUT ACCEPT\n-P FORWARD ACCEPT\n"
                               "-P OUTPUT ACCEPT\n")
         issued, run = self._shell({"sudo iptables -S": empty})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run), \
+        with shell_answered_by(run), \
              patch("boxman.providers.libvirt.commands.os.geteuid",
                    return_value=1000):
             assert net._rule_is_present("INPUT -i virbr9 -j DROP") is False

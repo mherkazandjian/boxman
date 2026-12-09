@@ -44,6 +44,8 @@ from boxman.providers.libvirt.session import (
 from conftest import _result, domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -2022,8 +2024,7 @@ class TestAbsenceProbe:
                 return _result(stdout=user_says, ok=user_ok)
             return _result(ok=False, stderr="Could not open")
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=run):
+        with shell_answered_by(run):
             chains = _session(provider).backing_chains(["/ws/seed.iso"])
         return chains, seen
 
@@ -2306,6 +2307,38 @@ class TestTheProbeOnARealFuseMount:
             assert result.ok and result.stdout.strip() == "", name
 
 
+class TestEjectSeedCdrom:
+    """``eject_cdrom`` empties the drives that hold the cloud-init seed, and
+    leaves the others as they are."""
+
+    DRIVES = (" Type   Device   Target   Source\n"
+              "------------------------------------\n"
+              " file   disk     vda      /ws/vm01.qcow2\n"
+              " file   cdrom    sda      /ws/seed.iso\n"
+              " file   cdrom    sdb      /isos/tools.iso\n"
+              " file   cdrom    sdc      -\n")
+
+    def test_it_asks_what_each_drive_is_and_ejects_the_seed_only(self):
+        """It asks with ``--details``: without it virsh does not say which
+        drives are CD-ROMs, and none would be ejected."""
+        with FakeShell() as shell:
+            shell.on("virsh", "domblklist", "--details", stdout=self.DRIVES)
+            shell.on("virsh", "change-media")
+            _session({}).eject_cdrom("vm01")
+
+        assert [call.argv[3:] for call in shell.calls] == [
+            ["domblklist", "vm01", "--details"],
+            ["change-media", "vm01", "sda", "--eject", "--force", "--live",
+             "--config"]]
+
+    def test_a_listing_that_fails_ejects_nothing(self):
+        with FakeShell() as shell:
+            shell.on("virsh", "domblklist", code=1,
+                     stderr="error: failed to get domain 'vm01'\n")
+            _session({}).eject_cdrom("vm01")
+        assert [call.argv[3] for call in shell.calls] == ["domblklist"]
+
+
 class TestCommandError:
     """Why a command failed, as a failed in-use scan names it (#294,
     finding 3): its last line of stderr, qemu-img's repeat dropped."""
@@ -2493,8 +2526,7 @@ def _overlay_host() -> FakeHost:
 def _chains(host: FakeHost, sources: list[str],
             provider: dict | None = None):
     """``backing_chains(sources)`` with every command answered by *host*."""
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         return _session(provider).backing_chains(sources)
 
 
@@ -2734,8 +2766,7 @@ class TestChainReadThroughLibvirt:
                     code=0 if ok else 1)
             return run(command)
 
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=shell):
+        with shell_answered_by(shell):
             chains = _session({}).backing_chains([TOP])
         assert chains == ({TOP: [TOP, BASE]} if fallback else None)
         assert bool(_libvirt_asked(host)) is fallback
@@ -2807,8 +2838,7 @@ class TestInUseScanThroughLibvirt:
 
     @staticmethod
     def _scan(host: FakeHost):
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             return _session({}).disk_paths_in_use()
 
     def test_an_unreadable_disk_and_its_base_are_mapped(self):
@@ -3268,8 +3298,7 @@ class TestSnapshotMemoryInUseThroughVirsh:
         """The scan, each overlay's chain read as the overlay alone: the
         fake host answers virsh, not qemu-img."""
         session = _session({})
-        with patch("boxman.providers.libvirt.commands._shell_run",
-                   side_effect=host.run), \
+        with shell_answered_by(host.run), \
              patch.object(session, "backing_chains",
                           side_effect=lambda sources: {s: [s]
                                                        for s in sources}):

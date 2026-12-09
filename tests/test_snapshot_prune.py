@@ -67,6 +67,7 @@ from boxman.providers.libvirt.snapshot_prune import (
 )
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
+from fakes.shell_doubles import shell_answered_by
 from test_libvirt_snapshot import (
     _files_in_use,
     _restore,
@@ -843,8 +844,7 @@ def _snapshot(name: str, *, disks=(), revert=(), domain=(), inactive=(),
 
 
 def _scan(host: _Host, method: str, *args, provider=None):
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         session = LibVirtSession(config={"provider": {
             "libvirt": provider or {}}})
         return getattr(session, method)(*args)
