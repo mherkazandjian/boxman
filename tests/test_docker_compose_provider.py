@@ -51,6 +51,7 @@ from boxman.providers.docker_compose.session import (
     _sanitize_project_name,
     _snapshot_tag,
 )
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -627,36 +628,27 @@ class TestComposeRunner:
     def test_resolved_model_rejects_a_non_object(self):
         """`[]` used to reach the caller and raise AttributeError there."""
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("[]")
-        ):
+        with shell_answering(stdout="[]"):
             with pytest.raises(ProvisionError, match=r"not a project model"):
                 runner.resolved_model("/wd/dc.yml")
 
     def test_resolved_model_targets_the_file_it_is_given(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}")
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             runner.resolved_model("/wd/.candidate")
 
-        cmd = run.call_args.args[0]
+        cmd = shell.commands[-1]
         assert "-f /wd/.candidate" in cmd
         assert "config --format json" in cmd
 
     def test_validate_and_resolved_model_share_the_deployment_context(self):
         """One builder, so a candidate call cannot drift from deployment."""
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}")
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             runner.validate("/wd/.candidate")
-            validated = run.call_args.args[0]
+            validated = shell.commands[-1]
             runner.resolved_model("/wd/.candidate")
-            resolved = run.call_args.args[0]
+            resolved = shell.commands[-1]
 
         prefix = runner._base_for("/wd/.candidate")
         assert validated.startswith(prefix)
@@ -692,44 +684,32 @@ class TestComposeRunner:
 
     def test_up_command_and_wait_timeout(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.up(45)
-        cmd = run.call_args[0][0]
+        cmd = shell.commands[-1]
         assert "up -d --wait --wait-timeout 45" in cmd
         assert cmd.startswith("env COMPOSE_PROJECT_NAME= docker compose -p proj_stack")
 
     def test_up_default_timeout(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.up()
-        assert f"--wait-timeout {DEFAULT_READINESS_TIMEOUT}" in run.call_args[0][0]
+        assert f"--wait-timeout {DEFAULT_READINESS_TIMEOUT}" in shell.commands[-1]
 
     def test_up_raises_provision_error_on_failure(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_fail(stderr="service unhealthy"),
-        ):
+        with shell_answering(code=1, stderr="service unhealthy"):
             with pytest.raises(ProvisionError, match=r"service unhealthy"):
                 runner.up(10)
 
     def test_down_stop_start_commands(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.down()
             runner.down_volumes()
             runner.stop()
             runner.start()
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.endswith("down --remove-orphans") for c in cmds)
         assert any("down --volumes --remove-orphans" in c for c in cmds)
         assert any(c.endswith(" stop") for c in cmds)
@@ -759,10 +739,7 @@ class TestComposeRunner:
         with mock.patch(
             "boxman.providers.docker_compose.compose_runner.shutil.which",
             return_value="/usr/bin/docker",
-        ), mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_fail(),
-        ):
+        ), shell_answering(code=1, stderr="boom"):
             with pytest.raises(RuntimeUnavailable, match=r"Compose v2 plugin"):
                 runner.preflight()
 
@@ -771,10 +748,7 @@ class TestComposeRunner:
         with mock.patch(
             "boxman.providers.docker_compose.compose_runner.shutil.which",
             return_value="/usr/bin/docker",
-        ), mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ):
+        ), shell_answering():
             runner.preflight()  # no raise
 
     # -- Phase 6: exec / pause / ps ------------------------------------
@@ -791,48 +765,36 @@ class TestComposeRunner:
 
     def test_pause_unpause_commands(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.pause()
             r.pause(["web"])
             r.unpause()
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.endswith(" pause") for c in cmds)
         assert any(c.endswith(" pause web") for c in cmds)
         assert any(c.endswith(" unpause") for c in cmds)
 
     def test_ps_json_command(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}"),
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             r.ps_json()
-        assert "ps --all --format json" in run.call_args_list[0].args[0]
+        assert "ps --all --format json" in shell.commands[0]
 
     # -- Phase 7: snapshot primitives ----------------------------------
     def test_commit_image_rm_commands(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.commit("proj_stack-web-1", "boxman/proj_stack_web:v1")
             r.image_rm("boxman/proj_stack_web:v1")
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.startswith("docker commit proj_stack-web-1 boxman/proj_stack_web:v1") for c in cmds)
         assert any("docker image rm -f boxman/proj_stack_web:v1" in c for c in cmds)
 
     def test_up_force_recreate_flag(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.up(30, force_recreate=True)
-        assert "up -d --wait --force-recreate --wait-timeout 30" in run.call_args_list[0].args[0]
+        assert "up -d --wait --force-recreate --wait-timeout 30" in shell.commands[0]
 
 
 # --------------------------------------------------------------------------
