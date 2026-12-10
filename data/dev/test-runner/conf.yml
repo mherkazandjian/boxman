@@ -24,7 +24,17 @@ templates:
     image:
       uri: http://cloud-images-archive.ubuntu.com/releases/noble/release-20240423/ubuntu-24.04-server-cloudimg-amd64.img
       checksum: sha256:32a9d30d18803da72f5936cf2b7b9efcb4d0bb63c67933f17e3bdfd1751de3f3
-    disk_size: 60G
+    # 60G was too small for a full integration tier. Its 58 GB root had
+    # 35 GB free at the end: 9.1 GB of container images, 3.3 GB of docker
+    # build cache and about 7 GB of templates were on it. virt-clone then
+    # refused dc-provider-staging's 40 GB clone ("requested volume capacity
+    # will exceed the available pool space"): it holds the whole size of a
+    # clone's disk against the pool's free space, though the qcow2 is
+    # sparse. This disk is sparse on the host too, so it costs what the
+    # runner writes, not 100 GB.
+    # A runner that exists keeps the disk it was cloned with: rebuild it
+    # with `make test-vm-destroy` and `make test-vm-up rebuild=1`.
+    disk_size: 100G
     os_variant: ubuntu24.04
     memory: 4096
     vcpus: 2

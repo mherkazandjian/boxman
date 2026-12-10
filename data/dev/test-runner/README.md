@@ -4,7 +4,12 @@ All boxman test tiers (unit, smoke, integration) run inside this VM so test
 side effects — docker networks, libvirt domains, downloaded cloud images —
 never touch the host.
 
-- 2 vCPU / 16 GB RAM / 60 GB system disk + 20 GB data disk
+- 2 vCPU / 16 GB RAM / 100 GB system disk + 20 GB data disk. The system
+  disk is sparse on the host. It is that large because `virt-clone` holds the
+  whole size of a clone's disk against the free space of its pool: after a
+  full integration tier a 60 GB disk had 35 GB free (container images, docker
+  build cache and templates had the rest), and `dc-provider-staging`'s 40 GB
+  clone was refused.
 - Ubuntu 24.04 with `docker.io`, `python3-venv`, `git`, `rsync`
 - `containerlab` (pinned, installed via its vendor script — it is not in the
   Ubuntu archive). The integration tier's hybrid libvirt + containerlab boxes
@@ -89,6 +94,12 @@ Changing a pinned version takes the same rebuild: the check fails until the
 template carries the new one. A new tool the tier needs is installed in
 `conf.yml`'s guarded block, before the done-marker, and added to
 `check-tools.sh`.
+
+So does changing `disk_size`, and here nothing checks it. The size is the
+template's, and a VM that exists keeps the disk it was cloned with: a runner
+made while the disk was 60G is still 60G. `df -h /` in the VM shows it: a
+root of 58 GB is the 60G disk. Rebuild it the same way:
+`make test-vm-destroy`, then `make test-vm-up rebuild=1`.
 
 ## Validate Docker SSH without the legacy AppArmor override
 
