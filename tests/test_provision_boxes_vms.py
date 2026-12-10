@@ -24,9 +24,11 @@ ALL_BOXES = sorted(
     os.path.basename(os.path.dirname(path))
     for path in boxes.glob.glob(os.path.join(boxes.BOXES_DIR, "*/conf.yml")))
 
-#: the tests of the class that check a VM
+#: the tests of the class that check a VM: all but the one for what a lab
+#: box is for, which goes by a table of its own (test_provision_boxes_lab.py)
 VM_TESTS = sorted(name for name in vars(boxes.TestProvisionBox)
-                  if name.startswith("test_"))
+                  if name.startswith("test_")
+                  and name != "test_the_lab_does_what_its_box_says")
 
 
 @pytest.fixture

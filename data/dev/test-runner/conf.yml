@@ -50,15 +50,6 @@ templates:
       hostname: test-runner
       manage_etc_hosts: true
 
-      network:
-        version: 2
-        ethernets:
-          default:
-            match:
-              name: "en*"
-            dhcp4: true
-            dhcp6: false
-
       users:
         - name: ubuntu
           lock_passwd: false

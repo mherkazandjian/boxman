@@ -191,8 +191,12 @@ templates:
     cloudinit_guest_exec_timeout: 120   # s — wait for guest-exec to be un-blacklisted
     cloudinit_done_timeout: 120         # s — wait for cloudinit_done_marker
     cloudinit_fallback_timeout: 180     # s — blind wait when the guest cannot be polled
-    cloudinit: |
-      #cloud-config
+    cloudinit_network_config: |         # optional: the guests' network config, as
+      version: 2                        # NoCloud network-config v2. Default: DHCP on
+      ethernets:                        # en*/eth*; `disabled` writes none.
+        ...
+    cloudinit: |                        # user-data. NOT the place for `network:`:
+      #cloud-config                     # cloud-init ignores network config there
       ...
 
 clusters:
@@ -725,8 +729,25 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   them. Cloned VMs inherit that state.
 - **Per-VM cloud-init customisation is not supported** — `cloudinit:` is
   per-template and shared across every VM cloned from it. For per-VM static
-  IPs, use `match: macaddress:` blocks in the shared template so each VM only
-  matches its own MAC.
+  IPs, use `match: macaddress:` blocks in the shared template's
+  **`cloudinit_network_config:`** so each VM only matches its own MAC, and pin
+  each NIC's MAC with `mac:` on the VM's adapter.
+- ⚠ **Network config goes under `cloudinit_network_config:`, never under
+  `network:` in `cloudinit:`.** cloud-init takes network config from its
+  datasource alone, and boxman writes that key as the NoCloud
+  `network-config`. A `network:` in the user-data is ignored: the template
+  gets the default (DHCP on every NIC), a clone keeps it, and a NIC that was
+  meant to have a static address has none.
+- A template that matches by MAC needs three more things. **A block for every
+  NIC of every VM** cloned from it: a clone keeps the template's network
+  config. **A catch-all for the template VM itself** (`match: {name: "en*"}`,
+  `dhcp4: true`): its one NIC has a MAC of its own, and it needs an address to
+  install its packages. Name the catch-all so that it **sorts after the MAC
+  blocks** (`zz-any-en`, not `all-en`): netplan writes one
+  `10-netplan-<name>.network` per block, and systemd-networkd applies the
+  first, in name order, that matches a NIC. **A template name of its own**:
+  boxman reuses a template that already exists under a name, whatever built
+  it. `boxes/multi-cluster-routed-via-frr` is a worked example.
 - **Per-VM `base_image`** lets different VMs in one cluster clone from
   different templates.
 - **Templates without `qemu-guest-agent`** make `up` slow and flaky for IP

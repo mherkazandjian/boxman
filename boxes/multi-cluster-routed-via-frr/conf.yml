@@ -63,7 +63,11 @@ provider:
 
 templates:
   template1:
-    name: ubuntu-24.04-minimal-base-template-cloudinit
+    # A name of this box's own. The template carries the four MAC blocks
+    # below, so one built for another box under a shared name would give app1
+    # and app2 that box's network config: boxman reuses a template that is
+    # already there.
+    name: ubuntu-24.04-routed-via-frr-base-template-cloudinit
     image:
       uri: http://cloud-images-archive.ubuntu.com/releases/noble/release-20240423/ubuntu-24.04-server-cloudimg-amd64.img
       checksum: sha256:32a9d30d18803da72f5936cf2b7b9efcb4d0bb63c67933f17e3bdfd1751de3f3
@@ -72,45 +76,70 @@ templates:
     memory: 2048
     vcpus: 2
     cloudinit_done_marker: /var/log/hello-cloudinit.log
+    # The guests' network config. It is here, under its own key, and not
+    # under `network:` in the `cloudinit:` user-data below: cloud-init takes
+    # network config from the datasource alone, and boxman writes this key
+    # as the NoCloud `network-config`. In user-data it is ignored, boxman's
+    # default (DHCP on every NIC) is what the template gets, and app1 and
+    # app2 come up with no address on their transit NICs: nothing can cross
+    # the router.
+    #
+    # One block per NIC, matched by MAC. The same template is shared between
+    # app1 and app2, and a clone keeps the template's network config, so all
+    # four are here; each VM picks up the two whose MAC is one of its NICs.
+    #
+    # The last two are for the template VM itself, which is none of the
+    # four: it has one NIC, with a MAC of its own, and needs DHCP to install
+    # its packages. Their names start with `zz-` so that they sort last.
+    # netplan writes one `10-netplan-<name>.network` per block, and
+    # systemd-networkd applies the first file, in name order, that matches a
+    # NIC. A catch-all called `all-en` would sort before `mgmt-app1` and
+    # take every NIC of app1 and app2 too.
+    cloudinit_network_config: |
+      version: 2
+      ethernets:
+        mgmt-app1:
+          match:
+            macaddress: "52:54:00:11:01:01"
+          dhcp4: true
+          dhcp6: false
+          optional: true
+        mgmt-app2:
+          match:
+            macaddress: "52:54:00:11:02:01"
+          dhcp4: true
+          dhcp6: false
+          optional: true
+        transit-a:
+          match:
+            macaddress: "52:54:00:11:01:02"
+          addresses:
+            - 10.10.1.10/24
+          routes:
+            - to: 10.10.2.0/24
+              via: 10.10.1.1
+        transit-b:
+          match:
+            macaddress: "52:54:00:11:02:02"
+          addresses:
+            - 10.10.2.10/24
+          routes:
+            - to: 10.10.1.0/24
+              via: 10.10.2.1
+        zz-any-en:
+          match:
+            name: "en*"
+          dhcp4: true
+          dhcp6: false
+        zz-any-eth:
+          match:
+            name: "eth*"
+          dhcp4: true
+          dhcp6: false
     cloudinit: |
       #cloud-config
       hostname: hello-cloudinit
       manage_etc_hosts: true
-
-      # Per-MAC netplan match. The same template is shared between app1 and
-      # app2; each VM picks up only the blocks whose MAC matches one of its
-      # NICs.
-      network:
-        version: 2
-        ethernets:
-          mgmt-app1:
-            match:
-              macaddress: "52:54:00:11:01:01"
-            dhcp4: true
-            dhcp6: false
-            optional: true
-          mgmt-app2:
-            match:
-              macaddress: "52:54:00:11:02:01"
-            dhcp4: true
-            dhcp6: false
-            optional: true
-          transit-a:
-            match:
-              macaddress: "52:54:00:11:01:02"
-            addresses:
-              - 10.10.1.10/24
-            routes:
-              - to: 10.10.2.0/24
-                via: 10.10.1.1
-          transit-b:
-            match:
-              macaddress: "52:54:00:11:02:02"
-            addresses:
-              - 10.10.2.10/24
-            routes:
-              - to: 10.10.1.0/24
-                via: 10.10.2.1
 
       users:
         - name: ubuntu
@@ -164,7 +193,7 @@ shared_networks:
 
 clusters:
   cluster_1:
-    base_image: ubuntu-24.04-minimal-base-template-cloudinit
+    base_image: ubuntu-24.04-routed-via-frr-base-template-cloudinit
     proxy_host: localhost
     admin_user: admin
     admin_pass: {{ env("BOXMAN_ADMIN_PASS", default="boxman") }}
@@ -213,7 +242,7 @@ clusters:
             mac: '52:54:00:11:01:02'
 
   cluster_2:
-    base_image: ubuntu-24.04-minimal-base-template-cloudinit
+    base_image: ubuntu-24.04-routed-via-frr-base-template-cloudinit
     proxy_host: localhost
     admin_user: admin
     admin_pass: {{ env("BOXMAN_ADMIN_PASS", default="boxman") }}
@@ -255,11 +284,12 @@ clusters:
 # ─── containerlab topology (FRR router as managed networking) ─────────────
 # The FRR image's default entrypoint reads /etc/frr/frr.conf and starts
 # whichever daemons are listed in /etc/frr/daemons (zebra is the only one
-# we need for plain IPv4 L3 forwarding). The interface IPs are applied
-# from the kernel side via `exec:` because integrated FRR config does not
-# install kernel addresses without a configured interface daemon — the
-# `frr.conf` file below describes the same interfaces declaratively for
-# documentation/illustration of FRR config syntax.
+# we need for plain IPv4 L3 forwarding). zebra installs the two interface
+# addresses from that file. The `exec:` lines below set the same addresses
+# from the kernel side, so that they are there whether or not zebra has
+# got to them yet. They say `ip address replace`, which succeeds either
+# way: `ip address add` failed with "Address already assigned" once zebra
+# had been first.
 containerlab:
   enabled: true
   lab_name: netlab
@@ -273,8 +303,8 @@ containerlab:
           - configs/router.cfg:/etc/frr/frr.conf:ro
         exec:
           - sysctl -w net.ipv4.ip_forward=1
-          - ip address add 10.10.1.1/24 dev eth1
-          - ip address add 10.10.2.1/24 dev eth2
+          - ip address replace 10.10.1.1/24 dev eth1
+          - ip address replace 10.10.2.1/24 dev eth2
           - ip link set eth1 up
           - ip link set eth2 up
       # A `kind: bridge` node references the *existing* shared Linux bridge

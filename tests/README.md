@@ -229,6 +229,30 @@ the check fails for a tool or the disk, the template predates the config:
 (`tests/test_runner_vm_check.py`) run the script and the two make targets
 with stand-ins for the tools.
 
+## What a lab box is for
+
+The box tier checks a box's VMs: ssh, host keys, disks, NICs, CPU, memory,
+hostname. A lab box (a containerlab router or switch on a shared bridge) can
+pass all of that while nothing crosses the lab. So the tier has one more
+test, `test_the_lab_does_what_its_box_says`, run in the box's one provision.
+It goes by a table, `LAB_CLAIMS` in `tests/test_provision_boxes.py`: what each
+lab box's own `conf.yml` says can be reached, and what cannot. A box that is
+not in the table is skipped there, with the reason.
+
+Three files in the default selection hold the boxes' configs to what makes a
+lab work, with no hypervisor:
+
+- `tests/test_boxes_lab_links.py`: a lab node reaches a shared bridge through
+  a `kind: bridge` node, not `host:<bridge>`; the veth on the bridge has a
+  name the host's own network config does not adopt (not `eth…` or `en…`).
+- `tests/test_boxes_guest_network.py`: no template has a `network:` in its
+  `cloudinit:` user-data, where cloud-init ignores it; the routed boxes'
+  per-MAC config is under `cloudinit_network_config:`, with a catch-all for
+  the template VM that sorts after the MAC blocks.
+- `tests/test_provision_boxes_lab.py`: every lab box of the tier is in
+  `LAB_CLAIMS`, a routed box's rows are the ones its config declares, and each
+  kind of claim fails when the lab does not do it.
+
 ## Dead base-image URLs
 
 The example boxes pin point-release cloud images and ISOs, and mirrors
