@@ -67,6 +67,11 @@ every hybrid box.
 - `virt-sysprep` and `docker`, which come from Ubuntu packages;
 - `/dev/kvm`.
 
+A pinned version must be a word of its own in what the tool's `version`
+command prints, as both tools print it (`    version: 0.79.0`,
+`Version:        1.3.6`). `1.3.6-rc.1`, `1.3.6+unreleased`, `1.3.60` and
+`v1.3.6` are other versions to the check.
+
 It prints one line for each and fails when one is missing, saying that the
 base template predates the config. Rebuild the template and the VM:
 

@@ -19,11 +19,27 @@ kvm=${TEST_RUNNER_KVM:-/dev/kvm}
 missing=0
 no_kvm=0
 
-# has VERSION TEXT: whether TEXT names VERSION as a version of its own,
-# not as part of a longer one (1.3.6 in 11.3.60)
-has() {
-    printf '%s\n' "$2" | grep -Eq "(^|[^0-9.])$(printf '%s' "$1" | sed 's/\./\\./g')([^0-9.]|\$)"
-}
+# has VERSION TEXT: whether one of TEXT's words is VERSION.
+#
+# A word is what whitespace separates, and it is compared whole, as a string.
+# So 1.3.6 is not found in 11.3.6 or 1.3.60, and not in 1.3.6.1, 1.3.6-rc.1
+# or 1.3.6+unreleased either: those are other builds than the release the
+# config pins, which is what this check is there to tell apart. Nor in
+# v1.3.6: neither tool prints its version so, and a form neither prints is
+# not one to accept unseen.
+#
+# The body is a subshell, so that "set -f" stays in it: TEXT's words are
+# words, not patterns for the names of files (a "*" in it would otherwise
+# become the files of the directory this runs in).
+has() (
+    set -f
+    for word in $2; do
+        if [ "$word" = "$1" ]; then
+            exit 0
+        fi
+    done
+    exit 1
+)
 
 # pinned NAME VERSION COMMAND...: NAME answers COMMAND with VERSION
 pinned() {
