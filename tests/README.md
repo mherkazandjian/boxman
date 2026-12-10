@@ -215,7 +215,12 @@ script and the two make targets with stand-ins for the tools.
 
 The example boxes pin point-release cloud images and ISOs, and mirrors
 delete those once a release is superseded (Rocky does it on every minor
-release). `make check-box-images` renders every `boxes/**/conf.yml`, probes
+release). Where the publisher keeps an archive the boxes pin that: Rocky's
+vault, which has every minor release but the current one, and Ubuntu's
+`cloud-images-archive`. Arch keeps a dated image for about three months and
+nothing longer, so `tiny-libvirt-arch-cloudinit` goes dead that often; its
+`conf.yml` says when and how to move it on (`doc/image-management.md`).
+`make check-box-images` renders every `boxes/**/conf.yml`, probes
 each template `image.uri` and `isos:` `uri` without downloading it, and
 exits non-zero if any is dead. It tells `gone` (404/410: update the uri and
 its checksum) apart from `unreachable` (DNS, timeout, refused connection).

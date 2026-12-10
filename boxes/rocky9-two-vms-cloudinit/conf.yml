@@ -54,7 +54,12 @@ templates:
   template1:
     name: rocky-9.8-minimal-base-template-cloudinit
     image:
-      uri: https://download.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base-9.8-20260525.0.x86_64.qcow2
+      # Rocky's pub/ tree keeps only the current minor release's images,
+      # and removes them when the next one is out. The vault keeps every
+      # superseded minor release, under the same file name and sha256
+      # (the .CHECKSUM beside the image lists it). The current minor is
+      # not in the vault yet, so pin the one before it.
+      uri: https://dl.rockylinux.org/vault/rocky/9.8/images/x86_64/Rocky-9-GenericCloud-Base-9.8-20260525.0.x86_64.qcow2
       checksum: sha256:92c206cc6f790c61583247eefe87890f8828420662c17cacf247cec78ab4eec8
     disk_size: 20G
     os_variant: rocky9
