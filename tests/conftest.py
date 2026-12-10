@@ -55,6 +55,7 @@ import pytest
 
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt import disk_cleanup, revert_locks, session
+from boxman.utils import shell as boxman_shell
 from fakes.shell import CALL_FAILED, fake_shell  # noqa: F401  (a fixture)
 
 # ---------------------------------------------------------------------------
@@ -301,6 +302,34 @@ class HostCommandGuard:
 _HOST_COMMANDS = pytest.StashKey[HostCommandGuard]()
 
 
+# ---------------------------------------------------------------------------
+# the shell's stop, which outlives the test that began it
+# ---------------------------------------------------------------------------
+
+def _stop_left_on() -> list[str]:
+    """
+    What of the shell's stop is still on (``boxman.utils.shell``), by name,
+    and end it.
+
+    A stop begins with a Ctrl-C or a stop signal under
+    ``interrupt_on_signals``, with ``stop_commands()`` or with
+    ``hurry_commands()``, and ends when the main thread next runs a command.
+    A test whose commands are faked runs none, so the stop it began is still
+    on for the tests after it. There a command started on any thread but the
+    main one raises ``KeyboardInterrupt``, which no test expects and which
+    ends the session: ``tests/test_in_use_scan_pool.py`` followed by
+    ``tests/test_in_use_scan_named.py`` ended that way, and the other order
+    passed.
+    """
+    left = [name for name, on in (
+        ("_STOPPING", boxman_shell._STOPPING.is_set()),
+        ("_HURRY", boxman_shell._HURRY.is_set()),
+        ("_stop_by_a_signal", boxman_shell._stop_by_a_signal)) if on]
+    if left:
+        boxman_shell._end_stop()
+    return left
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_HOST_COMMANDS] = HostCommandGuard()
     config.stash[_HOMES] = Homes()
@@ -332,6 +361,14 @@ def pytest_runtest_setup(item: pytest.Item):
     if item.get_closest_marker("integration") is None:
         item.config.stash[_HOST_COMMANDS].install()
         item.config.stash[_HOMES].enter()
+    left = _stop_left_on()
+    if left:
+        pytest.fail(
+            "the shell's stop was on before this test began "
+            f"(boxman.utils.shell: {', '.join(left)}), and no test left it "
+            "on: each is checked as it ends. Something outside a test began "
+            "it: a module as it was imported, or a thread a test left "
+            "running. It was ended here.", pytrace=False)
     return (yield)
 
 
@@ -343,14 +380,29 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
         # after the item's fixtures are torn down, which may run them too
         item.config.stash[_HOMES].leave()
         calls = item.config.stash[_HOST_COMMANDS].uninstall()
+        left = _stop_left_on()
+        wrong = []
         if calls:
-            pytest.fail(
+            wrong.append(
                 "this test ran docker, virsh or sudo outside the integration "
                 "tier. Each call below reached a fake and ran nothing; the "
                 "real command acts on this machine's containers, its "
                 "libvirt, or as root (#214). Mock it, or mark the test "
-                "'integration':\n    " + "\n    ".join(calls),
-                pytrace=False)
+                "'integration':\n    " + "\n    ".join(calls))
+        if left:
+            wrong.append(
+                "this test left the shell's stop on (boxman.utils.shell: "
+                f"{', '.join(left)}). It begins with a Ctrl-C or a stop "
+                "signal under interrupt_on_signals, with stop_commands() or "
+                "with hurry_commands(), and ends when the main thread next "
+                "runs a command, which a test with a fake shell never does. "
+                "While it is on, a command started on any other thread "
+                "raises KeyboardInterrupt, so a later test that runs one "
+                "ends the session. End it in the test, in a finally: "
+                "shell._end_stop(). It was ended here, for the tests after "
+                "this one.")
+        if wrong:
+            pytest.fail("\n\n".join(wrong), pytrace=False)
 
 
 @pytest.hookimpl(wrapper=True)

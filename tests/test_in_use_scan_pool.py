@@ -24,6 +24,7 @@ from boxman.providers.libvirt import scan_pool
 from boxman.providers.libvirt.disk_cleanup import last_scan_failure
 from boxman.providers.libvirt.scan_pool import InOrder, OnceEach
 from boxman.providers.libvirt.session import LibVirtSession, _ChainReads
+from boxman.utils import shell
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
 from fakes.shell_doubles import shell_answered_by
@@ -829,10 +830,20 @@ class TestInOrder:
 
         timer = threading.Timer(0.1, interrupt)
         timer.start()
-        with pytest.raises(KeyboardInterrupt):
-            with InOrder(read, range(20), workers=4) as outcomes:
-                outcomes[0].result()
-        timer.join()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                with InOrder(read, range(20), workers=4) as outcomes:
+                    outcomes[0].result()
+            timer.join()
+            # leaving on the Ctrl-C, the scan has the commands of its reads
+            # stopped, and no thread but the main one starts another
+            assert shell._STOPPING.is_set()
+        finally:
+            # that stop ends when the main thread next runs a command, which
+            # nothing here does. Left on, it was still on for the tests
+            # after this one, where a command on another thread then raised
+            # KeyboardInterrupt and ended the session
+            shell._end_stop()
 
         assert len(started) == 4
         assert not any(thread.name.startswith("boxman-scan")

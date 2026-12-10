@@ -59,6 +59,23 @@ could stop a container or write to a domain (#214). Answer the command with
 `fake_shell` (below), or mark the test `integration`. A test that runs a fake
 on purpose takes the calls back with the `host_commands` fixture.
 
+## A stop that a test began ends with the test
+
+`boxman.utils.shell` stops the commands of every thread on a Ctrl-C or a
+stop signal, and on `stop_commands()` (a scan leaving on a Ctrl-C). The stop
+ends when the main thread next runs a command. A test whose commands are
+faked runs none, so a stop it began stayed on for the tests after it, and the
+first of those to run a real command on another thread got a
+`KeyboardInterrupt` that ended the session: one order of two test files
+passed and the other did not.
+
+`conftest.py` checks it as each test ends, after its fixtures are torn down.
+A test that leaves the stop on fails at teardown with the names of what is
+still set, and the stop is ended there so the next test starts without it.
+A test that begins a stop ends it itself, in a `finally`:
+`shell._end_stop()`. The guard's own tests are
+`tests/test_stop_flag_guard.py`.
+
 ## The commands boxman runs: `fake_shell`
 
 boxman starts a process in two places: `boxman.utils.shell._run`, which is
