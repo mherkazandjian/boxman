@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
+from boxman.providers import provider_spec
 from boxman.providers.libvirt import net_reconcile
 
 
@@ -50,13 +51,25 @@ class NetworksMixin:
                         f"would be attached to a network that does not exist.")
                 self.logger.status(f"defined network {_network_name} in {cluster['workdir']}")
 
+    def _has_networks(self, cluster_name: str) -> bool:
+        """
+        Whether the ``networks:`` of *cluster_name* are networks for boxman
+        to reconcile: its provider has the ``networks`` capability
+        (:attr:`boxman.providers.ProviderSpec.capabilities`). A
+        docker-compose cluster's are Docker's, which ``docker compose``
+        makes; a libvirt network of that name would be a stray.
+        """
+        spec = provider_spec(self.provider_type_for_cluster(cluster_name))
+        return spec is not None and 'networks' in spec.capabilities
+
     def reconcile_networks(self,
                            dry_run: bool = False,
                            allow_recreate: bool = False,
                            auto_accept: bool = False,
                            prune: bool = False) -> dict[str, str]:
         """
-        Bring the libvirt networks in line with the configuration.
+        Bring the libvirt networks in line with the configuration: those of
+        the clusters whose provider has networks (:meth:`_has_networks`).
 
         Three outcomes per network, decided by comparing the configuration
         against ``virsh net-dumpxml``:
@@ -96,6 +109,8 @@ class NetworksMixin:
             dry_run=dry_run, prune=prune)
 
         for cluster_name, cluster in self.config['clusters'].items():
+            if not self._has_networks(cluster_name):
+                continue
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 full_name = self.full_network_name(
                     project_config=self.config,
@@ -187,7 +202,8 @@ class NetworksMixin:
     def _reconcile_network_isolation(
             self, dry_run: bool = False) -> dict[str, str]:
         """
-        Re-apply the host isolation of every routed network in the config.
+        Re-apply the host isolation of every routed network in the config
+        that :meth:`reconcile_networks` reconciles.
 
         Reported rather than done silently: a routed network that lost its
         rules has been reachable from the host, and from the guests' point of
@@ -199,6 +215,8 @@ class NetworksMixin:
             return outcomes
 
         for cluster_name, cluster in self.config['clusters'].items():
+            if not self._has_networks(cluster_name):
+                continue
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 if (network_info or {}).get('mode') != 'route':
                     continue
@@ -241,11 +259,13 @@ class NetworksMixin:
 
     def _declared_network_names(self) -> set:
         """
-        The full names of every network this project's config declares.
+        The full names of every network this project's config declares
+        for boxman to reconcile: those of the clusters
+        :meth:`reconcile_networks` walks.
 
-        The same construction the lifecycle loops use, so "declared" here
-        means exactly what it means to :meth:`define_networks` and
-        :meth:`destroy_networks`.
+        A network that an earlier boxman made for another cluster, one whose
+        provider has no networks, is therefore not declared: it is reported
+        as orphaned, and ``--prune-networks`` removes it.
 
         Returns:
             set: fully qualified network names.
@@ -255,6 +275,7 @@ class NetworksMixin:
                                    cluster_name=cluster_name,
                                    network_name=network_name)
             for cluster_name, cluster in self._vm_clusters.items()
+            if self._has_networks(cluster_name)
             for network_name in (cluster.get('networks') or {})
         }
 

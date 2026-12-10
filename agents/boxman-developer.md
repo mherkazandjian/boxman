@@ -196,6 +196,11 @@ to `manager_parts/vms.py` and the function name instead.
    instead, as `snapshot-chains` is split from `snapshots`.
    `tests/test_capabilities.py` pins the names, what each provider has, and
    which verbs need what.
+
+   A capability is also what a loop over the clusters asks before it works
+   on one: `reconcile_networks` walks only the clusters whose provider has
+   `networks` (`NetworksMixin._has_networks`), so a docker-compose
+   cluster's `networks:`, which are Docker's, get no libvirt network.
 3. Implement `<name>(self, cli_args)` on the right mixin.
 4. If the verb touches VMs, select them with `_select_vm_targets(cli_args)` so
    `--vms` / `--cluster` behave consistently. Do not re-implement the filter.

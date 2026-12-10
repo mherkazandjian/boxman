@@ -672,6 +672,16 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   not removed keeps its cache entry, so the next run reports it again. A
   network borrowed from another project (`project::cluster::net`) is never
   touched.
+- **Only a VM cluster's `networks:` are libvirt networks.** A docker-compose
+  cluster's are Docker's, which `docker compose` makes, and the reconcile
+  leaves them alone. Earlier versions also defined a libvirt NAT network of
+  the same name for each of them, on every `up` and `update` of a hybrid
+  project: `bprj__<project>__bprj__clstr__<cluster>__clstr__<network>`, on a
+  `virbr` bridge that nothing used. A project that has one is told so by the
+  reconcile, in the words it uses for a network dropped from the config (`…
+  is no longer in the config but is still defined`), although the Docker
+  network of that name is still declared. Remove it with `boxman up
+  --prune-networks`; it is not made again.
 
 ---
 
