@@ -239,7 +239,7 @@ It goes by a table, `LAB_CLAIMS` in `tests/test_provision_boxes.py`: what each
 lab box's own `conf.yml` says can be reached, and what cannot. A box that is
 not in the table is skipped there, with the reason.
 
-Three files in the default selection hold the boxes' configs to what makes a
+Four files in the default selection hold the boxes' configs to what makes a
 lab work, with no hypervisor:
 
 - `tests/test_boxes_lab_links.py`: a lab node reaches a shared bridge through
@@ -252,6 +252,11 @@ lab work, with no hypervisor:
 - `tests/test_provision_boxes_lab.py`: every lab box of the tier is in
   `LAB_CLAIMS`, a routed box's rows are the ones its config declares, and each
   kind of claim fails when the lab does not do it.
+- `tests/test_boxes_srlinux.py`: an SR Linux node's startup config, rendered
+  as boxman hands it to containerlab, sets no `system ssh-server admin-state`
+  without naming a server (SR Linux 24.3 and later refuse the line, and with
+  it the whole file); its `type:` is spelled with a dash (`ixr-d3l`). It does
+  not check SR Linux's syntax beyond that.
 
 ## Dead base-image URLs
 

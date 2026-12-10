@@ -253,7 +253,10 @@ containerlab:
       router:
         kind: nokia_srlinux
         image: ghcr.io/nokia/srlinux:24.10.1
-        type: ixrd3l
+        # Spelled with its dash, as containerlab 0.69.2 and later know it:
+        # they warn that `ixrd3l` is deprecated. An older containerlab
+        # knows only `ixrd3l`.
+        type: ixr-d3l
         startup-config: configs/router.cfg.j2
       # A `kind: bridge` node references the *existing* shared Linux bridge
       # that boxman creates from `shared_networks:` (and that a VM's second

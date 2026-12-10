@@ -141,7 +141,10 @@ containerlab:
       sw1:
         kind: nokia_srlinux
         image: ghcr.io/nokia/srlinux:24.10.1
-        type: ixrd3l                         # SR Linux platform variant
+        # Spelled with its dash, as containerlab 0.69.2 and later know it:
+        # they warn that `ixrd3l` is deprecated. An older containerlab
+        # knows only `ixrd3l`.
+        type: ixr-d3l                        # SR Linux platform variant
         startup-config: configs/sw1.cfg.j2
       # A `kind: bridge` node references the *existing* shared Linux
       # bridge that boxman creates from `shared_networks.clab_mgmt` (and

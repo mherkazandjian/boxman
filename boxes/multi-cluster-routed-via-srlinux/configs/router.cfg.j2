@@ -35,5 +35,6 @@ set / network-instance default admin-state enable
 set / network-instance default interface ethernet-1/1.0
 set / network-instance default interface ethernet-1/2.0
 #
-set / system ssh-server admin-state enable
+# SSH needs no line: SR Linux's own `ssh-server mgmt` is enabled already,
+# and `ssh-server` takes a name in this version.
 #

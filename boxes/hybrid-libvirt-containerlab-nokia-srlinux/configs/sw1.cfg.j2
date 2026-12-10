@@ -29,9 +29,7 @@ set / network-instance default type ip-vrf
 set / network-instance default admin-state enable
 set / network-instance default interface ethernet-1/1.0
 #
-# Enable SSH management (containerlab already does this by default on
-# the mgmt0 interface, but be explicit here).
-#
-set / system ssh-server admin-state enable
+# SSH needs no line: SR Linux's own `ssh-server mgmt` is enabled already,
+# and `ssh-server` takes a name in this version.
 #
 # Commit is applied implicitly when the config is loaded at boot.
