@@ -73,6 +73,21 @@ so a pinned URL eventually returns 404. For the boxes shipped under
 `isos:` `uri` and names the dead ones; refresh a dead entry's `uri` and
 `checksum` together.
 
+Where the publisher keeps an archive, pin the archive's URL, which stays:
+
+- **Rocky**: `pub/` keeps only the current minor release's images. The
+  vault keeps every superseded one under the same file name and checksum:
+  `https://dl.rockylinux.org/vault/rocky/<minor>/images/x86_64/`. The
+  current minor is not in the vault until the next one is out, so pin the
+  one before it.
+- **Ubuntu**: a dated build (`releases/<series>/release-<date>/`) stays.
+  `cloud-images.ubuntu.com` redirects an older one to
+  `cloud-images-archive.ubuntu.com`, which the boxes name directly.
+- **Arch**: nothing dated stays. A build comes out twice a month, and the
+  mirror keeps the last six (about three months). `images/latest/` stays,
+  but each build replaces it, so its checksum cannot be pinned. A pinned
+  Arch image has to be refreshed every few months.
+
 ---
 
 ## `boxman import-image`

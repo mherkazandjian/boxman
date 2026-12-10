@@ -117,8 +117,18 @@ class ContainerlabManager:
           ``.j2`` suffix stripped, and rewritten in the emitted topology
           to point at the rendered file.
         * Non-Jinja startup-config paths pass through unchanged.
-        * ``host:<bridge>`` / ``bridge:<name>`` endpoints are left alone
-          — containerlab handles them natively.
+        * Nodes and link endpoints are written out as they are given;
+          containerlab reads them. To attach a node to a shared bridge
+          (``shared_networks:``), the topology declares a ``kind: bridge``
+          node named like the bridge and links to
+          ``<bridge>:<host-side-ifname>``. ``host:<name>`` is not that: it
+          makes containerlab create a host interface called ``<name>``,
+          which it refuses when the bridge of that name is already there.
+          The host-side name is the veth end on the bridge: at most 15
+          characters, unique on the host, and not ``eth…`` or ``en…``. A
+          host whose network config has a catch-all for those names
+          (netplan's ``match: {name: "eth*"}``) hands the veth to
+          systemd-networkd, which takes it off the bridge.
 
         Returns
         -------

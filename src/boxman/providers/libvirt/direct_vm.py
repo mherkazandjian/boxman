@@ -318,7 +318,7 @@ class DirectInstallVM:
             return False
 
         parts = []
-        if self.virt_install.use_sudo:
+        if self.virt_install.tool_needs_sudo():
             parts.append("sudo")
         parts.append(self.virt_install.command_path)
         parts.append(f"--connect={self.virt_install.uri}")

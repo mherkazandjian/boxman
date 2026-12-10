@@ -24,7 +24,17 @@ templates:
     image:
       uri: http://cloud-images-archive.ubuntu.com/releases/noble/release-20240423/ubuntu-24.04-server-cloudimg-amd64.img
       checksum: sha256:32a9d30d18803da72f5936cf2b7b9efcb4d0bb63c67933f17e3bdfd1751de3f3
-    disk_size: 60G
+    # 60G was too small for a full integration tier. Its 58 GB root had
+    # 35 GB free at the end: 9.1 GB of container images, 3.3 GB of docker
+    # build cache and about 7 GB of templates were on it. virt-clone then
+    # refused dc-provider-staging's 40 GB clone ("requested volume capacity
+    # will exceed the available pool space"): it holds the whole size of a
+    # clone's disk against the pool's free space, though the qcow2 is
+    # sparse. This disk is sparse on the host too, so it costs what the
+    # runner writes, not 100 GB.
+    # A runner that exists keeps the disk it was cloned with: rebuild it
+    # with `make test-vm-destroy` and `make test-vm-up rebuild=1`.
+    disk_size: 100G
     os_variant: ubuntu24.04
     memory: 4096
     vcpus: 2
@@ -39,15 +49,6 @@ templates:
       #cloud-config
       hostname: test-runner
       manage_etc_hosts: true
-
-      network:
-        version: 2
-        ethernets:
-          default:
-            match:
-              name: "en*"
-            dhcp4: true
-            dhcp6: false
 
       users:
         - name: ubuntu
@@ -142,7 +143,8 @@ templates:
         # containerlab needs. Pinned, like the base image above, so that
         # rebuilding a runner is reproducible.
         #
-        # The done-marker below lives INSIDE this guarded block on purpose.
+        # The done-marker below lives INSIDE this guarded block on purpose,
+        # after every install.
         # cloud-init's runcmd is not run under `set -e`, so a failed install
         # would otherwise still reach the marker, boxman would accept the
         # template, `make test-vm-up` would report success, and the tier
@@ -151,18 +153,44 @@ templates:
         # 404 otherwise pipes an error page into bash, which exits 0.
         # containerlab is invoked without sudo (see netlab/containerlab.py),
         # so the test users need the group the installer creates.
+        #
+        # oras is not in the Ubuntu archive either. A box whose base image
+        # is an oci:// reference pulls it with oras
+        # (providers/libvirt/oci_pull.py); without it that box fails in
+        # create-templates. It is taken from the project's release, pinned,
+        # and checked against the sha256 its checksum file lists
+        # (oras_<version>_checksums.txt).
+        #
+        # The two *_VERSION lines are read by the Makefile too
+        # (`make test-vm-check`), which asks a runner whether it has these
+        # versions: keep each on a line of its own, as NAME=value.
         - |
-          bash -euo pipefail <<'CLAB_SETUP'
-          curl -fsSL https://get.containerlab.dev | bash -s -- -v 0.79.0
+          bash -euo pipefail <<'TOOLS_SETUP'
+          CONTAINERLAB_VERSION=0.79.0
+          ORAS_VERSION=1.3.6
+          ORAS_SHA256=66fb0ad7206f3f6fa77ed5b552049d364ccf4b50b1684554f731f76302b52ca0
+
+          curl -fsSL https://get.containerlab.dev | bash -s -- -v "$CONTAINERLAB_VERSION"
           usermod -aG clab_admins admin
           usermod -aG clab_admins ubuntu
           installed="$(containerlab version 2>&1 || true)"
           case "$installed" in
-            *0.79.0*) : ;;
-            *) echo "containerlab 0.79.0 is not installed" >&2; exit 1 ;;
+            *"$CONTAINERLAB_VERSION"*) : ;;
+            *) echo "containerlab $CONTAINERLAB_VERSION is not installed" >&2; exit 1 ;;
           esac
+
+          curl -fsSL -o /tmp/oras.tar.gz "https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  /tmp/oras.tar.gz" | sha256sum -c -
+          tar -C /usr/local/bin -xzf /tmp/oras.tar.gz oras
+          rm -f /tmp/oras.tar.gz
+          installed="$(oras version 2>&1 || true)"
+          case "$installed" in
+            *"$ORAS_VERSION"*) : ;;
+            *) echo "oras $ORAS_VERSION is not installed" >&2; exit 1 ;;
+          esac
+
           echo "ran at $(date -Is)" >> /var/log/test-runner-cloudinit.log
-          CLAB_SETUP
+          TOOLS_SETUP
 
 workspace:
   path: ~/workspaces/boxmandev/test-runner

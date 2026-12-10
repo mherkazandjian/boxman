@@ -27,8 +27,17 @@ templates:
   template1:
     name: arch-rolling-base-template-cloudinit
     image:
-      uri: https://geo.mirror.pkgbuild.com/images/v20260815.573966/Arch-Linux-x86_64-cloudimg-20260815.573966.qcow2
-      checksum: sha256:5d8be8d28cfd290f051b0f67df0a6874596ad23de3f3f18b90c91aeb758eb878
+      # Arch keeps no dated cloud image for long: a build comes out on the
+      # 1st and the 15th, and the mirror (like the arch-boxes package
+      # registry) keeps the last six, about three months. This one goes
+      # away around 2027-03-01, and `make check-box-images` then reports
+      # it gone. To move on, take the newest v<date>.<build>/ from
+      # https://geo.mirror.pkgbuild.com/images/ and the sha256 from the
+      # .SHA256 beside its image.
+      # The one URL that stays, images/latest/Arch-Linux-x86_64-cloudimg.qcow2,
+      # is replaced by each build, so no checksum can be pinned for it.
+      uri: https://geo.mirror.pkgbuild.com/images/v20261201.633489/Arch-Linux-x86_64-cloudimg-20261201.633489.qcow2
+      checksum: sha256:5f4797b16fa8a3eb8a0fcb1bb14ba779e5f229122a23c605715ad43a4d57f361
     disk_size: 20G
     os_variant: archlinux
     memory: 4096

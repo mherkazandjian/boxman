@@ -42,15 +42,6 @@ templates:
       hostname: hello-cloudinit
       manage_etc_hosts: true
 
-      network:
-        version: 2
-        ethernets:
-          default:
-            match:
-              name: "en*"
-            dhcp4: true
-            dhcp6: false
-
       users:
         - name: ubuntu
           lock_passwd: false
@@ -150,7 +141,10 @@ containerlab:
       sw1:
         kind: nokia_srlinux
         image: ghcr.io/nokia/srlinux:24.10.1
-        type: ixrd3l                         # SR Linux platform variant
+        # Spelled with its dash, as containerlab 0.69.2 and later know it:
+        # they warn that `ixrd3l` is deprecated. An older containerlab
+        # knows only `ixrd3l`.
+        type: ixr-d3l                        # SR Linux platform variant
         startup-config: configs/sw1.cfg.j2
       # A `kind: bridge` node references the *existing* shared Linux
       # bridge that boxman creates from `shared_networks.clab_mgmt` (and
@@ -162,5 +156,10 @@ containerlab:
     links:
       # SR Linux port naming is `ethernet-1/N`. Containerlab abbreviates
       # with `eN` on the topology side, but the full name works too.
-      # eth-sw1 is the bridge-side veth on the shared bridge.
-      - endpoints: ["sw1:e1-1", "clab_mgmt:eth-sw1"]
+      # lab-sw1 is the bridge-side veth on the shared bridge.
+      # The name is not `eth…` or `en…` on purpose. A host whose own network
+      # config has a catch-all for those (netplan's `match: {name: "eth*"}`,
+      # as on a cloud image, or on a VM boxman made) hands the new veth to
+      # systemd-networkd, which takes it off the bridge again: the lab
+      # deploys, and nothing crosses the bridge.
+      - endpoints: ["sw1:e1-1", "clab_mgmt:lab-sw1"]

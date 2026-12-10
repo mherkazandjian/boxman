@@ -19,10 +19,13 @@ Usage:
 """
 
 import base64
+import dataclasses
 import glob
 import hashlib
 import importlib.util
+import ipaddress
 import os
+import re
 import shlex
 import time
 
@@ -30,6 +33,7 @@ import invoke
 import pytest
 import yaml
 
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.clone_vm import SSH_HOST_KEY_TYPES
 from boxman.utils.hostnames import hostname_or_key, hostname_problem
 from boxman.utils.jinja_env import create_jinja_env
@@ -152,11 +156,50 @@ def ssh_cmd(ssh_config_path, host, command, retries=8, backoff=3):
     )
 
 
+def cluster_provider(config, cluster):
+    """The provider of *cluster*: its own ``provider:``, else the project's
+    first, as boxman resolves it."""
+    return cluster.get("provider") or primary_provider_type(config)
+
+
+def cluster_vms(config, cluster):
+    """``{name: config}`` of the VMs *cluster* declares, as boxman reads them.
+
+    Under config version 1.0 they are its ``vms:``. Under 2.0 a cluster's
+    units are its ``boxes:`` (``vms:`` is still read), and they are VMs only
+    where the provider manages VMs: a docker-compose cluster's boxes are
+    containers.
+    """
+    if str(config.get("version", "1.0")).strip() in ("1", "1.0"):
+        return cluster.get("vms") or {}
+    spec = provider_spec(cluster_provider(config, cluster))
+    if spec is None or spec.scope != "vm":
+        return {}
+    return (cluster["boxes"] if "boxes" in cluster else cluster.get("vms")) or {}
+
+
 def iter_vms(config):
-    """Yield (cluster_name, vm_name, vm_config) for every VM in *config*."""
-    for cluster_name, cluster in config.get("clusters", {}).items():
-        for vm_name, vm_cfg in cluster.get("vms", {}).items():
+    """Yield (cluster_name, vm_name, vm_config) for every VM in *config*
+    (:func:`cluster_vms`)."""
+    for cluster_name, cluster in (config.get("clusters") or {}).items():
+        for vm_name, vm_cfg in cluster_vms(config, cluster).items():
             yield cluster_name, vm_name, vm_cfg
+
+
+def vms_or_skip(config):
+    """The VMs of *config*, as :func:`iter_vms` yields them.
+
+    Skips the test when the box declares none. A test that walks no VM
+    passes having checked nothing, which is how every VM test of a
+    version-2.0 box passed while this file read only ``vms:``.
+    """
+    vms = list(iter_vms(config))
+    if not vms:
+        clusters = ", ".join(
+            f"{name} ({cluster_provider(config, cluster)})"
+            for name, cluster in (config.get("clusters") or {}).items())
+        pytest.skip(f"this box declares no VM; its clusters: {clusters}")
+    return vms
 
 
 def get_ssh_config_path(config, cluster_name):
@@ -393,10 +436,35 @@ def get_expected_vcpus(vm_cfg):
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="class")
-def provisioned_box(request):
-    """Provision a box (create-templates + provision), yield config, then deprovision."""
-    box_dir = request.param
+#: how much of a failed run's stdout a failure shows
+OUTPUT_TAIL_LINES = 40
+
+_COLOURS = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def what_it_printed(result):
+    """The end of a boxman run's stdout, and its stderr, for a failure.
+
+    boxman logs to stdout, its errors included: a message made of stderr
+    alone read ``create-templates failed for <box>:`` and nothing more.
+    """
+    lines = _COLOURS.sub("", result.stdout or "").rstrip().splitlines()
+    shown = "\n".join(lines[-OUTPUT_TAIL_LINES:]) or "(nothing)"
+    kept = (f"the last {OUTPUT_TAIL_LINES} of {len(lines)} lines"
+            if len(lines) > OUTPUT_TAIL_LINES else "all of it")
+    stderr = _COLOURS.sub("", result.stderr or "").strip() or "(nothing)"
+    return (f"--- stdout, {kept} ---\n{shown}\n"
+            f"--- stderr ---\n{stderr}")
+
+
+def provisioned(box_dir):
+    """Provision the box in *box_dir* (create-templates, then provision),
+    yield its config, and deprovision it: :func:`provisioned_box`'s body.
+
+    A setup step that fails is deprovisioned too, before the failure is
+    raised. Left half-built, a box keeps its VMs and its networks, and
+    every later box that declares the same subnet is refused for them.
+    """
     conf_path = os.path.join(box_dir, "conf.yml")
     config = parse_box_config(box_dir)
 
@@ -422,26 +490,234 @@ def provisioned_box(request):
         for ref, status in image_checks if status.state in image_checker.DEAD
     )
 
-    result = _run(f"boxman --conf {conf_path} create-templates --force", warn=True)
-    if not result.ok:
+    def boxman(arguments):
+        return _run(f"boxman --conf {conf_path} {arguments}", warn=True)
+
+    for step, more in (("create-templates", suspect), ("provision", "")):
+        result = boxman(f"{step} --force")
+        if result.ok:
+            continue
+        failure = (f"{step} failed for {os.path.basename(box_dir)} "
+                   f"(exit {result.return_code})\n{what_it_printed(result)}{more}")
+        cleanup = boxman("deprovision")
+        # after create-templates nothing of the box was built yet: a
+        # deprovision that fails there says nothing
+        if step == "provision" and not cleanup.ok:
+            failure += (
+                f"\n\nand the deprovision after it failed too (exit "
+                f"{cleanup.return_code}): what it built may still be there, "
+                f"in the way of the boxes after it\n{what_it_printed(cleanup)}")
         # deliberately a failure, not a skip: this job exists to catch exactly
         # this, and skipping leaves CI green after a box has stopped working
-        pytest.fail(
-            f"create-templates failed for {os.path.basename(box_dir)}: "
-            f"{result.stderr.strip()}{suspect}"
-        )
-
-    result = _run(f"boxman --conf {conf_path} provision --force", warn=True)
-    if not result.ok:
-        pytest.fail(
-            f"provision failed for {os.path.basename(box_dir)}: "
-            f"{result.stderr.strip()}"
-        )
+        pytest.fail(failure)
 
     yield config
 
     # --- teardown ---
-    _run(f"boxman --conf {conf_path} deprovision", warn=True)
+    boxman("deprovision")
+
+
+@pytest.fixture(scope="class")
+def provisioned_box(request):
+    """Provision a box (create-templates + provision), yield config, then
+    deprovision: :func:`provisioned`."""
+    yield from provisioned(request.param)
+
+
+# ---------------------------------------------------------------------------
+# What a lab box is for
+# ---------------------------------------------------------------------------
+
+#: How long a lab is given, once its box is up, for something to become
+#: reachable: a router or a switch in a container is still booting when
+#: ``provision`` returns, and a vrnetlab one is a VM of its own.
+LAB_WAIT = 300
+
+
+def guest(config, where, command):
+    """One run of *command* on the VM *where* (``<cluster>/<vm>``), whatever
+    its exit status: the invoke Result."""
+    cluster_name, vm_name = where.split("/")
+    vm_cfg = cluster_vms(config, config["clusters"][cluster_name])[vm_name]
+    return _run(
+        f"ssh -F {get_ssh_config_path(config, cluster_name)} "
+        f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+        f"-o ConnectTimeout=10 "
+        f"{get_ssh_host(cluster_name, vm_name, vm_cfg)} {command}", warn=True)
+
+
+def guest_addresses(config, where):
+    """``{nic: [its global IPv4 interfaces]}`` of the VM *where*, for every
+    NIC but ``lo``; one with no address has an empty list."""
+    links = guest(config, where, "ip -o link show")
+    addresses = guest(config, where, "ip -o -4 addr show scope global")
+    if not (links.ok and addresses.ok):
+        pytest.fail(f"{where}: could not list its NICs: "
+                    f"{(links.stderr or addresses.stderr).strip()}")
+    nics = {}
+    for line in links.stdout.splitlines():
+        # "2: enp1s0: <BROADCAST,…> …", or "5: eth0@if6: <…>"
+        name = line.split(":")[1].strip().split("@")[0]
+        if name != "lo":
+            nics[name] = []
+    for line in addresses.stdout.splitlines():
+        # "2: enp1s0    inet 192.168.10.23/24 brd … scope global …"
+        words = line.split()
+        nics.setdefault(words[1], []).append(
+            ipaddress.ip_interface(words[words.index("inet") + 1]))
+    return nics
+
+
+def answers(config, where, address, within=0):
+    """Whether *address* answers a ping from the VM *where*: asked again
+    every 5 s until it does, or *within* seconds have gone by."""
+    deadline = time.monotonic() + within
+    while True:
+        if guest(config, where, f"ping -c 1 -W 2 {address}").ok:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(5)
+
+
+def state_of(config, where):
+    """The addresses and the routes of the VM *where*, for a failure."""
+    return "\n".join(
+        f"{where}$ {command}\n{guest(config, where, command).stdout.rstrip()}"
+        for command in ("ip -o -4 addr show scope global", "ip -4 route"))
+
+
+@dataclasses.dataclass(frozen=True)
+class Reaches:
+    """From the VM *src*, *dst* answers a ping.
+
+    With *lend*, an address with its prefix: when *src* has no address in
+    that network, it is given this one first, on its one NIC that has none.
+    That is for a box that puts a NIC of the VM on the lab's segment and
+    gives it no address there.
+    """
+
+    src: str
+    dst: str
+    lend: str = ""
+
+    def check(self, box, config):
+        if self.lend:
+            self._lend(box, config)
+        if not answers(config, self.src, self.dst, within=LAB_WAIT):
+            pytest.fail(
+                f"{box}: {self.src} does not reach {self.dst}: no answer to "
+                f"a ping in {LAB_WAIT} s\n{state_of(config, self.src)}")
+
+    def _lend(self, box, config):
+        lent = ipaddress.ip_interface(self.lend)
+        nics = guest_addresses(config, self.src)
+        if any(have.ip in lent.network
+               for addresses in nics.values() for have in addresses):
+            return
+        bare = sorted(nic for nic, addresses in nics.items() if not addresses)
+        if len(bare) != 1:
+            pytest.fail(
+                f"{box}: {self.src} has no address in {lent.network}, and "
+                f"which NIC is on that network cannot be told: it has "
+                f"{len(bare)} with no address ({', '.join(bare) or 'none'})")
+        given = guest(config, self.src,
+                      f"sudo -n ip address replace {self.lend} dev {bare[0]}")
+        if not given.ok:
+            pytest.fail(f"{box}: {self.src}: could not be given {self.lend} "
+                        f"on {bare[0]}: {given.stderr.strip()}")
+
+
+@dataclasses.dataclass(frozen=True)
+class FirstHop:
+    """From the VM *src*, the first hop on the way to *dst* is *hop*."""
+
+    src: str
+    dst: str
+    hop: str
+
+    def check(self, box, config):
+        traced = guest(config, self.src,
+                       f"traceroute -n -q 1 -w 2 -m 4 {self.dst}")
+        # " 1  10.10.1.1  0.412 ms", or " 1  *" for a hop that did not answer
+        hops = [words[1] for words in map(str.split, traced.stdout.splitlines())
+                if len(words) > 1 and words[0].isdigit()]
+        if hops[:1] != [self.hop]:
+            pytest.fail(
+                f"{box}: from {self.src}, the first hop to {self.dst} is "
+                f"{hops[0] if hops else 'nothing'}, not {self.hop}\n"
+                f"{traced.stdout.rstrip()}\n{traced.stderr.rstrip()}")
+
+
+@dataclasses.dataclass(frozen=True)
+class Isolated:
+    """From the VM *src*, the address the VM *other* has in *subnet* does
+    not answer: there is no way from one to the other but the lab."""
+
+    src: str
+    other: str
+    subnet: str
+
+    def check(self, box, config):
+        subnet = ipaddress.ip_network(self.subnet)
+        there = [have.ip
+                 for addresses in guest_addresses(config, self.other).values()
+                 for have in addresses if have.ip in subnet]
+        if not there:
+            pytest.fail(f"{box}: {self.other} has no address in "
+                        f"{self.subnet}: nothing to hold {self.src} to")
+        for address in there:
+            if answers(config, self.src, address):
+                pytest.fail(
+                    f"{box}: {self.src} reaches {self.other} at {address}, "
+                    f"on {self.subnet}: the two are not kept apart\n"
+                    f"{state_of(config, self.src)}")
+
+
+#: The three ``multi-cluster-routed-via-*`` boxes, which say it in the FRR
+#: box's conf.yml ("Verify this"): app1 and app2 reach each other through the
+#: router, which is the one hop between them, and not through the two
+#: clusters' NAT networks, which are isolated.
+ROUTED = (
+    Reaches("cluster_1/app1", "10.10.2.10"),
+    Reaches("cluster_2/app2", "10.10.1.10"),
+    FirstHop("cluster_1/app1", "10.10.2.10", "10.10.1.1"),
+    FirstHop("cluster_2/app2", "10.10.1.10", "10.10.2.1"),
+    Isolated("cluster_1/app1", "cluster_2/app2", "192.168.20.0/24"),
+    Isolated("cluster_2/app2", "cluster_1/app1", "192.168.10.0/24"),
+)
+
+#: The three ``hybrid-libvirt-containerlab-*`` boxes: host01's second NIC and
+#: the switch are on one segment, and the switch answers there at 192.0.2.1
+#: ("so host01 can reach it at L3", "ping 192.0.2.1"). The address is lent
+#: because the SR Linux box gives host01 none on that segment, and the other
+#: two leave it to the switch's DHCP, which this does not wait for.
+SWITCHED = (
+    Reaches("cluster_1/host01", "192.0.2.1", lend="192.0.2.10/24"),
+)
+
+#: What each lab box is for, in its own words: what its conf.yml and README
+#: say can be reached once it is up, and what cannot. The tier holds the box
+#: to it within the box's one provision. A box that is not here is not
+#: tested for what it is for.
+LAB_CLAIMS = {
+    "hybrid-libvirt-containerlab-arista-ceos": SWITCHED,
+    "hybrid-libvirt-containerlab-cisco-iosvl2": SWITCHED,
+    "hybrid-libvirt-containerlab-nokia-srlinux": SWITCHED,
+    "multi-cluster-routed-via-ceos": ROUTED,
+    "multi-cluster-routed-via-frr": ROUTED,
+    "multi-cluster-routed-via-srlinux": ROUTED,
+}
+
+
+def check_lab_claims(box, config):
+    """Hold the provisioned *box* to what ``LAB_CLAIMS`` says it is for."""
+    claims = LAB_CLAIMS.get(box)
+    if claims is None:
+        pytest.skip("not a lab box: LAB_CLAIMS has nothing it says can be "
+                    "reached")
+    for claim in claims:
+        claim.check(box, config)
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +741,7 @@ class TestProvisionBox:
 
     def test_ssh_connectivity(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             result = ssh_cmd(ssh_config, host, "echo ok")
@@ -503,7 +779,7 @@ class TestProvisionBox:
         # the comparison the checks below pass for inherited keys too.
         unproven = []
 
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             cluster_cfg = config["clusters"][cluster_name]
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
@@ -567,7 +843,7 @@ class TestProvisionBox:
 
     def test_os_release(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             cluster_cfg = config["clusters"][cluster_name]
             # Look up each VM's OS individually so multi-template boxes
             # (e.g. hybrid-two-vms-cloudinit) verify each VM against its
@@ -585,7 +861,7 @@ class TestProvisionBox:
 
     def test_disks(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             extra_disks = vm_cfg.get("disks", [])
@@ -611,7 +887,7 @@ class TestProvisionBox:
 
     def test_network_interfaces(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected_count = len(vm_cfg.get("network_adapters", []))
@@ -645,7 +921,7 @@ class TestProvisionBox:
 
     def test_cpu(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected = get_expected_vcpus(vm_cfg)
@@ -660,7 +936,7 @@ class TestProvisionBox:
 
     def test_memory(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected_mb = vm_cfg.get("memory", 0)
@@ -687,9 +963,18 @@ class TestProvisionBox:
 
     def test_guest_hostname_is_the_declared_one(self, provisioned_box):
         """A clone boots under its hostname: (or VM key), not its template's."""
+        vms = vms_or_skip(provisioned_box)
         assert assert_guest_names(provisioned_box) or not any(
             expected_guest_hostname(name, cfg) and not is_direct_boot(cfg)
-            for _cluster, name, cfg in iter_vms(provisioned_box))
+            for _cluster, name, cfg in vms)
+
+    # -- What a lab box is for ----------------------------------------------
+
+    def test_the_lab_does_what_its_box_says(self, provisioned_box, request):
+        """A lab box is up when its VMs are, and it is for what crosses the
+        lab: the nine tests above passed on a box whose router nothing could
+        reach (``LAB_CLAIMS``)."""
+        check_lab_claims(request.node.callspec.id, provisioned_box)
 
     def test_guest_hostname_survives_a_reboot(self, provisioned_box):
         """Kept last in the class: it reboots every cloned VM.
@@ -700,7 +985,7 @@ class TestProvisionBox:
         """
         config = provisioned_box
         before = {}
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             if is_direct_boot(vm_cfg):
                 continue
             ssh_config = get_ssh_config_path(config, cluster_name)

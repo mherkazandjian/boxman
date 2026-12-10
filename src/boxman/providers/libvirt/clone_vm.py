@@ -1,4 +1,6 @@
 import os
+import pwd
+import re
 import shlex
 import shutil
 import tarfile
@@ -42,6 +44,16 @@ CLONE_WARNINGS_KEY = '_boxman_clone_warnings'
 # full libvirt domain name, never the key. ``None`` means there is no usable
 # name, and the hostname property is left out of the pass.
 CLONE_GUEST_HOSTNAME_KEY = '_boxman_guest_hostname'
+
+#: What virt-sysprep prints when libguestfs may not open a disk:
+#: ``virt-sysprep: error: libguestfs error: <disk>: Permission denied``.
+_DISK_NOT_PERMITTED = re.compile(
+    r"libguestfs error: (?P<disk>.+): Permission denied")
+
+#: How the message for that begins, and how the closing summary names it.
+_CANNOT_OPEN_THE_DISK = "cannot open the disk of vm"
+UNREADABLE_DISK_REASON = (
+    "virt-sysprep cannot open the clone's disk without sudo")
 
 #: Every clone-identity property takes the same three policies with the same
 #: meaning: ``auto`` degrades to a notice and continues, ``required`` fails
@@ -397,6 +409,15 @@ def render_hostname_script(hostname: str) -> str:
             .replace('@NEW_FQDN@', hostname)
             .replace('@NEW_SHORT@', hostname.split('.', 1)[0])
             .replace('@DROPIN@', CLOUD_INIT_HOSTNAME_DROPIN))
+
+
+def _current_user() -> str:
+    """The user boxman runs as, by name: ``uid <n>`` where it has none."""
+    uid = os.geteuid()
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid {uid}"
 
 
 def join_names(names) -> str:
@@ -989,9 +1010,13 @@ class CloneVM:
         missing tool or a sudo rule on the hypervisor is not, and a reader
         sent to inspect the guest for it would look in the wrong place.
         """
-        if isinstance(sanitizer_error, CloneSanitizerUnavailableError):
-            return 'a required host tool is missing or not permitted'
         text = str(sanitizer_error).lower()
+        if isinstance(sanitizer_error, CloneSanitizerUnavailableError):
+            if _CANNOT_OPEN_THE_DISK in text:
+                # the tool is there and may be run: "missing or not
+                # permitted" would send the reader to look for it
+                return UNREADABLE_DISK_REASON
+            return 'a required host tool is missing or not permitted'
         if 'timed out' in text:
             return 'the offline identity pass timed out'
         if 'no operating systems were found' in text:
@@ -1111,14 +1136,42 @@ class CloneVM:
             or "is not in the sudoers" in detail_lower
         )
         if sudo_denied:
+            # It used to offer ``use_sudo: false`` to a user "who already
+            # has libvirt access". That access is to libvirt, not to the
+            # clones' disks, which libvirtd creates for root alone: it is
+            # the setup the check below is for.
             message = (
                 "virt-sysprep cannot run "
                 "non-interactively with the configured sudo policy. Grant "
-                "passwordless sudo for virt-sysprep, or set "
-                "provider.libvirt.use_sudo to false when the active user "
-                "already has libvirt access, then retry."
+                "passwordless sudo for virt-sysprep, then retry. Running it "
+                "without sudo (provider.libvirt.use_sudo: false, and "
+                "virt-sysprep not in force_sudo_commands) is an answer only "
+                "where the active user can read and write the clones' "
+                "disks: libvirtd creates them for root alone, and access to "
+                "libvirt is not access to those files."
             )
             raise CloneSanitizerUnavailableError(message)
+
+        # The pass ran as the user and libguestfs may not open the clone's
+        # disk. With qemu:///system and ``use_sudo: false`` that is every
+        # clone: libvirtd made the disk, for root alone. Under ``auto`` the
+        # clone then kept its template's identity, and the cause read as one
+        # more failed pass. Not when sudo was used, or boxman is root: a
+        # refusal there has another cause, which this would misname.
+        not_permitted = _DISK_NOT_PERMITTED.search(detail)
+        if (not_permitted
+                and not self.virt_sysprep.tool_needs_sudo()
+                and not self.virt_sysprep._runs_as_root()):
+            user = _current_user()
+            raise CloneSanitizerUnavailableError(
+                f"virt-sysprep, run as {user} without sudo, "
+                f"{_CANNOT_OPEN_THE_DISK} {self.new_vm_name}: "
+                f"{not_permitted.group('disk')}: Permission denied. "
+                "libvirtd creates a clone's disk for root alone, and access "
+                "to libvirt (the libvirt group) is not access to that file. "
+                "Set provider.libvirt.use_sudo to true, or add virt-sysprep "
+                "to provider.libvirt.force_sudo_commands, with passwordless "
+                f"sudo for virt-sysprep for {user}; then retry.")
 
         raise CloneSanitizerError(
             "virt-sysprep identity pass failed for vm "

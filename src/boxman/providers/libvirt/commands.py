@@ -29,6 +29,12 @@ class LibVirtCommandBase:
     #: command via ``force_sudo_commands``.
     _NEVER_SUDO_COMMANDS: frozenset = frozenset({'rm'})
 
+    #: str: the tool a subclass runs, by the name it goes by in
+    #: ``force_sudo_commands`` and ``sudo_skip_commands`` whatever its
+    #: ``*_cmd`` is set to (``/bin/python3 /usr/bin/virt-install`` is still
+    #: ``virt-install``). Empty for the base, which has no tool of its own.
+    _binary = ''
+
     def __init__(self,
                  override_config_use_sudo: bool | None = None,
                  provider_config: dict[str, Any] | None = None):
@@ -101,13 +107,9 @@ class LibVirtCommandBase:
 
     def _build(self, tool: list[str], args: tuple, kwargs: dict) -> str:
         """*tool*, written as it is given, then *args* and *kwargs* as
-        :meth:`build_command` renders them."""
-        # Start with the prefix (sudo if needed)
-        command_parts = []
-        if self.use_sudo:
-            command_parts.append("sudo")
-
-        command_parts.extend(tool)
+        :meth:`build_command` renders them, after ``sudo`` where the
+        command takes one (:meth:`_tool_needs_sudo`)."""
+        command_parts = list(tool)
 
         # Add positional arguments
         command_parts.extend([shlex.quote(str(arg)) for arg in args])
@@ -122,6 +124,14 @@ class LibVirtCommandBase:
             else:
                 command_parts.append(
                     f"--{key.replace('_', '-')}={shlex.quote(str(value))}")
+
+        # The prefix, by the resolution order a shell command's is decided
+        # by. It was ``use_sudo`` alone, so neither per-command list reached
+        # virsh, virt-install, virt-clone or virt-sysprep: with
+        # ``use_sudo: false``, ``force_sudo_commands: [virt-sysprep]`` ran
+        # virt-sysprep as the user all the same
+        if self._tool_needs_sudo(" ".join(command_parts)):
+            command_parts.insert(0, "sudo")
 
         return " ".join(command_parts)
 
@@ -254,14 +264,50 @@ class LibVirtCommandBase:
         command string (e.g. ``/usr/bin/qemu-img resize …`` matches
         ``qemu-img``).
         """
-        first_token = command.split()[0] if command.strip() else ''
-        cmd_name = os.path.basename(first_token)
+        return self._sudo_for_names([self._command_name(command)])
 
-        if cmd_name in self.force_sudo_commands:
+    @staticmethod
+    def _command_name(command: str) -> str:
+        """The name *command* goes by in the per-command lists: the basename
+        of its first token."""
+        first_token = command.split()[0] if command.strip() else ''
+        return os.path.basename(first_token)
+
+    def _sudo_for_names(self, names: list[str]) -> bool:
+        """The resolution order of :meth:`_should_use_sudo_for_command`, for
+        a command that goes by any of *names*."""
+        if any(name in self.force_sudo_commands for name in names):
             return True
-        if cmd_name in self._NEVER_SUDO_COMMANDS or cmd_name in self.sudo_skip_commands:
+        if any(name in self._NEVER_SUDO_COMMANDS
+               or name in self.sudo_skip_commands for name in names):
             return False
         return self.use_sudo
+
+    def _tool_needs_sudo(self, command: str) -> bool:
+        """
+        Whether *command*, which this object's own tool is at the head of,
+        is run with ``sudo``: the resolution order of
+        :meth:`_should_use_sudo_for_command`.
+
+        The command goes by the basename of its first token, as a shell
+        command does, and by the tool's own name as well (:attr:`_binary`).
+        With ``virt_install_cmd: /bin/python3 /usr/bin/virt-install`` the
+        first token is ``python3``, and ``virt-install`` is the name a list
+        gives it.
+        """
+        names = [self._command_name(command)]
+        if self._binary:
+            names.append(self._binary)
+        return self._sudo_for_names(names)
+
+    def tool_needs_sudo(self) -> bool:
+        """
+        Whether this object's tool is run with ``sudo``: what
+        :meth:`build_command` decides, for a caller that writes the tool's
+        command, and so its ``sudo``, itself (virt-install's, which takes
+        ``--disk`` twice).
+        """
+        return self._tool_needs_sudo(self.command_path or '')
 
     def _runs_as_root(self) -> bool:
         """
@@ -394,6 +440,9 @@ class VirshCommand(LibVirtCommandBase):
     Class for executing virsh commands for managing libvirt domains,
     networks, storage, etc.
     """
+
+    _binary = 'virsh'
+
     def __init__(self, provider_config: dict[str, Any] | None = None):
         """
         Initialize a virsh command executor.
@@ -515,7 +564,8 @@ class _ConnectingCommand(LibVirtCommandBase):
     #: str: the provider config key holding the path to the binary
     _binary_key = ''
 
-    #: str: the binary used when the provider config does not name one
+    #: str: the binary used when the provider config does not name one,
+    #: which is also the tool's name in the per-command sudo lists
     _binary = ''
 
     def __init__(self, provider_config: dict[str, Any] | None = None):
@@ -594,7 +644,8 @@ class VirtSysprepCommand(_ConnectingCommand):
 
         if command.startswith("sudo "):
             # Sysprep is always non-interactive, even for direct callers that
-            # do not request an execution timeout.
+            # do not request an execution timeout: whether the sudo is from
+            # ``use_sudo`` or from ``force_sudo_commands``.
             command = f"sudo -n {command[len('sudo '):]}"
 
         if execution_timeout is None:

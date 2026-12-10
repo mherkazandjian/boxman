@@ -65,6 +65,7 @@ from .virsh_parse import (
     DomblkRow,
     parse_domblklist,
     parse_domblklist_strict,
+    parse_domifaddr,
     parse_domiflist,
 )
 
@@ -2829,9 +2830,43 @@ class LibVirtSession(SessionConfigMixin):
 
         return {'success': success, 'restart_needed': restart_needed}
 
-    def get_vm_ip_addresses(self, vm_name: str) -> dict[str, str]:
+    @staticmethod
+    def _ssh_usable_address(raw_address: str) -> str | None:
         """
-        Get all IP addresses for a VM.
+        The address of a ``domifaddr`` row, when ssh can be pointed at it.
+
+        Only routable IPv4 addresses: loopback (127.x), link-local IPv6
+        (fe80::) and any other IPv6 address are not useful SSH targets.
+        """
+        if raw_address.startswith('N/A') or raw_address == '-':
+            return None
+        ip_address = raw_address.split('/')[0]
+        if (not ip_address
+                or ':' in ip_address                 # skip IPv6
+                or ip_address.startswith('127.')):   # skip loopback
+            return None
+        return ip_address
+
+    def _nic_mac_on_network(self, virsh, vm_name: str, network: str) -> str | None:
+        """
+        The MAC of *vm_name*'s first NIC on the libvirt network *network*,
+        lower case, as ``domiflist`` has it. None when it has no NIC there,
+        or the list cannot be read.
+        """
+        iflist = virsh.execute("domiflist", vm_name, hide=True, warn=True)
+        if not iflist.ok:
+            self.logger.debug(
+                f"domiflist failed for {vm_name}: {iflist.stderr.strip()}")
+            return None
+        for row in parse_domiflist(iflist.stdout):
+            if row.source == network and row.mac != '-':
+                return row.mac.lower()
+        return None
+
+    def get_vm_ip_addresses(self, vm_name: str,
+                            network: str | None = None) -> dict[str, str]:
+        """
+        Get the IP addresses of a VM.
 
         Tries domifaddr sources in order: lease → arp → agent.
         The default 'lease' source reads dnsmasq DHCP files and can return
@@ -2839,8 +2874,22 @@ class LibVirtSession(SessionConfigMixin):
         address before the lease was recorded).  Falling back to 'arp' and
         'agent' ensures we find the address regardless of how it was assigned.
 
+        The first source that reports any address answers for the VM, with
+        every address it reports. That is not always the address the VM is
+        reached at: a NIC with a fixed address is up at boot, before the
+        DHCP lease of another NIC exists, and for that moment 'lease' is
+        empty and the guest agent reports the fixed address alone.
+
+        So with *network*, only the VM's first NIC on that libvirt network
+        counts. Its MAC is read from ``domiflist``, and each source in turn
+        is asked for the addresses of that MAC: an address another NIC has
+        does not answer for it, and one only the guest agent reports for it
+        (a static address on that network) is found. A VM with no NIC on
+        *network* is answered as with no *network*.
+
         Args:
             vm_name: Name of the VM
+            network: The libvirt network whose NIC to answer for.
 
         Returns:
             Dictionary mapping interface names to IP addresses
@@ -2860,31 +2909,13 @@ class LibVirtSession(SessionConfigMixin):
                 self.logger.debug(f"the vm {vm_name} is not running, cannot get the ip addresses")
                 return {}
 
-            def _parse_domifaddr(output: str) -> dict[str, str]:
-                """Parse domifaddr stdout into {iface: ip} dict.
-
-                Only returns routable IPv4 addresses — loopback (127.x),
-                link-local IPv6 (fe80::), and any other IPv6 addresses are
-                excluded because they are not useful SSH targets.
-                """
-                addrs = {}
-                lines = output.strip().split('\n')
-                if len(lines) > 2:
-                    for line in lines[2:]:
-                        parts = line.split()
-                        if len(parts) >= 4:
-                            iface_name = parts[0]
-                            raw_address = parts[3]
-                            if raw_address.startswith('N/A') or raw_address == '-':
-                                continue
-                            ip_address = raw_address.split('/')[0]
-                            if (iface_name
-                                    and iface_name != '-'
-                                    and ip_address
-                                    and ':' not in ip_address        # skip IPv6
-                                    and not ip_address.startswith('127.')):  # skip loopback
-                                addrs[iface_name] = ip_address
-                return addrs
+            mac = None
+            if network is not None:
+                mac = self._nic_mac_on_network(virsh, vm_name, network)
+                if mac is None:
+                    self.logger.debug(
+                        f"{vm_name} has no NIC on {network} that domiflist "
+                        f"shows; taking the first address any source reports")
 
             # Try each source in order; return the first non-empty result.
             for source in ('lease', 'arp', 'agent'):
@@ -2893,7 +2924,18 @@ class LibVirtSession(SessionConfigMixin):
                     self.logger.debug(
                         f"domifaddr --source={source} failed for {vm_name}: {result.stderr.strip()}")
                     continue
-                addrs = _parse_domifaddr(result.stdout)
+                addrs: dict[str, str] = {}
+                for row in parse_domifaddr(result.stdout):
+                    ip_address = self._ssh_usable_address(row.address)
+                    if ip_address is None:
+                        continue
+                    if mac is None:
+                        # every interface's address, as it always was; a
+                        # further address of an interface is not taken
+                        if not row.continued and row.name:
+                            addrs[row.name] = ip_address
+                    elif row.mac == mac:
+                        addrs.setdefault(row.name, ip_address)
                 if addrs:
                     self.logger.debug(
                         f"got ip addresses for {vm_name} via source '{source}': {addrs}")

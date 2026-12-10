@@ -1104,7 +1104,7 @@ class CloudInitTemplate:
             # We use build_command + _wrap_for_runtime manually because
             # virt-install needs two --disk flags (not supported by kwargs).
             parts = []
-            if self.virt_install.use_sudo:
+            if self.virt_install.tool_needs_sudo():
                 parts.append("sudo")
             parts.append(self.virt_install.command_path)
             parts.append(f"--connect={shlex.quote(self.virt_install.uri)}")

@@ -5,8 +5,10 @@ bridge on the host. Both sides of a hybrid topology attach to the same
 bridge:
 
 - boxman libvirt VMs via ``<interface type='bridge'><source bridge='X'/>``.
-- External lab tools (containerlab ``host:`` endpoint, EVE-NG pnet,
-  GNS3 cloud) via their own veth plumbing.
+- External lab tools (a containerlab ``kind: bridge`` node named like
+  the bridge, EVE-NG pnet, GNS3 cloud) via their own veth plumbing.
+  Not containerlab's ``host:<name>`` endpoint: that creates a host
+  interface by that name, and collides with the bridge.
 
 The resulting L2 domain lets a boxman VM and an emulated switch trade
 LLDP/DHCP/802.1Q/STP as if they were cabled into the same physical

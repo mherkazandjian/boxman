@@ -191,8 +191,12 @@ templates:
     cloudinit_guest_exec_timeout: 120   # s — wait for guest-exec to be un-blacklisted
     cloudinit_done_timeout: 120         # s — wait for cloudinit_done_marker
     cloudinit_fallback_timeout: 180     # s — blind wait when the guest cannot be polled
-    cloudinit: |
-      #cloud-config
+    cloudinit_network_config: |         # optional: the guests' network config, as
+      version: 2                        # NoCloud network-config v2. Default: DHCP on
+      ethernets:                        # en*/eth*; `disabled` writes none.
+        ...
+    cloudinit: |                        # user-data. NOT the place for `network:`:
+      #cloud-config                     # cloud-init ignores network config there
       ...
 
 clusters:
@@ -268,8 +272,13 @@ containerlab:
         kind: arista_ceos | nokia_srlinux | linux | ...
         image: ...
         startup-config: configs/<node>.cfg.j2   # rendered through Jinja
+      <shared_bridge>:                 # a shared_networks: entry's `bridge:`
+        kind: bridge                   # attaches to it; does not create it
     links:
-      - endpoints: ["<node>:eth1", "host:<shared_bridge>"]
+      - endpoints: ["<node>:eth1", "<shared_bridge>:<host-side-ifname>"]
+                                       # the veth end on the bridge: at most
+                                       # 15 characters, unique on the host,
+                                       # and not eth… or en… (lab-sw1)
 
 # Optional: named shell tasks, run via `boxman run <task>`
 tasks:
@@ -284,12 +293,27 @@ on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
 control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
 `is_global`.
 
+**containerlab startup configs.** boxman renders a `startup-config:` that ends
+in `.j2` through Jinja and gives containerlab the rendered file.
+
+⚠ **Nokia SR Linux: no `'` or `"` in a comment of a CLI startup config** (one of
+`set …` lines). `sr_cli` reads a quote character as opening a string even on a
+`#` line, and the string runs across lines to the next quote of the same kind.
+Every `set` line in between is part of the string: it is not run, nothing
+reports it, and the deploy succeeds. An apostrophe near the top of the file
+and one near its end (`boxman's`, `SR Linux's`) leave the node with none of
+its config. A quote inside a `set` line is fine when the same line closes it
+(`description "uplink"`).
+
 **Sudo resolution order** for a libvirt command, first match wins:
 `force_sudo_commands` → `rm` (never sudo: unlinking needs write permission on
 the boxman-owned parent directory, and a sudo that prompts would make cleanup
 fail silently) → `sudo_skip_commands` → the global `use_sudo`. Matching is on
 the basename of the first token, so `/usr/bin/qemu-img resize …` matches
-`qemu-img`. App-level and project-level lists merge per command with the
+`qemu-img`. `virsh`, `virt-install`, `virt-clone` and `virt-sysprep` follow the
+same order and also match by their own name, whatever their `*_cmd` is set to:
+with `virt_install_cmd: /bin/python3 /usr/bin/virt-install`, a list names it
+`virt-install`. App-level and project-level lists merge per command with the
 project entry winning; a command in both after the merge gets sudo.
 
 `use_sudo` describes **virsh** only. Commands that need root wherever they run
@@ -556,9 +580,22 @@ networks:
 ### `shared_networks:` — host bridges for hybrid labs
 
 A plain Linux bridge on the host: not a libvirt network, **not namespaced**.
-Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs
-(containerlab attaches via `endpoints: ["<node>:eth1", "host:<bridge>"]`),
+Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs,
 container boxes via macvlan, or an external bridge.
+
+To attach a containerlab node to a shared bridge, declare a `kind: bridge`
+node **named like the bridge** (the entry's `bridge:`, which is the interface
+on the host) and link to it:
+`endpoints: ["<node>:eth1", "<bridge>:<host-side-ifname>"]`. The second half
+names the veth end that lands on the bridge: at most 15 characters, and
+unique on the host. ⚠ Do not name it `eth…` or `en…` (`lab-sw1`, not
+`eth-sw1`): a host whose own network config has a catch-all for those names,
+such as netplan's `match: {name: "eth*"}` on a cloud image or on a VM boxman
+made, hands the new veth to systemd-networkd, which takes it off the bridge.
+The lab then deploys and nothing crosses the bridge. ⚠ Do not write
+`host:<bridge>` either: `host:<name>` makes containerlab *create* a host
+interface by that name, and with the bridge already there it refuses
+(`interface host:<bridge> is defined via topology but already exists`).
 
 Creation is idempotent: create if missing, bring up, apply `mtu` and `stp`
 **when declared**. There is **no teardown** — `destroy` leaves shared bridges
@@ -629,6 +666,25 @@ then hand out an unusable address:
 writes the name back out unescaped internally, so such a network defines fine
 and then fails at `net-start` with `EntityRef: expecting ';'`. boxman rejects
 it up front instead.
+
+### Which address boxman reaches a VM at
+
+A VM with an adapter on a network boxman runs DHCP on is reached through that
+NIC: the first such adapter, in the VM's `network_adapters` order. Such a
+network is a cluster network whose `ip.dhcp` has a `range` or `hosts`. A
+`shared_networks` bridge, a `mode: bridge` network and an `is_global` adapter
+are not. `up` waits for that NIC's address, writes it to `ssh_config` and
+copies the admin key to it. The address is matched to the NIC by its MAC,
+whether a DHCP lease, the host's ARP table or the guest agent reports it, so
+a static address on that network is found too (through `qemu-guest-agent`, or
+once the host has seen the guest's traffic).
+
+An address on any other NIC does not stand in for it. A static address on a
+second NIC (a transit address behind a containerlab router, say) is up before
+the management NIC has its lease, and boxman keeps waiting for the lease.
+
+A VM with no adapter on such a network is reached at the first address that a
+lease, the ARP table or the guest agent reports, tried in that order.
 
 ### Reconciliation — changing a network after it exists
 
@@ -704,8 +760,25 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   them. Cloned VMs inherit that state.
 - **Per-VM cloud-init customisation is not supported** — `cloudinit:` is
   per-template and shared across every VM cloned from it. For per-VM static
-  IPs, use `match: macaddress:` blocks in the shared template so each VM only
-  matches its own MAC.
+  IPs, use `match: macaddress:` blocks in the shared template's
+  **`cloudinit_network_config:`** so each VM only matches its own MAC, and pin
+  each NIC's MAC with `mac:` on the VM's adapter.
+- ⚠ **Network config goes under `cloudinit_network_config:`, never under
+  `network:` in `cloudinit:`.** cloud-init takes network config from its
+  datasource alone, and boxman writes that key as the NoCloud
+  `network-config`. A `network:` in the user-data is ignored: the template
+  gets the default (DHCP on every NIC), a clone keeps it, and a NIC that was
+  meant to have a static address has none.
+- A template that matches by MAC needs three more things. **A block for every
+  NIC of every VM** cloned from it: a clone keeps the template's network
+  config. **A catch-all for the template VM itself** (`match: {name: "en*"}`,
+  `dhcp4: true`): its one NIC has a MAC of its own, and it needs an address to
+  install its packages. Name the catch-all so that it **sorts after the MAC
+  blocks** (`zz-any-en`, not `all-en`): netplan writes one
+  `10-netplan-<name>.network` per block, and systemd-networkd applies the
+  first, in name order, that matches a NIC. **A template name of its own**:
+  boxman reuses a template that already exists under a name, whatever built
+  it. `boxes/multi-cluster-routed-via-frr` is a worked example.
 - **Per-VM `base_image`** lets different VMs in one cluster clone from
   different templates.
 - **Templates without `qemu-guest-agent`** make `up` slow and flaky for IP
@@ -766,7 +839,12 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   however the run ends) — read that summary. Only new clones are affected;
   existing VMs are not touched. ISO/PXE VMs are installed, not cloned, and are
   exempt. ⚠ `virt-sysprep` is often the one libvirt tool that still needs a
-  password under a command-scoped sudoers policy.
+  password under a command-scoped sudoers policy. ⚠ With `use_sudo: false` on
+  `qemu:///system` the pass cannot open a clone's disk: libvirtd creates it
+  for root alone, and the `libvirt` group gives access to libvirt, not to the
+  file. boxman then names the disk and the user. Set
+  `force_sudo_commands: [virt-sysprep]` (or `use_sudo: true`) and give the
+  user passwordless sudo for `virt-sysprep`.
 - After editing a template's cloud-init, recreate it: `boxman create-templates
   --force`, or `boxman provision --rebuild-templates`.
 - Base-image downloads are cached (default `~/.cache/boxman/images`,
@@ -1352,8 +1430,10 @@ qcow2 disks grow and do not shrink on their own.
 ### `boxman up` waits forever for an IP, logs `Guest agent is not responding`
 
 The agent failure is harmless if lease/arp work. The real problem is all three
-sources returning nothing → the guest is not doing DHCP on the new NIC. Check
-inside the VM via a console:
+sources returning nothing → the guest is not doing DHCP on the new NIC. For a
+VM with an adapter on a network boxman runs DHCP on, the wait is for *that*
+NIC's address: one on another NIC does not end it (see *Which address boxman
+reaches a VM at*). Check inside the VM via a console:
 
 ```
 ip a              # any address?
@@ -1449,6 +1529,14 @@ still advertises the unreachable bridge as gateway and DNS. Check with `virsh
 net-dumpxml <name> | grep dhcp-option`; if nothing comes back, migrate it with
 `boxman up --recreate-networks`. Also by design: a routed guest cannot resolve
 names, and `boxman ssh` cannot reach it.
+
+### A containerlab SR Linux node is up, but has none of its startup config
+
+`boxman netlab deploy` succeeded, and the node has no addresses: `info
+interface ethernet-1/1` shows no subinterface. Look for a `'` or `"` in a
+comment of its startup config. `sr_cli` reads one as opening a string, and
+the `set` lines up to the next one are not run. See **containerlab startup
+configs** under *`conf.yml` at a glance*.
 
 ### Guests get an address and reach the host, but nothing past it
 

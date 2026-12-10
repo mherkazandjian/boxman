@@ -314,11 +314,16 @@ class SSHMixin:
                 self.logger.status("  connect via ssh:")
                 # show direct connection if ip is available; the paths are
                 # quoted so the command can be pasted when they hold a blank
-                if ip_addresses:
-                    first_ip = next(iter(ip_addresses.values()))
+                # the address boxman itself reaches it at, which is not
+                # always the first one reported
+                address = (None if state in self._NOT_RUNNING_STATES else
+                           self.vm_ssh_address(cluster_name, vm_info,
+                                               full_vm_name,
+                                               reported=ip_addresses))
+                if address:
                     self.logger.status(
                         f"    direct: ssh -i {shlex.quote(admin_key)} "
-                        f"{admin_user}@{first_ip}")
+                        f"{admin_user}@{address}")
 
                 # show connection using ssh_config if available
                 if 'ssh_config' in cluster:
@@ -529,17 +534,28 @@ class SSHMixin:
                     state = (None if vm_states is None
                              else vm_states.get(full_vm_name, 'not defined'))
                     if state not in self._NOT_RUNNING_STATES:
-                        # get the first ip address if available
+                        # the address boxman reaches it at, if it has it
                         ip_addresses = self.session_for_cluster(
                             cluster_name).get_vm_ip_addresses(full_vm_name)
-                        if ip_addresses:
-                            entry['address'] = next(iter(ip_addresses.values()))
-                            # every address it reports, not only the one its
-                            # block uses: a kept block pointing at any of them
-                            # reaches this VM
-                            for address in ip_addresses.values():
-                                live.setdefault(_normal_address(address),
-                                                entry['label'])
+                        address = self.vm_ssh_address(
+                            cluster_name, vm_info, full_vm_name,
+                            reported=ip_addresses)
+                        # every address it reports, not only the one its
+                        # block uses, and also while that one is not there
+                        # yet: a kept block pointing at any of them reaches
+                        # this VM
+                        for seen in (*([address] if address else []),
+                                     *ip_addresses.values()):
+                            live.setdefault(_normal_address(seen),
+                                            entry['label'])
+                        if address:
+                            entry['address'] = address
+                        elif ip_addresses:
+                            self.logger.warning(
+                                f"the vm {vm_name} has no address yet on the "
+                                f"network boxman reaches it through (it "
+                                f"reports {', '.join(ip_addresses.values())} "
+                                f"on another), skipping SSH config entry")
                         else:
                             self.logger.warning(
                                 f"no ip address available for the vm {vm_name}, "
@@ -948,10 +964,11 @@ class SSHMixin:
             self.logger.info(f"adding ssh public key to VMs in cluster {cluster_name}")
 
             for vm_name, vm_info, full_vm_name, label in targets:
-                # get the ip addresses for this vm
-                ip_addresses = self.session_for_cluster(cluster_name).get_vm_ip_addresses(full_vm_name)
+                # the address boxman reaches this vm at
+                ip_address = self.vm_ssh_address(
+                    cluster_name, vm_info, full_vm_name)
 
-                if not ip_addresses:
+                if not ip_address:
                     self.logger.error(
                         f"vm {label} is running but has no ip address, "
                         f"cannot add its ssh key")
@@ -959,9 +976,6 @@ class SSHMixin:
                         f"ssh key not added to {label}: it is running but "
                         f"has no ip address")
                     continue
-
-                # use first available ip address
-                ip_address = next(iter(ip_addresses.values()))
 
                 self.logger.info(f"adding ssh key to vm {vm_name} ({ip_address})...")
 

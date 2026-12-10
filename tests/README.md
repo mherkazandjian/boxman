@@ -59,6 +59,23 @@ could stop a container or write to a domain (#214). Answer the command with
 `fake_shell` (below), or mark the test `integration`. A test that runs a fake
 on purpose takes the calls back with the `host_commands` fixture.
 
+## A stop that a test began ends with the test
+
+`boxman.utils.shell` stops the commands of every thread on a Ctrl-C or a
+stop signal, and on `stop_commands()` (a scan leaving on a Ctrl-C). The stop
+ends when the main thread next runs a command. A test whose commands are
+faked runs none, so a stop it began stayed on for the tests after it, and the
+first of those to run a real command on another thread got a
+`KeyboardInterrupt` that ended the session: one order of two test files
+passed and the other did not.
+
+`conftest.py` checks it as each test ends, after its fixtures are torn down.
+A test that leaves the stop on fails at teardown with the names of what is
+still set, and the stop is ended there so the next test starts without it.
+A test that begins a stop ends it itself, in a `finally`:
+`shell._end_stop()`. The guard's own tests are
+`tests/test_stop_flag_guard.py`.
+
 ## The commands boxman runs: `fake_shell`
 
 boxman starts a process in two places: `boxman.utils.shell._run`, which is
@@ -198,11 +215,61 @@ does not model. That strictness is part of what its tests check, so the
 doubles are kept apart, not merged into one. A double only one file uses
 stays in that file; when a second file needs it, move it here.
 
+## The integration tier's VM
+
+The integration tier runs on the disposable test-runner VM
+(`data/dev/test-runner/`, `make test-vm-up`). The VM is cloned from a base
+template that is reused however old it is, so `make test-vm-up` ends by
+checking that the VM has what the tier needs (`make test-vm-check`:
+`containerlab` and `oras` at the versions the VM's config pins,
+`virt-sysprep`, `docker`, the disk that config gives it, `/dev/kvm`). When
+the check fails for a tool or the disk, the template predates the config:
+`make test-vm-destroy`, then `make test-vm-up rebuild=1`.
+`data/dev/test-runner/README.md` has the details. The check's own tests
+(`tests/test_runner_vm_check.py`) run the script and the two make targets
+with stand-ins for the tools.
+
+## What a lab box is for
+
+The box tier checks a box's VMs: ssh, host keys, disks, NICs, CPU, memory,
+hostname. A lab box (a containerlab router or switch on a shared bridge) can
+pass all of that while nothing crosses the lab. So the tier has one more
+test, `test_the_lab_does_what_its_box_says`, run in the box's one provision.
+It goes by a table, `LAB_CLAIMS` in `tests/test_provision_boxes.py`: what each
+lab box's own `conf.yml` says can be reached, and what cannot. A box that is
+not in the table is skipped there, with the reason.
+
+Four files in the default selection hold the boxes' configs to what makes a
+lab work, with no hypervisor:
+
+- `tests/test_boxes_lab_links.py`: a lab node reaches a shared bridge through
+  a `kind: bridge` node, not `host:<bridge>`; the veth on the bridge has a
+  name the host's own network config does not adopt (not `eth…` or `en…`).
+- `tests/test_boxes_guest_network.py`: no template has a `network:` in its
+  `cloudinit:` user-data, where cloud-init ignores it; the routed boxes'
+  per-MAC config is under `cloudinit_network_config:`, with a catch-all for
+  the template VM that sorts after the MAC blocks.
+- `tests/test_provision_boxes_lab.py`: every lab box of the tier is in
+  `LAB_CLAIMS`, a routed box's rows are the ones its config declares, and each
+  kind of claim fails when the lab does not do it.
+- `tests/test_boxes_srlinux.py`: an SR Linux node's startup config, rendered
+  as boxman hands it to containerlab, has no `'` or `"` in a comment, and no
+  `set` line inside a string (`sr_cli` reads a quote as opening a string even
+  on a `#` line, across lines, and what is inside is not run); it sets no
+  `system ssh-server admin-state` without naming a server (SR Linux 24.3 and
+  later refuse the line, and with it the whole file); its `type:` is spelled
+  with a dash (`ixr-d3l`). It does not check SR Linux's syntax beyond that.
+
 ## Dead base-image URLs
 
 The example boxes pin point-release cloud images and ISOs, and mirrors
 delete those once a release is superseded (Rocky does it on every minor
-release). `make check-box-images` renders every `boxes/**/conf.yml`, probes
+release). Where the publisher keeps an archive the boxes pin that: Rocky's
+vault, which has every minor release but the current one, and Ubuntu's
+`cloud-images-archive`. Arch keeps a dated image for about three months and
+nothing longer, so `tiny-libvirt-arch-cloudinit` goes dead that often; its
+`conf.yml` says when and how to move it on (`doc/image-management.md`).
+`make check-box-images` renders every `boxes/**/conf.yml`, probes
 each template `image.uri` and `isos:` `uri` without downloading it, and
 exits non-zero if any is dead. It tells `gone` (404/410: update the uri and
 its checksum) apart from `unreachable` (DNS, timeout, refused connection).

@@ -110,7 +110,7 @@ live in `manager_parts/`:
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
 | `images.py` | templates, base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
-| `networks.py` | network reconcile orchestration, isolation self-healing |
+| `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, the `update` diff and its application, clone-identity validation and the closing degradation summary |
 | `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
@@ -420,8 +420,13 @@ The rules live on the libvirt command base (`providers/libvirt/commands.py`).
 `force_sudo_commands` → `rm` (never, because unlinking needs write permission
 on the boxman-owned parent dir and a prompting sudo makes cleanup fail
 silently) → `sudo_skip_commands` → global `use_sudo`. Matching is on the
-basename of the first token. If you add a command that may need root, think
-about which bucket it belongs in rather than blanket-wrapping it.
+basename of the first token. `_build()` decides the `sudo` of a tool's own
+command (`virsh`, `virt-install`, `virt-clone`, `virt-sysprep`) by the same
+order through `_tool_needs_sudo()`, where the tool also goes by its own name
+(`_binary`). A caller that writes a tool's command itself asks
+`tool_needs_sudo()`; never test `use_sudo` for it. If you add a command that
+may need root, think about which bucket it belongs in rather than
+blanket-wrapping it.
 
 - `use_sudo` describes whether **virsh** needs sudo (and is the fallback for
   ordinary commands); it says nothing about whether a command needs root. A
@@ -442,6 +447,17 @@ helper (`manager.py`), not raw `multiprocessing.Process` calls. It returns
 failure must not strand the others. Carry failures to the end of the verb:
 finish reconciling what did succeed, then raise one error naming what failed
 (`up` is the reference).
+
+### A VM's address
+
+Anything that needs "the VM's address" asks `vm_ssh_address()`
+(`manager_parts/networks.py`): the wait for addresses, the ssh config, the key
+copy and the connection summary all do. It is the address of the VM's first
+NIC on a network boxman runs DHCP on, found by MAC through
+`get_vm_ip_addresses(vm, network=...)`, and for a VM with no such NIC the
+first address the session reports. Do not take the first value of
+`get_vm_ip_addresses(vm)` yourself: a NIC with a fixed address is up before
+the management NIC's lease exists, and that address is then the only one.
 
 ### Destructive operations
 
@@ -529,7 +545,9 @@ downloads. Run every tier inside the **disposable test-runner VM** rather than
 on your workstation:
 
 ```bash
-make test-vm-up                      # provision the VM (one-time; slow, downloads a template)
+make test-vm-up                      # provision the VM (one-time; slow, downloads a template), then check it
+make test-vm-up rebuild=1            # the same, rebuilding the VM's base template first
+make test-vm-check                   # does the VM have what the integration tier needs?
 make test-vm-sync                    # rsync the repo in and (re)install the venv
 make test-vm-test                    # default selection (all but slow/integration)
 make test-vm-test tier=integration   # the Docker + nested-KVM tier
@@ -538,7 +556,18 @@ make test-vm-destroy                 # tear it down
 ```
 
 `data/dev/test-runner/README.md` lists what the VM carries (docker,
-containerlab for the hybrid lab boxes) and the nested-KVM requirement.
+containerlab for the hybrid lab boxes, oras for the `oci://` box) and the
+nested-KVM requirement.
+
+The VM is cloned from a base template that `make test-vm-up` reuses however
+old it is, and `make test-vm-destroy` keeps. `make test-vm-up` ends with
+`make test-vm-check`, which fails when the VM lacks a tool the integration
+tier needs (containerlab or oras at the pinned version, `virt-sysprep`,
+`docker`), when its disk is smaller than the config gives it, or when it has
+no `/dev/kvm`. A missing tool or a small disk means the template predates
+`data/dev/test-runner/conf.yml`: run `make test-vm-destroy`, then
+`make test-vm-up rebuild=1`. Do the same after changing a version that
+config pins, or its `disk_size`.
 
 Host-side targets exist for quick local iteration but are not CI-grade:
 
@@ -662,6 +691,8 @@ python -m pytest tests
   any secret passed via `pass_env` rather than on the argv?
 - Does a command that needs root use `privileged=True`, not `use_sudo`?
 - Does it use `_select_vm_targets()` for `--vms` / `--cluster`?
+- Does it take a VM's address from `vm_ssh_address()`, not from the first
+  value of `get_vm_ip_addresses()`?
 - Does it raise a typed `BoxmanError` with an actionable message, chained from
   the original — never `return False` from a verb or drop a provider bool?
 - Does every delete or overwrite go through the fail-closed gates under

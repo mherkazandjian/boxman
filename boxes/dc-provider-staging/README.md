@@ -18,6 +18,16 @@ Being a VM, it's **disposable and snapshot-resettable**: destructive tests
 ## Prerequisites (host)
 
 - libvirt/KVM working without sudo (`virsh -c qemu:///system list`)
+- passwordless `sudo` for `virt-sysprep`
+  (`sudo -n virt-sysprep --version` must answer without a prompt). The box
+  keeps `use_sudo: False`, but one step needs root: after cloning `stage01`,
+  boxman runs `virt-sysprep` on the clone's disk to give it its own machine
+  id, ssh host keys and hostname. With `qemu:///system`, libvirtd creates that
+  disk for root alone, and being in the `libvirt` group gives you libvirt, not
+  the file. So `conf.yml` has `force_sudo_commands: [virt-sysprep]`. Without
+  the sudo rule `boxman up` still finishes, with a warning that the identity
+  pass did not complete, and `stage01` comes up as its template: hostname
+  `dc-staging` and the template's ssh host keys.
 - boxman on python ≥ 3.10. No system python 3.10+? User-space fix:
 
   ```bash

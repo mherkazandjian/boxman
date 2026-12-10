@@ -445,7 +445,7 @@ class VMsMixin:
             self.logger.warning(f"  {record.summary_line()}")
         self.logger.warning(
             "set the matching clone_* policy to 'required' to fail the clone "
-            "instead of inheriting, or install/repair virt-sysprep on the "
+            "instead of inheriting, or fix what stopped virt-sysprep on the "
             "hypervisor; the cause of each is logged beside its clone above.")
 
     ### end vms define / remove / destroy
