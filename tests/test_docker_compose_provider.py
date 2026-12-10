@@ -632,6 +632,21 @@ class TestComposeRunner:
             with pytest.raises(ProvisionError, match=r"not a project model"):
                 runner.resolved_model("/wd/dc.yml")
 
+    def test_a_file_compose_will_not_resolve_is_for_the_caller_to_read(self):
+        """``validate`` hands the refusal back; ``resolved_model`` makes it
+        a typed error, with what compose said."""
+        runner = self._runner()
+        with shell_answering(code=15, stderr="service web: undefined network"):
+            refused = runner.validate("/wd/dc.yml")
+            with pytest.raises(ProvisionError) as raised:
+                runner.resolved_model("/wd/dc.yml")
+
+        assert (refused.ok, refused.stderr) == (
+            False, "service web: undefined network")
+        assert str(raised.value) == (
+            "could not resolve '/wd/dc.yml' for project 'proj_stack': "
+            "service web: undefined network")
+
     def test_resolved_model_targets_the_file_it_is_given(self):
         runner = self._runner()
         with shell_answering(stdout="{}") as shell:
