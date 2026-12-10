@@ -30,6 +30,7 @@ import invoke
 import pytest
 import yaml
 
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.clone_vm import SSH_HOST_KEY_TYPES
 from boxman.utils.hostnames import hostname_or_key, hostname_problem
 from boxman.utils.jinja_env import create_jinja_env
@@ -152,11 +153,50 @@ def ssh_cmd(ssh_config_path, host, command, retries=8, backoff=3):
     )
 
 
+def cluster_provider(config, cluster):
+    """The provider of *cluster*: its own ``provider:``, else the project's
+    first, as boxman resolves it."""
+    return cluster.get("provider") or primary_provider_type(config)
+
+
+def cluster_vms(config, cluster):
+    """``{name: config}`` of the VMs *cluster* declares, as boxman reads them.
+
+    Under config version 1.0 they are its ``vms:``. Under 2.0 a cluster's
+    units are its ``boxes:`` (``vms:`` is still read), and they are VMs only
+    where the provider manages VMs: a docker-compose cluster's boxes are
+    containers.
+    """
+    if str(config.get("version", "1.0")).strip() in ("1", "1.0"):
+        return cluster.get("vms") or {}
+    spec = provider_spec(cluster_provider(config, cluster))
+    if spec is None or spec.scope != "vm":
+        return {}
+    return (cluster["boxes"] if "boxes" in cluster else cluster.get("vms")) or {}
+
+
 def iter_vms(config):
-    """Yield (cluster_name, vm_name, vm_config) for every VM in *config*."""
-    for cluster_name, cluster in config.get("clusters", {}).items():
-        for vm_name, vm_cfg in cluster.get("vms", {}).items():
+    """Yield (cluster_name, vm_name, vm_config) for every VM in *config*
+    (:func:`cluster_vms`)."""
+    for cluster_name, cluster in (config.get("clusters") or {}).items():
+        for vm_name, vm_cfg in cluster_vms(config, cluster).items():
             yield cluster_name, vm_name, vm_cfg
+
+
+def vms_or_skip(config):
+    """The VMs of *config*, as :func:`iter_vms` yields them.
+
+    Skips the test when the box declares none. A test that walks no VM
+    passes having checked nothing, which is how every VM test of a
+    version-2.0 box passed while this file read only ``vms:``.
+    """
+    vms = list(iter_vms(config))
+    if not vms:
+        clusters = ", ".join(
+            f"{name} ({cluster_provider(config, cluster)})"
+            for name, cluster in (config.get("clusters") or {}).items())
+        pytest.skip(f"this box declares no VM; its clusters: {clusters}")
+    return vms
 
 
 def get_ssh_config_path(config, cluster_name):
@@ -465,7 +505,7 @@ class TestProvisionBox:
 
     def test_ssh_connectivity(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             result = ssh_cmd(ssh_config, host, "echo ok")
@@ -503,7 +543,7 @@ class TestProvisionBox:
         # the comparison the checks below pass for inherited keys too.
         unproven = []
 
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             cluster_cfg = config["clusters"][cluster_name]
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
@@ -567,7 +607,7 @@ class TestProvisionBox:
 
     def test_os_release(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             cluster_cfg = config["clusters"][cluster_name]
             # Look up each VM's OS individually so multi-template boxes
             # (e.g. hybrid-two-vms-cloudinit) verify each VM against its
@@ -585,7 +625,7 @@ class TestProvisionBox:
 
     def test_disks(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             extra_disks = vm_cfg.get("disks", [])
@@ -611,7 +651,7 @@ class TestProvisionBox:
 
     def test_network_interfaces(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected_count = len(vm_cfg.get("network_adapters", []))
@@ -645,7 +685,7 @@ class TestProvisionBox:
 
     def test_cpu(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected = get_expected_vcpus(vm_cfg)
@@ -660,7 +700,7 @@ class TestProvisionBox:
 
     def test_memory(self, provisioned_box):
         config = provisioned_box
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             ssh_config = get_ssh_config_path(config, cluster_name)
             host = get_ssh_host(cluster_name, vm_name, vm_cfg)
             expected_mb = vm_cfg.get("memory", 0)
@@ -687,9 +727,10 @@ class TestProvisionBox:
 
     def test_guest_hostname_is_the_declared_one(self, provisioned_box):
         """A clone boots under its hostname: (or VM key), not its template's."""
+        vms = vms_or_skip(provisioned_box)
         assert assert_guest_names(provisioned_box) or not any(
             expected_guest_hostname(name, cfg) and not is_direct_boot(cfg)
-            for _cluster, name, cfg in iter_vms(provisioned_box))
+            for _cluster, name, cfg in vms)
 
     def test_guest_hostname_survives_a_reboot(self, provisioned_box):
         """Kept last in the class: it reboots every cloned VM.
@@ -700,7 +741,7 @@ class TestProvisionBox:
         """
         config = provisioned_box
         before = {}
-        for cluster_name, vm_name, vm_cfg in iter_vms(config):
+        for cluster_name, vm_name, vm_cfg in vms_or_skip(config):
             if is_direct_boot(vm_cfg):
                 continue
             ssh_config = get_ssh_config_path(config, cluster_name)
