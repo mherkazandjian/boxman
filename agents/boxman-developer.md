@@ -420,8 +420,13 @@ The rules live on the libvirt command base (`providers/libvirt/commands.py`).
 `force_sudo_commands` → `rm` (never, because unlinking needs write permission
 on the boxman-owned parent dir and a prompting sudo makes cleanup fail
 silently) → `sudo_skip_commands` → global `use_sudo`. Matching is on the
-basename of the first token. If you add a command that may need root, think
-about which bucket it belongs in rather than blanket-wrapping it.
+basename of the first token. `_build()` decides the `sudo` of a tool's own
+command (`virsh`, `virt-install`, `virt-clone`, `virt-sysprep`) by the same
+order through `_tool_needs_sudo()`, where the tool also goes by its own name
+(`_binary`). A caller that writes a tool's command itself asks
+`tool_needs_sudo()`; never test `use_sudo` for it. If you add a command that
+may need root, think about which bucket it belongs in rather than
+blanket-wrapping it.
 
 - `use_sudo` describes whether **virsh** needs sudo (and is the fallback for
   ordinary commands); it says nothing about whether a command needs root. A

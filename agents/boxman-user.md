@@ -289,7 +289,10 @@ control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
 the boxman-owned parent directory, and a sudo that prompts would make cleanup
 fail silently) → `sudo_skip_commands` → the global `use_sudo`. Matching is on
 the basename of the first token, so `/usr/bin/qemu-img resize …` matches
-`qemu-img`. App-level and project-level lists merge per command with the
+`qemu-img`. `virsh`, `virt-install`, `virt-clone` and `virt-sysprep` follow the
+same order and also match by their own name, whatever their `*_cmd` is set to:
+with `virt_install_cmd: /bin/python3 /usr/bin/virt-install`, a list names it
+`virt-install`. App-level and project-level lists merge per command with the
 project entry winning; a command in both after the merge gets sudo.
 
 `use_sudo` describes **virsh** only. Commands that need root wherever they run
@@ -766,7 +769,12 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   however the run ends) — read that summary. Only new clones are affected;
   existing VMs are not touched. ISO/PXE VMs are installed, not cloned, and are
   exempt. ⚠ `virt-sysprep` is often the one libvirt tool that still needs a
-  password under a command-scoped sudoers policy.
+  password under a command-scoped sudoers policy. ⚠ With `use_sudo: false` on
+  `qemu:///system` the pass cannot open a clone's disk: libvirtd creates it
+  for root alone, and the `libvirt` group gives access to libvirt, not to the
+  file. boxman then names the disk and the user. Set
+  `force_sudo_commands: [virt-sysprep]` (or `use_sudo: true`) and give the
+  user passwordless sudo for `virt-sysprep`.
 - After editing a template's cloud-init, recreate it: `boxman create-templates
   --force`, or `boxman provision --rebuild-templates`.
 - Base-image downloads are cached (default `~/.cache/boxman/images`,
