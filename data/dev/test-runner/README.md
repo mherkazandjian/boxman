@@ -70,6 +70,8 @@ every hybrid box.
   `CONTAINERLAB_VERSION=` and `ORAS_VERSION=` lines of its cloud-init, which
   the Makefile reads);
 - `virt-sysprep` and `docker`, which come from Ubuntu packages;
+- the disk `conf.yml` gives the VM (its template's `disk_size:`, which the
+  Makefile reads too): the root filesystem may be a tenth short of it;
 - `/dev/kvm`.
 
 A pinned version must be a word of its own in what the tool's `version`
@@ -95,11 +97,18 @@ template carries the new one. A new tool the tier needs is installed in
 `conf.yml`'s guarded block, before the done-marker, and added to
 `check-tools.sh`.
 
-So does changing `disk_size`, and here nothing checks it. The size is the
-template's, and a VM that exists keeps the disk it was cloned with: a runner
-made while the disk was 60G is still 60G. `df -h /` in the VM shows it: a
-root of 58 GB is the 60G disk. Rebuild it the same way:
-`make test-vm-destroy`, then `make test-vm-up rebuild=1`.
+So does changing `disk_size`. The size is the template's, and a VM that
+exists keeps the disk it was cloned with: a runner made while the disk was
+60G is still 60G, and the check fails it (`MISSING  disk 100G: / is 58G`).
+Rebuild it the same way: `make test-vm-destroy`, then
+`make test-vm-up rebuild=1`.
+
+The root filesystem is always a little smaller than the disk: the image has
+two more partitions (EFI and `/boot`, about 1 GB) and ext4 keeps its own
+tables and journal. A 60G disk gave a root of 58 GB, and a 100G one gives
+about 97, which is 3% short. The check allows 10%, so that an image laid out
+otherwise still passes; a runner from the 60G template is 42% short. What
+that lets through is a `disk_size` raised by less than a tenth.
 
 ## Validate Docker SSH without the legacy AppArmor override
 

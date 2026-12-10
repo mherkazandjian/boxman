@@ -552,10 +552,11 @@ The VM is cloned from a base template that `make test-vm-up` reuses however
 old it is, and `make test-vm-destroy` keeps. `make test-vm-up` ends with
 `make test-vm-check`, which fails when the VM lacks a tool the integration
 tier needs (containerlab or oras at the pinned version, `virt-sysprep`,
-`docker`) or `/dev/kvm`. A missing tool means the template predates
+`docker`), when its disk is smaller than the config gives it, or when it has
+no `/dev/kvm`. A missing tool or a small disk means the template predates
 `data/dev/test-runner/conf.yml`: run `make test-vm-destroy`, then
 `make test-vm-up rebuild=1`. Do the same after changing a version that
-config pins.
+config pins, or its `disk_size`.
 
 Host-side targets exist for quick local iteration but are not CI-grade:
 

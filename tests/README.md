@@ -222,11 +222,12 @@ The integration tier runs on the disposable test-runner VM
 template that is reused however old it is, so `make test-vm-up` ends by
 checking that the VM has what the tier needs (`make test-vm-check`:
 `containerlab` and `oras` at the versions the VM's config pins,
-`virt-sysprep`, `docker`, `/dev/kvm`). When the check fails, the template
-predates the config: `make test-vm-destroy`, then
-`make test-vm-up rebuild=1`. `data/dev/test-runner/README.md` has the
-details. The check's own tests (`tests/test_runner_vm_check.py`) run the
-script and the two make targets with stand-ins for the tools.
+`virt-sysprep`, `docker`, the disk that config gives it, `/dev/kvm`). When
+the check fails for a tool or the disk, the template predates the config:
+`make test-vm-destroy`, then `make test-vm-up rebuild=1`.
+`data/dev/test-runner/README.md` has the details. The check's own tests
+(`tests/test_runner_vm_check.py`) run the script and the two make targets
+with stand-ins for the tools.
 
 ## Dead base-image URLs
 

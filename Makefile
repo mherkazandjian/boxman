@@ -108,20 +108,22 @@ TEST_VM_CHECK   := data/dev/test-runner/check-tools.sh
 # the version the runner's config pins for a tool: the value of the NAME=value
 # line of its cloud-init (CONTAINERLAB_VERSION, ORAS_VERSION)
 test_vm_pin      = $(shell sed -n 's/^ *$(1)=//p' $(TEST_VM_CONF))
+# the size that config gives the runner's disk: its template's `disk_size:`
+test_vm_disk     = $(shell sed -n 's/^ *disk_size: *\([0-9][0-9]*G\) *$$/\1/p' $(TEST_VM_CONF) | sed -n 1p)
 
 #@help: provision the disposable test-runner VM (2 vCPU / 16 GB, docker + nested kvm); rebuild=1 rebuilds its base template first
 # `provision` clones the VM from the base template that is there, however
 # old: rebuild=1 passes --rebuild-templates. The check then fails a runner
-# whose template predates what the config installs.
+# whose template predates what the config installs, or the disk it gives.
 test-vm-up:
 	PYTHONPATH=src:$(PYTHONPATH) python src/boxman/scripts/app.py --conf $(TEST_VM_CONF) provision $(if $(filter 1,$(rebuild)),--rebuild-templates,)
 	$(MAKE) --no-print-directory test-vm-check
 
-#@help: check the test-runner VM has what the integration tier needs (containerlab, oras, virt-sysprep, docker, /dev/kvm)
+#@help: check the test-runner VM has what the integration tier needs (containerlab, oras, virt-sysprep, docker, the disk its config gives it, /dev/kvm)
 # nested virtualization: boxman already emits cpu mode='host-passthrough',
 # so /dev/kvm is available inside the VM
 test-vm-check:
-	$(TEST_VM_SSH) 'sh -s -- $(call test_vm_pin,CONTAINERLAB_VERSION) $(call test_vm_pin,ORAS_VERSION)' < $(TEST_VM_CHECK)
+	$(TEST_VM_SSH) 'sh -s -- $(call test_vm_pin,CONTAINERLAB_VERSION) $(call test_vm_pin,ORAS_VERSION) $(test_vm_disk)' < $(TEST_VM_CHECK)
 
 #@help: rsync the repo into the test-runner VM and create its venv
 test-vm-sync:

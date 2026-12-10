@@ -10,7 +10,9 @@ a runner without it, and nothing said so until the integration tier failed.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -62,10 +64,19 @@ SAYS = {"containerlab": CONTAINERLAB_SAYS, "oras": ORAS_SAYS}
 REBUILD = "    make test-vm-destroy\n    make test-vm-up rebuild=1\n"
 
 
+def df_says(gb: float) -> str:
+    """What ``df -Pk /`` prints of a root filesystem of *gb* GB: the two
+    lines POSIX gives it, sizes in 1024-byte blocks."""
+    blocks = round(gb * 1024 * 1024)
+    used = min(blocks, 8 * 1024 * 1024)
+    return (
+        "Filesystem     1024-blocks    Used Available Capacity Mounted on\n"
+        f"/dev/vda1      {blocks:>11} {used} {blocks - used}       9% /\n")
+
+
 @pytest.fixture(scope="module")
-def pins() -> dict[str, str]:
-    """The versions the runner's config installs: the ``NAME=value`` lines
-    of its cloud-init, read from the config as boxman renders it."""
+def template() -> dict:
+    """The runner's one template, from its config as boxman renders it."""
     before = os.environ.get("BOXMAN_CONF_DIR")
     os.environ["BOXMAN_CONF_DIR"] = RUNNER
     try:
@@ -76,16 +87,29 @@ def pins() -> dict[str, str]:
         else:
             os.environ["BOXMAN_CONF_DIR"] = before
     (template,) = config["templates"].values()
+    return template
+
+
+@pytest.fixture(scope="module")
+def pins(template) -> dict[str, str]:
+    """The versions the runner's config installs: the ``NAME=value`` lines
+    of its cloud-init."""
     setup = yaml.safe_load(template["cloudinit"])["runcmd"][-1]
     return dict(line.strip().split("=", 1) for line in setup.splitlines()
                 if line.strip().startswith(("CONTAINERLAB_", "ORAS_")))
+
+
+@pytest.fixture(scope="module")
+def disk_size(template) -> str:
+    """The disk the runner's config gives it, as it is written there."""
+    return str(template["disk_size"])
 
 
 class Runner:
     """A directory that is the whole ``PATH``: what is in it is what the
     runner has. The host's own docker or virt-sysprep is not found."""
 
-    def __init__(self, tmp_path, pins):
+    def __init__(self, tmp_path, pins, disk_size):
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         for name in PLAIN_TOOLS:
@@ -94,11 +118,15 @@ class Runner:
         self.kvm.touch()
         self.log = tmp_path / "ran"
         self.pins = pins
+        self.disk = disk_size
+        #: the root filesystem of a disk of that size: 3% short of it
+        self.root_gb = 0.97 * int(disk_size.rstrip("G"))
         self.has("containerlab", CONTAINERLAB_SAYS.format(
             version=pins["CONTAINERLAB_VERSION"]))
         self.has("oras", ORAS_SAYS.format(version=pins["ORAS_VERSION"]))
         self.has("virt-sysprep")
         self.has("docker")
+        self.has("df", df_says(self.root_gb))
 
     def has(self, name: str, says: str = "", code: int = 0) -> None:
         """Put *name* on the runner: it records its arguments, prints *says*
@@ -121,13 +149,14 @@ class Runner:
     def env(self) -> dict[str, str]:
         return {"PATH": str(self.bin), "TEST_RUNNER_KVM": str(self.kvm)}
 
-    def check(self, *versions: str, cwd=None):
-        """Run the script, as the runner would, for *versions* or the pins."""
+    def check(self, *versions: str, disk: str | None = None, cwd=None):
+        """Run the script, as the runner would, for *versions* or the pins,
+        and for *disk* or the size the config gives."""
         versions = versions or (self.pins["CONTAINERLAB_VERSION"],
                                 self.pins["ORAS_VERSION"])
         return subprocess.run(
-            [shutil.which("sh"), SCRIPT, *versions], env=self.env, cwd=cwd,
-            capture_output=True, text=True, timeout=60)
+            [shutil.which("sh"), SCRIPT, *versions, disk or self.disk],
+            env=self.env, cwd=cwd, capture_output=True, text=True, timeout=60)
 
     def make(self, *words: str):
         """Run ``make`` at the top of the repository. ``ssh`` to the runner
@@ -139,8 +168,8 @@ class Runner:
 
 
 @pytest.fixture
-def runner(tmp_path, pins):
-    return Runner(tmp_path, pins)
+def runner(tmp_path, pins, disk_size):
+    return Runner(tmp_path, pins, disk_size)
 
 
 def _lines(result) -> list[str]:
@@ -149,7 +178,8 @@ def _lines(result) -> list[str]:
 
 class TestARunnerWithEverything:
 
-    def test_passes_and_names_each_thing_it_checked(self, runner, pins):
+    def test_passes_and_names_each_thing_it_checked(
+            self, runner, pins, disk_size):
         result = runner.check()
         assert (result.returncode, result.stderr) == (0, "")
         assert _lines(result) == [
@@ -157,12 +187,15 @@ class TestARunnerWithEverything:
             f"ok       oras {pins['ORAS_VERSION']}",
             "ok       virt-sysprep",
             "ok       docker",
+            f"ok       disk {disk_size} (/ is {math.ceil(runner.root_gb)}G)",
             f"ok       {runner.kvm}",
         ]
 
     def test_asks_the_two_pinned_tools_for_their_version(self, runner):
+        """And ``df`` for the size of the root filesystem."""
         runner.check()
-        assert runner.ran() == ["containerlab version", "oras version"]
+        assert runner.ran() == ["containerlab version", "oras version",
+                                "df -Pk /"]
 
 
 class TestARunnerFromAnOlderTemplate:
@@ -175,7 +208,8 @@ class TestARunnerFromAnOlderTemplate:
         assert result.returncode == 1
         (line,) = [said for said in _lines(result) if said.startswith("MISSING")]
         assert line.startswith(f"MISSING  {tool}: not installed")
-        assert "built before\nthe config installed it" in result.stderr
+        assert "it lacks\na tool the config installs" in result.stderr
+        assert "built before the config was what it\nis now" in result.stderr
         assert "test-runner-ubuntu-24.04-base-template" in result.stderr
         assert result.stderr.endswith(REBUILD)
 
@@ -186,7 +220,7 @@ class TestARunnerFromAnOlderTemplate:
         assert [said.split()[:2] for said in _lines(runner.check())] == [
             ["MISSING", "containerlab:"], ["ok", "oras"],
             ["ok", "virt-sysprep"], ["MISSING", "docker:"],
-            ["ok", str(runner.kvm)]]
+            ["ok", "disk"], ["ok", str(runner.kvm)]]
 
     @pytest.mark.parametrize("tool", ["containerlab", "oras"])
     def test_another_version_of_a_pinned_tool_fails_it(self, runner, tool):
@@ -341,6 +375,114 @@ class TestWhatTheToolsReallyPrint:
             " rel. notes: https://containerlab.dev/rn/0.79/"]
 
 
+class TestTheRunnersDisk:
+    """A VM keeps the disk it was cloned with. A runner from a template
+    built while the config gave 60G passed the check, and ``virt-clone``
+    then refused a 40 GB clone in the middle of a tier, for the room."""
+
+    def test_a_100g_runner_passes(self, runner):
+        runner.has("df", df_says(97))
+        result = runner.check(disk="100G")
+        assert (result.returncode, result.stderr) == (0, "")
+        assert "ok       disk 100G (/ is 97G)" in _lines(result)
+
+    def test_a_58g_root_fails_naming_the_size_and_the_rebuild(self, runner):
+        runner.has("df", df_says(58))
+        result = runner.check(disk="100G")
+        assert result.returncode == 1
+        (line,) = [said for said in _lines(result) if said.startswith("MISSING")]
+        assert line == "MISSING  disk 100G: / is 58G"
+        assert "or its disk is\nsmaller than the config gives it" in result.stderr
+        assert "test-runner-ubuntu-24.04-base-template" in result.stderr
+        assert result.stderr.endswith(REBUILD)
+
+    @pytest.mark.parametrize("root_gb, passes", [
+        (97, True), (100, True), (250, True),
+        (90, True),         # a tenth short, and no more
+        (89.99, False),
+        (60, False),        # the 60G disk, were none of it lost
+        (57.1, False), (0.5, False),
+    ])
+    def test_the_root_may_be_a_tenth_short_of_the_disk(
+            self, runner, root_gb, passes):
+        runner.has("df", df_says(root_gb))
+        result = runner.check(disk="100G")
+        assert (result.returncode == 0) is passes
+        assert ("ok       disk 100G" in result.stdout) is passes
+        assert ("MISSING  disk 100G" in result.stdout) is not passes
+
+    @pytest.mark.parametrize("disk, root_gb, passes", [
+        ("60G", 58, True), ("20G", 18.6, True), ("20G", 17.9, False),
+        ("200G", 97, False), ("108G", 97, False), ("107G", 97, True),
+    ])
+    def test_it_is_the_size_it_is_given_that_it_is_held_to(
+            self, runner, disk, root_gb, passes):
+        """The last is what the slack lets through: a disk raised by less
+        than a tenth of what the runner has."""
+        runner.has("df", df_says(root_gb))
+        assert (runner.check(disk=disk).returncode == 0) is passes
+
+    @pytest.mark.parametrize("root_gb, said", [
+        (57.1, "/ is 58G"), (58, "/ is 58G"), (96.4, "/ is 97G")])
+    def test_the_size_is_said_as_df_h_says_it(self, runner, root_gb, said):
+        """Rounded up to a whole GB."""
+        runner.has("df", df_says(root_gb))
+        assert said in runner.check(disk="100G").stdout
+
+    def test_the_size_the_config_gives_passes_on_a_runner_of_that_size(
+            self, runner, disk_size):
+        result = runner.check()
+        assert result.returncode == 0
+        assert f"ok       disk {disk_size} " in result.stdout
+
+    def test_the_other_checks_are_still_made_and_said_once(self, runner):
+        """A small disk and a missing tool are one rebuild."""
+        runner.has("df", df_says(58))
+        runner.lacks("oras")
+        result = runner.check(disk="100G")
+        assert [said.split()[:2] for said in _lines(result)] == [
+            ["ok", "containerlab"], ["MISSING", "oras:"],
+            ["ok", "virt-sysprep"], ["ok", "docker"],
+            ["MISSING", "disk"], ["ok", str(runner.kvm)]]
+        assert result.stderr.count("make test-vm-up rebuild=1") == 1
+
+    @pytest.mark.parametrize("says, code", [
+        ("", 0), ("", 1),
+        ("Filesystem     1024-blocks    Used Available Capacity Mounted on\n", 0),
+        ("Filesystem 1024-blocks Used\n/dev/vda1 lots 1 2 3% /\n", 0),
+        ("Filesystem 1024-blocks Used\n/dev/vda1\n", 0),
+    ], ids=["nothing", "it-fails", "the-header-alone", "no-number", "no-size"])
+    def test_a_df_that_gives_no_size_fails_it_and_does_not_blame_the_template(
+            self, runner, says, code):
+        runner.has("df", says, code=code)
+        result = runner.check(disk="100G")
+        assert result.returncode == 1
+        assert "MISSING  disk 100G: df did not give the size of /" \
+            in _lines(result)
+        assert "could not be read: `df -Pk /`" in result.stderr
+        assert "rebuild=1" not in result.stderr
+
+    @pytest.mark.parametrize("disk", ["100", "100GB", "G", "big", "1e2G",
+                                      "100g", "-5G", "100 G", "100M",
+                                      "0100G", "0G"])
+    def test_the_size_is_given_as_the_config_has_it(self, runner, disk):
+        result = runner.check(disk=disk)
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr == (
+            "check-tools.sh: the disk size is given as conf.yml has it, a "
+            f"number of GB and a G (100G), not: {disk}\n")
+        assert runner.ran() == []
+
+    def test_the_size_must_be_given(self, runner):
+        result = subprocess.run(
+            [shutil.which("sh"), SCRIPT, "0.79.0", "1.3.6"], env=runner.env,
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode != 0
+        assert "the disk_size conf.yml gives the runner" in result.stderr
+        assert result.stdout == ""
+
+
 class TestARunnerWithNoKvm:
 
     def test_fails_and_blames_the_host_not_the_template(self, runner):
@@ -350,6 +492,18 @@ class TestARunnerWithNoKvm:
         assert f"MISSING  {runner.kvm}" in result.stdout
         assert "nested virtualization is off" in result.stderr
         assert "rebuild=1" not in result.stderr
+
+    def test_it_is_said_beside_a_small_disk_each_in_its_own_words(self, runner):
+        runner.kvm.unlink()
+        runner.has("df", df_says(58))
+        result = runner.check(disk="100G")
+        assert result.returncode == 1
+        assert [said.split()[0] for said in _lines(result)][-2:] == [
+            "MISSING", "MISSING"]
+        rebuild, kvm = result.stderr.split(REBUILD)
+        assert "smaller than the config gives it" in rebuild
+        assert "nested virtualization is off" in kvm
+        assert "nested virtualization" not in rebuild
 
 
 class TestTheVersionsTheConfigPins:
@@ -363,12 +517,41 @@ class TestTheVersionsTheConfigPins:
         assert len(pins["ORAS_SHA256"]) == 64
         assert int(pins["ORAS_SHA256"], 16) >= 0
 
-    def test_make_hands_the_check_the_pinned_versions(self, runner, pins):
+    def test_the_disk_is_a_number_of_gb(self, disk_size):
+        assert re.fullmatch(r"[1-9][0-9]*G", disk_size)
+
+    def test_make_hands_the_check_the_pinned_versions(
+            self, runner, pins, disk_size):
+        """And the disk, after them."""
         result = runner.make("-n", "test-vm-check")
         assert result.returncode == 0, result.stderr
         assert _lines(result) == [
             f"sh -c 'sh -s -- {pins['CONTAINERLAB_VERSION']} "
-            f"{pins['ORAS_VERSION']}' < data/dev/test-runner/check-tools.sh"]
+            f"{pins['ORAS_VERSION']} {disk_size}' "
+            "< data/dev/test-runner/check-tools.sh"]
+
+
+    def test_make_reads_them_from_the_config_it_is_given(
+            self, runner, pins, disk_size, tmp_path):
+        """Not from itself: another config, other values. A commented-out
+        size above the real one is not the size."""
+        with open(os.path.join(RUNNER, "conf.yml"), encoding="utf-8") as conf:
+            text = conf.read()
+        for old, new in [
+                (f"CONTAINERLAB_VERSION={pins['CONTAINERLAB_VERSION']}\n",
+                 "CONTAINERLAB_VERSION=0.80.1\n"),
+                (f"ORAS_VERSION={pins['ORAS_VERSION']}\n", "ORAS_VERSION=1.4.0\n"),
+                (f"    disk_size: {disk_size}\n",
+                 "    # disk_size: 60G\n    disk_size: 64G\n")]:
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        other = tmp_path / "conf.yml"
+        other.write_text(text, encoding="utf-8")
+        result = runner.make("-n", "test-vm-check", f"TEST_VM_CONF={other}")
+        assert result.returncode == 0, result.stderr
+        assert _lines(result) == [
+            "sh -c 'sh -s -- 0.80.1 1.4.0 64G' "
+            "< data/dev/test-runner/check-tools.sh"]
 
 
 class TestMakeTestVmUp:
@@ -381,7 +564,7 @@ class TestMakeTestVmUp:
         result = runner.make("test-vm-up")
         assert result.returncode == 0, result.stdout + result.stderr
         assert runner.ran() == [self.PROVISION, "containerlab version",
-                                "oras version"]
+                                "oras version", "df -Pk /"]
         assert f"ok       oras {pins['ORAS_VERSION']}" in result.stdout
 
     def test_fails_when_the_runner_lacks_a_tool(self, runner):
@@ -390,6 +573,16 @@ class TestMakeTestVmUp:
         result = runner.make("test-vm-up")
         assert result.returncode != 0
         assert "MISSING  oras: not installed" in result.stdout
+        assert REBUILD in result.stderr
+
+    def test_fails_when_the_runner_has_the_disk_of_an_older_template(
+            self, runner, disk_size):
+        """The size the check is given is the config's, read by make."""
+        runner.has("python")
+        runner.has("df", df_says(0.58 * int(disk_size.rstrip("G"))))
+        result = runner.make("test-vm-up")
+        assert result.returncode != 0
+        assert f"MISSING  disk {disk_size}: / is " in result.stdout
         assert REBUILD in result.stderr
 
     def test_a_failed_provision_is_not_checked(self, runner):
