@@ -87,6 +87,8 @@ class FakeHost:
         self.files: dict[str, Image] = {}
         #: pool name -> its target directory
         self.pools: dict[str, str] = {}
+        #: the pools that are defined and not started
+        self.inactive: set[str] = set()
         #: pool name -> {path: the file as the pool last saw it}
         self.listed: dict[str, dict[str, Image]] = {}
         #: domain name -> its ``domblklist --details`` rows
@@ -363,9 +365,17 @@ class FakeHost:
 
     def _pool_list(self, args: tuple) -> Result:
         """``pool-list --name``: the active pools, a name that is short
-        padded with blanks, then a blank line (libvirt 10.0)."""
-        return Result(stdout="".join(f"{name:<20}\n"
-                                     for name in sorted(self.pools)) + "\n")
+        padded with blanks, then a blank line (libvirt 10.0). The inactive
+        ones too with ``--all``, and virsh's table without ``--name``."""
+        names = [name for name in sorted(self.pools)
+                 if "--all" in args or name not in self.inactive]
+        if "--name" not in args:
+            return Result(stdout=(
+                " Name   State   Autostart\n" + "-" * 27 + "\n" + "".join(
+                    f" {name}   "
+                    f"{'inactive' if name in self.inactive else 'active'}   no\n"
+                    for name in names) + "\n"))
+        return Result(stdout="".join(f"{name:<20}\n" for name in names) + "\n")
 
     def _pool_dumpxml(self, args: tuple) -> Result:
         name = args[0]

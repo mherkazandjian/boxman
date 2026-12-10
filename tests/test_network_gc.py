@@ -410,6 +410,12 @@ class NetHost:
     def _net_list(self, args):
         names = [name for name, net in sorted(self.networks.items())
                  if "--all" in args or net["active"]]
+        if "--name" not in args:
+            # virsh's table
+            return Result(stdout=(
+                " Name   State   Autostart   Persistent\n" + "-" * 40 + "\n"
+                + "".join(f" {name}   active   yes   yes\n" for name in names)
+                + "\n"))
         return Result(stdout="".join(f"{name}\n" for name in names) + "\n")
 
     def _net_dumpxml(self, args):

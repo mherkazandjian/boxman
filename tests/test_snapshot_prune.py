@@ -728,7 +728,7 @@ class _Host(FakeHost):
 
     def run(self, command: str, **kwargs) -> Result:
         bare = command[len("sudo "):] if command.startswith("sudo ") else command
-        if bare.startswith(("zstd ", "qemu-img info")):
+        if bare.startswith(("zstd ", "qemu-img ")):
             self.commands.append(command)
         if bare.startswith("zstd "):
             path = bare.split(" -- ", 1)[1].split(" | ", 1)[0].strip("'")
@@ -737,7 +737,9 @@ class _Host(FakeHost):
                 return Result(stderr="zstd: not a zstd frame\n", code=1)
             data = _save_image(self.saves[path])
             return Result(stdout=base64.b64encode(data).decode())
-        if bare.startswith("qemu-img info") and "--backing-chain" not in bare:
+        if bare.startswith("qemu-img ") and "--backing-chain" not in bare:
+            if bare.split()[1] != "info":
+                raise AssertionError(f"the fake host cannot run: {command}")
             path = bare.split()[-1].strip("'")
             self.log.append(("user", "qemu-img-header", (path,)))
             image = self.files.get(path)
@@ -749,6 +751,13 @@ class _Host(FakeHost):
                     "sudo ")):
                 return Result(stderr=f"qemu-img: Could not open '{path}'\n",
                               code=1)
+            if "--output=json" not in bare.split():
+                # as qemu-img words it for a reader
+                return Result(stdout=(
+                    f"image: {path}\nfile format: {image.format}\n"
+                    f"virtual size: 16 MiB (16777216 bytes)\n" + (
+                        f"backing file: {image.backing}\n" if image.backing
+                        else "")))
             info = {"filename": path, "format": image.format}
             if image.backing:
                 info["full-backing-filename"] = image.backing
@@ -757,7 +766,8 @@ class _Host(FakeHost):
 
     def _list(self, args):
         if "--with-managed-save" in args:
-            names = sorted(self.managed)
+            # a domain with a managed save is shut off: listed with --all
+            names = sorted(self.managed) if "--all" in args else []
             return Result(stdout=domain_listing(args, *names) + "\n")
         return super()._list(args)
 
@@ -789,7 +799,20 @@ class _Host(FakeHost):
             self.busy[domain] -= 1
             return Result(stderr="error: internal error: invalid job "
                                  "statistics type\n", code=1)
-        return Result(stdout=self.jobs.get(domain, "Job type: 0\n\n"))
+        raw = self.jobs.get(domain, "Job type: 0\n\n")
+        if "--rawstats" not in args:
+            # for a reader virsh names the job and its operation, where
+            # --rawstats prints the typed parameters the scan reads
+            stats = dict(line.strip().split(": ") for line in
+                         raw.partition("\n\n")[2].splitlines() if line.strip())
+            if not stats:
+                return Result(stdout="Job type:         None        \n\n")
+            return Result(stdout=(
+                "Job type:         Unbounded   \n"
+                f"Operation:        "
+                f"{'Backup' if stats.get('operation') == '9' else 'Other'}\n"
+                "Time elapsed:     1200         ms\n\n"))
+        return Result(stdout=raw)
 
     def _backup_dumpxml(self, args):
         domain = self._named(args[0])
