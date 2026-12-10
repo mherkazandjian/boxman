@@ -293,6 +293,18 @@ on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
 control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
 `is_global`.
 
+**containerlab startup configs.** boxman renders a `startup-config:` that ends
+in `.j2` through Jinja and gives containerlab the rendered file.
+
+⚠ **Nokia SR Linux: no `'` or `"` in a comment of a CLI startup config** (one of
+`set …` lines). `sr_cli` reads a quote character as opening a string even on a
+`#` line, and the string runs across lines to the next quote of the same kind.
+Every `set` line in between is part of the string: it is not run, nothing
+reports it, and the deploy succeeds. An apostrophe near the top of the file
+and one near its end (`boxman's`, `SR Linux's`) leave the node with none of
+its config. A quote inside a `set` line is fine when the same line closes it
+(`description "uplink"`).
+
 **Sudo resolution order** for a libvirt command, first match wins:
 `force_sudo_commands` → `rm` (never sudo: unlinking needs write permission on
 the boxman-owned parent directory, and a sudo that prompts would make cleanup
@@ -1496,6 +1508,14 @@ still advertises the unreachable bridge as gateway and DNS. Check with `virsh
 net-dumpxml <name> | grep dhcp-option`; if nothing comes back, migrate it with
 `boxman up --recreate-networks`. Also by design: a routed guest cannot resolve
 names, and `boxman ssh` cannot reach it.
+
+### A containerlab SR Linux node is up, but has none of its startup config
+
+`boxman netlab deploy` succeeded, and the node has no addresses: `info
+interface ethernet-1/1` shows no subinterface. Look for a `'` or `"` in a
+comment of its startup config. `sr_cli` reads one as opening a string, and
+the `set` lines up to the next one are not run. See **containerlab startup
+configs** under *`conf.yml` at a glance*.
 
 ### Guests get an address and reach the host, but nothing past it
 

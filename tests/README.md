@@ -253,10 +253,12 @@ lab work, with no hypervisor:
   `LAB_CLAIMS`, a routed box's rows are the ones its config declares, and each
   kind of claim fails when the lab does not do it.
 - `tests/test_boxes_srlinux.py`: an SR Linux node's startup config, rendered
-  as boxman hands it to containerlab, sets no `system ssh-server admin-state`
-  without naming a server (SR Linux 24.3 and later refuse the line, and with
-  it the whole file); its `type:` is spelled with a dash (`ixr-d3l`). It does
-  not check SR Linux's syntax beyond that.
+  as boxman hands it to containerlab, has no `'` or `"` in a comment, and no
+  `set` line inside a string (`sr_cli` reads a quote as opening a string even
+  on a `#` line, across lines, and what is inside is not run); it sets no
+  `system ssh-server admin-state` without naming a server (SR Linux 24.3 and
+  later refuse the line, and with it the whole file); its `type:` is spelled
+  with a dash (`ixr-d3l`). It does not check SR Linux's syntax beyond that.
 
 ## Dead base-image URLs
 
