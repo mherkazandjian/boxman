@@ -8,7 +8,7 @@
 #     app1  -- adapter_1 dhcp -- mgmt NAT (internet/admin)
 #           -- adapter_2 static 10.10.1.10/24 -- shared bridge bx_inter_a
 #                                                       │
-#                                                       │ (host:bx_inter_a)
+#                                                       │ (veth eth-rtr-a)
 #                                                       ▼
 #                                              ┌────────────────┐
 #                                              │  FRR router    │
@@ -17,11 +17,15 @@
 #                                              │  ip_forward=1  │
 #                                              └────────────────┘
 #                                                       ▲
-#                                                       │ (host:bx_inter_b)
+#                                                       │ (veth eth-rtr-b)
 #                                                       │
 #     app2  -- adapter_2 static 10.10.2.10/24 -- shared bridge bx_inter_b
 #           -- adapter_1 dhcp -- mgmt NAT (internet/admin)
 #   cluster_2 (mgmt 192.168.20.0/24, libvirt NAT)
+#
+# The router is attached to each shared bridge through a containerlab
+# `kind: bridge` node named like the bridge; eth-rtr-a and eth-rtr-b are the
+# veth ends on the bridges (see the `containerlab:` block at the end).
 #
 # The two libvirt NATs are completely isolated (different libvirt networks
 # with different bridges and IP ranges, namespaced as
@@ -273,6 +277,20 @@ containerlab:
           - ip address add 10.10.2.1/24 dev eth2
           - ip link set eth1 up
           - ip link set eth2 up
+      # A `kind: bridge` node references the *existing* shared Linux bridge
+      # that boxman creates from `shared_networks:` (and that a VM's second
+      # NIC also joins): containerlab attaches the router to it, it does
+      # not create one. The node is named like the bridge. The other half
+      # of each link below, `<bridge>:<name>`, names the veth end that
+      # lands on the bridge: at most 15 characters, and a name no other
+      # interface on the host has.
+      # (`host:<name>` would instead create a host interface by that name.
+      # The bridge being there already, containerlab refuses: "interface
+      # host:bx_inter_a is defined via topology but already exists".)
+      bx_inter_a:
+        kind: bridge
+      bx_inter_b:
+        kind: bridge
     links:
-      - endpoints: ["router:eth1", "host:bx_inter_a"]
-      - endpoints: ["router:eth2", "host:bx_inter_b"]
+      - endpoints: ["router:eth1", "bx_inter_a:eth-rtr-a"]
+      - endpoints: ["router:eth2", "bx_inter_b:eth-rtr-b"]

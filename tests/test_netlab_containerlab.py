@@ -49,10 +49,13 @@ def simple_lab_config():
                     "kind": "cisco_iol",
                     "image": "vrnetlab/vr-cisco_iol:17.12.1",
                 },
+                # a shared_networks: bridge, attached to through a node of
+                # its name
+                "shared_lab_mgmt": {"kind": "bridge"},
             },
             "links": [
                 {"endpoints": ["r1:eth1", "sw1:eth1"]},
-                {"endpoints": ["sw1:eth2", "host:shared_lab_mgmt"]},
+                {"endpoints": ["sw1:eth2", "shared_lab_mgmt:eth-sw1"]},
             ],
         },
     }
@@ -127,11 +130,25 @@ class TestRenderTopology:
         assert len(rendered["topology"]["links"]) == 2
 
     def test_host_endpoint_passes_through(self, simple_lab_config, tmp_path):
+        """``host:<name>`` is containerlab's own: it creates a host interface
+        by that name. It is written out as given, like any endpoint."""
+        simple_lab_config["topology"]["links"].append(
+            {"endpoints": ["r1:eth2", "host:r1-tap"]})
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
         path = mgr.render_topology()
         rendered = yaml.safe_load(path.read_text())
-        endpoints = rendered["topology"]["links"][1]["endpoints"]
-        assert endpoints == ["sw1:eth2", "host:shared_lab_mgmt"]
+        endpoints = rendered["topology"]["links"][2]["endpoints"]
+        assert endpoints == ["r1:eth2", "host:r1-tap"]
+
+    def test_a_bridge_node_and_its_link_pass_through(
+            self, simple_lab_config, tmp_path):
+        """How a node is attached to a shared bridge: neither is rewritten."""
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        rendered = yaml.safe_load(mgr.render_topology().read_text())
+        assert rendered["topology"]["nodes"]["shared_lab_mgmt"] == {
+            "kind": "bridge"}
+        assert rendered["topology"]["links"][1]["endpoints"] == [
+            "sw1:eth2", "shared_lab_mgmt:eth-sw1"]
 
     def test_non_jinja_startup_config_unchanged(self, simple_lab_config, tmp_path):
         simple_lab_config["topology"]["nodes"]["r1"]["startup-config"] = (

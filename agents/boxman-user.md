@@ -268,8 +268,12 @@ containerlab:
         kind: arista_ceos | nokia_srlinux | linux | ...
         image: ...
         startup-config: configs/<node>.cfg.j2   # rendered through Jinja
+      <shared_bridge>:                 # a shared_networks: entry's `bridge:`
+        kind: bridge                   # attaches to it; does not create it
     links:
-      - endpoints: ["<node>:eth1", "host:<shared_bridge>"]
+      - endpoints: ["<node>:eth1", "<shared_bridge>:<host-side-ifname>"]
+                                       # the veth end on the bridge: at most
+                                       # 15 characters, unique on the host
 
 # Optional: named shell tasks, run via `boxman run <task>`
 tasks:
@@ -559,9 +563,18 @@ networks:
 ### `shared_networks:` — host bridges for hybrid labs
 
 A plain Linux bridge on the host: not a libvirt network, **not namespaced**.
-Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs
-(containerlab attaches via `endpoints: ["<node>:eth1", "host:<bridge>"]`),
+Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs,
 container boxes via macvlan, or an external bridge.
+
+To attach a containerlab node to a shared bridge, declare a `kind: bridge`
+node **named like the bridge** (the entry's `bridge:`, which is the interface
+on the host) and link to it:
+`endpoints: ["<node>:eth1", "<bridge>:<host-side-ifname>"]`. The second half
+names the veth end that lands on the bridge: at most 15 characters, and
+unique on the host. ⚠ Do not write `host:<bridge>`: `host:<name>` makes
+containerlab *create* a host interface by that name, and with the bridge
+already there it refuses (`interface host:<bridge> is defined via topology
+but already exists`).
 
 Creation is idempotent: create if missing, bring up, apply `mtu` and `stp`
 **when declared**. There is **no teardown** — `destroy` leaves shared bridges

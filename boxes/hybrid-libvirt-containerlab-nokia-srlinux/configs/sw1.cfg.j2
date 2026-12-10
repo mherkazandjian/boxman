@@ -10,7 +10,8 @@ set / system information location "boxman-lab {{ env('BOXMAN_LAB_NAME', default=
 set / system information contact  "boxman"
 #
 # SR Linux's first data port is `ethernet-1/1` (wired to the shared
-# host bridge `clab_mgmt` via containerlab's `host:` endpoint).
+# host bridge `clab_mgmt` through the containerlab `kind: bridge` node of
+# that name; see conf.yml).
 #
 set / interface ethernet-1/1 admin-state enable
 set / interface ethernet-1/1 description "uplink-to-host01-via-shared-bridge"

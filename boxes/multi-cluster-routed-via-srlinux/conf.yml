@@ -223,6 +223,20 @@ containerlab:
         image: ghcr.io/nokia/srlinux:24.10.1
         type: ixrd3l
         startup-config: configs/router.cfg.j2
+      # A `kind: bridge` node references the *existing* shared Linux bridge
+      # that boxman creates from `shared_networks:` (and that a VM's second
+      # NIC also joins): containerlab attaches the router to it, it does
+      # not create one. The node is named like the bridge. The other half
+      # of each link below, `<bridge>:<name>`, names the veth end that
+      # lands on the bridge: at most 15 characters, and a name no other
+      # interface on the host has.
+      # (`host:<name>` would instead create a host interface by that name.
+      # The bridge being there already, containerlab refuses: "interface
+      # host:bx_inter_a is defined via topology but already exists".)
+      bx_inter_a:
+        kind: bridge
+      bx_inter_b:
+        kind: bridge
     links:
-      - endpoints: ["router:e1-1", "host:bx_inter_a"]
-      - endpoints: ["router:e1-2", "host:bx_inter_b"]
+      - endpoints: ["router:e1-1", "bx_inter_a:eth-rtr-a"]
+      - endpoints: ["router:e1-2", "bx_inter_b:eth-rtr-b"]
