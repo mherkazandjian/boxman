@@ -35,13 +35,27 @@ CONFIGS = sorted(
     for path in glob.glob(os.path.join(boxes.BOXES_DIR, "**", "conf.yml"),
                           recursive=True))
 
-#: the other configs the repository has a template in: the tutorial's, and
+#: where the other configs with a template in them are: the tutorial's, and
 #: the test-runner VM's
-ELSEWHERE = sorted(
-    os.path.relpath(path, boxes.BOXMAN_DIR)
-    for pattern in ("doc/tutorial/**/conf*.yml", "data/dev/test-runner/conf.yml")
-    for path in glob.glob(os.path.join(boxes.BOXMAN_DIR, pattern),
-                          recursive=True))
+OTHER_CONFIGS = ("doc/tutorial/**/conf*.yml", "data/dev/test-runner/conf.yml")
+
+
+def configs_elsewhere(root: str) -> list[str]:
+    """The configs under *root* that OTHER_CONFIGS names, relative to it.
+
+    Not the ``<config>.rendered.yml`` that boxman writes beside a config each
+    time it loads one. git ignores those, so the repository does not ship
+    them; and a copy written before its config changed would be held to
+    what the config no longer says.
+    """
+    return sorted(
+        os.path.relpath(path, root)
+        for pattern in OTHER_CONFIGS
+        for path in glob.glob(os.path.join(root, pattern), recursive=True)
+        if not path.endswith(".rendered.yml"))
+
+
+ELSEWHERE = configs_elsewhere(boxes.BOXMAN_DIR)
 
 ROUTED = ["multi-cluster-routed-via-ceos", "multi-cluster-routed-via-frr",
           "multi-cluster-routed-via-srlinux"]
@@ -107,6 +121,17 @@ class TestEveryShippedBox:
     def test_the_tutorial_and_the_runner_are_looked_at_too(self):
         assert "data/dev/test-runner/conf.yml" in ELSEWHERE
         assert len(ELSEWHERE) >= 5
+
+    def test_but_not_the_copies_boxman_renders_beside_a_config(self, tmp_path):
+        """Running a tutorial leaves a ``conf.rendered.yml`` there."""
+        tutorial = tmp_path / "doc" / "tutorial" / "tutorial2"
+        tutorial.mkdir(parents=True)
+        for name in ("conf.yml", "conf.rendered.yml",
+                     "conf-scaled.yml", "conf-scaled.rendered.yml"):
+            (tutorial / name).write_text("templates: {}\n")
+        assert configs_elsewhere(str(tmp_path)) == [
+            "doc/tutorial/tutorial2/conf-scaled.yml",
+            "doc/tutorial/tutorial2/conf.yml"]
 
     @pytest.mark.parametrize("path", ELSEWHERE)
     def test_nor_has_any_other_config_the_repository_ships(self, path):
