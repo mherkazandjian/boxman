@@ -230,6 +230,11 @@ containerlab:
       # of each link below, `<bridge>:<name>`, names the veth end that
       # lands on the bridge: at most 15 characters, and a name no other
       # interface on the host has.
+      # The name is not `eth…` or `en…` on purpose. A host whose own network
+      # config has a catch-all for those (netplan's `match: {name: "eth*"}`,
+      # as on a cloud image, or on a VM boxman made) hands the new veth to
+      # systemd-networkd, which takes it off the bridge again: the lab
+      # deploys, and nothing crosses the bridge.
       # (`host:<name>` would instead create a host interface by that name.
       # The bridge being there already, containerlab refuses: "interface
       # host:bx_inter_a is defined via topology but already exists".)
@@ -238,5 +243,5 @@ containerlab:
       bx_inter_b:
         kind: bridge
     links:
-      - endpoints: ["router:e1-1", "bx_inter_a:eth-rtr-a"]
-      - endpoints: ["router:e1-2", "bx_inter_b:eth-rtr-b"]
+      - endpoints: ["router:e1-1", "bx_inter_a:lab-rtr-a"]
+      - endpoints: ["router:e1-2", "bx_inter_b:lab-rtr-b"]

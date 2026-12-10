@@ -193,5 +193,10 @@ containerlab:
       # (eth1, eth2, … — NOT IOS slot notation like Gi0/1). eth1 is the
       # first data port, which the switch exposes in its own CLI as
       # GigabitEthernet0/1 (that's what configs/sw1.cfg.j2 configures).
-      # The bridge-side veth is named eth-sw1 on the shared bridge.
-      - endpoints: ["sw1:eth1", "clab_mgmt:eth-sw1"]
+      # The bridge-side veth is named lab-sw1 on the shared bridge.
+      # The name is not `eth…` or `en…` on purpose. A host whose own network
+      # config has a catch-all for those (netplan's `match: {name: "eth*"}`,
+      # as on a cloud image, or on a VM boxman made) hands the new veth to
+      # systemd-networkd, which takes it off the bridge again: the lab
+      # deploys, and nothing crosses the bridge.
+      - endpoints: ["sw1:eth1", "clab_mgmt:lab-sw1"]

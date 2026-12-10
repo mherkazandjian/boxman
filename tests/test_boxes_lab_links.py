@@ -10,17 +10,27 @@ came up.
 
 What attaches is a ``kind: bridge`` node named like the bridge, and a link to
 ``<bridge>:<host-side-ifname>``.
+
+The host-side name is the veth end on the bridge, and the host's own network
+config must not claim it. A cloud image, and every VM boxman makes with its
+default network config, has netplan catch-alls for ``en*`` and ``eth*``.
+systemd-networkd adopted ``eth-rtr-a`` through one, and a link it manages
+without a bridge of its own is taken off the bridge it was on: the lab
+deployed, the box's tests passed, and nothing crossed the router.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 
 import pytest
+import yaml
 from tests import test_provision_boxes as boxes
 
 from boxman.netlab.shared_bridges import BRIDGE_NAME_RE
+from boxman.providers.libvirt.cloudinit_presets import DEFAULT_NETWORK_CONFIG
 
 pytestmark = pytest.mark.unit
 
@@ -32,6 +42,38 @@ CONFIGS = sorted(
 
 ROUTED = ["multi-cluster-routed-via-ceos", "multi-cluster-routed-via-frr",
           "multi-cluster-routed-via-srlinux"]
+
+HYBRID = ["hybrid-libvirt-containerlab-arista-ceos",
+          "hybrid-libvirt-containerlab-cisco-iosvl2",
+          "hybrid-libvirt-containerlab-nokia-srlinux"]
+
+#: The interface names a host's network config claims for itself when the
+#: host is a VM boxman made with its default network config, or a cloud
+#: image: the ``match: {name: …}`` of that config's blocks.
+CATCH_ALLS = sorted(
+    block["match"]["name"]
+    for block in yaml.safe_load(DEFAULT_NETWORK_CONFIG)["ethernets"].values())
+
+
+def adopted_by(ifname: str) -> str | None:
+    """The catch-all that claims an interface called *ifname*, if one does."""
+    for pattern in CATCH_ALLS:
+        if fnmatch.fnmatchcase(ifname, pattern):
+            return pattern
+    return None
+
+
+def adopted_host_sides(config: dict) -> list[str]:
+    """What is wrong in *config*, a line for each link whose end on a bridge
+    has a name the host's network config would claim."""
+    return [
+        f"the veth `{ifname}` on the bridge {bridge} matches `{pattern}`, a "
+        f"catch-all of netplan on a cloud image and on every VM boxman makes "
+        f"with its default network config: systemd-networkd adopts the veth "
+        f"and takes it off the bridge, so the lab deploys and nothing "
+        f"crosses it. Name it otherwise, as `lab-{ifname.split('-')[-1]}`"
+        for bridge, ifname in bridge_side(config)
+        for pattern in [adopted_by(ifname)] if pattern]
 
 
 def shared_bridges(config: dict) -> set[str]:
@@ -123,6 +165,12 @@ class TestEveryShippedBox:
         assert bridges <= made
 
     @pytest.mark.parametrize("name", CONFIGS)
+    def test_no_veth_on_a_bridge_has_a_name_the_host_would_adopt(
+            self, box, name):
+        wrong = adopted_host_sides(box(name))
+        assert not wrong, f"boxes/{name}/conf.yml: " + "; ".join(wrong)
+
+    @pytest.mark.parametrize("name", CONFIGS)
     def test_the_host_side_of_a_link_to_a_bridge_is_a_name_the_host_can_have(
             self, box, name):
         """At most 15 characters, as the kernel has it, and no other
@@ -145,8 +193,8 @@ class TestTheRoutedBoxes:
         nodes, links = lab(config)
         assert shared_bridges(config) == {"bx_inter_a", "bx_inter_b"}
         assert nodes["bx_inter_a"] == nodes["bx_inter_b"] == {"kind": "bridge"}
-        assert bridge_side(config) == [("bx_inter_a", "eth-rtr-a"),
-                                       ("bx_inter_b", "eth-rtr-b")]
+        assert bridge_side(config) == [("bx_inter_a", "lab-rtr-a"),
+                                       ("bx_inter_b", "lab-rtr-b")]
         assert [link["endpoints"][0].partition(":")[0] for link in links] \
             == ["router", "router"]
         assert host_links_to_shared_bridges(config) == []
@@ -158,6 +206,75 @@ class TestTheRoutedBoxes:
             text = conf.read()
         assert '"host:bx_inter' not in text
         assert "(host:bx_inter" not in text
+
+
+class TestTheHybridBoxes:
+    """A switch and a VM on one shared bridge."""
+
+    @pytest.mark.parametrize("name", HYBRID)
+    def test_the_switch_is_on_the_bridge_through_a_bridge_node(self, box, name):
+        config = box(name)
+        assert shared_bridges(config) == {"clab_mgmt"}
+        assert bridge_side(config) == [("clab_mgmt", "lab-sw1")]
+        assert adopted_host_sides(config) == []
+
+    @pytest.mark.parametrize("name", [*HYBRID, *ROUTED])
+    def test_nothing_in_it_still_names_a_veth_the_host_would_adopt(self, name):
+        with open(os.path.join(boxes.BOXES_DIR, name, "conf.yml"),
+                  encoding="utf-8") as conf:
+            text = conf.read()
+        assert "eth-sw1" not in text and "eth-rtr-" not in text
+
+
+class TestWhatAHostAdopts:
+    """The names are those boxman's own default network config claims."""
+
+    def test_the_catch_alls_are_the_default_network_configs(self):
+        assert CATCH_ALLS == ["en*", "eth*"]
+
+    @pytest.mark.parametrize("ifname, pattern", [
+        ("eth-rtr-a", "eth*"), ("eth-sw1", "eth*"), ("eth0", "eth*"),
+        ("ethernet", "eth*"), ("ens3", "en*"), ("enp7s0", "en*"),
+        ("en-sw1", "en*"), ("env", "en*"),
+    ])
+    def test_a_name_a_catch_all_matches_is_adopted(self, ifname, pattern):
+        assert adopted_by(ifname) == pattern
+
+    @pytest.mark.parametrize("ifname", [
+        "lab-rtr-a", "lab-sw1", "veth1234", "sw1-eth", "tap-en0", "Eth-sw1",
+        "e1-1", "bx_inter_a"])
+    def test_any_other_name_is_left_to_the_bridge(self, ifname):
+        assert adopted_by(ifname) is None
+
+    def test_a_veth_so_named_is_found_with_its_bridge_and_the_reason(self):
+        config = {
+            "shared_networks": {"transit": {"bridge": "br-transit"}},
+            "containerlab": {"topology": {
+                "nodes": {"r1": {"kind": "linux"},
+                          "br-transit": {"kind": "bridge"}},
+                "links": [{"endpoints": ["r1:eth1", "br-transit:eth-r1"]},
+                          {"endpoints": ["r1:eth2", "br-transit:lab-r1"]},
+                          {"endpoints": ["r1:eth3", "br-transit:ens-r1"]}]}}}
+        first, second = adopted_host_sides(config)
+        assert first.startswith(
+            "the veth `eth-r1` on the bridge br-transit matches `eth*`, a "
+            "catch-all of netplan on a cloud image and on every VM boxman "
+            "makes with its default network config: systemd-networkd adopts "
+            "the veth and takes it off the bridge")
+        assert first.endswith("Name it otherwise, as `lab-r1`")
+        assert second.startswith(
+            "the veth `ens-r1` on the bridge br-transit matches `en*`")
+
+    def test_an_interface_inside_a_node_may_be_called_eth(self):
+        """``r1:eth1`` is in the node's own namespace, not on the host."""
+        config = {
+            "shared_networks": {"transit": {"bridge": "br-transit"}},
+            "containerlab": {"topology": {
+                "nodes": {"r1": {"kind": "linux"},
+                          "br-transit": {"kind": "bridge"}},
+                "links": [{"endpoints": ["r1:eth1", "br-transit:lab-r1"]},
+                          {"endpoints": ["r1:eth2", "r2:eth1"]}]}}}
+        assert adopted_host_sides(config) == []
 
 
 class TestTheCheckItself:

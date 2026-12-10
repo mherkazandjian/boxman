@@ -124,6 +124,11 @@ class ContainerlabManager:
           ``<bridge>:<host-side-ifname>``. ``host:<name>`` is not that: it
           makes containerlab create a host interface called ``<name>``,
           which it refuses when the bridge of that name is already there.
+          The host-side name is the veth end on the bridge: at most 15
+          characters, unique on the host, and not ``eth…`` or ``en…``. A
+          host whose network config has a catch-all for those names
+          (netplan's ``match: {name: "eth*"}``) hands the veth to
+          systemd-networkd, which takes it off the bridge.
 
         Returns
         -------

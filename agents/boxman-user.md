@@ -273,7 +273,8 @@ containerlab:
     links:
       - endpoints: ["<node>:eth1", "<shared_bridge>:<host-side-ifname>"]
                                        # the veth end on the bridge: at most
-                                       # 15 characters, unique on the host
+                                       # 15 characters, unique on the host,
+                                       # and not eth… or en… (lab-sw1)
 
 # Optional: named shell tasks, run via `boxman run <task>`
 tasks:
@@ -571,10 +572,14 @@ node **named like the bridge** (the entry's `bridge:`, which is the interface
 on the host) and link to it:
 `endpoints: ["<node>:eth1", "<bridge>:<host-side-ifname>"]`. The second half
 names the veth end that lands on the bridge: at most 15 characters, and
-unique on the host. ⚠ Do not write `host:<bridge>`: `host:<name>` makes
-containerlab *create* a host interface by that name, and with the bridge
-already there it refuses (`interface host:<bridge> is defined via topology
-but already exists`).
+unique on the host. ⚠ Do not name it `eth…` or `en…` (`lab-sw1`, not
+`eth-sw1`): a host whose own network config has a catch-all for those names,
+such as netplan's `match: {name: "eth*"}` on a cloud image or on a VM boxman
+made, hands the new veth to systemd-networkd, which takes it off the bridge.
+The lab then deploys and nothing crosses the bridge. ⚠ Do not write
+`host:<bridge>` either: `host:<name>` makes containerlab *create* a host
+interface by that name, and with the bridge already there it refuses
+(`interface host:<bridge> is defined via topology but already exists`).
 
 Creation is idempotent: create if missing, bring up, apply `mtu` and `stp`
 **when declared**. There is **no teardown** — `destroy` leaves shared bridges

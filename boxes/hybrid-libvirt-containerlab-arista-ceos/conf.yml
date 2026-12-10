@@ -168,5 +168,10 @@ containerlab:
         kind: bridge
     links:
       # sw1's Ethernet1 lands on the same host bridge as host01's second
-      # NIC; eth-sw1 is the bridge-side veth on the shared bridge.
-      - endpoints: ["sw1:eth1", "clab_mgmt:eth-sw1"]
+      # NIC; lab-sw1 is the bridge-side veth on the shared bridge.
+      # The name is not `eth…` or `en…` on purpose. A host whose own network
+      # config has a catch-all for those (netplan's `match: {name: "eth*"}`,
+      # as on a cloud image, or on a VM boxman made) hands the new veth to
+      # systemd-networkd, which takes it off the bridge again: the lab
+      # deploys, and nothing crosses the bridge.
+      - endpoints: ["sw1:eth1", "clab_mgmt:lab-sw1"]
