@@ -43,7 +43,9 @@ Besides fixtures, `conftest.py` has plain functions, imported by name as
 - `_run_cli(argv)` — run `main()` in-process and return its exit code; a
   `SystemExit` without an integer code counts as 0.
 - `domain_uuid`, `domain_listing` — what `virsh list` prints for test
-  domains.
+  domains, worded by the flags it is given as virsh words it: `<uuid>
+  <name>` lines for `--uuid --name`, one of the two for one flag, its table
+  for neither.
 
 ## docker, virsh and sudo are for the integration tier only
 
@@ -172,7 +174,11 @@ package, one module each:
   not see through the `exec` that `run_stoppable` adds: give those commands
   their answer by words (`fake_shell.on("curl", ...)`), which does.
 - `fakes.libvirt_host` — `FakeHost`, a libvirt host at the level a command
-  reaches the shell: backing chains, pools, the host-wide in-use scan.
+  reaches the shell: backing chains, pools, the host-wide in-use scan. It
+  answers a read by its flags, as the real command does (`pool-list` lists
+  an inactive pool only with `--all`, and prints its table without
+  `--name`): a fake that prints the same whatever it is asked lets a flag
+  dropped in `src/` pass every test.
 - `fakes.libvirt_pools` — `FakePools`, `virsh` for storage pools and the
   domains that name them.
 - `fakes.libvirt_cdrom_domain` — `FakeDomain`, one domain and its CD-ROM

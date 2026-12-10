@@ -321,6 +321,23 @@ class TestStillFailsClosed:
         assert _scan(host, method="memory_images_recorded") is None
         assert _scan(host, method="snapshot_references") is None
 
+    def test_every_snapshot_scan_fails_when_the_domains_cannot_be_listed(
+            self):
+        host = _host(("vm-a", ["/ws/a.qcow2"]))
+        host.fail.add("list")
+
+        assert _scan(host, method="snapshot_files_in_use") is None
+        assert _scan(host, method="snapshot_references") is None
+
+    def test_a_relisting_that_fails_does_not_say_the_domain_is_gone(self):
+        """The domain whose chain could not be read is listed again, to
+        tell whether it went away meanwhile; no answer proves nothing."""
+        host = _host(("vm-a", ["/ws/a.qcow2"]))
+        host.files["/ws/a.qcow2"].corrupt = True
+        host.before[("qemu-img", "/ws/a.qcow2")] = lambda: host.fail.add("list")
+
+        assert _scan(host) is None
+
 
 class TestADomainGoneOrRenamedMidScan:
     """A domain undefined while the scan reads it holds nothing; one renamed
@@ -594,6 +611,35 @@ class TestAFailedScanSaysWhy:
         (warning,) = self._warnings(captured_logs)
         assert "could not read the domain list (virsh list: error: list " \
             "failed)" in warning
+
+    def test_running_domains_that_cannot_be_listed_are_named_too(
+            self, captured_logs):
+        host = self._host()
+        host.before[("list", "--name")] = lambda: host.fail.add("list")
+
+        assert self._scan(host) is None
+
+        (warning,) = self._warnings(captured_logs)
+        assert ("could not list the running domains (error: list failed), "
+                "so which files their block jobs hold cannot be told") in warning
+
+    @pytest.mark.parametrize("running, fails, why", [
+        (False, "domstate", "its state could not be read"),
+        (True, "dumpxml", "its live definition could not be read"),
+    ], ids=["the-state", "the-live-definition"])
+    def test_a_deleted_disk_whose_domain_cannot_be_asked_is_named(
+            self, captured_logs, running, fails, why):
+        """A file a domain names that is gone holds nothing once the domain
+        is known to be shut off, or its live definition does not name it."""
+        host = self._host()
+        host.define_domain("vm-b", ("file", "disk", "vda", "/ws/gone.qcow2"),
+                           running=running)
+        host.fail.add(fails)
+
+        assert self._scan(host) is None
+
+        (warning,) = self._warnings(captured_logs)
+        assert why in warning
 
     def test_a_domain_whose_disks_cannot_be_listed_is_named(
             self, captured_logs):

@@ -721,6 +721,9 @@ class _Host(FakeHost):
         #: domain -> how many more ``domjobinfo`` calls fail, as one busy
         #: with another job can (libvirt 10.10)
         self.busy: dict[str, int] = {}
+        #: how many listings of the managed saves are answered before one
+        #: fails; None: every one is
+        self.saves_listed: int | None = None
 
     def _named(self, ident: str) -> str | None:
         return next((name for name in self.domains
@@ -728,7 +731,7 @@ class _Host(FakeHost):
 
     def run(self, command: str, **kwargs) -> Result:
         bare = command[len("sudo "):] if command.startswith("sudo ") else command
-        if bare.startswith(("zstd ", "qemu-img info")):
+        if bare.startswith(("zstd ", "qemu-img ")):
             self.commands.append(command)
         if bare.startswith("zstd "):
             path = bare.split(" -- ", 1)[1].split(" | ", 1)[0].strip("'")
@@ -737,7 +740,9 @@ class _Host(FakeHost):
                 return Result(stderr="zstd: not a zstd frame\n", code=1)
             data = _save_image(self.saves[path])
             return Result(stdout=base64.b64encode(data).decode())
-        if bare.startswith("qemu-img info") and "--backing-chain" not in bare:
+        if bare.startswith("qemu-img ") and "--backing-chain" not in bare:
+            if bare.split()[1] != "info":
+                raise AssertionError(f"the fake host cannot run: {command}")
             path = bare.split()[-1].strip("'")
             self.log.append(("user", "qemu-img-header", (path,)))
             image = self.files.get(path)
@@ -749,6 +754,13 @@ class _Host(FakeHost):
                     "sudo ")):
                 return Result(stderr=f"qemu-img: Could not open '{path}'\n",
                               code=1)
+            if "--output=json" not in bare.split():
+                # as qemu-img words it for a reader
+                return Result(stdout=(
+                    f"image: {path}\nfile format: {image.format}\n"
+                    f"virtual size: 16 MiB (16777216 bytes)\n" + (
+                        f"backing file: {image.backing}\n" if image.backing
+                        else "")))
             info = {"filename": path, "format": image.format}
             if image.backing:
                 info["full-backing-filename"] = image.backing
@@ -757,7 +769,12 @@ class _Host(FakeHost):
 
     def _list(self, args):
         if "--with-managed-save" in args:
-            names = sorted(self.managed)
+            if self.saves_listed == 0:
+                return Result(stderr="error: failed to list domains\n", code=1)
+            if self.saves_listed is not None:
+                self.saves_listed -= 1
+            # a domain with a managed save is shut off: listed with --all
+            names = sorted(self.managed) if "--all" in args else []
             return Result(stdout=domain_listing(args, *names) + "\n")
         return super()._list(args)
 
@@ -789,7 +806,20 @@ class _Host(FakeHost):
             self.busy[domain] -= 1
             return Result(stderr="error: internal error: invalid job "
                                  "statistics type\n", code=1)
-        return Result(stdout=self.jobs.get(domain, "Job type: 0\n\n"))
+        raw = self.jobs.get(domain, "Job type: 0\n\n")
+        if "--rawstats" not in args:
+            # for a reader virsh names the job and its operation, where
+            # --rawstats prints the typed parameters the scan reads
+            stats = dict(line.strip().split(": ") for line in
+                         raw.partition("\n\n")[2].splitlines() if line.strip())
+            if not stats:
+                return Result(stdout="Job type:         None        \n\n")
+            return Result(stdout=(
+                "Job type:         Unbounded   \n"
+                f"Operation:        "
+                f"{'Backup' if stats.get('operation') == '9' else 'Other'}\n"
+                "Time elapsed:     1200         ms\n\n"))
+        return Result(stdout=raw)
 
     def _backup_dumpxml(self, args):
         domain = self._named(args[0])
@@ -935,6 +965,10 @@ class TestWhatEverySnapshotNames:
             host.add("/o/o.x1", corrupt=True)
         assert _scan(host, "snapshot_references") is None
 
+    def test_domains_that_cannot_be_listed_fail_the_scan(self, host):
+        host.fail.add("list")
+        assert _scan(host, "snapshot_references") is None
+
     def test_a_domain_gone_meanwhile_names_nothing(self, host):
         host.broken.add("other01")
         host.before[("snapshot-list", domain_uuid("other01"))] = (
@@ -987,6 +1021,19 @@ class TestWhatEveryDomainHolds:
         host.managed["other01"] = "not xml"
         assert _scan(host, "files_held") is None
 
+    def test_managed_saves_that_cannot_be_listed_fail_the_scan(self, host):
+        host.saves_listed = 0
+        assert _scan(host, "files_held") is None
+
+    def test_a_relisting_that_fails_does_not_say_the_save_is_gone(self, host):
+        host.managed["other01"] = "not xml"
+        host.saves_listed = 1
+        assert _scan(host, "files_held") is None
+
+    def test_running_domains_that_cannot_be_listed_fail_the_scan(self, host):
+        host.before[("list", "--uuid")] = lambda: host.fail.add("list")
+        assert _scan(host, "files_held") is None
+
     def test_a_backup_jobs_scratch_file_is_held(self, host):
         host.add("/scratch/vda.qcow2", backing="/o/o.qcow2", readable=True)
         host.jobs["other01"] = ("Job type: 2\n\n  operation: 9\n"
@@ -1029,6 +1076,23 @@ class TestWhatEveryDomainHolds:
             lambda: host.running.discard("other01"))
         assert _scan(host, "files_held") is not None
 
+    def test_one_that_stopped_is_told_from_those_still_running(self, host):
+        """The relisting gives each running domain's UUID and name: other02
+        is among them, other01 is not."""
+        host.add("/o/o2.qcow2", readable=True)
+        host.define_domain("other02", ("file", "disk", "vda", "/o/o2.qcow2"),
+                           running=True)
+        host.before[("domjobinfo", domain_uuid("other01"))] = (
+            lambda: host.running.discard("other01"))
+        assert _scan(host, "files_held") is not None
+
+    def test_a_relisting_that_fails_does_not_say_the_domain_stopped(
+            self, host):
+        host.busy["other01"] = 3
+        host.before[("domjobinfo", domain_uuid("other01"))] = (
+            lambda: host.fail.add("list"))
+        assert _scan(host, "files_held") is None
+
     def test_the_in_use_scan_failing_fails_it(self, host):
         host.fail.add("domblklist")
         assert _scan(host, "files_held") is None
@@ -1043,6 +1107,15 @@ class TestOneHeaderLevel:
         assert _scan(host, "image_headers", [f"{OV}/{VM}.s2"]) == {
             f"{OV}/{VM}.s2": _qcow2(f"{OV}/{VM}.s1")}
         assert host.asked("qemu-img") == []      # no --backing-chain
+
+    def test_one_a_running_vm_holds_is_read_all_the_same(self):
+        """``-U``: the lock QEMU holds on an image does not keep its header
+        from being read."""
+        host = _Host()
+        host.add(f"{OV}/{VM}.s2", backing=f"{OV}/{VM}.s1", readable=True)
+        host.locked.add(f"{OV}/{VM}.s2")
+        assert _scan(host, "image_headers", [f"{OV}/{VM}.s2"]) == {
+            f"{OV}/{VM}.s2": _qcow2(f"{OV}/{VM}.s1")}
 
     def test_a_file_this_process_reads_that_is_no_qcow2_is_not_handed_on(
             self, tmp_path):
@@ -1113,6 +1186,14 @@ class TestEarlierDiskSnapshotDirs:
         assert sorted(_scan(host, "disk_snapshot_pool_dirs", "demo", "c1")) == [
             (name, "/fast/old"), (f"{name}_2", "/fast/new")]
 
+    def test_one_that_is_not_started_names_where_it_was_too(self):
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.inactive.add(name)
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") == [
+            (name, "/fast/old")]
+
     def test_pools_it_cannot_read_are_not_known(self):
         host = _Host()
         host.fail.add("pool-list")
@@ -1132,6 +1213,25 @@ class TestEarlierDiskSnapshotDirs:
         host.define_pool(name, "/fast/old")
         host.before[("pool-dumpxml", name)] = lambda: host.pools.pop(name)
         assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") == []
+
+    def test_one_still_defined_that_cannot_be_described_is_not_passed_over(
+            self):
+        """Not started, it is still among the pools listed with ``--all``,
+        each by its name: it was not undefined meanwhile."""
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.inactive.add(name)
+        host.pool_xml_override[name] = "not xml"
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") is None
+
+    def test_a_relisting_that_fails_does_not_say_the_pool_is_gone(self):
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.pool_xml_override[name] = "not xml"
+        host.before[("pool-dumpxml", name)] = lambda: host.fail.add("pool-list")
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") is None
 
 
 # --------------------------------------------------------------------------

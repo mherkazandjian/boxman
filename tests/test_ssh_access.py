@@ -1247,6 +1247,21 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
         at = argv.index("-F")
         assert argv[at + 1:at + 3] == [config_path, "cluster_1_vm01"]
 
+    def test_a_key_ssh_does_not_accept_fails_the_check(
+            self, tmp_path, fake_shell):
+        """ssh exits 255: the check is answered, and says what ssh said."""
+        lab = Lab(tmp_path)
+        lab.mgr._runtime_name = "local"
+        lab.mgr._runtime_instance = LocalRuntime()
+        fake_shell.on("ssh", code=255, stderr="Permission denied (publickey).\n")
+
+        assert lab.mgr._verify_ssh_connection(
+            "cluster_1_vm01", str(tmp_path / "ssh_config")) is False
+
+        assert lab.logged("error") == [
+            "ssh connection failed for cluster_1_vm01: "
+            "Permission denied (publickey)."]
+
     def test_boxman_ssh_hands_ssh_the_config_path_whole(self, tmp_path):
         """`boxman ssh` ran `ssh -F <SSH_CONFIG> -t <host>` through a shell,
         unquoted, and SSH_CONFIG is under the workspace."""

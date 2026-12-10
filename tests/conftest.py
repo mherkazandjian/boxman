@@ -484,18 +484,25 @@ def domain_uuid(name: str) -> str:
 
 def domain_listing(args: tuple, *domains: str | tuple[str, str]) -> str:
     """
-    What ``virsh list`` prints for *domains* when called with *args*: a
-    ``<uuid> <name>`` line each when they ask for ``--uuid`` (with
-    ``--name``), one name per line otherwise. A domain is its name, whose
+    What ``virsh list`` prints for *domains* when called with *args*, as
+    virsh words it by the flags it is given: a ``<uuid> <name>`` line each
+    for ``--uuid --name``, a UUID each for ``--uuid`` alone, a name each for
+    ``--name`` alone, and its table for neither. A domain is its name, whose
     UUID is :func:`domain_uuid`'s, or a ``(uuid, name)`` pair — a domain
     listed under a name that is not its first, or a new domain under an
     old name.
     """
-    lines = []
-    for domain in domains:
-        uid, name = (domain if isinstance(domain, tuple)
-                     else (domain_uuid(domain), domain))
-        lines.append(f"{uid} {name}" if "--uuid" in args else name)
+    pairs = [domain if isinstance(domain, tuple)
+             else (domain_uuid(domain), domain) for domain in domains]
+    if "--uuid" in args and "--name" in args:
+        lines = [f"{uid} {name}" for uid, name in pairs]
+    elif "--uuid" in args:
+        lines = [uid for uid, _name in pairs]
+    elif "--name" in args:
+        lines = [name for _uid, name in pairs]
+    else:
+        lines = [" Id   Name   State", "-" * 22] + [
+            f" {n}    {name}   running" for n, (_uid, name) in enumerate(pairs, 1)]
     return "".join(f"{line}\n" for line in lines)
 
 

@@ -487,6 +487,17 @@ class TestAgentCommand:
         assert "qemu-agent-command ubuntu-template " in cmd
         assert cmd.endswith('\'{"execute":"guest-ping"}\'')
 
+    def test_a_command_the_agent_does_not_answer_is_handed_back(
+            self, tmp_path: Path):
+        """Each caller reads it: a ping is tried again, a poll goes on."""
+        t = _make_template(tmp_path)
+        with FakeShell() as shell:
+            shell.on("virsh", "qemu-agent-command", code=1,
+                     stderr="error: Guest agent is not responding")
+            answer = t._agent_command('{"execute":"guest-ping"}')
+        assert (answer.ok, answer.stderr) == (
+            False, "error: Guest agent is not responding")
+
     def test_verify_and_shutdown_routes_pings_through_virsh(self, tmp_path: Path):
         # the polling loop must call virsh.execute("qemu-agent-command", …),
         # not a raw shell string

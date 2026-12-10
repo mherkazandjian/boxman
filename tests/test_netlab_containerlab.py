@@ -318,6 +318,18 @@ class TestEnsureUp:
         # Topology should have been rendered on the way to deploy.
         assert mgr.topology_path.exists()
 
+    def test_a_listing_that_fails_is_taken_for_no_lab(self, simple_lab_config,
+                                                      tmp_path):
+        mgr = ContainerlabManager(simple_lab_config, tmp_path)
+        with FakeShell() as shell:
+            shell.on("docker", "ps", code=1,
+                     stderr="Cannot connect to the Docker daemon")
+            shell.on("containerlab", "deploy")
+            mgr.ensure_up()
+
+        assert [call.argv[:2] for call in shell.calls] == [
+            ["docker", "ps"], ["containerlab", "deploy"]]
+
     def test_all_running_is_noop(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
 
