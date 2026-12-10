@@ -672,6 +672,16 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   not removed keeps its cache entry, so the next run reports it again. A
   network borrowed from another project (`project::cluster::net`) is never
   touched.
+- **Only a VM cluster's `networks:` are libvirt networks.** A docker-compose
+  cluster's are Docker's, which `docker compose` makes, and the reconcile
+  leaves them alone. Earlier versions also defined a libvirt NAT network of
+  the same name for each of them, on every `up` and `update` of a hybrid
+  project: `bprj__<project>__bprj__clstr__<cluster>__clstr__<network>`, on a
+  `virbr` bridge that nothing used. A project that has one is told so by the
+  reconcile, in the words it uses for a network dropped from the config (`…
+  is no longer in the config but is still defined`), although the Docker
+  network of that name is still declared. Remove it with `boxman up
+  --prune-networks`; it is not made again.
 
 ---
 
@@ -1067,7 +1077,24 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 | `control suspend` / `resume` | `pause` / `unpause` | — |
 | `control start` | `start` | — |
 | `control save` | *(none)* | explains and skips |
+| `snapshot take` / `list` / `restore` / `delete`, `restore` | `commit` and friends (see **Snapshots** below) | not part of a snapshot |
+| `update`, `snapshot log` / `collapse` / `prune`, `storage df` / `trim` / `compact` / `optimize` / `compress-snapshots` | *(none)* | **refused**: one line, exit 2 |
 
+- **What containers cannot do is refused, not passed over in silence.** The
+  sub-commands in the last row work on VMs. On a project whose clusters are
+  all docker-compose each ends at once, before it runs any command, with one
+  line and exit 2:
+
+  ```
+  'storage df' needs storage, which no selected cluster has (web: docker-compose)
+  ```
+
+  In a project that also has VM clusters they go on for the VMs and say one
+  warning for each docker-compose cluster they leave out (`'storage df' needs
+  storage, which web (docker-compose) does not have: skipped`). `snapshot
+  log` prints no log line at all, so it does not print that one. `snapshot
+  prune --cluster <a docker-compose cluster>` is refused as above. To change
+  containers, edit `conf.yml` and run `boxman up`; `update` is for VMs.
 - **Volumes:** a relative `host_path` resolves against the directory holding
   `conf.yml`, and boxman pre-creates it **as you** (left to docker, the daemon
   would create it root-owned). `workdir: <path>` on a box is shorthand for a
@@ -1451,6 +1478,32 @@ Install `oras` and put it on `PATH`.
 The PXE server did not pick up the install. Check the NIC MAC is registered
 there, that the libvirt network is the one its DHCP/TFTP serves, and that
 `--expected-ip` matches the reservation.
+
+### `'<sub-command>' needs <capability>, which no selected cluster has (…)`
+
+The sub-command works only on clusters whose provider can do it, and the
+project (or the cluster named with `--cluster`) has none: the line lists each
+selected cluster with its provider. Nothing was run. `update`, `snapshot
+log` / `collapse` / `prune` and the `storage` verbs (all but `pools`) need a
+VM cluster; for docker-compose clusters use `boxman up` to apply a change and
+`snapshot take` / `list` / `restore` / `delete` for snapshots. A script that
+ran one of these on a containers-only project used to get exit 0 and no
+effect; it now gets exit 2.
+
+The line has a second form, when some VM cluster can do it and another,
+with VMs among those selected, cannot (a VirtualBox cluster beside a libvirt
+one):
+
+```
+'storage df' needs storage, which c2 (virtualbox) does not have: leave it out with --vms
+```
+
+Nothing was run there either: the sub-command would have worked on that
+cluster's VMs too. Name the VMs to act on, cluster-qualified (`--vms
+c1_vm01`; a bare `vm01` matches in every cluster), and the cluster left out
+gets one warning; or, where the line offers it, `--cluster c1`. The line
+names only the flags the sub-command takes. `update` and `restore` take
+neither and say so: they cannot run on such a project.
 
 ### cloud-init password login fails on Python 3.13 / conda
 

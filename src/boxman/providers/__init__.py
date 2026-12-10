@@ -52,6 +52,26 @@ def _libvirt_app_defaults() -> dict[str, Any]:
     }
 
 
+#: What a provider may be able to do beyond bringing a cluster up, down and
+#: away, each by the name a verb asks for it by (``Verb.capability`` in
+#: ``scripts/app.py``). A provider's spec names the ones it has.
+CAPABILITIES = frozenset({
+    # take, list, restore and delete a snapshot
+    'snapshots',
+    # snapshots that build on one another, as libvirt's overlays do: their
+    # log, collapsing them, pruning what none of them refers to any more
+    'snapshot-chains',
+    # networks of the cluster's own, defined and reconciled
+    'networks',
+    # a change of the config applied to units that are already there
+    'update',
+    # the space the units' disks take: measured, trimmed, compacted
+    'storage',
+    # templates and imported images to make units from
+    'images',
+})
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """
@@ -83,6 +103,11 @@ class ProviderSpec:
     #: its block of the default ``boxman.yml``, for a provider that has one
     app_defaults: Callable[[], dict[str, Any]] | None = None
 
+    #: which of :data:`CAPABILITIES` it has. A verb that needs one is
+    #: refused for a project none of whose selected clusters has it, before
+    #: anything runs, whatever sessions were built
+    capabilities: frozenset[str] = frozenset()
+
 
 #: provider-type name -> its spec. The order is the one ``--provider``
 #: lists them in.
@@ -91,9 +116,12 @@ PROVIDERS: dict[str, ProviderSpec] = {
         factory=_libvirt_session, scope='vm', unit_key='vms',
         runtimes=frozenset({'local', 'docker-compose'}),
         config_versions=frozenset({'1.0', '2.0'}),
-        app_defaults=_libvirt_app_defaults),
+        app_defaults=_libvirt_app_defaults,
+        capabilities=frozenset({'snapshots', 'snapshot-chains', 'networks',
+                                'update', 'storage', 'images'})),
     # a host-local hypervisor: VBoxManage cannot be driven through a
-    # container. Not wired for config version 2.0 yet.
+    # container. Not wired for config version 2.0 yet. Phase 1 is the config
+    # surface only, so it has no capability yet.
     'virtualbox': ProviderSpec(
         factory=_virtualbox_session, scope='vm', unit_key='vms',
         runtimes=frozenset({'local'}),
@@ -104,7 +132,10 @@ PROVIDERS: dict[str, ProviderSpec] = {
     'docker-compose': ProviderSpec(
         factory=_docker_compose_session, scope='cluster', unit_key='boxes',
         runtimes=frozenset({'local'}),
-        config_versions=frozenset({'2.0'})),
+        config_versions=frozenset({'2.0'}),
+        # a snapshot is an image of each container (``docker commit``):
+        # there is no chain of them
+        capabilities=frozenset({'snapshots'})),
 }
 
 

@@ -8,6 +8,9 @@ and pin what comes back:
 
 * a verb that needs the provider ends as **one line and exit 2**, naming the
   provider and the operation it could not do;
+* a verb that needs a capability (snapshots, storage, update), of which the
+  provider has none yet, ends as one line and exit 2 before it starts, naming
+  the capability;
 * a runtime other than ``local`` is refused before the provider is built;
 * the ``provider: virtualbox`` block is accepted, and verbs that never reach
   the provider work.
@@ -103,24 +106,33 @@ class Run:
 REFUSED = [
     (["up"], "define_network", 3),
     (["provision"], "define_network", 3),
-    (["snapshot", "list"], "snapshot_list", 4),
-    (["snapshot", "log"], "snapshot_log_data", 4),
-    (["snapshot", "restore", "--name", "s1"], "validate_snapshot", 4),
-    (["snapshot", "delete", "--name", "s1"], "snapshot_delete", 4),
-    (["restore"], "get_latest_snapshot", 4),
     (["control", "start"], "start_vm", 2),
     (["control", "start", "--restore"], "restore_vm", 2),
     (["control", "suspend"], "suspend_vm", 2),
     (["control", "resume"], "resume_vm", 2),
     (["control", "save"], "save_vm", 2),
-    (["storage", "df"], "storage", 6),
-    (["storage", "trim"], "storage", 6),
-    (["storage", "optimize"], "storage", 6),
-    (["storage", "compress-snapshots"], "compress_snapshots_memory", 4),
     (["pxe-boot", "--vm", "x"], "set_boot_order", 2),
     (["import-image", "--provider", "virtualbox",
       "--uri", "file:///nowhere/manifest.json", "--name", "x"],
      "import_image", 5),
+]
+
+
+#: a verb as it is typed, the arguments it is given here, and the capability
+#: it needs: refused for the provider, which has none yet, before it starts
+NEEDS = [
+    ("snapshot take", ["--name", "s1"], "snapshots"),
+    ("snapshot list", [], "snapshots"),
+    ("snapshot log", [], "snapshot-chains"),
+    ("snapshot restore", ["--name", "s1"], "snapshots"),
+    ("snapshot delete", ["--name", "s1"], "snapshots"),
+    ("restore", [], "snapshots"),
+    ("storage df", [], "storage"),
+    ("storage trim", [], "storage"),
+    ("storage optimize", [], "storage"),
+    ("storage compress-snapshots", [], "storage"),
+    ("update", [], "update"),
+    ("update", ["--dry-run"], "update"),
 ]
 
 
@@ -136,19 +148,20 @@ class TestAVerbThatNeedsTheProvider:
         assert "\n" not in run.errors[0]
         assert "Traceback" not in run.stdout + run.stderr
 
-    def test_snapshot_take_says_so_for_the_vm_and_then_for_the_command(
-            self, tmp_path, capsys):
-        """The take runs as a worker, which reports what stopped it for its
-        VM; the command then ends in the one line, like the others."""
-        run = Run(tmp_path, capsys, ["snapshot", "take", "--name", "s1"])
+    @pytest.mark.parametrize("typed, more, capability", NEEDS,
+                             ids=[" ".join([r[0], *r[1][:1]]) for r in NEEDS])
+    def test_one_that_needs_a_capability_ends_before_it_starts(
+            self, tmp_path, capsys, fake_shell, typed, more, capability):
+        """No answer is given to the fake shell: it runs no command.
+        ``update`` used to define a libvirt storage pool first, and
+        ``update --dry-run`` to print a plan nothing could carry out."""
+        run = Run(tmp_path, capsys, [*typed.split(), *more])
         assert run.code == 2
+        assert run.errors == [
+            f"'{typed}' needs {capability}, which no selected cluster has "
+            f"(c1: virtualbox)"]
         assert "Traceback" not in run.stdout + run.stderr
-        for_the_vm, for_the_command = run.errors
-        assert for_the_vm.startswith(
-            "snapshot take failed for bprj__vbx__bprj_c1_vm01: ")
-        assert "VirtualBox provider: snapshot_take lands in Phase 4" in for_the_vm
-        assert for_the_command == REFUSAL.format(
-            operation="validate_snapshot", phase=4)
+        assert fake_shell.calls == []
 
     def test_deprovision_names_each_operation_it_could_not_do(
             self, tmp_path, capsys):
@@ -217,9 +230,8 @@ class TestTheConfigBlockIsAccepted:
                if "vm01" in line]
         assert row == [["0", "c1", "vm01", "virtualbox", "not", "created"]]
 
-    @pytest.mark.parametrize("argv", [["run", "--list"], ["destroy", "-y"],
-                                      ["update", "--dry-run"]],
-                             ids=["run-list", "destroy", "update-dry-run"])
+    @pytest.mark.parametrize("argv", [["run", "--list"], ["destroy", "-y"]],
+                             ids=["run-list", "destroy"])
     def test_a_verb_that_never_reaches_the_provider_works(
             self, tmp_path, capsys, argv):
         run = Run(tmp_path, capsys, argv)

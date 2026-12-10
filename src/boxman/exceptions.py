@@ -155,3 +155,9 @@ class RuntimeUnavailable(BoxmanError):  # noqa: N818 - public API name, renaming
     """Raised when the selected runtime (docker-compose, local libvirt)
     is not reachable — docker daemon down, libvirtd not responding, or
     the runtime container refused to start. Typically retriable."""
+
+
+class CapabilityError(BoxmanError):
+    """Raised when a sub-command needs a capability that the provider of no
+    selected cluster has: ``storage df`` on a project whose clusters are all
+    docker-compose. It is raised before the sub-command runs anything."""

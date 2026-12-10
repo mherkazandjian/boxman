@@ -219,7 +219,10 @@ def parse_args():
         '--auto-accept', '-y', action='store_true',
         help='skip the confirmation prompt and proceed immediately')
 
-    subparsers = parser.add_subparsers(help="sub-commands for boxman")
+    # ``command``, and ``subcommand`` below it, are the words the sub-command
+    # was typed in: a handler can have two (``restore``, ``snapshot restore``)
+    subparsers = parser.add_subparsers(help="sub-commands for boxman",
+                                       dest='command')
 
     #
     # sub parser for importing images
@@ -261,7 +264,8 @@ def parse_args():
     parser_image = subparsers.add_parser(
         'image', parents=[common],
         help='OCI registry image operations (push, ...)')
-    subparsers_image = parser_image.add_subparsers(help='sub-commands for boxman image')
+    subparsers_image = parser_image.add_subparsers(
+        help='sub-commands for boxman image', dest='subcommand')
 
     #
     # sub parser for the 'image push' subsubcommand
@@ -473,7 +477,7 @@ def parse_args():
     parser_snap = subparsers.add_parser('snapshot', parents=[common], help='manage snapshots the state of the vms')
 
     subparsers_snap = parser_snap.add_subparsers(
-        help="sub-commands for boxman snapshot")
+        help="sub-commands for boxman snapshot", dest='subcommand')
 
     #
     # sub parser for the 'snapshot take' subsubcommand
@@ -707,7 +711,7 @@ def parse_args():
         'storage', parents=[common], help='inspect and reclaim qcow2 disk space')
 
     subparsers_storage = parser_storage.add_subparsers(
-        help='sub-commands for boxman storage')
+        help='sub-commands for boxman storage', dest='subcommand')
 
     #
     # sub parser for the 'storage df' subsubcommand
@@ -869,7 +873,7 @@ def parse_args():
     parser_ctrl = subparsers.add_parser('control', parents=[common], help='control the state of vms')
 
     subparsers_ctrl = parser_ctrl.add_subparsers(
-        help="sub-commands for boxman control")
+        help="sub-commands for boxman control", dest='subcommand')
 
     #
     # sub parser for the 'control suspend' subsubcommand
@@ -1145,7 +1149,7 @@ def parse_args():
         formatter_class=RawTextHelpFormatter,
     )
     subparsers_netlab = parser_netlab.add_subparsers(
-        help="sub-commands for boxman netlab")
+        help="sub-commands for boxman netlab", dest='subcommand')
 
     parser_netlab_deploy = subparsers_netlab.add_parser(
         'deploy', parents=[common], help='render topology and deploy the containerlab lab')

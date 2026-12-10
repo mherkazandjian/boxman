@@ -79,9 +79,9 @@ containers/docker/     # the libvirt container image for the docker runtime
   `create_session(provider_type, config)` from the `PROVIDERS` registry, where
   each provider has a `ProviderSpec`: its factory, and the facts the rest of
   the code asks for (`scope`, `unit_key`, `runtimes`, `config_versions`,
-  `app_defaults`). Under schema v2.0 a cluster may declare its own
-  `provider:`; `primary_provider_type()` returns the project-wide default,
-  which is `libvirt` when unset.
+  `app_defaults`, `capabilities`). Under schema v2.0 a cluster may declare
+  its own `provider:`; `primary_provider_type()` returns the project-wide
+  default, which is `libvirt` when unset.
 
 These are **independent axes** that unfortunately share the name
 `docker-compose`. The docker-compose *provider* requires the `local` *runtime*
@@ -161,12 +161,46 @@ to `manager_parts/vms.py` and the function name instead.
 
    A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
    of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
-   `providers`) are for a handler that differs from its level, and `Verb`'s
-   docstring says what each does: a new difference between verbs belongs in
-   the row, not in a branch on the handler's name. Then add the handler to
-   `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup every
-   sub-command gets and does not collect without it. `tests/test_verb_table.py`
-   fails when the parser and the table disagree.
+   `providers`, `capability`) are for a handler that differs from its level,
+   and `Verb`'s docstring says what each does: a new difference between verbs
+   belongs in the row, not in a branch on the handler's name. Then add the
+   handler to `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup
+   every sub-command gets and does not collect without it.
+   `tests/test_verb_table.py` fails when the parser and the table disagree.
+
+   **A verb only some providers can do names what it needs**:
+   `Verb(Needs.SESSIONS, capability='storage')`. The names are `CAPABILITIES`
+   in `providers/__init__.py`, and each provider's spec says which it has
+   (`ProviderSpec.capabilities`). One check, `_refuse_what_no_cluster_can_do`
+   in `app.py`, runs after the sessions are built and before the handler:
+
+   - when no selected cluster's provider has the capability it raises
+     `CapabilityError`: one line naming the sub-command, the capability and
+     each selected cluster with its provider; exit 2, nothing run;
+   - when a cluster without it has a VM among `_select_vm_targets(args)`,
+     the handler would work on that VM, so this is a `CapabilityError` too:
+     the line names the cluster and the flags this sub-command has to leave
+     it out (`--vms`, `--cluster`, read from `args`), or says it has none;
+   - otherwise the handler runs, after one warning for each selected cluster
+     without it: a docker-compose cluster, which that selector always leaves
+     out, or a VM cluster none of whose VMs `--vms` named.
+
+   It asks the specs, never the sessions: a docker-compose project with no
+   `provider:` section has a libvirt session too. `--cluster` selects one
+   cluster, otherwise all are selected; `--vms` does not change which
+   clusters are. The message names the sub-command by the words it was typed
+   in, which the parser keeps as `args.command` and `args.subcommand`: give
+   a new group of sub-commands `dest='subcommand'`. Do not probe a session
+   with `hasattr` for what a verb needs, and do not gate a verb that does
+   real work for a provider that lacks the name: split the capability
+   instead, as `snapshot-chains` is split from `snapshots`.
+   `tests/test_capabilities.py` pins the names, what each provider has, and
+   which verbs need what.
+
+   A capability is also what a loop over the clusters asks before it works
+   on one: `reconcile_networks` walks only the clusters whose provider has
+   `networks` (`NetworksMixin._has_networks`), so a docker-compose
+   cluster's `networks:`, which are Docker's, get no libvirt network.
 3. Implement `<name>(self, cli_args)` on the right mixin.
 4. If the verb touches VMs, select them with `_select_vm_targets(cli_args)` so
    `--vms` / `--cluster` behave consistently. Do not re-implement the filter.
@@ -183,7 +217,9 @@ Implement the `ProviderSession` protocol (`abstract/providers.py`), reuse
 `SessionConfigMixin` for the config surface, and register a `ProviderSpec` in
 `PROVIDERS`: a lazy factory, and what is true of the provider today (the
 runtimes it runs under, the key its units are under, the config versions it is
-wired for). Factories import their session class **inside** the function so
+wired for, and the capabilities it has: a name goes into `capabilities` when
+the provider can do every verb that asks for it, not before). Factories
+import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
 stay in sync automatically, and the CLI refuses a provider under a runtime its
@@ -359,7 +395,8 @@ BoxmanError
 │   └── TemplateError
 ├── SnapshotError
 │   └── SnapshotRecoveryError  # revert done, overlays not restored — never retry
-└── RuntimeUnavailable     # docker daemon down, libvirtd unreachable — often retriable
+├── RuntimeUnavailable     # docker daemon down, libvirtd unreachable — often retriable
+└── CapabilityError        # a sub-command needs what no selected cluster's provider has
 ```
 
 Always chain: `raise ProvisionError(...) from exc`. `main()` turns any
