@@ -14,13 +14,17 @@ never touch the host.
   (`found 1 conflicts for network …`). Boxes whose node images are not
   publicly pullable (Arista cEOS, Cisco IOSvL2) still need those images
   loaded into the VM's docker by hand.
+- `oras` (pinned, taken from the project's release and checked against the
+  sha256 its checksum file lists; it is not in the Ubuntu archive either). A
+  box whose base image is an `oci://` reference pulls it with `oras`;
+  without it that box fails in `create-templates` (`oras CLI not found`).
 - NAT network on `192.168.15.0/24` (chosen to not collide with the other
   projects on the dev host — check `virsh net-dumpxml` before changing it)
 - Integration tier needs `/dev/kvm` *inside* the VM, i.e. nested
   virtualization on the host (`cat /sys/module/kvm_intel/parameters/nested`
   → `Y`). boxman already emits `cpu mode='host-passthrough'` in the domain
   XML, so no post-provisioning CPU change is needed; `make test-vm-up`
-  verifies `/dev/kvm` is visible inside the guest.
+  verifies `/dev/kvm` is visible inside the guest (`make test-vm-check`).
 - Two host-kernel quirks are handled via cloud-init (see `conf.yml`
   comments): the libvirtd AppArmor profile only allows the Debian
   `libvirt_iohelper` path (Rocky uses `/usr/libexec/...`), which breaks
@@ -32,7 +36,9 @@ never touch the host.
 ## Usage (from the repo root)
 
 ```bash
-make test-vm-up        # provision (one-time; downloads + builds the template)
+make test-vm-up        # provision (one-time; downloads + builds the template), then check
+make test-vm-up rebuild=1   # the same, rebuilding the base template first
+make test-vm-check     # does the VM have what the integration tier needs?
 make test-vm-sync      # rsync the repo into the VM, (re)install the venv
 make test-vm-test      # default tiers (unit + smoke)
 make test-vm-test tier=integration     # Docker + nested-KVM integration tier
@@ -42,6 +48,42 @@ make test-vm-destroy   # full teardown (VM, network, workspace)
 
 After changing code on the host, re-run `make test-vm-sync` before
 `make test-vm-test` — the VM has its own copy of the tree.
+
+## The base template outlives the config
+
+`make test-vm-up` clones the VM from `test-runner-ubuntu-24.04-base-template`
+and reuses that template when it is already there, however old.
+`make test-vm-destroy` removes the VM and keeps the template. So a template
+built before `conf.yml` installed a tool gives a VM without it: one built
+before containerlab was added had none, and the integration tier failed on
+every hybrid box.
+
+`make test-vm-up` therefore ends with `make test-vm-check`, which runs
+`check-tools.sh` in the VM. It asks for what the integration tier needs:
+
+- `containerlab` and `oras`, at the versions `conf.yml` pins (the
+  `CONTAINERLAB_VERSION=` and `ORAS_VERSION=` lines of its cloud-init, which
+  the Makefile reads);
+- `virt-sysprep` and `docker`, which come from Ubuntu packages;
+- `/dev/kvm`.
+
+It prints one line for each and fails when one is missing, saying that the
+base template predates the config. Rebuild the template and the VM:
+
+```bash
+make test-vm-destroy
+make test-vm-up rebuild=1
+```
+
+`rebuild=1` passes `--rebuild-templates` to `boxman provision` (`up` takes
+that flag too). It downloads the image and runs the whole cloud-init again,
+so it is as slow as the first `make test-vm-up`. The `test-vm-destroy` comes
+first because `provision` refuses a project whose VM exists.
+
+Changing a pinned version takes the same rebuild: the check fails until the
+template carries the new one. A new tool the tier needs is installed in
+`conf.yml`'s guarded block, before the done-marker, and added to
+`check-tools.sh`.
 
 ## Validate Docker SSH without the legacy AppArmor override
 

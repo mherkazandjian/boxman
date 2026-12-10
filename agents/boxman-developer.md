@@ -529,7 +529,9 @@ downloads. Run every tier inside the **disposable test-runner VM** rather than
 on your workstation:
 
 ```bash
-make test-vm-up                      # provision the VM (one-time; slow, downloads a template)
+make test-vm-up                      # provision the VM (one-time; slow, downloads a template), then check it
+make test-vm-up rebuild=1            # the same, rebuilding the VM's base template first
+make test-vm-check                   # does the VM have what the integration tier needs?
 make test-vm-sync                    # rsync the repo in and (re)install the venv
 make test-vm-test                    # default selection (all but slow/integration)
 make test-vm-test tier=integration   # the Docker + nested-KVM tier
@@ -538,7 +540,17 @@ make test-vm-destroy                 # tear it down
 ```
 
 `data/dev/test-runner/README.md` lists what the VM carries (docker,
-containerlab for the hybrid lab boxes) and the nested-KVM requirement.
+containerlab for the hybrid lab boxes, oras for the `oci://` box) and the
+nested-KVM requirement.
+
+The VM is cloned from a base template that `make test-vm-up` reuses however
+old it is, and `make test-vm-destroy` keeps. `make test-vm-up` ends with
+`make test-vm-check`, which fails when the VM lacks a tool the integration
+tier needs (containerlab or oras at the pinned version, `virt-sysprep`,
+`docker`) or `/dev/kvm`. A missing tool means the template predates
+`data/dev/test-runner/conf.yml`: run `make test-vm-destroy`, then
+`make test-vm-up rebuild=1`. Do the same after changing a version that
+config pins.
 
 Host-side targets exist for quick local iteration but are not CI-grade:
 
