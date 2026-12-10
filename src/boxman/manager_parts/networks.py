@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
+from boxman.netlab import shared_bridges
 from boxman.providers import provider_spec
 from boxman.providers.libvirt import net_reconcile
 
@@ -644,9 +645,132 @@ class NetworksMixin:
                      not in self._NOT_RUNNING_STATES}
         return sorted(names)
 
+    @staticmethod
+    def _hands_out_addresses(network_info: dict[str, Any] | None) -> bool:
+        """
+        Whether a network with this config hands out addresses itself: it
+        declares a DHCP range or reservations, and is not an existing host
+        bridge (``mode: bridge``), where DHCP is somebody else's. The test
+        the libvirt network applies to what it is given
+        (``Network._dhcp_is_declared``), asked of the config.
+        """
+        info = network_info or {}
+        if info.get('mode') == 'bridge':
+            return False
+        dhcp = (info.get('ip') or {}).get('dhcp') or {}
+        lease_range = dhcp.get('range') or {}
+        return bool((lease_range.get('start') and lease_range.get('end'))
+                    or dhcp.get('hosts'))
+
+    def _dhcp_network_names(self) -> set[str]:
+        """The full names of the project's networks boxman runs DHCP on."""
+        names = set()
+        for cluster_name, cluster in self._vm_clusters.items():
+            for network_name, network_info in (
+                    cluster.get('networks') or {}).items():
+                if (self._hands_out_addresses(network_info)
+                        and self._has_networks(cluster_name)):
+                    names.add(self.full_network_name(
+                        project_config=self.config,
+                        cluster_name=cluster_name,
+                        network_name=network_name))
+        return names
+
+    def _ssh_network(self, cluster_name: str,
+                     vm_info: dict[str, Any] | None) -> str | None:
+        """
+        The network boxman reaches a VM through, by its full name: of the
+        VM's adapters, in their order, the first on a network boxman runs
+        DHCP on. None when it has no such adapter.
+        """
+        adapters = (vm_info or {}).get('network_adapters') or []
+        dhcp_networks = self._dhcp_network_names() if adapters else set()
+        if not dhcp_networks:
+            return None
+        shared = (self.config or {}).get('shared_networks')
+        for adapter in adapters:
+            source = (adapter or {}).get('network_source')
+            if not source:
+                continue
+            if source in dhcp_networks:
+                # resolved already: provisioning resolves an adapter in place
+                return source
+            if (adapter.get('is_global')
+                    or shared_bridges.is_shared_bridge(source, shared)):
+                continue
+            try:
+                full_name = self.full_network_name(
+                    project_config=self.config, cluster_name=cluster_name,
+                    network_name=source)
+            except ValueError:
+                continue
+            if full_name in dhcp_networks:
+                return full_name
+        return None
+
+    def vm_ssh_address(self, cluster_name: str,
+                       vm_info: dict[str, Any] | None, full_vm_name: str,
+                       reported: dict[str, str] | None = None) -> str | None:
+        """
+        The address boxman reaches a VM at, or None while it has none: the
+        one choice of every step that needs "the VM's address" -- the wait
+        for addresses, the ssh config, the key copy, the connection summary.
+
+        A VM with a NIC on a network boxman runs DHCP on is reached through
+        that NIC (:meth:`_ssh_network`), and only that NIC's address counts:
+        the session finds the NIC by its MAC, in a lease, in the ARP table
+        or from the guest agent. An address on another NIC does not stand in
+        for it. A NIC with a fixed address is up at boot, before the DHCP
+        lease of the management NIC exists; taking "the first address
+        reported" then gave ssh an address the host cannot reach.
+
+        Any other VM is reached at the first address the session reports,
+        as before.
+
+        Args:
+            reported: what the session's ``get_vm_ip_addresses`` gave for
+                the VM, when the caller has asked already.
+        """
+        session = self.session_for_cluster(cluster_name)
+        network = self._ssh_network(cluster_name, vm_info)
+        if network is not None:
+            reported = session.get_vm_ip_addresses(full_vm_name, network=network)
+        elif reported is None:
+            reported = session.get_vm_ip_addresses(full_vm_name)
+        return next(iter(reported.values()), None)
+
+    def _vm_named(self, full_vm_name: str) -> tuple[str, dict[str, Any]] | None:
+        """The cluster and the config of the VM with this full name, or None
+        when the config has no such VM."""
+        config = self.config or {}
+        if 'project' not in config or not config.get('clusters'):
+            return None
+        prefix = f'bprj__{config["project"]}__bprj'
+        for cluster_name, cluster in self._vm_clusters.items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                if f"{prefix}_{cluster_name}_{vm_name}" == full_vm_name:
+                    return cluster_name, vm_info or {}
+        return None
+
+    def _has_its_address(self, full_vm_name: str) -> bool:
+        """Whether a VM has the address boxman reaches it at
+        (:meth:`vm_ssh_address`). A VM the config does not have is asked for
+        any address, as before."""
+        found = self._vm_named(full_vm_name)
+        if found is None:
+            return bool(self.provider.get_vm_ip_addresses(full_vm_name))
+        cluster_name, vm_info = found
+        return self.vm_ssh_address(
+            cluster_name, vm_info, full_vm_name) is not None
+
     def wait_for_vm_ips(self, vm_names: list[str], max_wait: int = 300) -> bool:
         """
-        Wait until every named VM reports an address, or *max_wait* passes.
+        Wait until every named VM has the address boxman reaches it at, or
+        *max_wait* passes.
+
+        Which address that is, is :meth:`vm_ssh_address`'s choice: for a VM
+        with a NIC on a network boxman runs DHCP on, that NIC's address, and
+        an address on another NIC does not end the wait.
 
         A VM that stops running meanwhile has no lease coming, so it is
         reported and no longer waited for: an ISO-boot guest left off by its
@@ -687,7 +811,7 @@ class NetworksMixin:
                         f"its IP address, while boxman waited for the others")
                 stopped.append(name)
             pending = [name for name in pending
-                       if not self.provider.get_vm_ip_addresses(name)]
+                       if not self._has_its_address(name)]
             if not pending:
                 break
             if total_waited >= max_wait:

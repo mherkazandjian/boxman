@@ -110,7 +110,7 @@ live in `manager_parts/`:
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
 | `images.py` | templates, base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
-| `networks.py` | network reconcile orchestration, isolation self-healing |
+| `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, the `update` diff and its application, clone-identity validation and the closing degradation summary |
 | `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
@@ -448,6 +448,17 @@ failure must not strand the others. Carry failures to the end of the verb:
 finish reconciling what did succeed, then raise one error naming what failed
 (`up` is the reference).
 
+### A VM's address
+
+Anything that needs "the VM's address" asks `vm_ssh_address()`
+(`manager_parts/networks.py`): the wait for addresses, the ssh config, the key
+copy and the connection summary all do. It is the address of the VM's first
+NIC on a network boxman runs DHCP on, found by MAC through
+`get_vm_ip_addresses(vm, network=...)`, and for a VM with no such NIC the
+first address the session reports. Do not take the first value of
+`get_vm_ip_addresses(vm)` yourself: a NIC with a fixed address is up before
+the management NIC's lease exists, and that address is then the only one.
+
 ### Destructive operations
 
 Anything irreversible acts only on positive evidence; an observation that
@@ -680,6 +691,8 @@ python -m pytest tests
   any secret passed via `pass_env` rather than on the argv?
 - Does a command that needs root use `privileged=True`, not `use_sudo`?
 - Does it use `_select_vm_targets()` for `--vms` / `--cluster`?
+- Does it take a VM's address from `vm_ssh_address()`, not from the first
+  value of `get_vm_ip_addresses()`?
 - Does it raise a typed `BoxmanError` with an actionable message, chained from
   the original — never `return False` from a verb or drop a provider bool?
 - Does every delete or overwrite go through the fail-closed gates under

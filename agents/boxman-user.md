@@ -667,6 +667,25 @@ writes the name back out unescaped internally, so such a network defines fine
 and then fails at `net-start` with `EntityRef: expecting ';'`. boxman rejects
 it up front instead.
 
+### Which address boxman reaches a VM at
+
+A VM with an adapter on a network boxman runs DHCP on is reached through that
+NIC: the first such adapter, in the VM's `network_adapters` order. Such a
+network is a cluster network whose `ip.dhcp` has a `range` or `hosts`. A
+`shared_networks` bridge, a `mode: bridge` network and an `is_global` adapter
+are not. `up` waits for that NIC's address, writes it to `ssh_config` and
+copies the admin key to it. The address is matched to the NIC by its MAC,
+whether a DHCP lease, the host's ARP table or the guest agent reports it, so
+a static address on that network is found too (through `qemu-guest-agent`, or
+once the host has seen the guest's traffic).
+
+An address on any other NIC does not stand in for it. A static address on a
+second NIC (a transit address behind a containerlab router, say) is up before
+the management NIC has its lease, and boxman keeps waiting for the lease.
+
+A VM with no adapter on such a network is reached at the first address that a
+lease, the ARP table or the guest agent reports, tried in that order.
+
 ### Reconciliation — changing a network after it exists
 
 Edit a network and the next `up` or `update` picks it up; no re-provision. What
@@ -1411,8 +1430,10 @@ qcow2 disks grow and do not shrink on their own.
 ### `boxman up` waits forever for an IP, logs `Guest agent is not responding`
 
 The agent failure is harmless if lease/arp work. The real problem is all three
-sources returning nothing → the guest is not doing DHCP on the new NIC. Check
-inside the VM via a console:
+sources returning nothing → the guest is not doing DHCP on the new NIC. For a
+VM with an adapter on a network boxman runs DHCP on, the wait is for *that*
+NIC's address: one on another NIC does not end it (see *Which address boxman
+reaches a VM at*). Check inside the VM via a console:
 
 ```
 ip a              # any address?
