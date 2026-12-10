@@ -23,6 +23,14 @@ provider:
   libvirt:
     uri: qemu:///system
     use_sudo: False
+    # The one command here that needs root. virt-sysprep gives the clone its
+    # own machine id, ssh host keys and hostname by opening the clone's disk,
+    # and with qemu:///system libvirtd creates that disk for root alone: the
+    # libvirt group gives access to libvirt, not to the file. Run as the
+    # user, the pass fails on "Permission denied" and stage01 boots as its
+    # template (hostname dc-staging, the template's host keys). Needs
+    # passwordless sudo for virt-sysprep; see README.md.
+    force_sudo_commands: [virt-sysprep]
     virt_install_cmd: '/usr/bin/virt-install'
     virt_clone_cmd: '/usr/bin/virt-clone'
     virsh_cmd: '/usr/bin/virsh'
