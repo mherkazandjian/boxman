@@ -23,6 +23,7 @@ import glob
 import hashlib
 import importlib.util
 import os
+import re
 import shlex
 import time
 
@@ -433,10 +434,35 @@ def get_expected_vcpus(vm_cfg):
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="class")
-def provisioned_box(request):
-    """Provision a box (create-templates + provision), yield config, then deprovision."""
-    box_dir = request.param
+#: how much of a failed run's stdout a failure shows
+OUTPUT_TAIL_LINES = 40
+
+_COLOURS = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def what_it_printed(result):
+    """The end of a boxman run's stdout, and its stderr, for a failure.
+
+    boxman logs to stdout, its errors included: a message made of stderr
+    alone read ``create-templates failed for <box>:`` and nothing more.
+    """
+    lines = _COLOURS.sub("", result.stdout or "").rstrip().splitlines()
+    shown = "\n".join(lines[-OUTPUT_TAIL_LINES:]) or "(nothing)"
+    kept = (f"the last {OUTPUT_TAIL_LINES} of {len(lines)} lines"
+            if len(lines) > OUTPUT_TAIL_LINES else "all of it")
+    stderr = _COLOURS.sub("", result.stderr or "").strip() or "(nothing)"
+    return (f"--- stdout, {kept} ---\n{shown}\n"
+            f"--- stderr ---\n{stderr}")
+
+
+def provisioned(box_dir):
+    """Provision the box in *box_dir* (create-templates, then provision),
+    yield its config, and deprovision it: :func:`provisioned_box`'s body.
+
+    A setup step that fails is deprovisioned too, before the failure is
+    raised. Left half-built, a box keeps its VMs and its networks, and
+    every later box that declares the same subnet is refused for them.
+    """
     conf_path = os.path.join(box_dir, "conf.yml")
     config = parse_box_config(box_dir)
 
@@ -462,26 +488,38 @@ def provisioned_box(request):
         for ref, status in image_checks if status.state in image_checker.DEAD
     )
 
-    result = _run(f"boxman --conf {conf_path} create-templates --force", warn=True)
-    if not result.ok:
+    def boxman(arguments):
+        return _run(f"boxman --conf {conf_path} {arguments}", warn=True)
+
+    for step, more in (("create-templates", suspect), ("provision", "")):
+        result = boxman(f"{step} --force")
+        if result.ok:
+            continue
+        failure = (f"{step} failed for {os.path.basename(box_dir)} "
+                   f"(exit {result.return_code})\n{what_it_printed(result)}{more}")
+        cleanup = boxman("deprovision")
+        # after create-templates nothing of the box was built yet: a
+        # deprovision that fails there says nothing
+        if step == "provision" and not cleanup.ok:
+            failure += (
+                f"\n\nand the deprovision after it failed too (exit "
+                f"{cleanup.return_code}): what it built may still be there, "
+                f"in the way of the boxes after it\n{what_it_printed(cleanup)}")
         # deliberately a failure, not a skip: this job exists to catch exactly
         # this, and skipping leaves CI green after a box has stopped working
-        pytest.fail(
-            f"create-templates failed for {os.path.basename(box_dir)}: "
-            f"{result.stderr.strip()}{suspect}"
-        )
-
-    result = _run(f"boxman --conf {conf_path} provision --force", warn=True)
-    if not result.ok:
-        pytest.fail(
-            f"provision failed for {os.path.basename(box_dir)}: "
-            f"{result.stderr.strip()}"
-        )
+        pytest.fail(failure)
 
     yield config
 
     # --- teardown ---
-    _run(f"boxman --conf {conf_path} deprovision", warn=True)
+    boxman("deprovision")
+
+
+@pytest.fixture(scope="class")
+def provisioned_box(request):
+    """Provision a box (create-templates + provision), yield config, then
+    deprovision: :func:`provisioned`."""
+    yield from provisioned(request.param)
 
 
 # ---------------------------------------------------------------------------
