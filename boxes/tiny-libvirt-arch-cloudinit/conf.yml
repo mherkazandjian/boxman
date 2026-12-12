@@ -45,8 +45,11 @@ templates:
     cloudinit_done_marker: /var/log/hello-cloudinit.log
     # A first-boot `pacman -Syu` on a rolling distro can pull a lot more than
     # the package list below, so the done-marker poll needs more room than the
-    # 120s default. The other three are boxman's defaults, shown for reference.
-    cloudinit_done_timeout: 600
+    # 120s default. 600s ran out on 2026-12-12 on the test-runner VM: the
+    # upgrade carried a new kernel, whose install (mkinitcpio) alone took over
+    # five minutes, and boxman shut the template down mid-upgrade. The other
+    # three are boxman's defaults, shown for reference.
+    cloudinit_done_timeout: 1200
     #cloudinit_agent_timeout: 300        # wait for the qemu guest agent
     #cloudinit_guest_exec_timeout: 120   # wait for guest-exec to be usable
     #cloudinit_fallback_timeout: 180     # blind wait when the guest can't be polled

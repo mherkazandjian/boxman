@@ -939,3 +939,209 @@ class TestRenameScript:
     def test_refuses_to_render_an_unvalidated_name(self):
         with pytest.raises(ConfigError, match="refusing"):
             render_hostname_script("evil'; rm -rf /; '")
+
+
+class TestTheScriptWritesEtcHostname:
+    """/etc/hostname is the script's to write (#335): virt-sysprep's
+    --hostname writes it only on the distros libguestfs has a rule for, and
+    on Arch Linux it warns, changes nothing and exits 0 -- every Arch clone
+    booted under its template's name."""
+
+    def test_it_gets_the_name_as_given(self, tmp_path):
+        root = _guest(tmp_path, "hello-cloudinit", "127.0.0.1 localhost\n")
+        _run(root, "node01.example.com")
+        assert (root / "etc/hostname").read_text() == "node01.example.com\n"
+
+    def test_the_template_name_is_read_before_it_is_replaced(self, tmp_path):
+        """The /etc/hosts rewrite matches lines by the template's name."""
+        root = _guest(tmp_path, "hello-cloudinit",
+                      "127.0.0.1 localhost\n10.0.0.5 hello-cloudinit\n"
+                      "::1 hello-cloudinit\n")
+        _run(root, "boxman01")
+        assert (root / "etc/hostname").read_text() == "boxman01\n"
+        assert _hosts(root) == [
+            "127.0.0.1 localhost", "10.0.0.5 hello-cloudinit", "::1 boxman01"]
+
+    def test_a_guest_without_one_gets_one(self, tmp_path):
+        root = _guest(tmp_path, "oldbox", "127.0.0.1 localhost\n")
+        (root / "etc/hostname").unlink()
+        _run(root, "node01")
+        assert (root / "etc/hostname").read_text() == "node01\n"
+        assert (root / "etc/hostname").stat().st_mode & 0o777 == 0o644
+
+    def test_it_keeps_its_mode(self, tmp_path):
+        root = _guest(tmp_path, "oldbox", None)
+        (root / "etc/hostname").chmod(0o600)
+        _run(root, "node01")
+        assert (root / "etc/hostname").stat().st_mode & 0o777 == 0o600
+
+    def test_a_symlinked_one_is_written_through_the_link(self, tmp_path):
+        root = _guest(tmp_path, "oldbox", None)
+        (root / "etc/hostname").unlink()
+        (root / "etc/hostname.real").write_text("oldbox\n")
+        (root / "etc/hostname").symlink_to("hostname.real")
+        _run(root, "node01")
+        assert (root / "etc/hostname").is_symlink()
+        assert (root / "etc/hostname.real").read_text() == "node01\n"
+
+    def test_a_failed_write_fails_the_script(self, tmp_path):
+        root = _guest(tmp_path, "oldbox", None)
+        (root / "etc").chmod(0o555)          # no scratch file can be created
+        try:
+            result = _run_raw(root, "node01")
+        finally:
+            (root / "etc").chmod(0o755)
+        assert result.returncode != 0
+        assert (root / "etc/hostname").read_text() == "oldbox\n"
+
+    def test_it_is_left_alone_when_an_earlier_step_failed(self, tmp_path):
+        """Last, so a pass that fails reports a name it did not set."""
+        root = _guest(tmp_path, "oldbox", "127.0.0.1 localhost\n", cloud=True)
+        (root / "usr/bin/cloud-init").write_text("#!/usr/libexec/platform-python\n")
+        (root / "etc/cloud/cloud.cfg").write_text(
+            "cloud_init_modules:\n - update_etc_hosts\n")
+        assert _run_raw(root, "node01").returncode != 0
+        assert (root / "etc/hostname").read_text() == "oldbox\n"
+
+
+# ---------------------------------------------------------------------------
+# the guest-side Python, on the interpreter an old guest runs cloud-init on
+# ---------------------------------------------------------------------------
+
+#: The keywords PyYAML 3.10's dump_all takes. EL7 runs cloud-init 19.4 on
+#: Python 2.7 with PyYAML 3.10; any newer keyword (sort_keys came in 5.1) is a
+#: TypeError there, and failed the pass on every CentOS 7 clone (#335).
+PYYAML_3_DUMP_KEYWORDS = (
+    "Dumper", "default_style", "default_flow_style", "canonical", "indent",
+    "width", "allow_unicode", "line_break", "encoding", "explicit_start",
+    "explicit_end", "version", "tags")
+
+_OLD_PYYAML = '''\
+import yaml
+
+_dump_all = yaml.dump_all
+
+
+def dump_all(documents, stream=None, **kwds):
+    for key in kwds:
+        if key not in {known!r}:
+            raise TypeError(
+                "dump_all() got an unexpected keyword argument %r" % key)
+    return _dump_all(documents, stream, **kwds)
+
+
+yaml.dump_all = dump_all
+'''
+
+
+def _install_interpreter(root: Path, target: str,
+                         pythonpath: Path | None = None) -> None:
+    """Make the guest's cloud-init run on /usr/bin/python2, a wrapper that
+    runs *target* -- with *pythonpath* on PYTHONPATH, when given."""
+    import shlex
+    (root / "usr/bin").mkdir(parents=True, exist_ok=True)
+    python = root / "usr/bin/python2"
+    env = ("" if pythonpath is None else
+           f"PYTHONPATH={shlex.quote(str(pythonpath))}\nexport PYTHONPATH\n")
+    python.write_text(f'#!/bin/sh\n{env}exec {shlex.quote(target)} "$@"\n')
+    python.chmod(0o755)
+    (root / "usr/bin/cloud-init").write_text("#!/usr/bin/python2\n")
+
+
+def _install_old_pyyaml(root: Path, tmp_path: Path) -> Path:
+    """cloud-init on this host's Python, with PyYAML's dump narrowed to the
+    keywords of PyYAML 3.10. Returns the guest's interpreter."""
+    import sys
+    shim = tmp_path / "pyyaml-3"
+    shim.mkdir()
+    (shim / "sitecustomize.py").write_text(
+        _OLD_PYYAML.format(known=PYYAML_3_DUMP_KEYWORDS))
+    _install_interpreter(root, sys.executable, pythonpath=shim)
+    return root / "usr/bin/python2"
+
+
+def _guest_python(name: str) -> str:
+    """One of the Python programs the rename script hands the guest's
+    cloud-init interpreter (``MODULES_PY``, ``VERIFY_PY``), as rendered."""
+    import re
+    script = render_hostname_script("node01")
+    match = re.search(rf"^{name}='\n(.*?)\n'$", script, re.S | re.M)
+    assert match, f"{name} is not in the rendered script"
+    return match.group(1)
+
+
+def _python2(needs_yaml: bool = False) -> str | None:
+    """A Python 2 interpreter on PATH -- with PyYAML, when asked -- or None."""
+    check = "import sys; sys.exit(sys.version_info[0] != 2)"
+    if needs_yaml:
+        check = "import yaml\n" + check
+    for name in ("python2.7", "python2", "pypy"):
+        path = shutil.which(name)
+        if path and subprocess.run([path, "-c", check], capture_output=True,
+                                   check=False).returncode == 0:
+            return path
+    return None
+
+
+class TestOldCloudInitInterpreters:
+    """The guest-side Python runs on cloud-init's own interpreter, which is
+    as old as the guest: on EL7, Python 2.7 and PyYAML 3.10 (#335)."""
+
+    CFG = "cloud_init_modules:\n - update_etc_hosts\n - ca_certs\n"
+
+    def test_the_stand_in_refuses_what_pyyaml_3_lacks(self, tmp_path):
+        """Otherwise the test below would pass on any PyYAML."""
+        root = _guest(tmp_path, "oldbox", None, cloud=True)
+        python = _install_old_pyyaml(root, tmp_path)
+        result = subprocess.run(
+            [str(python), "-c",
+             "import yaml; yaml.safe_dump({}, sort_keys=False)"],
+            capture_output=True, text=True, check=False)
+        assert result.returncode != 0
+        assert "sort_keys" in result.stderr
+
+    def test_cloud_init_on_pyyaml_3_stops_managing_etc_hosts(self, tmp_path):
+        import yaml
+        root = _guest(tmp_path, "oldbox", "127.0.0.1 oldbox\n", cloud=True)
+        _install_old_pyyaml(root, tmp_path)
+        (root / "etc/cloud/cloud.cfg").write_text(self.CFG)
+        _run(root, "node01")
+        assert _effective_modules(root)["cloud_init_modules"] == ["ca_certs"]
+        yaml.safe_load(
+            (root / CLOUD_INIT_HOSTNAME_DROPIN.lstrip("/")).read_text())
+
+    def test_the_lists_keep_cloud_inits_order(self, tmp_path):
+        """Dumped one list at a time, without sort_keys, in KEYS order."""
+        root = _guest(tmp_path, "oldbox", "127.0.0.1 localhost\n", cloud=True)
+        (root / "etc/cloud/cloud.cfg").write_text(
+            "cloud_final_modules: [update_etc_hosts]\n"
+            "cloud_init_modules: [update_etc_hosts]\n"
+            "cloud_config_modules: [update_etc_hosts]\n")
+        _run(root, "node01")
+        keys = [line.split(":")[0] for line in (
+            root / CLOUD_INIT_HOSTNAME_DROPIN.lstrip("/")).read_text().splitlines()
+            if line.startswith("cloud_")]
+        assert keys == ["cloud_init_modules", "cloud_config_modules",
+                        "cloud_final_modules"]
+
+    @pytest.mark.parametrize("name", ["MODULES_PY", "VERIFY_PY"])
+    def test_the_guest_side_python_parses_on_python_2(self, name):
+        python2 = _python2()
+        if python2 is None:
+            pytest.skip("no Python 2 interpreter on PATH")
+        result = subprocess.run(
+            [python2, "-c",
+             "import sys; compile(sys.stdin.read(), '<guest>', 'exec')"],
+            input=_guest_python(name), capture_output=True, text=True,
+            check=False)
+        assert result.returncode == 0, result.stderr
+
+    def test_the_whole_script_runs_on_python_2(self, tmp_path):
+        python2 = _python2(needs_yaml=True)
+        if python2 is None:
+            pytest.skip("no Python 2 interpreter with PyYAML on PATH")
+        root = _guest(tmp_path, "oldbox", "127.0.0.1 oldbox\n", cloud=True)
+        _install_interpreter(root, python2)
+        (root / "etc/cloud/cloud.cfg").write_text(self.CFG)
+        _run(root, "node01")
+        assert _effective_modules(root)["cloud_init_modules"] == ["ca_certs"]
