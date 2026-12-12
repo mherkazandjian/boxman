@@ -355,7 +355,7 @@ template time:
 | `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files, SSH keys, empty dirs. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
 | `boxman destroy [-y] [--templates]` | Nuke everything for this config. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
 | `boxman destroy-runtime [-y]` | Destroy only the docker runtime and `.boxman` — which holds libvirt's own state under that runtime, so every domain, network and snapshot definition goes too. |
-| `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. |
+| `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. Before the first `provision` there is no cache file: the list is empty (`{}` with `--json`), and that is not a warning. |
 | `boxman ps [-p] [--json]` | Show VM/container states. `-p` adds provider info. |
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
 | `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`. Not for containers. |
@@ -1688,9 +1688,13 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 ## Useful shortcuts
 
 - `boxman conf | less` — exactly what boxman parsed.
-- `boxman conf --json | jq .` — same, machine-readable.
+- `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
+  (`list`, `ps`, `conf`) prints only the JSON document on stdout; its log
+  lines, warnings and errors go to stderr, so read the exit code for failure.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.
 - `virsh list --all`, `virsh net-list --all` — ground truth for libvirt.
-- `jq . ~/.config/boxman/cache/projects.json` — what boxman thinks is provisioned.
+- `boxman list --json | jq .` — what boxman thinks is provisioned: the
+  content of `~/.config/boxman/cache/projects.json`, which the first
+  `provision` creates.
