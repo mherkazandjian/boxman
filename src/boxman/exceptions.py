@@ -134,7 +134,9 @@ class NetworkError(ProvisionError):
 
 class TemplateError(ProvisionError):
     """Raised when a base-image template cannot be built — missing image,
-    cloud-init seed ISO failure, or virt-install refusing the spec."""
+    cloud-init seed ISO failure, virt-install refusing the spec, or a
+    ``cloudinit_done_marker`` that was not seen in time: a template is
+    accepted only once its configured marker has been seen."""
 
 
 class SnapshotError(BoxmanError):

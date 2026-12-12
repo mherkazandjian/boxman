@@ -191,6 +191,7 @@ templates:
     cloudinit_guest_exec_timeout: 120   # s — wait for guest-exec to be un-blacklisted
     cloudinit_done_timeout: 120         # s — wait for cloudinit_done_marker
     cloudinit_fallback_timeout: 180     # s — blind wait when the guest cannot be polled
+                                        #     (no marker), else the shortest marker poll
     cloudinit_network_config: |         # optional: the guests' network config, as
       version: 2                        # NoCloud network-config v2. Default: DHCP on
       ethernets:                        # en*/eth*; `disabled` writes none.
@@ -790,16 +791,30 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   `guest-exec` to be usable (`cloudinit_guest_exec_timeout`, 120s), then polls
   for `cloudinit_done_marker` (`cloudinit_done_timeout`, 120s). A template that
   installs a large package set will blow past the marker poll — raise it
-  (`cloudinit_done_timeout: 900`). When the guest cannot be polled at all,
-  boxman falls back to a blind `cloudinit_fallback_timeout` wait (180s).
-- **A failed verification fails the template.** If a configured
-  `cloudinit_done_marker` never appears, `create-templates` logs *"cloud-init
-  did not complete — template is not usable"*, shuts the VM down and exits
-  non-zero rather than shipping a half-built base image; `provision` and `up`
-  abort rather than cloning from it. The VM is left **defined and shut off**
-  with the seed ISO attached and the cloud-init log dumped, so it can be
-  inspected; `--force` rebuilds it. A template with no marker configured is not
-  a hard failure — there is nothing to check, so boxman blind-waits and says so.
+  (`cloudinit_done_timeout: 900`). When the guest cannot be looked in yet —
+  the agent has not answered, or still refuses `guest-exec`, as Rocky/RHEL
+  agents do until the box's `runcmd` restarts them — a template **with** a
+  marker keeps polling for it, for `cloudinit_done_timeout` or
+  `cloudinit_fallback_timeout`, whichever is longer. Only a template **without**
+  a marker waits blind for `cloudinit_fallback_timeout` (180s) and is accepted.
+  The shipped Rocky 9 and CentOS 7 boxes set `cloudinit_done_timeout: 1200`.
+- **A template is accepted only once its marker has been seen.** If a
+  configured `cloudinit_done_marker` is not seen in time, `create-templates`
+  shuts the VM down and ends with exit 2 on one line that names the marker,
+  how long boxman waited, why it could not see it (the agent did not answer;
+  the agent still refused `guest-exec`; the file was not there) and the
+  timeout to raise — *"1 template(s) could not be created: template1 (the
+  cloud-init done marker /var/log/x was not seen in 330s: the guest agent
+  still refused guest-exec, …; raise cloudinit_done_timeout (now 120s) if
+  this template's cloud-init needs longer; its domain was undefined, so
+  nothing clones it, and its disk is kept for inspection at …)"*. It never
+  says "created successfully". `provision`, `up` and `update` abort rather than
+  cloning from it. The template's **domain is undefined** (a defined one would
+  be cloned by the next `up`), and its **disk is kept** at the path the message
+  names, for offline inspection (`sudo virt-cat -a <disk>
+  /var/log/cloud-init-output.log`); the next build replaces it. A template
+  with no marker configured is not a hard failure — there is nothing to check,
+  so boxman blind-waits and says so.
 - Templates that bring no `cloudinit:` block of their own (including the
   implicit ones behind `base_image: oci://…`) get
   `/var/log/boxman-cloudinit.log` — the file the stock user-data's **last**
