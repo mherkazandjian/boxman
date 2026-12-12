@@ -356,6 +356,19 @@ class TestAProviderNothingRegisters:
         assert run.reached is None
 
 
+class TestAFactoryThatFails:
+
+    def test_keeps_its_traceback(self, tmp_path):
+        """Building a session ends the command in one line for a provider
+        the registry does not know, and for nothing else: what else a
+        provider's factory raises is a bug of boxman's, not a refusal."""
+        with patch("boxman.scripts.app.create_session",
+                   side_effect=NotImplementedError("a factory that breaks")), \
+             pytest.raises(NotImplementedError, match="a factory that breaks"):
+            Run(tmp_path, LIBVIRT, ["snapshot", "list"], "snapshot_list",
+                real_sessions=True)
+
+
 # ---------------------------------------------------------------------------
 # What the runtime is told about the project
 # ---------------------------------------------------------------------------

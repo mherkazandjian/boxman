@@ -786,7 +786,9 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
 
         try:
             session = create_session(_ptype, session_config)
-        except (NotImplementedError, ValueError) as exc:
+        except ValueError as exc:
+            # a provider the registry does not know, named with the ones
+            # it does
             log.error(str(exc))
             sys.exit(2)
         session.manager = manager
