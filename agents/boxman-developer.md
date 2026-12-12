@@ -362,6 +362,13 @@ Invariants to keep:
   exits 0 having done nothing; `assert_customize_invariant()` raises instead.
   `customize` always writes a fresh machine ID, so any customizing property
   overrides `clone_machine_id: off` (with a warning).
+- **An exit 0 is not proof a customization applied.** `--hostname` writes
+  `/etc/hostname` only on the distros libguestfs has a rule for (Fedora, the
+  RHEL family from 7, Debian, Ubuntu); on Arch Linux it warns and does
+  nothing. So the guest-side rename script writes `/etc/hostname` itself.
+- **The guest-side Python runs on cloud-init's own interpreter**, as old as
+  the guest: EL7's is Python 2.7 with PyYAML 3.10. Keep it to what both
+  Pythons parse and to PyYAML's API before 5.1.
 - **A failure resolves against the strictest enabled policy.** One `required`
   property discards the clone (`discard_unsafe_clone()`) and raises; if all are
   `auto`, a `CloneDegradation` naming every property is recorded and cloning

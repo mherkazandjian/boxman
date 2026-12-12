@@ -69,8 +69,9 @@ SSH_HOST_KEY_TYPES = ('rsa', 'ecdsa', 'ed25519')
 #: ``/etc/ssh`` with root ownership.
 SSH_HOST_KEY_ARCHIVE = 'ssh-host-keys.tar'
 
-#: Name of the staged script that renames the clone in /etc/hosts and in
-#: cloud-init's config, run inside the guest before ``--hostname``.
+#: Name of the staged script that renames the clone in /etc/hostname,
+#: /etc/hosts and cloud-init's config, run inside the guest before
+#: ``--hostname``.
 HOSTNAME_SCRIPT = 'boxman-clone-hostname.sh'
 
 #: The cloud-init drop-in that script writes.
@@ -94,8 +95,9 @@ CLOUD_INIT_HOSTNAME_DROPIN = '/etc/cloud/cloud.cfg.d/99-boxman-hostname.cfg'
 # in the unit tests; inside the guest it is unset.
 _HOSTNAME_SCRIPT = r'''#!/bin/sh
 # Written by boxman when this VM was cloned from its template: give the clone
-# its own name in /etc/hosts, and keep cloud-init from restoring the
-# template's. Runs once, offline, before virt-sysprep sets the hostname.
+# its own name in /etc/hosts and /etc/hostname, and keep cloud-init from
+# restoring the template's. Runs once, offline, before virt-sysprep's
+# --hostname, which adds what a distro it knows keeps elsewhere.
 root="${BOXMAN_GUEST_ROOT:-}"
 new_fqdn='@NEW_FQDN@'
 new_short='@NEW_SHORT@'
@@ -214,7 +216,14 @@ HOSTS_AWK='
 # the module, a conf_d that moves the drop-in directory, a merge directive
 # (merge_how / merge_type) that could append the module back, and a jinja
 # template that sets a module list, which cannot be read before it renders.
+#
+# That interpreter is as old as the guest: EL7 runs cloud-init 19.4 on Python
+# 2.7 with PyYAML 3.10. So this and VERIFY_PY keep to what both Pythons parse,
+# and to the PyYAML API before 5.1 (no sort_keys: each list is dumped on its
+# own, in the order of KEYS).
 MODULES_PY='
+from __future__ import print_function
+
 import os
 import re
 import sys
@@ -315,8 +324,10 @@ for key in KEYS:
     lists[key] = kept
 if lists:
     print("# the module lists of cloud-init, without update_etc_hosts")
-    print(yaml.safe_dump(lists, default_flow_style=False, sort_keys=False),
-          end="")
+    for key in KEYS:
+        if key in lists:
+            sys.stdout.write(yaml.safe_dump({key: lists[key]},
+                                            default_flow_style=False))
 '
 
 # Then the same question put to cloud-init itself, where its interpreter can
@@ -389,6 +400,21 @@ if [ -d "$root/etc/cloud" ]; then
         "$interpreter" "$@" -c "$VERIFY_PY" "$root" ||
             fail "cloud-init would still rewrite /etc/hosts"
     fi
+fi
+
+# /etc/hostname, last, once everything above has held. Not left to
+# --hostname, which follows this script: libguestfs writes that file only on
+# Fedora, the RHEL family from 7, Debian and Ubuntu (older RHEL and SUSE get
+# a file of their own), and on a distro it has no rule for -- Arch Linux --
+# it warns, changes nothing, and virt-sysprep still exits 0. Written as
+# --hostname writes it: the name as given, a dotted one being the fully
+# qualified name.
+new_name() { printf '%s\n' "$new_fqdn"; }
+if [ -e "$root/etc/hostname" ] || [ -L "$root/etc/hostname" ]; then
+    replace "$root/etc/hostname" new_name
+else
+    (umask 022 && new_name > "$root/etc/hostname") ||
+        fail "cannot write $root/etc/hostname"
 fi
 exit 0
 '''
@@ -765,10 +791,18 @@ class CloneVM:
         """Stage the rename script and return the customizations that apply it.
 
         ``--run`` comes first on purpose: customizations apply in command-line
-        order, and the script has to read the template's name out of
-        /etc/hostname before ``--hostname`` overwrites it. ``--hostname`` then
-        handles the distro-specific files (/etc/hostname everywhere, plus the
-        likes of /etc/sysconfig/network) and writes a dotted name as given.
+        order, and the script matches /etc/hosts lines by the template's name,
+        read out of /etc/hostname, which ``--hostname`` would already have
+        replaced. The script then writes the clone's name there itself, as its
+        last step, because ``--hostname`` writes it only on Fedora, the RHEL
+        family from 7, Debian and Ubuntu: on a distro libguestfs has no rule
+        for, Arch Linux among them, it warns, changes nothing, and
+        virt-sysprep exits 0. ``--hostname`` then adds, on the distros it
+        knows, what they keep beyond /etc/hostname (/etc/machine-info,
+        /etc/sysconfig/network, /etc/HOSTNAME). On Debian and Ubuntu it also
+        renames /etc/hosts entries that carry the name it finds in
+        /etc/hostname, which by then is the clone's own: the script's rule
+        for /etc/hosts holds on every distro.
         """
         # rendered first: a ConfigError is not an operational failure, and
         # nothing is staged yet to clean up after it

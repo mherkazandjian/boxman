@@ -212,7 +212,12 @@ F13, F14 and F16 are why.
   counts as absent), so the alias and the guest's name agree. The manager resolves it, because the provider only ever
   sees the full libvirt domain name, and hands it to the clone under a private
   key in the VM's info, the way the degradation list travels.
-- **Set**: `--hostname <resolved>`, for `/etc/hostname` and the distro files.
+- **Set**: the script below writes `/etc/hostname`, last; `--hostname
+  <resolved>` then adds the distro files. Not `--hostname` alone (#335): it
+  writes `/etc/hostname` only on Fedora, the RHEL family from 7, Debian and
+  Ubuntu, and on a distro libguestfs has no rule for -- Arch Linux -- it prints
+  `warning: hostname could not be set for this type of guest`, changes
+  nothing, and virt-sysprep exits 0.
 - **`/etc/hosts` and cloud-init**: a small generated POSIX `sh` script run with
   `--run`, *before* `--hostname` so it can still read the template's name.
   It runs inside the guest, so it needs no host perl (F13), and it tests for
@@ -395,8 +400,13 @@ against a disk carrying template host keys:
   Ubuntu boxes (PR 1's integration run).
 - `--mkdir` is `mkdir -p` (F15) — moot now, since the #200 script creates the
   drop-in directory itself.
-- The distro hostname files: `--hostname` handles them, and every shipped
-  template is a systemd distro where `/etc/hostname` is authoritative.
+- The distro hostname files: `--hostname` handles them on the distros
+  libguestfs knows. It does not write `/etc/hostname` on the others, which the
+  Arch box showed (#335); the script writes that file itself now.
+- The guest-side Python runs on cloud-init's own interpreter, and EL7's is
+  Python 2.7 with PyYAML 3.10: `print(..., end=)` and `safe_dump(sort_keys=)`
+  failed the pass on every CentOS 7 clone (#335). It keeps to what Python 2.7
+  and PyYAML before 5.1 accept, checked on the CentOS 7 box.
 
 **Still open:**
 
