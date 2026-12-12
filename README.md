@@ -451,7 +451,8 @@ boxman ps -p
 # 0   cluster_1  node01  running  3         bprj__myproject__bprj_cluster_1_node01
 # 1   cluster_1  node02  running  4         bprj__myproject__bprj_cluster_1_node02
 
-# Output as JSON (combine with -p for full provider info)
+# Output as JSON (combine with -p for full provider info). Every --json mode
+# (ps, list, conf) prints only the JSON on stdout; log lines go to stderr
 boxman ps --json
 boxman ps -p --json
 

@@ -16,7 +16,13 @@ import yaml
 import boxman
 from boxman import log
 from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
-from boxman.loggers.logger import set_quiet, set_verbosity, suppressed
+from boxman.loggers.logger import (
+    set_quiet,
+    set_verbosity,
+    streams_kept,
+    suppressed,
+    to_stderr,
+)
 from boxman.manager import BoxmanManager
 from boxman.providers import (
     PROVIDERS,
@@ -446,8 +452,11 @@ def main():
     longer reaches, as the command runs in a session of its own when there
     is no terminal (#294). Either way the KeyboardInterrupt ends boxman by
     SIGINT: exit 130.
+
+    A ``--json`` mode moves the log to stderr (:func:`_main`); it is put
+    back when the command ends, for a caller that runs another.
     """
-    with interrupt_on_signals():
+    with interrupt_on_signals(), streams_kept():
         _cli()
 
 
@@ -526,9 +535,15 @@ def _main():
     if args.handler == 'snapshot_log':
         logging.getLogger('boxman').setLevel(logging.CRITICAL + 1)
 
-    # 'ps --json' prints one JSON document, so nothing is logged from the
+    # A --json mode prints one JSON document on stdout for a program to read
+    # (`boxman list --json | jq`), and the logger writes to stdout too: from
+    # here to the end of the command, the error main() reports included, it
+    # writes to stderr instead. 'ps --json' logs nothing at all, from the
     # first step of its setup to the end of the listing.
-    quiet = (suppressed() if args.handler == 'ps' and getattr(args, 'json', False)
+    as_json = getattr(args, 'json', False)
+    if as_json:
+        to_stderr()
+    quiet = (suppressed() if args.handler == 'ps' and as_json
              else contextlib.nullcontext())
     with quiet:
         _run(args, _verbosity)

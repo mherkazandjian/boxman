@@ -502,7 +502,14 @@ also echoes shell commands. `-q` is warnings and errors. `-v` is accepted
 before or after the subcommand and the two are reconciled by
 `resolve_verbosity()`, with a `BOXMAN_VERBOSITY` env fallback; `-q` only after
 it. A message that a user must act on is a warning or error; progress
-narration is info or lower.
+narration is info or lower; a normal state, such as a machine that has not
+provisioned anything yet, is neither.
+
+Everything the logger prints goes to stdout, through one handler
+(`loggers/logger.py`). A `--json` mode keeps stdout for its document:
+`_main()` moves that handler to stderr (`to_stderr()`) for the rest of the
+command, and `main()` puts it back (`streams_kept()`); `ps --json` also
+silences the log. Print the document with `print()`; never log it.
 
 ### Docs
 
@@ -690,7 +697,9 @@ python -m pytest tests
   "my change had no effect".
 - **The projects cache is runtime-scoped and written atomically**, and it
   tolerates a corrupt file rather than crashing. Keep both properties if you
-  touch `config_cache.py`.
+  touch `config_cache.py`. A missing file is an empty cache, with no warning:
+  every machine starts without one. After `read_projects_cache()`,
+  `cache.projects` is a dict, the missing file's case included.
 - **`make loc` (runs cloc in docker) / `make loc-detailed` (plain Python)**
   report lines of code by category if you need to size a change.
 
