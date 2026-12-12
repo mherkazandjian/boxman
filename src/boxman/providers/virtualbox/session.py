@@ -3,9 +3,10 @@
 
 This is the rewritten, first-class successor to the non-functional legacy
 ``boxman.virtualbox.vboxmanage.Virtualbox``. It structurally satisfies the
-:class:`boxman.abstract.providers.ProviderSession` protocol (so
-``isinstance(session, ProviderSession)`` is True and the manager can drive it
-exactly like :class:`~boxman.providers.libvirt.session.LibVirtSession`).
+:class:`boxman.abstract.providers.ProviderSession` protocol, the config
+surface every session has, and it names each operation the manager drives
+:class:`~boxman.providers.libvirt.session.LibVirtSession` with, so the manager
+drives it the same way.
 
 Phase 1 status (skeleton / consolidation):
 
@@ -65,8 +66,8 @@ class _NotBuiltYet:
 
     The operations are listed one by one in :class:`VirtualBoxSession`, not
     answered by a catch-all: the manager asks sessions what they have with
-    ``hasattr``, and the ``ProviderSession`` protocol is checked by attribute,
-    so a session has to have exactly the names it means to and no others.
+    ``hasattr``, so a session has to have exactly the names it means to and
+    no others.
     """
 
     def __init__(self, phase: int) -> None:
@@ -91,9 +92,11 @@ class VirtualBoxSession(SessionConfigMixin):
     #: to satisfy the provider protocol and defaults to an empty string.
     default_uri = ''
 
-    # Every operation below is one the manager calls, or asks for with
-    # ``hasattr``, or the ``ProviderSession`` protocol requires. A phase that
-    # builds one replaces its line with the real method.
+    # Every operation below is one the manager calls or asks for with
+    # ``hasattr``, but destroy_network: the ``ProviderSession`` protocol
+    # asked for it until it was cut to the config surface, and it is kept
+    # with the other networking of Phase 3. A phase that builds one replaces
+    # its line with the real method.
 
     # --- image import -------------------------------------------------------
     import_image = _NotBuiltYet(5)

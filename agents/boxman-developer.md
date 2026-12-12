@@ -38,7 +38,7 @@ src/boxman/
     cli_parser.py      # all argparse wiring: parse_args(), resolve_verbosity()
   manager.py           # BoxmanManager: composes the mixins, owns sessions + runtime
   manager_parts/       # the manager, split by concern (see below)
-  abstract/providers.py# ProviderSession protocol
+  abstract/providers.py# ProviderSession: what every session has (its config)
   providers/
     __init__.py        # PROVIDERS registry (a ProviderSpec each) + create_session() + config merge
     libvirt/           # the primary provider
@@ -213,13 +213,18 @@ to `manager_parts/vms.py` and the function name instead.
 
 ### A provider
 
-Implement the `ProviderSession` protocol (`abstract/providers.py`), reuse
-`SessionConfigMixin` for the config surface, and register a `ProviderSpec` in
-`PROVIDERS`: a lazy factory, and what is true of the provider today (the
-runtimes it runs under, the key its units are under, the config versions it is
-wired for, and the capabilities it has: a name goes into `capabilities` when
-the provider can do every verb that asks for it, not before). Factories
-import their session class **inside** the function so
+Build the session on `SessionConfigMixin`, which gives it the config surface:
+that is all the `ProviderSession` protocol (`abstract/providers.py`) asks of a
+session, so none needs a method that only raises to satisfy it. The rest
+follows from how the provider manages a cluster: one VM at a time, like
+libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
+`destroy_vm` and the rest); as a whole, like docker-compose, means the cluster
+verbs (`up_cluster`, `down_cluster` and the rest). Then register a
+`ProviderSpec` in `PROVIDERS`: a lazy factory, and what is true of the
+provider today (the runtimes it runs under, the key its units are under, the
+config versions it is wired for, and the capabilities it has: a name goes into
+`capabilities` when the provider can do every verb that asks for it, not
+before). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
 stay in sync automatically, and the CLI refuses a provider under a runtime its
