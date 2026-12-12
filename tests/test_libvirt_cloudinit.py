@@ -13,8 +13,11 @@ Part of Phase 1.2 of the review plan
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -22,7 +25,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from boxman.exceptions import TemplateError
 from boxman.image_cache import ImageCache
+from boxman.providers.libvirt import cloudinit as cloudinit_module
 from boxman.providers.libvirt.cloudinit import (
     DEFAULT_DONE_MARKER,
     DEFAULT_META_DATA,
@@ -30,7 +35,7 @@ from boxman.providers.libvirt.cloudinit import (
     CloudInitTemplate,
 )
 from conftest import _result
-from fakes.shell import FakeShell
+from fakes.shell import Answer, FakeShell
 from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
@@ -333,9 +338,11 @@ class TestCloudinitTimeouts:
 
     def test_agent_wait_loop_scales_with_timeout(self, tmp_path: Path):
         # agent never answers: 10s cap / 2s per probe == 5 guest-ping attempts,
-        # then a zero-length blind wait, then the shutdown path
+        # then a zero-length blind wait, then the shutdown path. Blind only
+        # without a done marker: one of its own user-data has none
         t = _make_template(
-            tmp_path, cloudinit_agent_timeout=10, cloudinit_fallback_timeout=0)
+            tmp_path, cloudinit_agent_timeout=10, cloudinit_fallback_timeout=0,
+            cloudinit_userdata="#cloud-config\n")
         pings = 0
 
         def fake_execute(*args, **kwargs):
@@ -352,10 +359,11 @@ class TestCloudinitTimeouts:
 
     def test_guest_exec_loop_scales_with_timeout(self, tmp_path: Path):
         # agent answers guest-ping but guest-exec stays blacklisted:
-        # 1 ping + (20s / 5s) == 4 guest-exec probes
+        # 1 ping + (20s / 5s) == 4 guest-exec probes, then the blind wait
+        # of a template without a done marker
         t = _make_template(
             tmp_path, cloudinit_guest_exec_timeout=20,
-            cloudinit_fallback_timeout=0)
+            cloudinit_fallback_timeout=0, cloudinit_userdata="#cloud-config\n")
         exec_probes = 0
 
         def fake_execute(*args, **kwargs):
@@ -408,8 +416,8 @@ class TestVerificationFailureLeavesCleanState:
 
     def test_a_missing_marker_still_shuts_the_vm_down(self, tmp_path: Path):
         t, calls = self._template(tmp_path, cloudinit_done_timeout=1)
-        with patch(self.SLEEP):
-            assert t.verify_and_shutdown() is False
+        with patch(self.SLEEP), pytest.raises(TemplateError):
+            t.verify_and_shutdown()
         assert any(args[0] == "shutdown" for args in calls), \
             "the template VM was left running"
 
@@ -443,6 +451,237 @@ class TestVerificationFailureLeavesCleanState:
         assert DEFAULT_DONE_MARKER not in DEFAULT_USER_DATA.split("runcmd:")[0]
         last_runcmd = DEFAULT_USER_DATA.rstrip().splitlines()[-1]
         assert DEFAULT_DONE_MARKER in last_runcmd, last_runcmd
+
+
+class _Guest:
+    """
+    A template VM's guest agent, as boxman reaches it with ``virsh
+    qemu-agent-command``, on a clock that moves only when boxman sleeps.
+
+    The agent answers from *agent_at* seconds on, allows guest-exec from
+    *exec_at* on (Rocky/RHEL agents refuse it until the box's runcmd
+    restarts them), and the done marker is in the guest from *marker_at*
+    on. None is never.
+    """
+
+    MARKER = "/var/log/done"
+
+    def __init__(self) -> None:
+        self.agent_at: int | None = 0
+        self.exec_at: int | None = 0
+        self.marker_at: int | None = 0
+        self.now = 0
+        self.scripts: dict[int, str] = {}
+        #: (when, what the guest said) for each look for the marker
+        self.looks: list[tuple[int, str]] = []
+
+    def sleep(self, seconds) -> None:
+        self.now += seconds
+
+    def monotonic(self) -> float:
+        return 5000.0 + self.now
+
+    def _by(self, moment: int | None) -> bool:
+        return moment is not None and self.now >= moment
+
+    @property
+    def seen(self) -> bool:
+        """Whether boxman looked for the marker and the guest had it."""
+        return any(said == "MARKER_FOUND" for _when, said in self.looks)
+
+    def answer(self, call) -> Answer:
+        payload = json.loads(call.argv[-1])
+        if not self._by(self.agent_at):
+            return Answer(code=1, stderr=(
+                "error: Guest agent is not responding: QEMU guest agent is "
+                "not connected"))
+        command = payload["execute"]
+        if command == "guest-ping":
+            return Answer(stdout='{"return":{}}')
+        if command == "guest-exec":
+            if not self._by(self.exec_at):
+                return Answer(code=1, stderr=(
+                    "error: internal error: unable to execute QEMU agent "
+                    "command 'guest-exec': Command guest-exec has been "
+                    "disabled: the command is not allowed"))
+            pid = len(self.scripts) + 1
+            self.scripts[pid] = payload["arguments"]["arg"][-1]
+            return Answer(stdout=json.dumps({"return": {"pid": pid}}))
+        assert command == "guest-exec-status", payload
+        script = self.scripts[payload["arguments"]["pid"]]
+        out = ""
+        if script.startswith(f"test -f {self.MARKER} "):
+            out = ("MARKER_FOUND" if self._by(self.marker_at)
+                   else "MARKER_MISSING")
+            self.looks.append((self.now, out))
+        return Answer(stdout=json.dumps({"return": {
+            "exited": True, "exitcode": 0,
+            "out-data": base64.b64encode(out.encode()).decode()}}))
+
+
+@pytest.fixture
+def guest(fake_shell):
+    """A :class:`_Guest` that every ``virsh`` the wait runs is answered by,
+    and whose clock is the one the wait reads and sleeps on."""
+    fake = _Guest()
+    fake_shell.on("virsh", "qemu-agent-command", does=fake.answer)
+    fake_shell.on("virsh", "shutdown")
+    fake_shell.on("virsh", "domstate", stdout="shut off\n")
+    with patch.object(cloudinit_module.time, "sleep", fake.sleep), \
+            patch.object(cloudinit_module.time, "monotonic", fake.monotonic):
+        yield fake
+
+
+class TestADoneMarkerIsAcceptedOnlyOnceSeen:
+    """
+    A template with a ``cloudinit_done_marker`` is accepted only once the
+    marker has been seen in the guest.
+
+    Where the guest could not be looked in -- the agent had not answered,
+    or refused guest-exec, as Rocky/RHEL agents do until the box's runcmd
+    restarts them -- boxman waited ``cloudinit_fallback_timeout`` blind and
+    reported the template created. On 2026-12-12 a Rocky 9 template was
+    shut down that way in the middle of its ``dnf update``: SELinux still
+    enforcing, no ``/admin/.ssh``, and every clone refused ssh.
+    """
+
+    @staticmethod
+    def _template(tmp_path: Path, **overrides) -> CloudInitTemplate:
+        return _make_template(
+            tmp_path, cloudinit_userdata="#cloud-config\n",
+            cloudinit_done_marker=_Guest.MARKER, **overrides)
+
+    def test_guest_exec_refused_for_the_whole_wait_fails_the_template(
+            self, tmp_path: Path, guest, fake_shell):
+        guest.exec_at = None    # the runcmd that allows it never ran
+        t = self._template(tmp_path)
+        with pytest.raises(TemplateError) as failed:
+            t.verify_and_shutdown()
+
+        message = str(failed.value)
+        assert "\n" not in message
+        assert f"done marker {_Guest.MARKER} was not seen" in message
+        assert "the guest agent still refused guest-exec" in message
+        assert "raise cloudinit_done_timeout (now 120s)" in message
+        waited = int(re.search(r"not seen in (\d+)s", message).group(1))
+        # the guest-exec wait, then at least as long as the blind wait was
+        assert waited == guest.now >= 120 + 180
+        assert fake_shell.runs("virsh", "shutdown"), "left running"
+
+    def test_guest_exec_allowed_after_its_wait_is_still_waited_for(
+            self, tmp_path: Path, guest):
+        # a long package update: runcmd allows guest-exec at 250s, after
+        # the 120s guest-exec wait, and writes the marker at 260s
+        guest.exec_at, guest.marker_at = 250, 260
+        t = self._template(tmp_path)
+        assert t.verify_and_shutdown() is True
+        assert guest.seen
+        # taken when it was there, not after a blind wait of its own
+        assert guest.now < 120 + 180
+
+    def test_an_agent_that_never_answers_fails_the_template(
+            self, tmp_path: Path, guest):
+        guest.agent_at = None
+        t = self._template(tmp_path, cloudinit_agent_timeout=10)
+        with pytest.raises(TemplateError,
+                           match="the guest agent did not answer"):
+            t.verify_and_shutdown()
+
+    def test_an_agent_that_answers_late_is_still_waited_for(
+            self, tmp_path: Path, guest):
+        # an agent the box installs from its own package list starts late:
+        # after the 300s agent wait
+        guest.agent_at, guest.marker_at = 320, 330
+        t = self._template(tmp_path)
+        assert t.verify_and_shutdown() is True
+        assert guest.seen
+
+    @pytest.mark.parametrize("done, fallback", [(120, 600), (900, 180)],
+                             ids=["fallback-is-longer", "done-is-longer"])
+    def test_the_poll_is_as_long_as_the_longer_of_the_two_waits(
+            self, tmp_path: Path, guest, done: int, fallback: int):
+        # what the blind wait gave cloud-init is never taken away, and a
+        # raised cloudinit_done_timeout is what the message asks for
+        window = max(done, fallback)
+        guest.exec_at = 120 + window - 40
+        guest.marker_at = guest.exec_at + 10
+        t = self._template(tmp_path, cloudinit_done_timeout=done,
+                           cloudinit_fallback_timeout=fallback)
+        assert t.verify_and_shutdown() is True
+        assert guest.seen
+
+    def test_a_marker_that_never_appears_says_the_file_was_not_there(
+            self, tmp_path: Path, guest):
+        guest.marker_at = None
+        t = self._template(tmp_path)
+        with pytest.raises(TemplateError,
+                           match="guest-exec worked, and the file was not "
+                                 "there; raise cloudinit_done_timeout"):
+            t.verify_and_shutdown()
+
+    def test_without_a_marker_a_refused_guest_exec_still_waits_blind(
+            self, tmp_path: Path, guest):
+        # nothing to look for: today's blind wait, and success after it
+        guest.exec_at = None
+        t = _make_template(tmp_path, cloudinit_userdata="#cloud-config\n")
+        assert t.cloudinit_done_marker is None
+        assert t.verify_and_shutdown() is True
+        assert guest.looks == []
+        assert guest.now == 120 + 180
+
+
+class TestATemplateWhoseMarkerWasNotSeen:
+    """
+    What is left of a template whose cloud-init was not seen to finish.
+
+    Its domain is undefined: ``up``, ``provision`` and ``update`` take a
+    defined template domain as built, skip building it and clone it -- the
+    ssh refusals of 2026-12-12 came from such a clone. Its disk is kept for
+    inspection, and the next build replaces it.
+    """
+
+    @staticmethod
+    def _template(tmp_path: Path, fake_shell, replacing: bool):
+        t = _make_template(tmp_path)
+        TestCreateTemplateSafeguards._stub_success_path(t)
+        t._check_vm_exists = MagicMock(return_value=replacing)
+        t.verify_and_shutdown.side_effect = TemplateError(
+            "the cloud-init done marker /var/log/done was not seen in 311s")
+        fake_shell.on("virt-install")
+        fake_shell.on("virsh", "undefine")
+        return t
+
+    def test_its_domain_is_undefined_and_its_disk_kept(
+            self, tmp_path: Path, fake_shell, captured_logs):
+        t = self._template(tmp_path, fake_shell, replacing=False)
+        with pytest.raises(TemplateError) as failed:
+            t.create_template()
+
+        undefine = fake_shell.ran("virsh", "undefine")
+        assert undefine.argv[-1] == t.template_name
+        assert "--remove-all-storage" not in undefine.argv
+        disk = os.path.join(t.workdir, t.template_name,
+                            f"{t.template_name}.qcow2")
+        assert Path(disk).read_bytes() == b"disk"
+        assert f"disk is kept for inspection at {disk}" in str(failed.value)
+        assert failed.value.__cause__ is t.verify_and_shutdown.side_effect
+        messages = " ".join(r.getMessage() for r in captured_logs.records)
+        assert "created successfully" not in messages
+
+    def test_one_that_replaced_the_old_template_says_none_is_defined(
+            self, tmp_path: Path, fake_shell, captured_logs):
+        t = self._template(tmp_path, fake_shell, replacing=True)
+        fake_shell.on("virsh", "destroy")
+        fake_shell.on("virsh", "domstate", stdout="shut off\n")
+        fake_shell.on("virsh", "list", stdout="")
+        with pytest.raises(TemplateError):
+            t.create_template(force=True)
+
+        assert [call.argv[-1] for call in fake_shell.runs("virsh", "undefine")
+                ] == ["--remove-all-storage", t.template_name]
+        errors = " ".join(r.getMessage() for r in captured_logs.records)
+        assert "was removed before this step" in errors
+        assert "no replacement is defined" in errors
 
 
 class TestAgentCommand:
@@ -831,15 +1070,25 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
 
     def test_a_replacement_that_failed_verification_is_not_called_absent(
             self, tmp_path: Path, captured_logs):
-        """From the review: cloud-init verification failing leaves the new
-        domain defined and shut off for inspection, and create-templates
-        without --force then refuses it -- so "there is no template now"
-        was wrong advice."""
+        """From the review: a replacement whose cloud-init verification
+        failed, and which is still defined -- shut off, because it could not
+        be undefined -- is refused by create-templates without --force, so
+        "there is no template now" was wrong advice."""
         t, template_dir, events = self._forced(tmp_path)
         t.listings = [_result(stdout=f"{t.template_name}\n")]
-        t.verify_and_shutdown.return_value = False
-        with patch(self.SLEEP), shell_answering():
-            assert t.create_template(force=True) is False
+        t.verify_and_shutdown.side_effect = TemplateError("marker not seen")
+        execute = t.virsh.execute.side_effect
+
+        def undefine_refused(cmd, *args, **kwargs):
+            if cmd == "undefine" and "--remove-all-storage" not in args:
+                events.append((cmd, *args))
+                return _result(ok=False, stderr="error: domain is locked")
+            return execute(cmd, *args, **kwargs)
+
+        t.virsh.execute.side_effect = undefine_refused
+        with patch(self.SLEEP), shell_answering(), \
+                pytest.raises(TemplateError, match="could not be undefined"):
+            t.create_template(force=True)
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "was removed" in errors
         assert "kept for inspection" in errors and "--force" in errors
@@ -854,9 +1103,10 @@ class TestAForcedRebuildKeepsTheOldTemplateUntilItCanReplaceIt:
         del t._check_vm_exists   # the real lookup, for both questions
         t.listings = [_result(stdout=f"{t.template_name}\n"),
                       _result(ok=False, stderr="libvirt connection unavailable")]
-        t.verify_and_shutdown.return_value = False
-        with patch(self.SLEEP), shell_answering():
-            assert t.create_template(force=True) is False
+        t.verify_and_shutdown.side_effect = TemplateError("marker not seen")
+        with patch(self.SLEEP), shell_answering(), \
+                pytest.raises(TemplateError):
+            t.create_template(force=True)
         errors = " ".join(r.getMessage() for r in captured_logs.records)
         assert "was removed" in errors
         assert "could not be determined" in errors

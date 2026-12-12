@@ -169,13 +169,21 @@ class ImagesMixin:
 
         force = getattr(cli_args, 'force', False) if cli_args is not None else False
 
-        failed = self._create_templates_impl(requested=requested, force=force)
+        errors: dict[str, TemplateError] = {}
+        failed = self._create_templates_impl(
+            requested=requested, force=force, errors=errors)
         if failed:
+            # the reason goes on the line the run ends with: a cloud-init
+            # that was not seen to finish says there which timeout to raise
+            named = ", ".join(
+                f"{key} ({errors[key]})" if key in errors else key
+                for key in failed)
             raise TemplateError(
-                f"{len(failed)} template(s) could not be created: "
-                f"{', '.join(failed)}")
+                f"{len(failed)} template(s) could not be created: {named}"
+            ) from next(iter(errors.values()), None)
 
-    def _create_templates_impl(self, requested=None, force=False) -> list[str]:
+    def _create_templates_impl(self, requested=None, force=False,
+                               errors=None) -> list[str]:
         """
         Internal implementation for creating template VMs.
 
@@ -187,6 +195,8 @@ class ImagesMixin:
         Args:
             requested: Optional list of template keys to create (None = all).
             force: If True, recreate existing templates.
+            errors: A dict that, when given, is filled with the
+                :class:`TemplateError` that failed a template, by its key.
         """
         cache_conf = self.app_config.get('cache', {}) if self.app_config else {}
         image_cache = ImageCache.from_config(cache_conf)
@@ -287,11 +297,14 @@ class ImagesMixin:
                        if key in tpl_conf},
                 )
                 success = ct.create_template(force=force)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, TemplateError) as exc:
                 # a bad timeout or marker in the template block, a directory
-                # that cannot be made usable, a file the build cannot write:
-                # this template failed, and the others are still built (#238)
+                # that cannot be made usable, a file the build cannot write,
+                # a cloud-init that was not seen to finish: this template
+                # failed, and the others are still built (#238)
                 self.logger.error(f"template '{tpl_key}': {exc}")
+                if isinstance(exc, TemplateError) and errors is not None:
+                    errors[tpl_key] = exc
                 if ct is None and tpl_key in existing_templates:
                     # its build never began, so nothing of it was touched
                     self.logger.error(

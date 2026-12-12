@@ -534,6 +534,116 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
         assert built == ['two']
 
 
+class TestATemplateWhoseCloudInitWasNotSeenToFinish:
+    """
+    A template whose ``cloudinit_done_marker`` was not seen fails with a
+    TemplateError saying what was waited for, for how long, and which
+    timeout to raise. That template fails, the others are still built, and
+    the run ends on that reason -- never on "created successfully", and
+    ``up`` does not go on to clone from it.
+    """
+
+    REASON = ("the cloud-init done marker /var/log/done was not seen in "
+              "311s: the guest agent still refused guest-exec, which the "
+              "template's cloud-init has to allow before the marker can be "
+              "read; raise cloudinit_done_timeout (now 120s) if this "
+              "template's cloud-init needs longer")
+
+    @classmethod
+    def _building(cls, failing: str, built: list):
+        """Stand-ins for the steps that touch libvirt or the template
+        directories, with *failing*'s cloud-init not seen to finish."""
+        from contextlib import ExitStack
+        from unittest.mock import MagicMock
+        from unittest.mock import patch as _patch
+
+        from boxman.exceptions import TemplateError
+
+        unseen = TemplateError(cls.REASON)
+
+        def create_template(template, force=False):
+            built.append(template.template_name)
+            if template.template_name == failing:
+                raise unseen
+            return True
+
+        virsh = MagicMock()
+        virsh.execute.return_value = MagicMock(ok=True, stdout="")
+        stack = ExitStack()
+        stack.enter_context(_patch(
+            "boxman.manager_parts.images.VirshCommand", return_value=virsh))
+        stack.enter_context(_patch(
+            "boxman.manager_parts.images.ImagesMixin._ensure_writable_dir"))
+        stack.enter_context(_patch(
+            "boxman.providers.libvirt.cloudinit.CloudInitTemplate."
+            "create_template", create_template))
+        return stack, unseen
+
+    def test_create_templates_ends_on_the_reason_and_builds_the_others(
+            self, tmp_path: Path):
+        import types
+
+        from boxman.exceptions import TemplateError
+        m = TestOneTemplatesErrorDoesNotEndTheRun._two_templates(tmp_path)
+        built: list = []
+        stack, unseen = self._building('one', built)
+        with stack, pytest.raises(TemplateError) as failed:
+            m.create_templates(
+                types.SimpleNamespace(template_names=None, force=False))
+        assert str(failed.value) == (
+            f"1 template(s) could not be created: one ({self.REASON})")
+        assert failed.value.__cause__ is unseen
+        assert built == ['one', 'two']
+
+    def test_up_does_not_clone_from_it(self, tmp_path: Path):
+        # up, provision and update clone only once ensure_templates_exist
+        # says every template is there
+        m = TestCheckTemplatesForClusters._mgr_with_template(tmp_path)
+        m._provider.vm_exists.return_value = False
+        m.app_config = {'cache': {'enabled': False}}
+        built: list = []
+        stack, _unseen = self._building('rocky-template', built)
+        with stack:
+            assert m.ensure_templates_exist() is False
+        assert built == ['rocky-template']
+
+    def test_the_command_exits_2_on_that_line(
+            self, tmp_path: Path, captured_logs):
+        import logging
+
+        import yaml
+
+        from conftest import _run_cli
+        conf = tmp_path / "conf.yml"
+        conf.write_text(yaml.safe_dump({
+            'version': '1.0',
+            'project': 'demo',
+            'provider': {'libvirt': {'uri': 'qemu:///system',
+                                     'use_sudo': False}},
+            'templates': {'one': {
+                'name': 'one', 'image': str(tmp_path / 'base.qcow2'),
+                'workdir': str(tmp_path / 'templates')}},
+            'clusters': {'cluster_1': {
+                'base_image': 'one', 'workdir': str(tmp_path / 'ws'),
+                'vms': {'node01': {}}}},
+        }))
+        built: list = []
+        stack, _unseen = self._building('one', built)
+        with stack, patch("boxman.manager.BoxmanCache"), \
+                patch("boxman.scripts.app.load_boxman_config",
+                      return_value={'runtime': 'local',
+                                    'cache': {'enabled': False}}):
+            code = _run_cli(["--conf", str(conf), "create-templates"])
+
+        assert code == 2
+        errors = [r.getMessage() for r in captured_logs.records
+                  if r.levelno == logging.ERROR]
+        assert errors[-1] == (
+            f"1 template(s) could not be created: one ({self.REASON})")
+        assert not any("created successfully" in r.getMessage()
+                       for r in captured_logs.records)
+
+
 class TestPreparingTheTemplateDirKeepsTheOldTemplate:
     """
     From the review of #238: before create_template ran, the manager swept
