@@ -27,6 +27,8 @@ def _duck(*leave_out: str) -> object:
         "uri": "",
         "use_sudo": False,
         "update_provider_config": lambda self, new_config: None,
+        "update_provider_config_with_runtime": lambda self: None,
+        "validate_provider_config": lambda self: None,
     }
     for name in leave_out:
         del members[name]
@@ -69,3 +71,17 @@ class TestProviderSessionProtocol:
     @pytest.mark.parametrize("missing", ["provider_config", "uri", "use_sudo"])
     def test_missing_attribute_fails_isinstance(self, missing):
         assert not isinstance(_duck(missing), ProviderSession)
+
+    @pytest.mark.parametrize("missing", ["update_provider_config_with_runtime",
+                                         "validate_provider_config"])
+    def test_missing_hook_fails_isinstance(self, missing):
+        """The manager calls both on every session without asking whether it
+        has them."""
+        assert not isinstance(_duck(missing), ProviderSession)
+
+    @pytest.mark.parametrize("cls", [DockerComposeSession, VirtualBoxSession])
+    def test_a_provider_with_nothing_of_its_own_does_nothing_in_the_hooks(self, cls):
+        session = cls(config={"provider": {cls.provider_key: {"uri": "x"}}})
+        assert session.update_provider_config_with_runtime() is None
+        assert session.validate_provider_config() is None
+        assert session.provider_config == {"uri": "x"}

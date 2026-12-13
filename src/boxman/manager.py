@@ -204,9 +204,10 @@ class BoxmanManager(
         resolved would run virsh on the local host instead of inside the
         runtime container.
         """
+        # every session has it (SessionConfigMixin); one with no runtime
+        # metadata to take does nothing
         for _session in self._get_sessions().values():
-            if hasattr(_session, 'update_provider_config_with_runtime'):
-                _session.update_provider_config_with_runtime()
+            _session.update_provider_config_with_runtime()
 
     def register_session(self, provider_type: str, session: "ProviderSession") -> None:
         """

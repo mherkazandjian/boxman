@@ -809,10 +809,10 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
             sys.exit(2)
         session.manager = manager
         # before any command runs: a bad guest_clock_wait met after a
-        # revert could only be ignored (#275). A ConfigError here is
-        # main()'s clean exit 2.
-        if hasattr(session, 'validate_guest_clock_wait'):
-            session.validate_guest_clock_wait()
+        # revert could only be ignored (#275). Every session has the
+        # check; one with nothing to check does nothing. A ConfigError
+        # here is main()'s clean exit 2.
+        session.validate_provider_config()
         manager.register_session(_ptype, session)
 
 

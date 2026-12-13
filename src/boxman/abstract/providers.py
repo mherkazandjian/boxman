@@ -3,9 +3,12 @@ Protocol that describes what every provider session has.
 
 ``LibVirtSession``, ``VirtualBoxSession`` and ``DockerComposeSession``
 share one thing, the config surface: a mutable ``provider_config``, ``uri``,
-``use_sudo`` and ``update_provider_config``, all four from
+``use_sudo``, ``update_provider_config``, and the two hooks the manager calls
+on every session, ``update_provider_config_with_runtime`` and
+``validate_provider_config``, all from
 :class:`boxman.providers.session_base.SessionConfigMixin`. That is the
-protocol, so code annotated with it type-checks against any session. It is
+protocol, so code annotated with it type-checks against any session, and the
+manager calls the hooks without asking whether a session has them. It is
 structural (duck-typed), not an inheritance contract.
 
 The rest differs by provider and is not here. A provider that manages a
@@ -39,3 +42,8 @@ class ProviderSession(Protocol):
     use_sudo: bool
 
     def update_provider_config(self, new_config: dict[str, Any]) -> None: ...
+
+    # --- hooks the manager calls on every session ---------------------------
+    def update_provider_config_with_runtime(self) -> None: ...
+
+    def validate_provider_config(self) -> None: ...
