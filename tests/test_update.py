@@ -926,7 +926,7 @@ class TestDestroyRemovedVm:
             stdout=('<disks><disk name="disk01" target="vdb" role="data" '
                     'source="/ws/test-vm_disk01.qcow2"/></disks>'))
 
-        assert mgr._vm_disk_records('test-vm') == [DiskRecord(
+        assert mgr._vm_disk_records(mgr.provider, 'test-vm') == [DiskRecord(
             name='disk01', target='vdb', role=ROLE_DATA,
             source='/ws/test-vm_disk01.qcow2')]
 
@@ -940,7 +940,7 @@ class TestDestroyRemovedVm:
             stderr='error: metadata not found: Requested metadata element '
                    'is not present')
 
-        assert mgr._vm_disk_records('test-vm') is None
+        assert mgr._vm_disk_records(mgr.provider, 'test-vm') is None
 
     @patch("boxman.manager_parts.vms.VirshCommand")
     def test_unreadable_vm_disk_records_raise(self, mock_virsh_cls):
@@ -952,7 +952,7 @@ class TestDestroyRemovedVm:
             ok=True, stderr='', stdout='<disks><disk name="x"')
 
         with pytest.raises(ProvisionError):
-            mgr._vm_disk_records('test-vm')
+            mgr._vm_disk_records(mgr.provider, 'test-vm')
 
 
 # ---------------------------------------------------------------------------
