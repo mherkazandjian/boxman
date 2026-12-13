@@ -2605,8 +2605,7 @@ class VMsMixin:
         if any(True for _ in self._answer_targets()):
             self.validate_answer_media(
                 set(self._get_project_vm_names())
-                - set(self._find_all_existing_project_vms())
-                - self._vm_names_left_out())
+                - set(self._find_all_existing_project_vms()))
         dry_run = getattr(cli_args, 'dry_run', False)
         auto_accept = getattr(cli_args, 'yes', False)
         # Deliberately not `auto_accept or ...`: --yes answers the VM-removal
