@@ -1202,7 +1202,7 @@ class SnapshotsMixin:
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            targets.append((full_vm_name, workdir, vm_info))
+            targets.append((cluster_name, full_vm_name, workdir, vm_info))
 
         if not yes and not dry_run:
             self.logger.warning(
@@ -1218,14 +1218,13 @@ class SnapshotsMixin:
                 self.logger.info("aborted")
                 return
 
-        # Phase 1 (#49): snapshot collapse stays on the default session —
-        # it manipulates qcow2 chains via libvirt-specific managers.
-        provider_config = self.provider.provider_config
+        # each VM's chain is collapsed through its own cluster's provider
+        # config (libvirt-specific managers built from it in the worker)
         processes = [
             (full_vm_name, SnapshotsMixin._collapse_one_vm,
-             (provider_config, full_vm_name, workdir, vm_info,
-              target, no_shutdown, dry_run))
-            for full_vm_name, workdir, vm_info in targets
+             (self.session_for_cluster(cluster_name).provider_config,
+              full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
+            for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
             processes, op_label='snapshot collapse')
@@ -1254,11 +1253,13 @@ class SnapshotsMixin:
         """
         from boxman.providers.libvirt.storage import vm_disk_paths
 
-        storage = self.provider.storage  # Phase 1 (#49): storage_df stays on the default session until Phase 3
         rows = []
         snap_mem_total_per_vm: dict[str, int] = {}
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
+            # the VM's own cluster's session, never the default one
+            session = self.session_for_cluster(cluster_name)
+            storage = session.storage
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
             disks = vm_disk_paths(workdir, full_vm_name, vm_info)
             snap_count = storage.count_snapshots(full_vm_name)
@@ -1271,7 +1272,7 @@ class SnapshotsMixin:
             # a hard link).
             images = list(storage.snapshot_memory_files(workdir,
                                                         full_vm_name))
-            recorded = self.provider.snapshot_memory_images(full_vm_name)
+            recorded = session.snapshot_memory_images(full_vm_name)
             if recorded is None:
                 self.logger.warning(
                     f"{full_vm_name}: could not read its snapshots, so its "
@@ -1338,9 +1339,11 @@ class SnapshotsMixin:
         Warns when a VM's disks lack ``discard='unmap'`` — fstrim will succeed
         but nothing will be returned to the host.
         """
-        storage = self.provider.storage  # Phase 1 (#49): storage_trim stays on the default session until Phase 3
         trim_failed: list[str] = []
-        for full_vm_name, _c, _v, _workdir in self._select_vm_targets(cli_args):
+        for full_vm_name, cluster_name, _v, _workdir in (
+                self._select_vm_targets(cli_args)):
+            # the VM's own cluster's session, never the default one
+            storage = self.session_for_cluster(cluster_name).storage
             if not storage.is_running(full_vm_name):
                 self.logger.warning(
                     f"skip trim: vm {full_vm_name} is not running")
@@ -1472,18 +1475,20 @@ class SnapshotsMixin:
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            targets.append((full_vm_name, workdir, vm_info))
+            targets.append((cluster_name, full_vm_name, workdir, vm_info))
         method = getattr(cli_args, 'method', 'auto')
         drop_snapshots = getattr(cli_args, 'drop_snapshots', False)
         no_shutdown = getattr(cli_args, 'no_shutdown', False)
         dry_run = getattr(cli_args, 'dry_run', False)
 
-        provider_config = self.provider.provider_config  # Phase 1 (#49): storage_compact stays on the default session until Phase 3
+        # each VM through its own cluster's provider config, never the
+        # default session's (docker-compose's, when it is named first)
         processes = [
             (full_vm_name, SnapshotsMixin._compact_one_vm,
-             (provider_config, full_vm_name, workdir, vm_info,
+             (self.session_for_cluster(cluster_name).provider_config,
+              full_vm_name, workdir, vm_info,
               method, drop_snapshots, no_shutdown, dry_run))
-            for full_vm_name, workdir, vm_info in targets
+            for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
             processes, op_label='storage compact')
