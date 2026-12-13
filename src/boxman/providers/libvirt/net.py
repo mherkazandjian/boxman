@@ -1959,7 +1959,7 @@ class NetworkInterface:
 
     def add_interface(self,
                       network_source: str,
-                      link_state: str = 'active',
+                      link_state: str = 'up',
                       mac_address: str | None = None,
                       model: str = 'virtio',
                       source_type: str = 'network') -> bool:
@@ -1968,7 +1968,8 @@ class NetworkInterface:
 
         Args:
             network_source: Name of the network to attach to
-            link_state: State of the link ('active' or 'inactive')
+            link_state: State of the link: 'up' (the default, libvirt's
+                own) or 'down'
             mac_address: Optional MAC address for the interface
             model: NIC model (default: virtio)
             source_type: ``'network'`` (libvirt-managed network, default) or
@@ -2033,6 +2034,10 @@ class NetworkInterface:
         """
         Configure a network interface from configuration.
 
+        ``network_source`` is required: the manager refuses an adapter
+        without it before anything is made. ``link_state`` may be left out,
+        and the link is then up, as libvirt's is with no ``<link>``.
+
         Args:
             adapter_config: Dictionary with network adapter configuration
 
@@ -2040,7 +2045,7 @@ class NetworkInterface:
             True if successful, False otherwise
         """
         network_source = adapter_config['network_source']
-        link_state = adapter_config['link_state']
+        link_state = adapter_config.get('link_state', 'up')
         mac_address = adapter_config.get('mac', None)
         model = adapter_config.get('model', 'virtio')
         source_type = adapter_config.get('source_type', 'network')

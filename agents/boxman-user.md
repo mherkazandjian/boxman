@@ -256,10 +256,10 @@ clusters:
           - { name: installer, source: /iso/ubuntu.iso }   # machine type has
         network_adapters:
           - name: adapter_1              # decorative label
-            link_state: 'up'
+            link_state: 'up'             # optional: 'up' (default) or 'down'
             network_source: <network_name | shared_network_name>
-                                         # also '<cluster>::<network>' or
-                                         # '<project>::<cluster>::<network>'
+                                         # required; also '<cluster>::<network>'
+                                         # or '<project>::<cluster>::<network>'
             mac: '52:54:00:...'          # optional, for cloud-init MAC matches
             is_global: True              # bypass cluster/project namespacing
 
@@ -292,7 +292,10 @@ tasks:
 on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
 (networks are always autostarted); `network_adapters[].name`. Real per-network
 control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
-`is_global`.
+`is_global`. An adapter without `network_source` (or written `network:`) is
+refused by `up`, `provision` and `update` before anything is made, in one line
+that names the VM and the adapter (`c1.vms.vm01.network_adapters[0] has no
+network_source …`), exit 2.
 
 **containerlab startup configs.** boxman renders a `startup-config:` that ends
 in `.j2` through Jinja and gives containerlab the rendered file.
@@ -373,7 +376,7 @@ template time:
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
 | `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. |
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
-| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`. |
+| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
 | `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
@@ -462,9 +465,12 @@ read the generated `ssh_config`.
   `workspace.ansible_config: conf/my.cfg` has basename `my.cfg`, which is not
   in the preserve list and **will be clobbered**.
 
-If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*,
-`env.sh` is in the wrong place: move it from `cluster.files` to
-`workspace.files`, or set `workspace.env_file:` to where it actually lands.
+If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
+(one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
+there is no `env.sh` yet, so run `boxman up`; after one, `env.sh` is in the
+wrong place: move it from `cluster.files` to `workspace.files`, or set
+`workspace.env_file:` to where it actually lands. A name with shell
+metacharacters, or an id `boxman ps` does not show, ends the same way.
 
 ---
 
@@ -1462,10 +1468,11 @@ cloud-init that does not match by MAC; or no DHCP client running at all. Fix
 the template — install `qemu-guest-agent`, add match-by-MAC config — and
 recreate it.
 
-### `boxman ssh` raises "GATEWAYHOST is not set in the workspace environment"
+### `boxman ssh` says "GATEWAYHOST is not set in the workspace environment"
 
-`env.sh` is not where the loader looks. Move it to `workspace.files`, or set
-`workspace.env_file:`.
+Before the first `up` there is no `env.sh`: name a VM, or run `boxman up`.
+After one, `env.sh` is not where the loader looks. Move it to
+`workspace.files`, or set `workspace.env_file:`.
 
 ### `ssh node01` (bare) → "Could not resolve hostname"
 
@@ -1704,8 +1711,10 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 
 - `boxman conf | less` — exactly what boxman parsed.
 - `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
-  (`list`, `ps`, `conf`) prints only the JSON document on stdout; its log
-  lines, warnings and errors go to stderr, so read the exit code for failure.
+  (`list`, `ps`, `conf`, `snapshot log`) prints only the JSON document on
+  stdout, an empty one when there is nothing to show (`snapshot log --json`
+  with no snapshot prints `[]`); its log lines, warnings and errors go to
+  stderr, so read the exit code for failure.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.

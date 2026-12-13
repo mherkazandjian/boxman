@@ -724,6 +724,52 @@ class ImagesMixin:
                     f"only an ISO-boot VM has an install for it to belong to")
         return problems
 
+    def _network_adapter_problems(self) -> list[str]:
+        """
+        The ``network_adapters`` entries no VM can be given, each naming its
+        VM and adapter.
+
+        An adapter is attached to the network its ``network_source`` names,
+        and there is no network to fall back on. One without it passed every
+        check, and each VM it was on failed with a ``KeyError`` once it had
+        been cloned. ``link_state`` may be left out: the link is then up.
+        """
+        problems = []
+        for cluster_name, cluster in (self.config.get('clusters') or {}).items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                adapters = (vm_info or {}).get('network_adapters')
+                if adapters is None:
+                    continue
+                loc = f"{cluster_name}.vms.{vm_name}.network_adapters"
+                if not isinstance(adapters, list):
+                    problems.append(
+                        f"{loc} must be a list of adapters, "
+                        f"got {type(adapters).__name__}")
+                    continue
+                for i, adapter in enumerate(adapters):
+                    where = f"{loc}[{i}]"
+                    if not isinstance(adapter, dict):
+                        problems.append(
+                            f"{where} must be a mapping with a "
+                            f"network_source, got {adapter!r}")
+                        continue
+                    if adapter.get('name'):
+                        where += f" ('{adapter['name']}')"
+                    source = adapter.get('network_source')
+                    if isinstance(source, str) and source.strip():
+                        continue
+                    if source not in (None, '') and not isinstance(source, str):
+                        problems.append(
+                            f"{where} has network_source {source!r}, which "
+                            f"is not a network's name")
+                        continue
+                    problems.append(
+                        f"{where} has no network_source, the network it "
+                        f"attaches to"
+                        + (" (the key is network_source, not network)"
+                           if 'network' in adapter else ""))
+        return problems
+
     def validate_direct_boot_config(self) -> None:
         """
         Check what can be checked from the configuration alone, before the
@@ -737,12 +783,20 @@ class ImagesMixin:
         virt-install" held solely for a project that needed no template work
         (#171 A3).
 
+        Every VM's ``network_adapters`` are checked here too: an adapter
+        without a ``network_source`` used to fail its VM after the clone.
+
         Raises:
             ConfigError: naming every offending VM at once.
         """
         shape = self._iso_shape_problems()
         if shape:
             raise ConfigError("invalid ISO configuration: " + "; ".join(shape))
+
+        adapters = self._network_adapter_problems()
+        if adapters:
+            raise ConfigError(
+                "invalid network adapter configuration: " + "; ".join(adapters))
 
         bad = []
         adapter_macs = self._adapter_mac_index()

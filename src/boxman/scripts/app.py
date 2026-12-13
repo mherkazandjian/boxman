@@ -539,8 +539,9 @@ def _main():
     # (`boxman list --json | jq`), and the logger writes to stdout too: from
     # here to the end of the command, the error main() reports included, it
     # writes to stderr instead. 'ps --json' logs nothing at all, from the
-    # first step of its setup to the end of the listing.
-    as_json = getattr(args, 'json', False)
+    # first step of its setup to the end of the listing. 'snapshot log'
+    # keeps its flag under another name.
+    as_json = getattr(args, 'json', False) or getattr(args, 'as_json', False)
     if as_json:
         to_stderr()
     quiet = (suppressed() if args.handler == 'ps' and as_json

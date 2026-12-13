@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pytest
 
+from boxman.exceptions import ConfigError
 from boxman.task_runner import SAFE_NAME_RE, TaskRunner, _validate_safe_name
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answering
@@ -107,9 +108,10 @@ class TestSshToHostGuard:
         return runner
 
     def test_malicious_vm_name_raises_before_subprocess(self):
+        # a ConfigError, which main() reports in one line (exit 2)
         runner = self._runner()
         with FakeShell() as shell:
-            with pytest.raises(ValueError, match="unsafe"):
+            with pytest.raises(ConfigError, match="unsafe"):
                 runner.ssh_to_host("vm01; rm -rf /")
         # The shell was never invoked
         assert shell.calls == []

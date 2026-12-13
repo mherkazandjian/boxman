@@ -24,12 +24,17 @@ import yaml
 from jinja2 import Environment
 
 from boxman import log
-from boxman.exceptions import ProvisionError
+from boxman.exceptions import ProvisionError, RuntimeUnavailable
 from boxman.utils.shell import run
 
 
-class ContainerlabNotInstalled(RuntimeError):  # noqa: N818 - public API name, renaming is a breaking change
-    """Raised when the ``containerlab`` binary or Docker isn't available."""
+class ContainerlabNotInstalled(RuntimeUnavailable, RuntimeError):  # noqa: N818 - public API name, renaming is a breaking change
+    """Raised when the ``containerlab`` binary or Docker isn't available.
+
+    A :class:`~boxman.exceptions.RuntimeUnavailable`, so ``main()`` reports
+    it in one line with exit 2 rather than a traceback; still a
+    ``RuntimeError``, for a caller that catches it as one.
+    """
 
 
 INSTALL_HINT = (
