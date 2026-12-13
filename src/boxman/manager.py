@@ -24,7 +24,7 @@ from boxman.manager_parts.storage_pools import StoragePoolsMixin
 from boxman.manager_parts.vms import VMsMixin
 from boxman.manager_parts.workspace import WorkspaceMixin
 from boxman.netlab import ContainerlabManager
-from boxman.providers import merge_provider_configs, primary_provider_type
+from boxman.providers import merge_provider_configs, primary_provider_type, provider_spec
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import RuntimeBase, create_runtime
 from boxman.utils.jinja_env import create_jinja_env
@@ -241,6 +241,24 @@ class BoxmanManager(
         """
         cluster = ((self.config or {}).get('clusters') or {}).get(cluster_name) or {}
         return cluster.get('provider') or primary_provider_type(self.config)
+
+    def cluster_can(self, cluster_name: str, capability: str) -> bool:
+        """
+        Whether the provider of *cluster_name* has *capability*
+        (:attr:`boxman.providers.ProviderSpec.capabilities`).
+
+        What a loop over the clusters asks before it hands one to a
+        session method that only some providers have. A fact of the
+        provider's spec, not of the session that was built: never probe
+        a session with ``hasattr`` for it.
+
+        Args:
+            cluster_name: The cluster name as it appears under
+                ``clusters:`` in the project config.
+            capability: One of :data:`boxman.providers.CAPABILITIES`.
+        """
+        spec = provider_spec(self.provider_type_for_cluster(cluster_name))
+        return spec is not None and capability in spec.capabilities
 
     def _has_libvirt_clusters(self) -> bool:
         """

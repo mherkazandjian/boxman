@@ -191,10 +191,15 @@ class TestAttachedGuestsAreNeverDisconnected:
         mgr.provider.remove_network.assert_not_called()
 
     def test_a_provider_that_cannot_report_attachments_blocks_removal(self):
+        """A project whose provider keeps no networks (VirtualBox's) has no
+        session to ask what is attached: an unknown, not an empty list."""
         mgr = self._orphaned()
-        del mgr.provider.network_attached_domains
+        mgr.config["provider"] = {"virtualbox": {}}
+        assert mgr._attached_domains(f"{PREFIX}gone") == (
+            [], "the provider does not report attachments")
         results = mgr._prune_orphaned_networks(prune=True)
         assert results == {f"{PREFIX}gone": "failed"}
+        mgr.provider.network_attached_domains.assert_not_called()
         mgr.provider.remove_network.assert_not_called()
 
 
@@ -242,10 +247,17 @@ class TestTheModeComesFromTheLiveNetwork:
         mgr.cache.unregister_network.assert_not_called()
 
     def test_a_provider_without_a_live_definition_stops_the_removal(self):
+        """No session keeps the project's networks (VirtualBox's provider
+        has none): the forward mode is unknown, so nothing is removed."""
         mgr = self._orphaned()
-        del mgr.provider.live_network_state
-        results = mgr._prune_orphaned_networks(prune=True)
-        assert results == {f"{PREFIX}gone": "failed"}
+        mgr.config["provider"] = {"virtualbox": {}}
+        cached = mgr.cache.projects[PROJECT]["networks"][f"{PREFIX}gone"]
+        assert mgr._orphan_teardown_info(f"{PREFIX}gone", cached) is None
+        mgr.provider.live_network_state.assert_not_called()
+        assert any("cannot report its live definition" in str(call)
+                   for call in mgr.logger.error.call_args_list)
+        assert mgr._prune_orphaned_networks(prune=True) == {
+            f"{PREFIX}gone": "failed"}
         mgr.provider.remove_network.assert_not_called()
 
     def test_a_definition_without_a_forward_mode_stops_the_removal(self):

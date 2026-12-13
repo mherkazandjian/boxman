@@ -10,7 +10,7 @@ from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
 from boxman.netlab import shared_bridges
-from boxman.providers import provider_spec
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt import net_reconcile
 
 
@@ -60,22 +60,34 @@ class NetworksMixin:
         docker-compose cluster's are Docker's, which ``docker compose``
         makes; a libvirt network of that name would be a stray.
         """
-        spec = provider_spec(self.provider_type_for_cluster(cluster_name))
-        return spec is not None and 'networks' in spec.capabilities
+        return self.cluster_can(cluster_name, 'networks')
 
     def _networks_session(self):
         """
         The session of the project's networks as a whole: the one the
         clusters with networks (:meth:`_has_networks`) share. It removes the
         networks dropped from the config, which belong to no cluster any
-        more, and says whether there is reconciling to do at all. Not the
-        default session: on a project that names docker-compose first under
-        ``provider:``, that one has no networks, and the libvirt clusters'
-        networks were left alone.
+        more. Not the default session: on a project that names
+        docker-compose first under ``provider:``, that one has no networks,
+        and the libvirt clusters' networks were left alone.
+
+        Returns:
+            That session, or None when no session keeps the project's
+            networks: there is no reconciling to do at all. With no cluster
+            whose provider has ``networks`` (or with clusters of more than
+            one such provider), it is the default session when the
+            project's own provider has ``networks``, which is how a project
+            of docker-compose clusters with no ``provider:`` section, whose
+            default session is libvirt's, still has the networks it once
+            provisioned reported.
         """
-        return self._shared_session(
+        session = self._shared_session(
             [name for name in (self.config.get('clusters') or {})
              if self._has_networks(name)])
+        if session is not self.provider:
+            return session
+        spec = provider_spec(primary_provider_type(self.config))
+        return session if spec is not None and 'networks' in spec.capabilities else None
 
     def reconcile_networks(self,
                            dry_run: bool = False,
@@ -115,7 +127,7 @@ class NetworksMixin:
             ``updated``, ``recreated``, ``skipped``, ``failed`` or
             ``removed``.
         """
-        if not hasattr(self._networks_session(), 'plan_network'):
+        if self._networks_session() is None:
             self.logger.debug(
                 "provider does not support network reconciliation, skipping")
             return {}
@@ -229,7 +241,7 @@ class NetworksMixin:
         even though it is being fixed here and now.
         """
         outcomes: dict[str, str] = {}
-        if not hasattr(self._networks_session(), 'reconcile_network_isolation'):
+        if self._networks_session() is None:
             return outcomes
 
         for cluster_name, cluster in self.config['clusters'].items():
@@ -437,7 +449,7 @@ class NetworksMixin:
         """
         # a network dropped from the config is no cluster's any more
         session = self._networks_session()
-        if not hasattr(session, 'network_attached_domains'):
+        if session is None:
             return [], 'the provider does not report attachments'
         try:
             return list(session.network_attached_domains(full_name)), None
@@ -501,8 +513,10 @@ class NetworksMixin:
                 f"Its cache entry is kept, so it is reported again on the "
                 f"next run.")
 
+        # None, or a session whose provider has networks, which answers
+        # both questions below
         session = self._networks_session()
-        if not hasattr(session, 'live_network_state'):
+        if session is None:
             refuse("the provider cannot report its live definition, so its "
                    "forward mode is unknown")
             return None
@@ -545,10 +559,6 @@ class NetworksMixin:
             if not bridge:
                 refuse("it was a routed network and no bridge is recorded "
                        "for it, so its isolation rules cannot be found")
-                return None
-            if not hasattr(session, 'network_bridges'):
-                refuse(f"the provider cannot say whether another network "
-                       f"now holds bridge {bridge}")
                 return None
             try:
                 holders = sorted(name for name, held in
