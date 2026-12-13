@@ -59,8 +59,9 @@ class ImagesMixin:
         :param manager: The instance of the BoxmanManager
         :param cli_args: The parsed arguments from the cli
         """
-        # Phase 1 (#49): stays on the default session — import-image is a
-        # single-provider flow (the type comes from the manifest / CLI).
+        # The default session, and rightly: import-image has no project and
+        # no cluster. Its one session is built for the provider named with
+        # --provider or by the manifest.
         self.provider.import_image(
             manifest_uri=cli_args.manifest_uri,
             vm_name=cli_args.vm_name,
@@ -122,8 +123,11 @@ class ImagesMixin:
         Raises:
             ProvisionError: on any of those.
         """
-        session = self.provider  # Phase 1 (#49): single-VM PXE flow stays on the default session until Phase 3
         vm_name = cli_args.vm
+        # the session of the VM's cluster; a domain the config does not have
+        # gets the one the VM clusters share (session_for_vm), not the
+        # default session, which may be docker-compose's
+        session = self.session_for_vm(vm_name)
 
         self.logger.info(f"setting boot order to [network, hd] for '{vm_name}'")
         if not session.set_boot_order(vm_name, ['network', 'hd']):
@@ -1533,16 +1537,22 @@ class ImagesMixin:
             # also map by the key itself in case base_image uses the key
             tpl_name_to_key[tpl_key] = tpl_key
 
-        # collect which templates are referenced by clusters or individual VMs
+        # collect which templates are referenced by clusters or individual
+        # VMs, and the first cluster that clones from each
         needed_template_keys: set = set()
-        for _cluster_name, cluster in self.config.get('clusters', {}).items():
+        template_users: dict[str, str] = {}
+        for cluster_name, cluster in self.config.get('clusters', {}).items():
             base_image = cluster.get('base_image', '')
             if base_image in tpl_name_to_key:
                 needed_template_keys.add(tpl_name_to_key[base_image])
+                template_users.setdefault(
+                    tpl_name_to_key[base_image], cluster_name)
             for _vm_name, vm_info in cluster.get('vms', {}).items():
                 vm_base = vm_info.get('base_image', '')
                 if vm_base and vm_base in tpl_name_to_key:
                     needed_template_keys.add(tpl_name_to_key[vm_base])
+                    template_users.setdefault(
+                        tpl_name_to_key[vm_base], cluster_name)
 
         if not needed_template_keys:
             return True  # no cluster uses a template as base_image
@@ -1554,13 +1564,17 @@ class ImagesMixin:
             tpl_conf = templates[tpl_key]
             tpl_vm_name = tpl_conf.get('name', tpl_key)
 
-            # ask the provider if the VM exists
-            # Phase 1 (#49): template management stays on the default
-            # session — templates are project-level and libvirt-only.
+            # ask the provider if the VM exists: the session of a cluster
+            # that clones from it, whose provider the template is a VM of.
+            # Not the default session: on a project that names
+            # docker-compose first under provider:, that one could answer
+            # neither question, and a template whose disk is gone was taken
+            # for a sound one.
+            session = self.session_for_cluster(template_users[tpl_key])
             exists = False
-            if self.provider is not None and hasattr(self.provider, 'vm_exists'):
-                exists = self.provider.vm_exists(tpl_vm_name)
-            elif self.provider is not None:
+            if hasattr(session, 'vm_exists'):
+                exists = session.vm_exists(tpl_vm_name)
+            else:
                 # fallback: try virsh list
                 try:
                     result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
@@ -1577,10 +1591,9 @@ class ImagesMixin:
                 # rebuild via the existing force-recreate path which already
                 # does destroy + undefine --remove-all-storage on its own.
                 disks_ok = True
-                if (self.provider is not None
-                        and hasattr(self.provider, 'template_disks_present')):
+                if hasattr(session, 'template_disks_present'):
                     try:
-                        disks_ok = self.provider.template_disks_present(tpl_vm_name)
+                        disks_ok = session.template_disks_present(tpl_vm_name)
                     except Exception as exc:
                         self.logger.warning(
                             f"could not verify template '{tpl_vm_name}' disks: {exc}")
