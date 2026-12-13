@@ -194,30 +194,44 @@ to `manager_parts/vms.py` and the function name instead.
    - when no selected cluster's provider has the capability it raises
      `CapabilityError`: one line naming the sub-command, the capability and
      each selected cluster with its provider; exit 2, nothing run;
-   - when a cluster without it has a VM among `_select_vm_targets(args)`,
-     the handler would work on that VM, so this is a `CapabilityError` too:
-     the line names the cluster and the flags this sub-command has to leave
-     it out (`--vms`, `--cluster`, read from `args`), or says it has none;
-   - otherwise the handler runs, after one warning for each selected cluster
-     without it: a docker-compose cluster, which that selector always leaves
-     out, or a VM cluster none of whose VMs `--vms` named.
+   - when `--vms` names VMs and every one of them is in a cluster without
+     it, nothing would be acted on: the same line, naming those clusters;
+   - otherwise each selected cluster without it gets one warning (`… does
+     not have: skipped`) and is left out (`BoxmanManager.leave_out`), and
+     the handler acts on the rest.
+
+   A cluster left out is out of the handler's work on VMs:
+   `_select_vm_targets(args)` and `_vm_clusters` do not hand it on (pass
+   `with_left_out=True` to ask which VMs the flags *name*), and `update`
+   neither adds nor changes its VMs, which stay expected, so none is taken
+   for a VM removed from the config. A handler that walks the clusters some
+   other way must skip `manager._clusters_left_out` too.
 
    It asks the specs, never the sessions: a docker-compose project with no
    `provider:` section has a libvirt session too. `--cluster` selects one
-   cluster, otherwise all are selected; `--vms` does not change which
-   clusters are. The message names the sub-command by the words it was typed
-   in, which the parser keeps as `args.command` and `args.subcommand`: give
-   a new group of sub-commands `dest='subcommand'`. Do not probe a session
-   with `hasattr` for what a verb needs, and do not gate a verb that does
-   real work for a provider that lacks the name: split the capability
-   instead, as `snapshot-chains` is split from `snapshots`.
-   `tests/test_capabilities.py` pins the names, what each provider has, and
-   which verbs need what.
+   cluster, `pxe-boot --vm` the one its domain is in (the VM clusters for a
+   domain the config does not have), otherwise all are selected; `--vms`
+   does not change which clusters are. The message names the sub-command by
+   the words it was typed in, which the parser keeps as `args.command` and
+   `args.subcommand`: give a new group of sub-commands `dest='subcommand'`.
+   Do not gate a verb that does real work for a provider that lacks the
+   name: split the capability instead, as `snapshot-chains` is split from
+   `snapshots`. `tests/test_capabilities.py` pins the names, what each
+   provider has, and which verbs need what; `tests/test_left_out_clusters.py`
+   what a cluster left out is spared.
 
-   A capability is also what a loop over the clusters asks before it works
-   on one: `reconcile_networks` walks only the clusters whose provider has
-   `networks` (`NetworksMixin._has_networks`), so a docker-compose
-   cluster's `networks:`, which are Docker's, get no libvirt network.
+   **Capabilities, not probes.** A capability is also what code asks before
+   it hands a cluster to a session method only some providers have:
+   `manager.cluster_can(cluster, capability)` (`_vm_can` for a full VM
+   name), which reads the spec. `reconcile_networks` walks only the
+   clusters whose provider has `networks` (`_has_networks`), and
+   `_networks_session()` is None when no session keeps the project's
+   networks; the template check asks only clusters with `images`; the
+   managed-save refusals skip a VM without `snapshots`; install-only media
+   are ejected only where the provider has `install-media`. Never ask a
+   session with `hasattr`/`getattr` whether it has a method: there is no
+   such probe left in `src/` outside `providers/`, and a `MagicMock`
+   session answers yes to every one.
 3. Implement `<name>(self, cli_args)` on the right mixin.
 4. If the verb touches VMs, select them with `_select_vm_targets(cli_args)` so
    `--vms` / `--cluster` behave consistently. Do not re-implement the filter.
@@ -232,7 +246,11 @@ to `manager_parts/vms.py` and the function name instead.
 
 Build the session on `SessionConfigMixin`, which gives it the config surface:
 that is all the `ProviderSession` protocol (`abstract/providers.py`) asks of a
-session, so none needs a method that only raises to satisfy it. The rest
+session, so none needs a method that only raises to satisfy it. The surface
+includes two hooks the manager calls on every session without asking:
+`update_provider_config_with_runtime()` and `validate_provider_config()`,
+no-ops unless the provider overrides them (libvirt checks its
+`guest_clock_wait` values in the second, before any command runs). The rest
 follows from how the provider manages a cluster: one VM at a time, like
 libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
 `destroy_vm` and the rest); as a whole, like docker-compose, means the cluster
