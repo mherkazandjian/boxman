@@ -462,9 +462,12 @@ read the generated `ssh_config`.
   `workspace.ansible_config: conf/my.cfg` has basename `my.cfg`, which is not
   in the preserve list and **will be clobbered**.
 
-If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*,
-`env.sh` is in the wrong place: move it from `cluster.files` to
-`workspace.files`, or set `workspace.env_file:` to where it actually lands.
+If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
+(one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
+there is no `env.sh` yet, so run `boxman up`; after one, `env.sh` is in the
+wrong place: move it from `cluster.files` to `workspace.files`, or set
+`workspace.env_file:` to where it actually lands. A name with shell
+metacharacters, or an id `boxman ps` does not show, ends the same way.
 
 ---
 
@@ -1462,10 +1465,11 @@ cloud-init that does not match by MAC; or no DHCP client running at all. Fix
 the template — install `qemu-guest-agent`, add match-by-MAC config — and
 recreate it.
 
-### `boxman ssh` raises "GATEWAYHOST is not set in the workspace environment"
+### `boxman ssh` says "GATEWAYHOST is not set in the workspace environment"
 
-`env.sh` is not where the loader looks. Move it to `workspace.files`, or set
-`workspace.env_file:`.
+Before the first `up` there is no `env.sh`: name a VM, or run `boxman up`.
+After one, `env.sh` is not where the loader looks. Move it to
+`workspace.files`, or set `workspace.env_file:`.
 
 ### `ssh node01` (bare) → "Could not resolve hostname"
 

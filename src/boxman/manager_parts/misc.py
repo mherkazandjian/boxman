@@ -267,13 +267,13 @@ class MiscMixin:
         - A VM name (returned as-is)
 
         Raises:
-            ValueError: If the numeric id is out of range.
+            ConfigError: If the numeric id is out of range.
         """
         if identifier.isdigit():
             vm_list = self._get_vm_list()
             idx = int(identifier)
             if idx < 0 or idx >= len(vm_list):
-                raise ValueError(
+                raise ConfigError(
                     f"VM id {idx} out of range (0-{len(vm_list) - 1})"
                 )
             cluster_name, vm_name, _ = vm_list[idx]
