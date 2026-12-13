@@ -6,8 +6,8 @@ One compose project per cluster (ADR-001). Unlike the libvirt session
 this session exposes **coarse per-cluster** lifecycle methods that the
 manager dispatches a whole cluster to — because docker-compose is
 declarative and cluster-scoped (one ``docker compose up --wait`` per
-cluster, D1/D5). It has none of libvirt's per-VM or network methods but
-``clone_vm``, which refuses: see its docstring for when it is asked.
+cluster, D1/D5). It has none of libvirt's per-VM or network methods: the
+manager gives a VM cluster's work to that cluster's own session.
 """
 
 from __future__ import annotations
@@ -1084,26 +1084,6 @@ class DockerComposeSession(SessionConfigMixin):
                 f"'docker-compose' runtime is libvirt-in-a-container and is a "
                 f"different setting — see doc/docker-compose-provider/config-schema.md."
             )
-
-    # -- the one per-VM method, which only refuses --
-
-    def clone_vm(self, new_vm_name: str, src_vm_name: str, info: dict[str, Any], workdir: str) -> bool:
-        """Refuse: a docker-compose cluster has no VMs to clone.
-
-        The manager creates the VMs of a VM cluster with the project's
-        default session, which is the session of the first provider its
-        ``provider:`` section names. Where that is docker-compose, beside a
-        libvirt cluster, this is what ``provision``, ``up`` and ``update``
-        ask to create that cluster's VMs, and this refusal is what they say.
-        Without the method they still exit 2, but on a line that names an
-        ``AttributeError``.
-        """
-        raise ProvisionError(
-            "DockerComposeSession.clone_vm() is not supported — the "
-            "docker-compose provider is cluster-scoped; the manager drives "
-            "it through the per-cluster lifecycle (up_cluster/down_cluster/"
-            "destroy_cluster), not per-box VM methods."
-        )
 
 
 def _format_ports(publishers: Any) -> str:

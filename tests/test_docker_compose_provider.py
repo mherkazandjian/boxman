@@ -15,9 +15,9 @@ cover four seams:
 - :class:`ComposeRunner` — the exact ``docker compose`` command strings and
   the preflight / failure error paths (``boxman.utils.shell.run`` mocked).
 - :class:`DockerComposeSession` — satisfies the ``ProviderSession`` protocol,
-  the coarse per-cluster methods drive the runner correctly, it has no
-  per-VM method but ``clone_vm``, which refuses, and the ``runtime: local``
-  guardrail fires.
+  the coarse per-cluster methods drive the runner correctly, it has none of
+  libvirt's per-VM methods, ``clone_vm`` among them, and the
+  ``runtime: local`` guardrail fires.
 - Manager dispatch — ``_vm_clusters`` / ``_compose_clusters`` partition a
   mixed config and the coarse ``*_compose_clusters`` helpers route each dc
   cluster to its session (libvirt clusters untouched).
@@ -1360,14 +1360,8 @@ class TestDockerComposeSession:
         with pytest.raises(ConfigError, match=r"requires runtime 'local'"):
             session.up_cluster("stack", {"workdir": "/wd"})
 
-    def test_clone_vm_refuses(self):
-        """The one per-VM method it has. A ProvisionError, so the CLI ends
-        it as one line and exit 2."""
-        with pytest.raises(ProvisionError, match=r"cluster-scoped"):
-            self._session().clone_vm("new", "src", {}, "/wd")
-
     @pytest.mark.parametrize("method", [
-        "start_vm", "destroy_vm", "define_network", "destroy_network",
+        "clone_vm", "start_vm", "destroy_vm", "define_network", "destroy_network",
         "remove_network", "snapshot_take", "snapshot_restore",
         "snapshot_delete", "snapshot_list"])
     def test_has_no_other_per_vm_method(self, method):
