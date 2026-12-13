@@ -256,10 +256,10 @@ clusters:
           - { name: installer, source: /iso/ubuntu.iso }   # machine type has
         network_adapters:
           - name: adapter_1              # decorative label
-            link_state: 'up'
+            link_state: 'up'             # optional: 'up' (default) or 'down'
             network_source: <network_name | shared_network_name>
-                                         # also '<cluster>::<network>' or
-                                         # '<project>::<cluster>::<network>'
+                                         # required; also '<cluster>::<network>'
+                                         # or '<project>::<cluster>::<network>'
             mac: '52:54:00:...'          # optional, for cloud-init MAC matches
             is_global: True              # bypass cluster/project namespacing
 
@@ -292,7 +292,10 @@ tasks:
 on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
 (networks are always autostarted); `network_adapters[].name`. Real per-network
 control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
-`is_global`.
+`is_global`. An adapter without `network_source` (or written `network:`) is
+refused by `up`, `provision` and `update` before anything is made, in one line
+that names the VM and the adapter (`c1.vms.vm01.network_adapters[0] has no
+network_source …`), exit 2.
 
 **containerlab startup configs.** boxman renders a `startup-config:` that ends
 in `.j2` through Jinja and gives containerlab the rendered file.

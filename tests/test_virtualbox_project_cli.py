@@ -51,7 +51,7 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
 """
 
 #: the line a refused operation ends in

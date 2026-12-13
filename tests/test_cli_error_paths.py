@@ -16,6 +16,11 @@ and exit 1, and it does not log an error and exit 0.
 * ``boxman snapshot log --json`` with no snapshot printed nothing, which is
   not JSON: it prints ``[]``, the list of rows with no row in it. What it
   logs goes to stderr, as every ``--json`` mode's does.
+* A network adapter without ``network_source`` passed every check, and
+  ``up``, ``provision`` and ``update`` failed each VM it was on with a
+  ``KeyError`` once the VM had been cloned. It is refused before anything is
+  made. One without ``link_state`` failed the same way: its link is up, as
+  libvirt's is when the interface has no ``<link>``.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -64,6 +69,7 @@ ADAPTER = """\
           - name: adapter_1
             link_state: up
             network_source: mgmt"""
+NETWORK = "bprj__pairs__bprj__clstr__c1__clstr__mgmt"
 LAB = """\
 containerlab:
   enabled: {enabled}
@@ -227,3 +233,84 @@ class TestSnapshotLogJson:
         out, err = printed.readouterr()
         assert out == ""
         assert "unsupported config version: '9'" in err
+
+
+class TestNetworkAdapters:
+
+    @pytest.fixture
+    def made(self, fake_shell, tmp_path):
+        """Each command that makes something records it in a file: the clone
+        and the VM's configuration run in worker processes, whose commands
+        the fake answers there but does not record here. Return the list of
+        what was made."""
+        log = tmp_path / "made.log"
+
+        def record(call):
+            with open(log, "a") as fobj:
+                fobj.write(" ".join(call.argv) + "\n")
+        for words in (("virsh", "net-define"), ("virsh", "pool-define-as"),
+                      ("virt-clone",), ("virsh", "attach-device")):
+            fake_shell.on(*words, does=record)
+        return lambda: log.read_text().splitlines() if log.exists() else []
+
+    @pytest.mark.parametrize("verb", ["provision", "up", "update"])
+    def test_one_without_network_source_is_refused_before_anything_is_made(
+            self, project, captured_logs, made, verb):
+        conf = project(adapters="          - name: adapter_1\n"
+                                "            link_state: up")
+
+        assert _run_cli(["--conf", str(conf), verb]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] ('adapter_1') has no "
+            "network_source, the network it attaches to"]
+        assert made() == []
+
+    @pytest.mark.parametrize("adapters,problem", [
+        ("          - network: mgmt",
+         "c1.vms.vm01.network_adapters[0] has no network_source, the network "
+         "it attaches to (the key is network_source, not network)"),
+        ("          - network_source:",
+         "c1.vms.vm01.network_adapters[0] has no network_source, the network "
+         "it attaches to"),
+        ("          - network_source: [mgmt]",
+         "c1.vms.vm01.network_adapters[0] has network_source ['mgmt'], which "
+         "is not a network's name"),
+        ("          - mgmt",
+         "c1.vms.vm01.network_adapters[0] must be a mapping with a "
+         "network_source, got 'mgmt'"),
+        ("          network_source: mgmt",
+         "c1.vms.vm01.network_adapters must be a list of adapters, got dict"),
+    ], ids=["network instead", "empty", "not a name", "not a mapping",
+            "not a list"])
+    def test_what_names_no_network(self, project, captured_logs, made,
+                                   adapters, problem):
+        conf = project(adapters=adapters)
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"invalid network adapter configuration: {problem}"]
+        assert made() == []
+
+    @pytest.mark.parametrize("link_state,state", [
+        ("", "up"), ("            link_state: down\n", "down")],
+        ids=["left out", "down"])
+    def test_one_without_link_state_is_up(self, project, fake_shell, tmp_path,
+                                          link_state, state):
+        """The interface boxman attaches: its link is up unless the adapter
+        says otherwise. (The fake host brings no VM up, so ``provision``
+        still ends in exit 2, after the configuration.)"""
+        attached = tmp_path / "attached.xml"
+        fake_shell.on("virsh", "attach-device", does=lambda call: (
+            attached.write_text(Path(call.argv[-2]).read_text())))
+        conf = project(adapters=("          - name: adapter_1\n"
+                                 + link_state
+                                 + "            network_source: mgmt"))
+
+        _run_cli(["--conf", str(conf), "provision"])
+
+        xml = attached.read_text()
+        assert f"<source network='{NETWORK}'/>" in xml
+        assert f"<link state='{state}'/>" in xml

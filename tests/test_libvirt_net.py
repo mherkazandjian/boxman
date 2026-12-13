@@ -889,6 +889,18 @@ class TestNetworkInterfaceAddInterface:
         with patch.object(ni.virsh, "execute", side_effect=RuntimeError("boom")):
             assert ni.add_interface(network_source="default") is False
 
+    def test_the_link_is_up_unless_told_otherwise(self, ni: NetworkInterface):
+        """libvirt's schema allows a link state of 'up' or 'down', and 'up'
+        is its own default. This one was 'active', which libvirt refuses."""
+        attached = []
+
+        def attach(*args, **_kwargs):
+            attached.append(Path(args[2]).read_text())
+            return _result()
+        with patch.object(ni.virsh, "execute", side_effect=attach):
+            assert ni.add_interface(network_source="default") is True
+        assert "<link state='up'/>" in attached[0]
+
 
 class TestNetworkInterfaceConfigureFromConfig:
 

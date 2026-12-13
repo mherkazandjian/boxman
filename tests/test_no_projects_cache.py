@@ -56,7 +56,7 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
 """
 NETWORK = "bprj__pairs__bprj__clstr__c1__clstr__mgmt"
 

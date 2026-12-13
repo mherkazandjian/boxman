@@ -42,7 +42,7 @@ _VMS = """\
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
 """
 #: a Docker network, as ``boxes/hybrid-libvirt-docker-compose`` writes one
 _BOXES = """\
