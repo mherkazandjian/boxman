@@ -120,6 +120,24 @@ class TestUpdate:
                        if "list" not in call.argv)
 
 
+class TestFinishInstall:
+
+    def test_a_vm_named_of_the_cluster_left_out_is_not_said_to_be_missing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """c2's VM is there, and left out with c2: the refusal is about
+        c1's VM alone, which has no install-only media."""
+        assert _run(tmp_path, monkeypatch, TWO_VM_PROVIDERS, "control",
+                    "finish-install", "--vms", "c1_vm01,c2_vm01") == 2
+        assert _errors(captured_logs) == [
+            "control finish-install: vm c1/vm01 has no install-only media "
+            "(no cdroms: entry with install_only: true), so it has no "
+            "install to declare done -- nothing was ejected"]
+        assert _warnings(captured_logs) == [
+            "'control finish-install' needs install-media, which c2 "
+            "(virtualbox) does not have: skipped"]
+        assert fake_shell.calls == []
+
+
 # --- what a provider can do is asked of its spec ----------------------------
 
 def _two_providers(c2_provider: str, **c2) -> dict:
@@ -154,6 +172,22 @@ class TestAskedOfTheSpec:
         virtualbox.has_managed_save.assert_not_called()
         assert [call.args for call in libvirt.has_managed_save.call_args_list] == [
             (VM1,), (VM1,)]
+
+    def test_a_virtualbox_vms_install_media_are_not_asked_for(
+            self, monkeypatch):
+        install = {"cdroms": [{"name": "inst", "install_only": True}]}
+        mgr, libvirt, virtualbox = _manager(
+            _two_providers("virtualbox", vms={"vm01": dict(install)}))
+        mgr.config["clusters"]["c1"]["vms"]["vm01"] = dict(install)
+        monkeypatch.setattr(BoxmanManager, "_install_only_sources",
+                            lambda self, vm_info: ["inst.iso"])
+        libvirt.eject_install_media.return_value = MagicMock(
+            held=[], failed=[])
+        monkeypatch.setattr(BoxmanManager, "_forget_answer_iso",
+                            lambda self, *args: [])
+        assert mgr.eject_install_media() == []
+        virtualbox.eject_install_media.assert_not_called()
+        assert libvirt.eject_install_media.call_args.args[0] == VM1
 
     def test_a_docker_compose_cluster_is_no_templates_user(self):
         """Its containers are made from Docker images: a template named as

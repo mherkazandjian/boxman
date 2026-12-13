@@ -69,6 +69,9 @@ CAPABILITIES = frozenset({
     'storage',
     # templates and imported images to make units from
     'images',
+    # installing a guest: booting it from the network (``pxe-boot``), and
+    # ejecting its install-only media once the install is done
+    'install-media',
 })
 
 
@@ -118,7 +121,8 @@ PROVIDERS: dict[str, ProviderSpec] = {
         config_versions=frozenset({'1.0', '2.0'}),
         app_defaults=_libvirt_app_defaults,
         capabilities=frozenset({'snapshots', 'snapshot-chains', 'networks',
-                                'update', 'storage', 'images'})),
+                                'update', 'storage', 'images',
+                                'install-media'})),
     # a host-local hypervisor: VBoxManage cannot be driven through a
     # container. Not wired for config version 2.0 yet. Phase 1 is the config
     # surface only, so it has no capability yet.

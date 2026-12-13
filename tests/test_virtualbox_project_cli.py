@@ -111,7 +111,6 @@ REFUSED = [
     (["control", "suspend"], "suspend_vm", 2),
     (["control", "resume"], "resume_vm", 2),
     (["control", "save"], "save_vm", 2),
-    (["pxe-boot", "--vm", "x"], "set_boot_order", 2),
     (["import-image", "--provider", "virtualbox",
       "--uri", "file:///nowhere/manifest.json", "--name", "x"],
      "import_image", 5),
@@ -133,6 +132,9 @@ NEEDS = [
     ("storage compress-snapshots", [], "storage"),
     ("update", [], "update"),
     ("update", ["--dry-run"], "update"),
+    # it ended at the session's set_boot_order, a Phase 2 stub
+    ("pxe-boot", ["--vm", "x"], "install-media"),
+    ("control finish-install", [], "install-media"),
 ]
 
 

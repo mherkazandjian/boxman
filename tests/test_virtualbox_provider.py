@@ -304,20 +304,16 @@ class TestOperationsNotBuiltYet:
                 getattr(session, name)("anything", some="thing")
             assert (exc.value.operation, exc.value.phase) == (name, entry.phase)
 
-    def test_what_the_manager_asks_for_with_hasattr(self):
-        """The manager probes sessions for what they have. The answers decide
-        which branch it takes, so they are part of the contract."""
+    def test_what_the_manager_asks_is_the_spec_not_the_session(self):
+        """The manager asks no session with hasattr what it can do: it asks
+        the provider's spec, where VirtualBox has nothing yet, so none of
+        its stubs for a capability is reached that way. The two hooks it
+        calls on every session do nothing here."""
+        from boxman.providers import PROVIDERS
+        assert PROVIDERS["virtualbox"].capabilities == frozenset()
         session = self._session()
-        # asked for before use (manager_parts/images.py)
-        assert hasattr(session, "vm_exists")
-        assert hasattr(session, "template_disks_present")
-        # the mixin's no-op, asked for by the manager
-        assert hasattr(session, "update_provider_config_with_runtime")
-        # libvirt-only: their absence is how the manager skips them
-        for absent in ("plan_network", "reconcile_network_isolation",
-                       "validate_guest_clock_wait", "eject_install_media",
-                       "remove_pending_iso_overlays", "has_managed_save"):
-            assert not hasattr(session, absent)
+        assert session.update_provider_config_with_runtime() is None
+        assert session.validate_provider_config() is None
 
     def test_no_name_is_answered_that_is_not_listed(self):
         session = self._session()

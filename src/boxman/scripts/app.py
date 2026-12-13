@@ -412,8 +412,8 @@ VERBS: dict[str, Verb] = {
     'resume_vm': Verb(Needs.SESSIONS),
     'save_vm': Verb(Needs.SESSIONS),
     'start_vm': Verb(Needs.SESSIONS),
-    'finish_install': Verb(Needs.SESSIONS),
-    'pxe_boot': Verb(Needs.SESSIONS),
+    'finish_install': Verb(Needs.SESSIONS, capability='install-media'),
+    'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
     'netlab_deploy': Verb(Needs.SESSIONS),
     'netlab_destroy': Verb(Needs.SESSIONS),
     'netlab_inspect': Verb(Needs.SESSIONS),
@@ -708,7 +708,10 @@ def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | 
     The clusters a sub-command's arguments select, for
     :func:`_refuse_what_no_cluster_can_do`.
 
-    ``--cluster`` selects the one it names; otherwise every cluster of the
+    ``--cluster`` selects the one it names; ``--vm``, one domain
+    (``pxe-boot``), selects the cluster the config has it in, or for a
+    domain the config does not have the VM clusters, whose session it is
+    reached with (``session_for_vm``); otherwise every cluster of the
     project is selected. ``--vms`` does not change which clusters are.
 
     Returns:
@@ -719,6 +722,12 @@ def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | 
     named = getattr(args, 'cluster', None)
     if named is not None:
         return [named] if named in clusters else None
+    domain = getattr(args, 'vm', None)
+    if domain:
+        owner = manager._vm_cluster_map().get(domain)
+        if owner is not None:
+            return [owner]
+        return list(manager._vm_clusters) or clusters
     return clusters
 
 

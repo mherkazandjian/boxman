@@ -635,11 +635,10 @@ class VMsMixin:
                 if full_vm_names is not None and full not in full_vm_names:
                     continue
                 sources = self._install_only_sources(vm_info or {})
-                if not sources:
+                if not sources or not self.cluster_can(cluster_name,
+                                                       'install-media'):
                     continue
                 session = self.session_for_cluster(cluster_name)
-                if not hasattr(session, 'eject_install_media'):
-                    continue
                 label = f"{cluster_name}/{vm_name}"
                 try:
                     outcome = session.eject_install_media(
