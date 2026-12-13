@@ -555,7 +555,7 @@ class SnapshotsMixin:
                 f"[{vm_list}]{disk_marker}{cur_marker}"
             )
 
-    def _select_vm_targets(self, cli_args):
+    def _select_vm_targets(self, cli_args, *, with_left_out: bool = False):
         """
         Resolve the VMs selected by the ``--cluster`` / ``--vms`` flags.
 
@@ -571,6 +571,11 @@ class SnapshotsMixin:
         Both filters compose: ``--cluster cluster_2 --vms node01`` selects
         only ``cluster_2``'s ``node01``. With neither flag the result is every
         VM in every cluster — preserving the previous whole-project behaviour.
+
+        The VMs of a cluster this command leaves out (:meth:`leave_out`: its
+        provider cannot do what the sub-command needs, and the CLI said so)
+        are not selected, unless *with_left_out*: for a caller that asks
+        which VMs the flags name, not which to act on.
         """
         prj_name = f'bprj__{self.config["project"]}__bprj'
 
@@ -601,6 +606,8 @@ class SnapshotsMixin:
             if self._is_compose_cluster(cluster_name):
                 # docker-compose clusters carry ``boxes:``, not ``vms:`` —
                 # they are selected via ``_select_dc_clusters`` instead.
+                continue
+            if cluster_name in self._clusters_left_out and not with_left_out:
                 continue
             workdir = os.path.expanduser(cluster['workdir'])
             for vm_name in cluster.get('vms', {}):

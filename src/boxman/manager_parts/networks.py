@@ -296,7 +296,8 @@ class NetworksMixin:
 
         A network that an earlier boxman made for another cluster, one whose
         provider has no networks, is therefore not declared: it is reported
-        as orphaned, and ``--prune-networks`` removes it.
+        as orphaned, and ``--prune-networks`` removes it. A cluster this
+        command leaves out (:meth:`leave_out`) still declares its own.
 
         Returns:
             set: fully qualified network names.
@@ -305,7 +306,7 @@ class NetworksMixin:
             self.full_network_name(project_config=self.config,
                                    cluster_name=cluster_name,
                                    network_name=network_name)
-            for cluster_name, cluster in self._vm_clusters.items()
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
             if self._has_networks(cluster_name)
             for network_name in (cluster.get('networks') or {})
         }

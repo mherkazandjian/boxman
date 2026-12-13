@@ -703,66 +703,81 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
         manager.runtime_instance.ensure_ready()
 
 
+def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | None:
+    """
+    The clusters a sub-command's arguments select, for
+    :func:`_refuse_what_no_cluster_can_do`.
+
+    ``--cluster`` selects the one it names; otherwise every cluster of the
+    project is selected. ``--vms`` does not change which clusters are.
+
+    Returns:
+        Cluster names, or None for a ``--cluster`` the project does not
+        have, which is the handler's to refuse.
+    """
+    clusters = list((manager.config or {}).get('clusters') or {})
+    named = getattr(args, 'cluster', None)
+    if named is not None:
+        return [named] if named in clusters else None
+    return clusters
+
+
 def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
                                    capability: str) -> None:
     """
     End a sub-command that needs *capability* when the provider of no
-    selected cluster has it, or when a cluster without it would be handed
-    to the handler all the same; say which clusters are left out otherwise.
+    selected cluster has it; otherwise leave out each selected cluster
+    whose provider lacks it, with one warning, and let the handler act on
+    the rest.
 
     A fact of each cluster's provider decides
     (:attr:`boxman.providers.ProviderSpec.capabilities`), not the sessions
     that were built: a project of docker-compose clusters with no
-    ``provider:`` section has a libvirt session as well.
+    ``provider:`` section has a libvirt session as well. Which clusters
+    are selected is :func:`_clusters_the_arguments_select`.
 
-    ``--cluster`` selects one cluster, and without it every cluster of the
-    project is selected. One the project does not have is the handler's to
-    refuse.
+    A cluster left out (``BoxmanManager.leave_out``) is out of the
+    handler's work on VMs: ``_select_vm_targets`` and ``_vm_clusters`` do
+    not hand it on, and ``update`` neither adds nor changes its VMs. A
+    docker-compose cluster is selected for its own verbs through
+    ``_select_dc_clusters``, which a capability it has leaves alone.
 
-    Of the selected clusters without the capability, one is left out when
-    the handler is given none of its VMs: ``_select_vm_targets`` leaves out
-    every docker-compose cluster, and the VMs that ``--vms`` does not name.
-    It gets one warning. One with a VM among the handler's targets is not
-    left out, and the handler would work on that VM: it ends the
-    sub-command, with the flags this sub-command has to leave it out.
+    ``--vms`` names VMs to act on: when every VM it names is in a cluster
+    left out, nothing would be acted on, and that ends the sub-command
+    too, naming those clusters.
 
     Raises:
-        CapabilityError: No selected cluster has it, or one without it has
-            a VM among the handler's targets.
+        CapabilityError: No selected cluster has it, or none of the VMs
+            ``--vms`` names is in one that has.
     """
-    clusters = (manager.config or {}).get('clusters') or {}
-    named = getattr(args, 'cluster', None)
-    if named is not None and named not in clusters:
+    selected = _clusters_the_arguments_select(manager, args)
+    if selected is None:
         return
-    selected = {name: manager.provider_type_for_cluster(name)
-                for name in (clusters if named is None else [named])}
-    without = {name: provider for name, provider in selected.items()
-               if capability not in getattr(provider_spec(provider),
-                                            'capabilities', ())}
+    provider = {name: manager.provider_type_for_cluster(name)
+                for name in selected}
+    without = [name for name in selected
+               if not manager.cluster_can(name, capability)]
     # the sub-command as it was typed: ``storage df``
     typed = ' '.join(word for word in (
         args.command, getattr(args, 'subcommand', None)) if word)
-    if selected and len(without) == len(selected):
+
+    def refuse(names) -> None:
         raise CapabilityError(
             f"'{typed}' needs {capability}, which no selected cluster has "
-            f"({', '.join(f'{n}: {p}' for n, p in selected.items())})")
-    given = ({cluster for _vm, cluster, *_ in manager._select_vm_targets(args)}
-             if without else set())
-    reached = [f"{name} ({provider})" for name, provider in without.items()
-               if name in given]
-    if reached:
-        one = len(reached) == 1
-        flags = ' or '.join(f'--{flag}' for flag in ('vms', 'cluster')
-                            if hasattr(args, flag))
-        raise CapabilityError(
-            f"'{typed}' needs {capability}, which {', '.join(reached)} "
-            f"{'does' if one else 'do'} not have: "
-            + (f"leave {'it' if one else 'them'} out with {flags}" if flags
-               else f"this sub-command has no flag to leave "
-                    f"{'it' if one else 'them'} out"))
-    for name, provider in without.items():
+            f"({', '.join(f'{n}: {provider[n]}' for n in names)})")
+
+    if selected and len(without) == len(selected):
+        refuse(selected)
+    vms = getattr(args, 'vms', None)
+    if without and vms is not None and str(vms).strip().lower() != 'all':
+        named_in = list(dict.fromkeys(
+            cluster for _vm, cluster, *_ in manager._select_vm_targets(args)))
+        if named_in and all(name in without for name in named_in):
+            refuse(named_in)
+    for name in without:
         log.warning(f"'{typed}' needs {capability}, which {name} "
-                    f"({provider}) does not have: skipped")
+                    f"({provider[name]}) does not have: skipped")
+    manager.leave_out(without)
 
 
 def _build_sessions(manager: BoxmanManager, boxman_config: dict,

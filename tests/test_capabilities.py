@@ -6,9 +6,10 @@ What a provider can do beyond bringing a cluster up and down
 A sub-command that needs what no selected cluster's provider has is refused:
 one line, exit 2, before any command runs. A refusal is tested with no
 answer given to the fake shell, so a command run before it fails the test.
-On a project where some clusters have it, the sub-command goes on, and says
-one line for each cluster it leaves out. A VM cluster without it is left out
-only by ``--vms`` or ``--cluster``: selected with its VMs, it is refused too.
+On a project where some clusters have it, the sub-command goes on, says one
+line for each cluster it leaves out, and acts on the rest: a VM cluster
+left out gives the handler none of its VMs. When every VM ``--vms`` names
+is in a cluster left out, nothing would be acted on, and that is refused.
 """
 
 from __future__ import annotations
@@ -227,37 +228,44 @@ class TestNoSelectedClusterHasIt:
 
 
 class TestAVMClusterWithoutItBesideOneThatHasIt:
-    """libvirt's c1 and VirtualBox's c2. The handler is given the VMs of
-    every VM cluster that is selected, so it would work on c2's."""
+    """libvirt's c1 and VirtualBox's c2. c2 is left out, with one warning,
+    and the handler acts on c1."""
 
     @pytest.mark.parametrize("row", ROWS, ids=_ids(ROWS))
-    def test_it_is_refused_before_any_command_with_how_to_leave_it_out(
-            self, tmp_path, monkeypatch, fake_shell, captured_logs, row):
-        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row) == 2
-        how = (f"leave it out with {' or '.join(row.flags)}" if row.flags
-               else "this sub-command has no flag to leave it out")
-        assert _said(captured_logs, logging.ERROR) == [
+    def test_it_is_left_out_and_said_to_be(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, handled, row):
+        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row) == 0
+        assert handled == [row.handler]
+        # snapshot log lets no line of the log through
+        warned = [] if row.typed == "snapshot log" else [
             f"'{row.typed}' needs {row.capability}, which c2 (virtualbox) "
-            f"does not have: {how}"]
-        assert _said(captured_logs, logging.WARNING) == []
+            f"does not have: skipped"]
+        assert _said(captured_logs, logging.WARNING) == warned
+        assert _said(captured_logs, logging.ERROR) == []
         assert fake_shell.calls == []
 
-    @pytest.mark.parametrize("typed", ["update", "restore"])
-    def test_one_with_no_flag_to_select_with_names_none(
-            self, tmp_path, monkeypatch, fake_shell, captured_logs, typed):
-        row = next(row for row in ROWS if row.typed == typed)
-        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row) == 2
-        (said,) = _said(captured_logs, logging.ERROR)
-        assert said.endswith("this sub-command has no flag to leave it out")
-        assert "--" not in said
+    def test_the_handler_works_on_the_vm_of_the_one_that_has_it_alone(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """The real handler, given no flag: every command it runs is for
+        the VM of c1. VirtualBox's session, whose every operation is a
+        stub that refuses, is never asked."""
+        fake_shell.on("virsh", "snapshot-list")
+        row = next(row for row in ROWS if row.typed == "storage df")
+        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row) == 0
+        assert [call.argv[-3:] for call in fake_shell.calls] == [
+            ["snapshot-list", "bprj__pairs__bprj_c1_vm01", "--name"]] * 2
+        assert _said(captured_logs, logging.WARNING) == [
+            "'storage df' needs storage, which c2 (virtualbox) does not "
+            "have: skipped"]
 
     def test_each_cluster_without_it_is_named(
-            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, handled):
         row = next(row for row in ROWS if row.typed == "storage df")
-        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row) == 2
-        assert _said(captured_logs, logging.ERROR) == [
-            "'storage df' needs storage, which c2 (virtualbox), c3 "
-            "(virtualbox) do not have: leave them out with --vms"]
+        assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row) == 0
+        assert handled == ["storage_df"]
+        assert _said(captured_logs, logging.WARNING) == [
+            f"'storage df' needs storage, which {name} (virtualbox) does "
+            f"not have: skipped" for name in ("c2", "c3")]
 
     @pytest.mark.parametrize("row", WITH_VMS, ids=_ids(WITH_VMS))
     def test_with_the_vms_of_the_other_named_it_is_left_out_and_said_to_be(
@@ -288,12 +296,39 @@ class TestAVMClusterWithoutItBesideOneThatHasIt:
 
     def test_with_its_own_vm_named_it_is_refused(
             self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """Nothing would be acted on: every VM named is in a cluster left
+        out."""
         row = next(row for row in ROWS if row.typed == "storage df")
         assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row,
                        "--vms", "c2_vm01") == 2
         assert _said(captured_logs, logging.ERROR) == [
+            "'storage df' needs storage, which no selected cluster has "
+            "(c2: virtualbox)"]
+        assert fake_shell.calls == []
+
+    def test_with_a_vm_of_each_named_the_other_is_left_out(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """The real handler: the VM of c2 that --vms names is left out
+        with its cluster."""
+        fake_shell.on("virsh", "snapshot-list")
+        row = next(row for row in ROWS if row.typed == "storage df")
+        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row,
+                       "--vms", "c1_vm01,c2_vm01") == 0
+        assert [call.argv[-3:] for call in fake_shell.calls] == [
+            ["snapshot-list", "bprj__pairs__bprj_c1_vm01", "--name"]] * 2
+        assert _said(captured_logs, logging.WARNING) == [
             "'storage df' needs storage, which c2 (virtualbox) does not "
-            "have: leave it out with --vms"]
+            "have: skipped"]
+
+    @pytest.mark.parametrize("row", [row for row in ROWS if "--cluster" in row.flags],
+                             ids=_ids([row for row in ROWS if "--cluster" in row.flags]))
+    def test_with_it_named_by_cluster_it_is_refused(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, row):
+        assert _boxman(tmp_path, monkeypatch, TWO_VM_PROVIDERS, row,
+                       "--cluster", "c2") == 2
+        assert _said(captured_logs, logging.ERROR) == [
+            f"'{row.typed}' needs {row.capability}, which no selected "
+            f"cluster has (c2: virtualbox)"]
         assert fake_shell.calls == []
 
     @pytest.mark.parametrize("row", [row for row in ROWS if "--cluster" in row.flags],
@@ -314,12 +349,13 @@ class TestTwoVMClustersWithoutItBesideOneThatHasIt:
     @pytest.mark.parametrize("row", WITH_VMS, ids=_ids(WITH_VMS))
     def test_the_one_whose_vm_is_named_is_refused_and_no_other_is_named(
             self, tmp_path, monkeypatch, fake_shell, captured_logs, row):
-        """c3 being left out does not let the handler have c2's VM."""
+        """Only c2's VM is named: nothing would be acted on. c3, whose VM
+        is not named, is not in the line."""
         assert _boxman(tmp_path, monkeypatch, THREE_VM_CLUSTERS, row,
                        "--vms", "c2_vm01") == 2
         assert _said(captured_logs, logging.ERROR) == [
-            f"'{row.typed}' needs {row.capability}, which c2 (virtualbox) "
-            f"does not have: leave it out with {' or '.join(row.flags)}"]
+            f"'{row.typed}' needs {row.capability}, which no selected "
+            f"cluster has (c2: virtualbox)"]
         assert _said(captured_logs, logging.WARNING) == []
         assert fake_shell.calls == []
 
@@ -410,3 +446,4 @@ class TestSomeSelectedClusterHasIt:
         assert _said(captured_logs, logging.WARNING) == [
             "'storage df' needs storage, which c2 (docker-compose) does "
             "not have: skipped"]
+

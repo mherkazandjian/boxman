@@ -425,10 +425,34 @@ class BoxmanManager(
         """True if *cluster_name* is provisioned by the docker-compose provider."""
         return self.provider_type_for_cluster(cluster_name) == 'docker-compose'
 
+    #: The clusters this command leaves out: the provider of each lacks the
+    #: capability its sub-command needs, and the CLI has said so
+    #: (``_refuse_what_no_cluster_can_do`` in ``scripts/app.py``). Neither
+    #: :attr:`_vm_clusters` nor ``_select_vm_targets`` hands them on.
+    _clusters_left_out: frozenset[str] = frozenset()
+
+    def leave_out(self, cluster_names) -> None:
+        """
+        Leave *cluster_names* out of this command's work on VMs: the
+        sub-command needs what their provider cannot do, and acts on the
+        other clusters.
+
+        Args:
+            cluster_names: Names of clusters in the project config.
+        """
+        self._clusters_left_out = frozenset(cluster_names)
+
+    def _vm_names_left_out(self) -> set[str]:
+        """The full names of the VMs of the clusters :meth:`leave_out` left
+        out of this command."""
+        return {name for name, cluster in self._vm_cluster_map().items()
+                if cluster in self._clusters_left_out}
+
     @property
     def _vm_clusters(self) -> dict[str, Any]:
         """
-        Clusters handled by a **per-VM** provider (libvirt).
+        Clusters handled by a **per-VM** provider (libvirt), less those this
+        command leaves out (:meth:`leave_out`).
 
         The manager's per-VM / per-network lifecycle helpers iterate this
         instead of ``config['clusters']`` so docker-compose clusters (which
@@ -441,6 +465,7 @@ class BoxmanManager(
             name: cluster
             for name, cluster in (self.config.get('clusters') or {}).items()
             if not self._is_compose_cluster(name)
+            and name not in self._clusters_left_out
         }
 
     @property

@@ -733,7 +733,10 @@ class VMsMixin:
         vms_raw = getattr(cli_args, 'vms', None) or 'all'
         named = (set() if str(vms_raw).strip().lower() == 'all' else
                  {v.strip() for v in str(vms_raw).split(',') if v.strip()})
-        found = {name for _full, cluster_name, vm_name, _wd in targets
+        # a VM of a cluster left out of this command is there, and skipped
+        # with the rest of its cluster
+        found = {name for _full, cluster_name, vm_name, _wd
+                 in self._select_vm_targets(cli_args, with_left_out=True)
                  for name in (vm_name, f"{cluster_name}_{vm_name}")}
         problems = [f"there is no VM '{name}'"
                     for name in sorted(named - found)]
@@ -2603,7 +2606,8 @@ class VMsMixin:
         if any(True for _ in self._answer_targets()):
             self.validate_answer_media(
                 set(self._get_project_vm_names())
-                - set(self._find_all_existing_project_vms()))
+                - set(self._find_all_existing_project_vms())
+                - self._vm_names_left_out())
         dry_run = getattr(cli_args, 'dry_run', False)
         auto_accept = getattr(cli_args, 'yes', False)
         # Deliberately not `auto_accept or ...`: --yes answers the VM-removal
@@ -2641,9 +2645,13 @@ class VMsMixin:
         # --- categorize VMs ---
         expected_vms = set(self._get_project_vm_names())
         all_existing_vms = set(self._find_all_existing_project_vms())
+        # a cluster this command leaves out (its provider cannot update; the
+        # CLI said so): its VMs are neither added nor changed. They are still
+        # expected, so none of them is taken for a VM removed from the config.
+        left_out = self._vm_names_left_out()
 
-        new_vm_names = expected_vms - all_existing_vms
-        update_vm_names = expected_vms & all_existing_vms
+        new_vm_names = expected_vms - all_existing_vms - left_out
+        update_vm_names = (expected_vms & all_existing_vms) - left_out
         removed_vm_names = all_existing_vms - expected_vms
 
         if not new_vm_names and not update_vm_names and not removed_vm_names:
