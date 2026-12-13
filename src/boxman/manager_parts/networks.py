@@ -63,6 +63,20 @@ class NetworksMixin:
         spec = provider_spec(self.provider_type_for_cluster(cluster_name))
         return spec is not None and 'networks' in spec.capabilities
 
+    def _networks_session(self):
+        """
+        The session of the project's networks as a whole: the one the
+        clusters with networks (:meth:`_has_networks`) share. It removes the
+        networks dropped from the config, which belong to no cluster any
+        more, and says whether there is reconciling to do at all. Not the
+        default session: on a project that names docker-compose first under
+        ``provider:``, that one has no networks, and the libvirt clusters'
+        networks were left alone.
+        """
+        return self._shared_session(
+            [name for name in (self.config.get('clusters') or {})
+             if self._has_networks(name)])
+
     def reconcile_networks(self,
                            dry_run: bool = False,
                            allow_recreate: bool = False,
@@ -101,7 +115,7 @@ class NetworksMixin:
             ``updated``, ``recreated``, ``skipped``, ``failed`` or
             ``removed``.
         """
-        if not hasattr(self.provider, 'plan_network'):
+        if not hasattr(self._networks_session(), 'plan_network'):
             self.logger.debug(
                 "provider does not support network reconciliation, skipping")
             return {}
@@ -112,6 +126,8 @@ class NetworksMixin:
         for cluster_name, cluster in self.config['clusters'].items():
             if not self._has_networks(cluster_name):
                 continue
+            # each cluster's networks through its own session
+            session = self.session_for_cluster(cluster_name)
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 full_name = self.full_network_name(
                     project_config=self.config,
@@ -119,7 +135,7 @@ class NetworksMixin:
                     network_name=network_name)
 
                 try:
-                    plan = self.provider.plan_network(
+                    plan = session.plan_network(
                         name=full_name, info=network_info)
                 except (ConfigError, ValueError) as exc:
                     # the network block itself does not validate (a bad dhcp
@@ -151,7 +167,7 @@ class NetworksMixin:
                         results[full_name] = 'skipped'
                         continue
                     results[full_name] = self._define_network(
-                        label=label, full_name=full_name,
+                        session, label=label, full_name=full_name,
                         network_info=network_info, workdir=cluster['workdir'])
 
                 elif plan['action'] == 'live':
@@ -168,16 +184,17 @@ class NetworksMixin:
                         self.logger.info(
                             f"network {label}: is defined but not running, "
                             f"starting it")
-                        ok = self.provider.start_network(
+                        ok = session.start_network(
                             name=full_name, info=network_info)
 
                     if ok and (plan['host_ops'] or plan['range_ops']):
-                        ok = self.provider.apply_network_live_plan(
+                        ok = session.apply_network_live_plan(
                             name=full_name, info=network_info, plan=plan)
                     results[full_name] = 'updated' if ok else 'failed'
 
                 elif plan['action'] == 'recreate':
                     results[full_name] = self._recreate_network(
+                        session,
                         cluster=cluster,
                         network_name=label,
                         full_name=full_name,
@@ -212,12 +229,13 @@ class NetworksMixin:
         even though it is being fixed here and now.
         """
         outcomes: dict[str, str] = {}
-        if not hasattr(self.provider, 'reconcile_network_isolation'):
+        if not hasattr(self._networks_session(), 'reconcile_network_isolation'):
             return outcomes
 
         for cluster_name, cluster in self.config['clusters'].items():
             if not self._has_networks(cluster_name):
                 continue
+            session = self.session_for_cluster(cluster_name)
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 if (network_info or {}).get('mode') != 'route':
                     continue
@@ -227,7 +245,7 @@ class NetworksMixin:
                     cluster_name=cluster_name,
                     network_name=network_name)
                 try:
-                    outcome = self.provider.reconcile_network_isolation(
+                    outcome = session.reconcile_network_isolation(
                         name=full_name, info=network_info,
                         check_only=dry_run)
                 except Exception as exc:
@@ -417,7 +435,8 @@ class NetworksMixin:
             tuple: ``(domain names, None)``, or ``([], reason)`` when the
             question could not be answered.
         """
-        session = self.provider
+        # a network dropped from the config is no cluster's any more
+        session = self._networks_session()
         if not hasattr(session, 'network_attached_domains'):
             return [], 'the provider does not report attachments'
         try:
@@ -482,7 +501,7 @@ class NetworksMixin:
                 f"Its cache entry is kept, so it is reported again on the "
                 f"next run.")
 
-        session = self.provider
+        session = self._networks_session()
         if not hasattr(session, 'live_network_state'):
             refuse("the provider cannot report its live definition, so its "
                    "forward mode is unknown")
@@ -568,7 +587,8 @@ class NetworksMixin:
             return 'failed'
 
         try:
-            removed = self.provider.remove_network(name=full_name, info=info)
+            removed = self._networks_session().remove_network(
+                name=full_name, info=info)
         except Exception as exc:
             self.logger.error(
                 f"failed to remove the orphaned network {full_name}: "
@@ -758,7 +778,8 @@ class NetworksMixin:
         any address, as before."""
         found = self._vm_named(full_vm_name)
         if found is None:
-            return bool(self.provider.get_vm_ip_addresses(full_vm_name))
+            return bool(self.session_for_vm(full_vm_name).get_vm_ip_addresses(
+                full_vm_name))
         cluster_name, vm_info = found
         return self.vm_ssh_address(
             cluster_name, vm_info, full_vm_name) is not None
@@ -834,6 +855,7 @@ class NetworksMixin:
         return False
 
     def _define_network(self,
+                        session,
                         label: str,
                         full_name: str,
                         network_info: dict[str, Any],
@@ -846,9 +868,11 @@ class NetworksMixin:
         address. That is the right guard when two projects collide, but it
         raises before the try inside ``define_network``, so left alone it
         reaches the CLI as a traceback.
+
+        *session* is the session of the cluster the network is declared in.
         """
         try:
-            ok = self.provider.define_network(
+            ok = session.define_network(
                 name=full_name, info=network_info, workdir=workdir)
         except (ConfigError, RuntimeError) as exc:
             self.logger.error(f"network {label}: could not be defined: {exc}")
@@ -906,6 +930,7 @@ class NetworksMixin:
         return info
 
     def _recreate_network(self,
+                          session,
                           cluster: dict[str, Any],
                           network_name: str,
                           full_name: str,
@@ -919,6 +944,7 @@ class NetworksMixin:
 
         Split out of :meth:`reconcile_networks` because the disruptive path is
         where all the caveats live and it deserves to be read on its own.
+        *session* is the session of *cluster*, the network's.
         """
         attached = plan.get('attached_vms', [])
         attached_text = ', '.join(attached) if attached else 'none'
@@ -961,7 +987,7 @@ class NetworksMixin:
         self.logger.info(f"network {network_name}: removing")
         removed = True
         try:
-            removed = self.provider.remove_network(
+            removed = session.remove_network(
                 name=full_name, info=self._teardown_info(plan, network_info))
         except RuntimeError as exc:
             # remove_network destroys and undefines before it touches iptables,
@@ -998,7 +1024,7 @@ class NetworksMixin:
                 'name': replacement_bridge,
             }
         if self._define_network(
-                label=network_name, full_name=full_name,
+                session, label=network_name, full_name=full_name,
                 network_info=definition_info,
                 workdir=cluster['workdir']) == 'failed':
             self.logger.error(
@@ -1008,7 +1034,7 @@ class NetworksMixin:
 
         reattach_failed = []
         for domain in attached:
-            outcome = self.provider.reattach_domain_network(domain, full_name)
+            outcome = session.reattach_domain_network(domain, full_name)
             if outcome == 'failed':
                 reattach_failed.append(domain)
                 # remembered so the post-recreate IP wait does not sit on a

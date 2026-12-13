@@ -257,7 +257,7 @@ class VMsMixin:
                     vm_info[CLONE_GUEST_HOSTNAME_KEY] = self.guest_hostname(
                         vm_name, vm_info)
                     new_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
-                    yield cluster, vm_info, new_vm_name
+                    yield cluster_name, cluster, vm_info, new_vm_name
 
         # Pre-define storage pools for all cluster workdirs before parallel
         # cloning. virt-clone tries to auto-define a pool for the target
@@ -286,10 +286,17 @@ class VMsMixin:
                 self.discard_unused_answer_media()
 
     def _clone_all(self, vm_clone_tasks) -> None:
-        """:meth:`clone_vms`'s clone step, raising if any clone failed."""
+        """:meth:`clone_vms`'s clone step, raising if any clone failed.
+
+        Each VM is cloned by its own cluster's session: on a project whose
+        ``provider:`` section names docker-compose first, the default
+        session is the docker-compose one, which clones nothing.
+        """
         clone_tasks = [
-            (cluster, vm_info, new_vm_name)
-            for cluster, vm_info, new_vm_name in vm_clone_tasks()
+            (self.session_for_cluster(cluster_name), cluster, vm_info,
+             new_vm_name)
+            for cluster_name, cluster, vm_info, new_vm_name
+            in vm_clone_tasks()
         ]
         # Abort provision if any clone worker fails. Without this check, the
         # subsequent configure / start / wait-for-IP steps all spam errors
@@ -303,8 +310,8 @@ class VMsMixin:
         # the degradations that came back in hand when provision() reports.
         _results, failures = self._run_parallel(
             [(new_vm_name, _clone_with_retry,
-              (self.provider, cluster, vm_info, new_vm_name))
-             for cluster, vm_info, new_vm_name in clone_tasks],
+              (session, cluster, vm_info, new_vm_name))
+             for session, cluster, vm_info, new_vm_name in clone_tasks],
             op_label='clone vm',
             on_result=self._collect_clone_result)
         if failures:
@@ -816,10 +823,11 @@ class VMsMixin:
         extra disks: with the config gone there is nothing to name them by.
         """
         self.logger.info(f"removing VM {full_vm_name} (no longer in config)")
-        # Phase 1 (#49): stays on the default session — the VM is gone
-        # from the config, so its cluster (and provider) can no longer be
-        # resolved. Revisited in Phase 3 (#51).
-        self._teardown_vm(self.provider, full_vm_name,
+        # The VM is gone from the config, so its cluster cannot be read
+        # from it; session_for_vm gives it the session of the VM clusters,
+        # whose provider's listing found it -- not the default session,
+        # which may be docker-compose's.
+        self._teardown_vm(self.session_for_vm(full_vm_name), full_vm_name,
                           disk_dirs=None, legacy_disks=None)
         # its cluster may be gone from the config too, and the full name is
         # unique to it, so every workdir is looked in
@@ -1087,7 +1095,7 @@ class VMsMixin:
         records, records_state = None, RECORDS_UNKNOWN
         if exists:
             try:
-                records = self._vm_disk_records(full_vm_name)
+                records = self._vm_disk_records(session, full_vm_name)
             except ProvisionError as exc:
                 self.logger.warning(
                     f"{full_vm_name}: {exc}; none of its extra disks will be "
@@ -1644,11 +1652,16 @@ class VMsMixin:
             dirs.update(self.collect_workdirs())
         return sorted(dirs)
 
-    def _vm_disk_records(self, full_vm_name: str) -> list[DiskRecord] | None:
+    def _vm_disk_records(self, session,
+                         full_vm_name: str) -> list[DiskRecord] | None:
         """
         Return boxman's disk ownership records for *full_vm_name* (see
         ``disk_ownership``), or ``None`` when the domain carries none. Must
         run before the domain is undefined.
+
+        Args:
+            session: The session the VM lives on, the teardown's own.
+            full_vm_name: Full name of the VM.
 
         Raises:
             ProvisionError: If the records are present but cannot be read.
@@ -1657,7 +1670,7 @@ class VMsMixin:
                 back to removing declared disks by name.
         """
         virsh = VirshCommand(
-            provider_config=self.provider.provider_config)
+            provider_config=session.provider_config)
         return read_disk_records(virsh, full_vm_name)
 
     def _cluster_workdirs(self) -> list[str]:
@@ -1964,7 +1977,10 @@ class VMsMixin:
                         CLONE_GUEST_HOSTNAME_KEY: self.guest_hostname(
                             vm_name, vm_info),
                     }
-                    clone_tasks.append((cluster, vm_info, full))
+                    # its own cluster's session, as in :meth:`_clone_all`
+                    clone_tasks.append(
+                        (self.session_for_cluster(cluster_name), cluster,
+                         vm_info, full))
 
         # Abort the update if any clone worker fails — same guard as
         # :meth:`clone_vms` to prevent downstream configure/start steps
@@ -1973,8 +1989,8 @@ class VMsMixin:
         # exitcodes.
         _results, failures = self._run_parallel(
             [(new_vm_name, _clone_with_retry,
-              (self.provider, cluster, vm_info, new_vm_name))
-             for cluster, vm_info, new_vm_name in clone_tasks],
+              (session, cluster, vm_info, new_vm_name))
+             for session, cluster, vm_info, new_vm_name in clone_tasks],
             op_label='clone vm',
             on_result=self._collect_clone_result)
         if failures:
@@ -2040,7 +2056,9 @@ class VMsMixin:
         workdir = os.path.abspath(os.path.expanduser(cluster.get('workdir', '.')))
 
         try:
-            differ = VMStateDiffer(provider_config=self.provider.provider_config)
+            # every read and change below is the VM's own cluster's session
+            session = self.session_for_cluster(cluster_name)
+            differ = VMStateDiffer(provider_config=session.provider_config)
             diff = differ.diff_vm(
                 domain_name=full_vm_name,
                 desired_cpus=vm_info.get('cpus'),
@@ -2137,7 +2155,7 @@ class VMsMixin:
                         f"is attached but not declared. This VM predates "
                         f"boxman's disk ownership records, so boxman will "
                         f"not detach anything on it. To remove it by hand: "
-                        f"{self.provider.virsh_invocation('detach-disk', full_vm_name, stray['target'], config=True)} "
+                        f"{session.virsh_invocation('detach-disk', full_vm_name, stray['target'], config=True)} "
                         f"(the image file is not deleted)")
 
             if not has_changes:
@@ -2240,7 +2258,7 @@ class VMsMixin:
             # CPU / memory / max ceilings
             if (diff['cpu_changed'] or diff['memory_changed'] or
                     diff['max_vcpus_changed'] or diff['max_memory_changed']):
-                cpu_mem_result = self.provider.update_vm_cpu_memory(
+                cpu_mem_result = session.update_vm_cpu_memory(
                     vm_name=full_vm_name,
                     cpus=diff['desired_cpus'] if diff['cpu_changed'] else None,
                     memory_mb=diff['desired_memory_mb'] if diff['memory_changed'] else None,
@@ -2262,7 +2280,7 @@ class VMsMixin:
             # memballoon (persistent config; the normalized desired state
             # covers both enabling and reconciling back to defaults)
             if diff['memballoon_changed']:
-                balloon_ok = self.provider.configure_vm_memballoon(
+                balloon_ok = session.configure_vm_memballoon(
                     vm_name=full_vm_name, memballoon=diff['desired_memballoon'])
                 if not balloon_ok:
                     result_queue.put((vm_name, {
@@ -2300,7 +2318,7 @@ class VMsMixin:
                 restart_needed = True
 
             if diff['new_disks'] or diff['resize_disks']:
-                disk_ok = self.provider.update_vm_disks(
+                disk_ok = session.update_vm_disks(
                     vm_name=full_vm_name,
                     new_disks=diff['new_disks'],
                     resize_disks=diff['resize_disks'],
@@ -2320,7 +2338,7 @@ class VMsMixin:
             # a disk whose replacement never arrived (#164 F2).
             if detach_offline:
                 try:
-                    outcome = self.provider.remove_vm_disks(
+                    outcome = session.remove_vm_disks(
                         full_vm_name, detach_plan)
                 except BoxmanError as exc:
                     result_queue.put((vm_name, {
@@ -2340,7 +2358,7 @@ class VMsMixin:
                 # Active, not running: a paused guest is still active, and
                 # a persistent-only edit would report success while leaving
                 # the old media in place until the next boot (#164 FB-5).
-                cdrom_ok = self.provider.update_vm_cdroms(
+                cdrom_ok = session.update_vm_cdroms(
                     vm_name=full_vm_name,
                     new_cdroms=diff['new_cdroms'],
                     removed_cdroms=diff['removed_cdroms'],
@@ -2358,7 +2376,7 @@ class VMsMixin:
             # shared folders
             if (diff['new_shared_folders'] or diff['removed_shared_folders'] or
                     diff['changed_shared_folders']):
-                folder_result = self.provider.update_vm_shared_folders(
+                folder_result = session.update_vm_shared_folders(
                     vm_name=full_vm_name,
                     new_folders=diff['new_shared_folders'],
                     removed_folders=diff['removed_shared_folders'],
@@ -2385,7 +2403,7 @@ class VMsMixin:
             # --restart (#164 C1 review rounds 2 and 3, findings 5 and 4).
             if vm_active and (folders_touched
                               or diff['shared_folders_restart_pending']):
-                if self.provider.shared_folders_pending(
+                if session.shared_folders_pending(
                         full_vm_name, vm_info.get('shared_folders'),
                         vm_active):
                     restart_needed = True
@@ -2400,7 +2418,7 @@ class VMsMixin:
             # clears it.
             if vm_active and (cdroms_touched
                               or diff.get('cdroms_restart_pending')):
-                if self.provider.cdroms_pending(full_vm_name):
+                if session.cdroms_pending(full_vm_name):
                     restart_needed = True
 
             # Every change that cannot reach a live guest, in one place.
@@ -2431,7 +2449,7 @@ class VMsMixin:
                 # runs `virsh destroy` on timeout and still reports success,
                 # so a guest that did not shut down cleanly would go on to
                 # have a disk removed (#164 F2 review, amendment 1).
-                if not self.provider.shutdown_and_wait(
+                if not session.shutdown_and_wait(
                         full_vm_name,
                         force_after=not detach_after_restart):
                     result_queue.put((vm_name, {
@@ -2447,14 +2465,14 @@ class VMsMixin:
                     # The guest is down, so live is persistent; remove_vm_disks
                     # re-verifies both facts before touching anything.
                     try:
-                        outcome = self.provider.remove_vm_disks(
+                        outcome = session.remove_vm_disks(
                             full_vm_name, detach_plan)
                         detach_deferred = (outcome or {}).get('deferred')
                     except BoxmanError as exc:
                         # start_vm()'s result was discarded and the message
                         # claimed the guest was running again regardless
                         # (#164 F2 review round 2, finding 7).
-                        restarted = self.provider.start_vm(full_vm_name)
+                        restarted = session.start_vm(full_vm_name)
                         tail = ('the VM was started again' if restarted else
                                 'and the VM could not be started again — it '
                                 'is still shut off')
@@ -2465,7 +2483,7 @@ class VMsMixin:
                                 f"{tail}")
                         }))
                         return
-                if not self.provider.start_vm(full_vm_name):
+                if not session.start_vm(full_vm_name):
                     result_queue.put((vm_name, {
                         'status': 'failed',
                         'details': (
@@ -2600,10 +2618,8 @@ class VMsMixin:
         # (other VMs, removals, ssh config) from completing.
         update_failures: list[str] = []
 
-        # ensure provider configs reflect runtime settings
-        # Phase 1 (#49): the update/diff flow below stays on the default
-        # session — it is deeply libvirt-shaped (VMStateDiffer, virsh
-        # edits) and only libvirt clusters can exist until Phase 3 (#51).
+        # ensure provider configs reflect runtime settings. Every VM below is
+        # cloned, diffed, changed and removed with its own cluster's session.
         self._update_sessions_with_runtime()
 
         # --- networks first ---
@@ -2690,7 +2706,7 @@ class VMsMixin:
 
                 # eject cdrom on new VMs
                 for vm_name in new_vm_names:
-                    self.provider.eject_cdrom(vm_name)
+                    self.session_for_vm(vm_name).eject_cdrom(vm_name)
 
         # --- handle existing VMs ---
         if update_vm_names:

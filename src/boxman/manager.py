@@ -342,24 +342,57 @@ class BoxmanManager(
         Resolve the provider session that manages *full_vm_name*.
 
         Convenience for flow helpers that only hold a full VM name
-        (``bprj__<project>__bprj_<cluster>_<vm>``). Names that cannot be
-        derived from the current config (e.g. VMs already removed from
-        it) fall back to the default session.
+        (``bprj__<project>__bprj_<cluster>_<vm>``). A name the config does
+        not have -- a VM removed from it, which ``update`` destroys, or a
+        domain named on the command line, as ``pxe-boot --vm`` takes -- is
+        a VM cluster's: it gets the session the project's VM clusters
+        share (:meth:`_shared_session`). Not the default session, which
+        on a project whose ``provider:`` section names docker-compose
+        first is the docker-compose one.
 
         Args:
             full_vm_name: The full (project-prefixed) VM name.
 
         Returns:
-            The provider session managing the VM's cluster, or the
-            default session when the name is not in the config. May be
+            The provider session managing the VM's cluster. For a name the
+            config does not have, the session of the VM clusters, or the
+            default session when they have none or several. May be
             ``None`` when the name is unknown and no default session has
             been registered — the same NoneType behaviour the old
             ``self.provider`` call sites had.
         """
         cluster_name = self._vm_cluster_map().get(full_vm_name)
         if cluster_name is None:
-            return self.provider
+            return self._shared_session(
+                self._vm_clusters if self.config else ())
         return self.session_for_cluster(cluster_name)
+
+    def _shared_session(self, cluster_names) -> Optional["ProviderSession"]:
+        """
+        The one session that every cluster of *cluster_names* resolves to.
+
+        For what belongs to a kind of cluster but to no cluster the config
+        names: a VM removed from the config, a network dropped from it.
+        Each is a VM cluster's, so its session is the one those clusters
+        have. With no such cluster, with clusters of more than one
+        provider, or with one whose provider has no session yet, it is the
+        default session, which is what every such site used before.
+
+        Args:
+            cluster_names: Names of clusters in the project config.
+
+        Returns:
+            The shared session, or the default one (possibly ``None``).
+        """
+        sessions: list = []
+        try:
+            for name in cluster_names:
+                session = self.session_for_cluster(name)
+                if not any(session is seen for seen in sessions):
+                    sessions.append(session)
+        except ValueError:
+            return self.provider
+        return sessions[0] if len(sessions) == 1 else self.provider
 
     def _is_compose_cluster(self, cluster_name: str) -> bool:
         """True if *cluster_name* is provisioned by the docker-compose provider."""

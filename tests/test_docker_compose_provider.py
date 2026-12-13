@@ -15,9 +15,9 @@ cover four seams:
 - :class:`ComposeRunner` — the exact ``docker compose`` command strings and
   the preflight / failure error paths (``boxman.utils.shell.run`` mocked).
 - :class:`DockerComposeSession` — satisfies the ``ProviderSession`` protocol,
-  the coarse per-cluster methods drive the runner correctly, it has no
-  per-VM method but ``clone_vm``, which refuses, and the ``runtime: local``
-  guardrail fires.
+  the coarse per-cluster methods drive the runner correctly, it has none of
+  libvirt's per-VM methods, ``clone_vm`` among them, and the
+  ``runtime: local`` guardrail fires.
 - Manager dispatch — ``_vm_clusters`` / ``_compose_clusters`` partition a
   mixed config and the coarse ``*_compose_clusters`` helpers route each dc
   cluster to its session (libvirt clusters untouched).
@@ -26,7 +26,6 @@ cover four seams:
 from __future__ import annotations
 
 import json
-import logging
 import os
 from types import SimpleNamespace
 from unittest import mock
@@ -53,9 +52,7 @@ from boxman.providers.docker_compose.session import (
     _sanitize_project_name,
     _snapshot_tag,
 )
-from conftest import _run_cli
 from fakes.shell_doubles import shell_answering
-from test_capabilities import MIXED
 
 pytestmark = pytest.mark.unit
 
@@ -1363,14 +1360,8 @@ class TestDockerComposeSession:
         with pytest.raises(ConfigError, match=r"requires runtime 'local'"):
             session.up_cluster("stack", {"workdir": "/wd"})
 
-    def test_clone_vm_refuses(self):
-        """The one per-VM method it has. A ProvisionError, so the CLI ends
-        it as one line and exit 2 (see TestAskedToCloneAVM)."""
-        with pytest.raises(ProvisionError, match=r"cluster-scoped"):
-            self._session().clone_vm("new", "src", {}, "/wd")
-
     @pytest.mark.parametrize("method", [
-        "start_vm", "destroy_vm", "define_network", "destroy_network",
+        "clone_vm", "start_vm", "destroy_vm", "define_network", "destroy_network",
         "remove_network", "snapshot_take", "snapshot_restore",
         "snapshot_delete", "snapshot_list"])
     def test_has_no_other_per_vm_method(self, method):
@@ -1813,51 +1804,6 @@ class TestManagerDispatch:
 # --------------------------------------------------------------------------
 # Phase 6 — CLI/UX parity (exec, ps, control, inventory) for dc clusters
 # --------------------------------------------------------------------------
-#: test_capabilities' mixed project with docker-compose named first in its
-#: ``provider:`` section, which makes docker-compose's session the default
-#: one; c1 is libvirt by a ``provider:`` key of its own
-COMPOSE_FIRST = (
-    MIXED.replace("provider:\n  libvirt:\n",
-                  "provider:\n  docker-compose: {}\n  libvirt:\n")
-    .replace("  c1:\n    workdir", "  c1:\n    provider: libvirt\n    workdir"))
-
-
-class TestAskedToCloneAVM:
-    """The manager creates the VMs of a VM cluster with the project's default
-    session. Where the ``provider:`` section names docker-compose first, that
-    is docker-compose's session, and it refuses the clone."""
-
-    def test_update_ends_in_its_refusal_not_an_attribute_error(
-            self, tmp_path, monkeypatch, fake_shell, captured_logs):
-        assert "docker-compose: {}\n  libvirt:" in COMPOSE_FIRST
-        assert "  c1:\n    provider: libvirt\n" in COMPOSE_FIRST
-        fake_shell.on("virsh")
-        # a failed clone is tried five times; the waits between are not the
-        # subject
-        monkeypatch.setattr("boxman.manager_parts.vms.time.sleep",
-                            lambda _seconds: None)
-        conf, app_conf = tmp_path / "conf.yml", tmp_path / "boxman.yml"
-        conf.write_text(COMPOSE_FIRST.replace("{ws}", str(tmp_path / "ws")))
-        app_conf.write_text("runtime: local\n")
-        monkeypatch.chdir(tmp_path)
-
-        assert _run_cli(["--conf", str(conf), "--boxman-conf", str(app_conf),
-                         "update"]) == 2
-
-        errors = [record.getMessage() for record in captured_logs.records
-                  if record.levelno == logging.ERROR]
-        assert errors[0] == (
-            "clone vm failed for bprj__pairs__bprj_c1_vm01: ProvisionError: "
-            "DockerComposeSession.clone_vm() is not supported — the "
-            "docker-compose provider is cluster-scoped; the manager drives "
-            "it through the per-cluster lifecycle (up_cluster/down_cluster/"
-            "destroy_cluster), not per-box VM methods.")
-        assert errors[1].startswith(
-            "clone failed for 1 new VM(s) (bprj__pairs__bprj_c1_vm01); "
-            "aborting update.")
-        assert len(errors) == 2
-
-
 class TestPhase6CliParity:
 
     def _mgr(self, extra_clusters=None):

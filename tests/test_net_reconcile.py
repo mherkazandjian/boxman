@@ -487,6 +487,7 @@ class TestRecreateSequence:
 
     def _recreate(self, mgr, plan=None):
         return mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'},
             network_name='cluster_1/mgmt',
             full_name='full-net',
@@ -535,6 +536,7 @@ class TestRecreateSequence:
             'replacement_bridge_name': 'virbr1',
         }
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'},
             network_name='cluster_1/mgmt',
             full_name='full-net',
@@ -549,6 +551,7 @@ class TestRecreateSequence:
     def test_nothing_is_touched_without_the_flag(self):
         mgr, calls = self._manager()
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
             full_name='full-net', network_info={'mode': 'route'},
             plan={'structural': ['x'], 'attached_vms': ['vm1'], 'actual': {}},
@@ -559,6 +562,7 @@ class TestRecreateSequence:
     def test_dry_run_touches_nothing(self):
         mgr, calls = self._manager()
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
             full_name='full-net', network_info={'mode': 'route'},
             plan={'structural': ['x'], 'attached_vms': ['vm1'], 'actual': {}},
@@ -570,6 +574,7 @@ class TestRecreateSequence:
         mgr, calls = self._manager()
         with patch('builtins.input', side_effect=EOFError):
             outcome = mgr._recreate_network(
+                mgr.provider,
                 cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
                 full_name='full-net', network_info={'mode': 'route'},
                 plan={'structural': ['x'], 'attached_vms': [], 'actual': {}},

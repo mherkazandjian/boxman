@@ -98,6 +98,23 @@ work still edits; do not add to them. A runtime's name as the user typed it
 (`docker` or `docker-compose`) is what is stored in the cache and in a
 workdir's `.boxman-runtime`, so it is not to be made canonical on the way in.
 
+**A cluster's work goes through its own session.** A project has a session
+for each provider it uses, and `self.provider` is only the default one: the
+first provider its `provider:` section names. On a project that names
+`docker-compose` first, beside a libvirt cluster, that is docker-compose's
+session, which has none of libvirt's methods. So anything that acts on a
+cluster or one of its VMs asks for that cluster's session:
+`session_for_cluster(name)`, or `session_for_vm(full_name)` for a VM by its
+domain name (a name the config does not have, such as a VM removed from it
+or a `pxe-boot --vm` domain, gets the session the VM clusters share). What
+concerns the project's networks as a whole (removing one dropped from the
+config, and whether there is anything to reconcile at all) asks
+`_networks_session()`, the session the clusters with networks share.
+`self.provider` is right only where nothing is per-cluster, such as
+`import-image`, which has no project. `tests/test_cluster_sessions.py` runs
+these verbs on a mixed project with its `provider:` section in both orders,
+and each must come out the same.
+
 ### `BoxmanManager` and its mixins
 
 `manager.py` keeps only session/runtime ownership and construction; the verbs
