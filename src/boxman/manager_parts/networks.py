@@ -391,19 +391,19 @@ class NetworksMixin:
 
         results: dict[str, str] = {}
         for full_name, cached in sorted(orphans.items()):
+            gone = self._why_orphaned(full_name)
             attached, unknown = self._attached_domains(full_name)
             if unknown:
                 removing = prune and not dry_run
                 (self.logger.error if removing else self.logger.warning)(
-                    f"network {full_name} is no longer in the config, but "
-                    f"whether guests are still attached to it could not be "
-                    f"determined ({unknown}); not removing it.")
+                    f"{gone}, but whether guests are still attached to it "
+                    f"could not be determined ({unknown}); not removing it.")
                 results[full_name] = 'failed' if removing else 'skipped'
                 continue
 
             if attached:
                 self.logger.warning(
-                    f"network {full_name} is no longer in the config but "
+                    f"{gone} but "
                     f"{len(attached)} guest(s) are still attached to it "
                     f"({', '.join(sorted(attached))}); leaving it alone. "
                     f"Detach or destroy them first.")
@@ -412,8 +412,7 @@ class NetworksMixin:
 
             if not prune:
                 self.logger.warning(
-                    f"network {full_name} is no longer in the config but is "
-                    f"still defined (bridge "
+                    f"{gone} but is still defined (bridge "
                     f"{cached.get('bridge_name') or 'unknown'}). It is "
                     f"holding its bridge and subnet, and will collide with a "
                     f"later network of the same name. Remove it with "
@@ -430,6 +429,28 @@ class NetworksMixin:
                 full_name, cached)
 
         return results
+
+    def _why_orphaned(self, full_name: str) -> str:
+        """
+        How what is said of the orphan *full_name* begins: a network
+        dropped from the config, or one an earlier boxman made for a
+        cluster whose provider has no networks of boxman's, which the
+        config still declares under that name for its own provider (a
+        docker-compose cluster's are Docker's).
+        """
+        for cluster_name, cluster in (self.config.get('clusters') or {}).items():
+            if self._has_networks(cluster_name):
+                continue
+            for network_name in (cluster.get('networks') or {}):
+                if self.full_network_name(project_config=self.config,
+                                          cluster_name=cluster_name,
+                                          network_name=network_name) == full_name:
+                    return (f"network {full_name} is no longer one of the "
+                            f"project's libvirt networks ({cluster_name}'s "
+                            f"{network_name} is declared for "
+                            f"{self.provider_type_for_cluster(cluster_name)}, "
+                            f"which makes no libvirt network)")
+        return f"network {full_name} is no longer in the config"
 
     def _attached_domains(self, full_name: str) -> tuple[list, str | None]:
         """

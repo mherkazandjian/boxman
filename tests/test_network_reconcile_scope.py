@@ -240,8 +240,12 @@ class TestANetworkAnEarlierBoxmanMadeForSuchACluster:
         _boxman(tmp_path, monkeypatch, project, verb, cache=_cache_with(stray))
         assert reconciled == [{stray: "skipped", mine: "created"}]
         (reported,) = [line for line in _said(captured_logs) if stray in line]
+        cluster, network = "c2", stray.split("__clstr__")[-1]
+        provider = "virtualbox" if network == "lab" else "docker-compose"
         assert reported.startswith(
-            f"network {stray} is no longer in the config but is still defined "
+            f"network {stray} is no longer one of the project's libvirt "
+            f"networks ({cluster}'s {network} is declared for {provider}, "
+            f"which makes no libvirt network) but is still defined "
             f"(bridge virbr1).")
         assert reported.endswith("Remove it with `boxman up --prune-networks`.")
         # it is not made again, and has no isolation rules put back
