@@ -13,6 +13,9 @@ and exit 1, and it does not log an error and exit 0.
   0, and so did ``netlab destroy`` without containerlab on ``PATH``, which
   destroyed nothing. ``netlab deploy`` and ``inspect`` without it, and
   ``netlab ssh`` of a node the lab does not have, ended in a traceback.
+* ``boxman snapshot log --json`` with no snapshot printed nothing, which is
+  not JSON: it prints ``[]``, the list of rows with no row in it. What it
+  logs goes to stderr, as every ``--json`` mode's does.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -20,6 +23,7 @@ nothing, unless a test says otherwise.
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import time
@@ -27,7 +31,9 @@ from pathlib import Path
 
 import pytest
 
+from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
+from test_no_projects_cache import printed  # noqa: F401 - a fixture
 
 PROJECT = """\
 project: pairs
@@ -187,3 +193,37 @@ class TestNetlab:
         assert error.startswith(
             "missing required tool(s) on PATH: containerlab.")
         assert fake_shell.calls == []
+
+
+class TestSnapshotLogJson:
+
+    def test_no_snapshot_is_an_empty_list(self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        out = printed.readouterr().out
+        assert json.loads(out) == []
+
+    def test_a_snapshot_is_a_row_of_that_list(self, project, printed,  # noqa: F811
+                                              monkeypatch):
+        """What an empty log is the empty one of."""
+        monkeypatch.setattr(LibVirtSession, "snapshot_log_data", lambda _s, vm: {
+            "chain": [{"name": "s1", "description": "d", "parent": None,
+                       "depth": 0, "creation_time": "2026-12-12 10:00:00"}],
+            "current": "s1"})
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        rows = json.loads(printed.readouterr().out)
+        assert [row["name"] for row in rows] == ["s1"]
+
+    def test_its_error_is_on_stderr(self, project, printed):  # noqa: F811
+        conf = project(extra="version: '9'\n")
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 2
+
+        out, err = printed.readouterr()
+        assert out == ""
+        assert "unsupported config version: '9'" in err

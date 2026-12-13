@@ -438,6 +438,9 @@ class SnapshotsMixin:
 
         if not any(d.get('chain') for d in per_vm.values()):
             self.logger.info("no snapshots found")
+            if getattr(cli_args, 'as_json', False):
+                # the list of rows below, with no row in it: still JSON
+                print(json.dumps([], indent=2))
             return
 
         # 2. Aggregate by snapshot name.
