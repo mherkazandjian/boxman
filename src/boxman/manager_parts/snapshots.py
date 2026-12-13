@@ -754,10 +754,10 @@ class SnapshotsMixin:
         """
         saved = []
         for full_vm_name in vm_names:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
-            answer = session.has_managed_save(full_vm_name)
+            answer = self.session_for_vm(full_vm_name).has_managed_save(
+                full_vm_name)
             if answer is None:
                 saved.append(
                     f"{full_vm_name}: could not determine whether it holds "
@@ -993,9 +993,9 @@ class SnapshotsMixin:
         """
         conflicts = []
         for full_vm_name, snapshot_name in vm_targets:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
+            session = self.session_for_vm(full_vm_name)
 
             saved = session.has_managed_save(full_vm_name)
             if saved is None:

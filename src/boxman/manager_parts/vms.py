@@ -945,12 +945,14 @@ class VMsMixin:
         own scan, *paths_in_use*. Housekeeping: a failure is warned about,
         and what is kept stays on record, where ``snapshot prune --dry-run``
         names it.
+
+        Only a session whose provider keeps VM storage gets here, once it
+        has said the domain is gone and what every domain uses, so it is
+        not asked whether it can.
         """
-        remove_pending = getattr(session, 'remove_pending_iso_overlays', None)
-        if remove_pending is None:
-            return
         try:
-            remove_pending(full_vm_name, scan=paths_in_use, gone=True)
+            session.remove_pending_iso_overlays(
+                full_vm_name, scan=paths_in_use, gone=True)
         except Exception as exc:
             self.logger.warning(
                 f"{full_vm_name}: the overlays of its CDROM images left for "

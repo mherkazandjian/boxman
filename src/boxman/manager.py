@@ -260,6 +260,14 @@ class BoxmanManager(
         spec = provider_spec(self.provider_type_for_cluster(cluster_name))
         return spec is not None and capability in spec.capabilities
 
+    def _vm_can(self, full_vm_name: str, capability: str) -> bool:
+        """
+        :meth:`cluster_can` for the cluster of *full_vm_name*. A name the
+        config does not have is asked of the project's provider.
+        """
+        return self.cluster_can(
+            self._vm_cluster_map().get(full_vm_name), capability)
+
     def _has_libvirt_clusters(self) -> bool:
         """
         Whether this project has any clusters that resolve to the libvirt
