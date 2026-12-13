@@ -116,40 +116,51 @@ class NetlabMixin:
 
     ### end task runner functions ####
     ### netlab (containerlab) CLI handlers ####
+    #
+    # Each of them ends in a ConfigError -- one line and exit 2 -- when the
+    # project has no lab to act on, rather than log the reason and exit 0.
+    def _lab(self):
+        """The project's lab, for a ``boxman netlab`` verb to act on.
+
+        Raises:
+            ConfigError: The config has no ``containerlab:`` block, or it
+                says ``enabled: false``.
+        """
+        if self.netlab is None:
+            raise ConfigError(
+                "no 'containerlab:' block in conf.yml (or enabled: false)")
+        return self.netlab
+
     def netlab_deploy(self, cli_args):
         """``boxman netlab deploy`` — render topology and deploy the lab."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
+        self._lab()
         self.deploy_netlab()
 
     def netlab_destroy(self, cli_args):
-        """``boxman netlab destroy`` — destroy only the containerlab lab."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
+        """``boxman netlab destroy`` — destroy only the containerlab lab.
+
+        Unlike ``destroy``, which goes on with its own teardown when
+        containerlab is gone, a missing tool ends it: nothing was destroyed.
+        """
+        self._lab().preflight()
         self.destroy_netlab()
 
     def netlab_inspect(self, cli_args):
         """``boxman netlab inspect`` — print lab state as JSON."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
-        self.netlab.preflight()
-        print(json.dumps(self.netlab.inspect(), indent=2))
+        lab = self._lab()
+        lab.preflight()
+        print(json.dumps(lab.inspect(), indent=2))
 
     def netlab_ssh(self, cli_args):
         """``boxman netlab ssh <node>`` — print ssh command for a lab node."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
+        lab = self._lab()
         node_name = getattr(cli_args, "node", None)
         if not node_name:
-            self.logger.error("missing required argument: node name")
-            return
+            raise ConfigError("missing required argument: node name")
         user = getattr(cli_args, "user", None)
-        print(self.netlab.ssh_command(node_name, user=user))
+        try:
+            command = lab.ssh_command(node_name, user=user)
+        except KeyError as exc:
+            # the lab's own message: the node is not one of its nodes
+            raise ConfigError(exc.args[0]) from exc
+        print(command)

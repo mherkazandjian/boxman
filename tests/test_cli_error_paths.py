@@ -8,6 +8,11 @@ and exit 1, and it does not log an error and exit 0.
   before the first ``up``, ended in a ``RuntimeError`` traceback; a name that
   could not be a host's, or an id ``boxman ps`` does not show, in a
   ``ValueError`` one.
+* ``boxman netlab deploy|destroy|inspect|ssh`` on a project with no lab (no
+  ``containerlab:`` block, or ``enabled: false``) logged an error and exited
+  0, and so did ``netlab destroy`` without containerlab on ``PATH``, which
+  destroyed nothing. ``netlab deploy`` and ``inspect`` without it, and
+  ``netlab ssh`` of a node the lab does not have, ended in a traceback.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -16,6 +21,7 @@ nothing, unless a test says otherwise.
 from __future__ import annotations
 
 import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -52,6 +58,17 @@ ADAPTER = """\
           - name: adapter_1
             link_state: up
             network_source: mgmt"""
+LAB = """\
+containerlab:
+  enabled: {enabled}
+  lab_name: lab1
+  topology:
+    nodes:
+      sw1:
+        kind: linux
+        image: alpine
+"""
+NO_LAB = "no 'containerlab:' block in conf.yml (or enabled: false)"
 
 
 @pytest.fixture
@@ -116,3 +133,57 @@ class TestSsh:
 
         assert _errors(captured_logs) == ["VM id 7 out of range (0-0)"]
         assert not fake_shell.runs("ssh")
+
+
+class TestNetlab:
+
+    VERBS = [["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"]]
+
+    @pytest.mark.parametrize("verb", VERBS, ids=" ".join)
+    @pytest.mark.parametrize("lab", ["", LAB.format(enabled="false")],
+                             ids=["no block", "enabled false"])
+    def test_a_project_with_no_lab(self, project, fake_shell, captured_logs,
+                                   verb, lab):
+        conf = project(extra=lab)
+
+        assert _run_cli(["--conf", str(conf), "netlab", *verb]) == 2
+
+        assert _errors(captured_logs) == [NO_LAB]
+        assert fake_shell.calls == []
+
+    def test_ssh_prints_the_nodes_ssh_command(self, project, capsys):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "ssh", "sw1"]) == 0
+
+        assert capsys.readouterr().out == "ssh admin@clab-lab1-sw1\n"
+
+    @pytest.mark.parametrize("node,error", [
+        ("nope", "node 'nope' not declared in lab 'lab1'"),
+        ("", "missing required argument: node name"),
+    ], ids=["a node the lab does not have", "no node"])
+    def test_ssh_of_no_node_of_the_lab(self, project, captured_logs, capsys,
+                                       node, error):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "ssh", node]) == 2
+
+        assert _errors(captured_logs) == [error]
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("verb", ["deploy", "destroy", "inspect"])
+    def test_without_containerlab(self, project, fake_shell, captured_logs,
+                                  monkeypatch, verb):
+        """``destroy`` goes on with its own teardown when containerlab is
+        gone; ``netlab destroy`` has nothing else to do, and did nothing."""
+        which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: (
+            None if name == "containerlab" else which(name, *args, **kwargs)))
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert error.startswith(
+            "missing required tool(s) on PATH: containerlab.")
+        assert fake_shell.calls == []
