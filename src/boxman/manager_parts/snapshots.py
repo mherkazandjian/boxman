@@ -555,7 +555,7 @@ class SnapshotsMixin:
                 f"[{vm_list}]{disk_marker}{cur_marker}"
             )
 
-    def _select_vm_targets(self, cli_args):
+    def _select_vm_targets(self, cli_args, *, with_left_out: bool = False):
         """
         Resolve the VMs selected by the ``--cluster`` / ``--vms`` flags.
 
@@ -571,6 +571,11 @@ class SnapshotsMixin:
         Both filters compose: ``--cluster cluster_2 --vms node01`` selects
         only ``cluster_2``'s ``node01``. With neither flag the result is every
         VM in every cluster — preserving the previous whole-project behaviour.
+
+        The VMs of a cluster this command leaves out (:meth:`leave_out`: its
+        provider cannot do what the sub-command needs, and the CLI said so)
+        are not selected, unless *with_left_out*: for a caller that asks
+        which VMs the flags name, not which to act on.
         """
         prj_name = f'bprj__{self.config["project"]}__bprj'
 
@@ -601,6 +606,8 @@ class SnapshotsMixin:
             if self._is_compose_cluster(cluster_name):
                 # docker-compose clusters carry ``boxes:``, not ``vms:`` —
                 # they are selected via ``_select_dc_clusters`` instead.
+                continue
+            if cluster_name in self._clusters_left_out and not with_left_out:
                 continue
             workdir = os.path.expanduser(cluster['workdir'])
             for vm_name in cluster.get('vms', {}):
@@ -754,10 +761,10 @@ class SnapshotsMixin:
         """
         saved = []
         for full_vm_name in vm_names:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
-            answer = session.has_managed_save(full_vm_name)
+            answer = self.session_for_vm(full_vm_name).has_managed_save(
+                full_vm_name)
             if answer is None:
                 saved.append(
                     f"{full_vm_name}: could not determine whether it holds "
@@ -993,9 +1000,9 @@ class SnapshotsMixin:
         """
         conflicts = []
         for full_vm_name, snapshot_name in vm_targets:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
+            session = self.session_for_vm(full_vm_name)
 
             saved = session.has_managed_save(full_vm_name)
             if saved is None:

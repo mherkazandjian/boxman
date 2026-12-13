@@ -1576,6 +1576,12 @@ class ImagesMixin:
         ``templates`` section of the config. If the template VM does not exist,
         create it automatically.
 
+        Only the clusters whose provider builds images (the ``images``
+        capability) are asked: a template is a VM of that provider, built
+        and kept by it. A docker-compose cluster's containers are made from
+        Docker images, and a cluster a sub-command leaves out
+        (:attr:`_vm_clusters`) is not cloned from anything.
+
         Returns:
             True if all required templates exist (or were created), False on failure.
         """
@@ -1595,7 +1601,9 @@ class ImagesMixin:
         # VMs, and the first cluster that clones from each
         needed_template_keys: set = set()
         template_users: dict[str, str] = {}
-        for cluster_name, cluster in self.config.get('clusters', {}).items():
+        for cluster_name, cluster in self._vm_clusters.items():
+            if not self.cluster_can(cluster_name, 'images'):
+                continue
             base_image = cluster.get('base_image', '')
             if base_image in tpl_name_to_key:
                 needed_template_keys.add(tpl_name_to_key[base_image])
@@ -1624,19 +1632,9 @@ class ImagesMixin:
             # docker-compose first under provider:, that one could answer
             # neither question, and a template whose disk is gone was taken
             # for a sound one.
+            # A provider with images answers both questions asked here.
             session = self.session_for_cluster(template_users[tpl_key])
-            exists = False
-            if hasattr(session, 'vm_exists'):
-                exists = session.vm_exists(tpl_vm_name)
-            else:
-                # fallback: try virsh list
-                try:
-                    result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-                    if result.ok:
-                        vm_list = [v.strip() for v in result.stdout.strip().split("\n") if v.strip()]
-                        exists = tpl_vm_name in vm_list
-                except Exception as exc:
-                    self.logger.warning(f"could not check if template VM '{tpl_vm_name}' exists: {exc}")
+            exists = session.vm_exists(tpl_vm_name)
 
             if exists:
                 # The domain is registered, but its backing qcow2 file may
@@ -1645,12 +1643,11 @@ class ImagesMixin:
                 # rebuild via the existing force-recreate path which already
                 # does destroy + undefine --remove-all-storage on its own.
                 disks_ok = True
-                if hasattr(session, 'template_disks_present'):
-                    try:
-                        disks_ok = session.template_disks_present(tpl_vm_name)
-                    except Exception as exc:
-                        self.logger.warning(
-                            f"could not verify template '{tpl_vm_name}' disks: {exc}")
+                try:
+                    disks_ok = session.template_disks_present(tpl_vm_name)
+                except Exception as exc:
+                    self.logger.warning(
+                        f"could not verify template '{tpl_vm_name}' disks: {exc}")
                 if not disks_ok:
                     self.logger.warning(
                         f"template VM '{tpl_vm_name}' is registered with libvirt "

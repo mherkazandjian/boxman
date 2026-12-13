@@ -36,6 +36,7 @@ from boxman.providers.libvirt.snapshot_prune import (
     SnapshotRecord,
     parse_kinds,
 )
+from boxman.providers.session_base import SessionConfigMixin
 from boxman.scripts.app import main
 from conftest import domain_uuid, make_bare_manager
 
@@ -45,9 +46,9 @@ VM = "bprj__demo__bprj_c1_vm01"
 UUID = domain_uuid(VM)
 
 
-class _Session:
+class _Session(SessionConfigMixin):
     """What the manager asks libvirt, answered from attributes; every call
-    is recorded."""
+    is recorded. A session like any other: it has the config surface."""
 
     def __init__(self) -> None:
         self.provider_config = {"uri": "qemu:///system", "runtime": "local"}

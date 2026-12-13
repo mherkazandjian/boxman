@@ -24,7 +24,7 @@ from boxman.manager_parts.storage_pools import StoragePoolsMixin
 from boxman.manager_parts.vms import VMsMixin
 from boxman.manager_parts.workspace import WorkspaceMixin
 from boxman.netlab import ContainerlabManager
-from boxman.providers import merge_provider_configs, primary_provider_type
+from boxman.providers import merge_provider_configs, primary_provider_type, provider_spec
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import RuntimeBase, create_runtime
 from boxman.utils.jinja_env import create_jinja_env
@@ -204,9 +204,10 @@ class BoxmanManager(
         resolved would run virsh on the local host instead of inside the
         runtime container.
         """
+        # every session has it (SessionConfigMixin); one with no runtime
+        # metadata to take does nothing
         for _session in self._get_sessions().values():
-            if hasattr(_session, 'update_provider_config_with_runtime'):
-                _session.update_provider_config_with_runtime()
+            _session.update_provider_config_with_runtime()
 
     def register_session(self, provider_type: str, session: "ProviderSession") -> None:
         """
@@ -240,6 +241,32 @@ class BoxmanManager(
         """
         cluster = ((self.config or {}).get('clusters') or {}).get(cluster_name) or {}
         return cluster.get('provider') or primary_provider_type(self.config)
+
+    def cluster_can(self, cluster_name: str, capability: str) -> bool:
+        """
+        Whether the provider of *cluster_name* has *capability*
+        (:attr:`boxman.providers.ProviderSpec.capabilities`).
+
+        What a loop over the clusters asks before it hands one to a
+        session method that only some providers have. A fact of the
+        provider's spec, not of the session that was built: never probe
+        a session with ``hasattr`` for it.
+
+        Args:
+            cluster_name: The cluster name as it appears under
+                ``clusters:`` in the project config.
+            capability: One of :data:`boxman.providers.CAPABILITIES`.
+        """
+        spec = provider_spec(self.provider_type_for_cluster(cluster_name))
+        return spec is not None and capability in spec.capabilities
+
+    def _vm_can(self, full_vm_name: str, capability: str) -> bool:
+        """
+        :meth:`cluster_can` for the cluster of *full_vm_name*. A name the
+        config does not have is asked of the project's provider.
+        """
+        return self.cluster_can(
+            self._vm_cluster_map().get(full_vm_name), capability)
 
     def _has_libvirt_clusters(self) -> bool:
         """
@@ -398,10 +425,34 @@ class BoxmanManager(
         """True if *cluster_name* is provisioned by the docker-compose provider."""
         return self.provider_type_for_cluster(cluster_name) == 'docker-compose'
 
+    #: The clusters this command leaves out: the provider of each lacks the
+    #: capability its sub-command needs, and the CLI has said so
+    #: (``_refuse_what_no_cluster_can_do`` in ``scripts/app.py``). Neither
+    #: :attr:`_vm_clusters` nor ``_select_vm_targets`` hands them on.
+    _clusters_left_out: frozenset[str] = frozenset()
+
+    def leave_out(self, cluster_names) -> None:
+        """
+        Leave *cluster_names* out of this command's work on VMs: the
+        sub-command needs what their provider cannot do, and acts on the
+        other clusters.
+
+        Args:
+            cluster_names: Names of clusters in the project config.
+        """
+        self._clusters_left_out = frozenset(cluster_names)
+
+    def _vm_names_left_out(self) -> set[str]:
+        """The full names of the VMs of the clusters :meth:`leave_out` left
+        out of this command."""
+        return {name for name, cluster in self._vm_cluster_map().items()
+                if cluster in self._clusters_left_out}
+
     @property
     def _vm_clusters(self) -> dict[str, Any]:
         """
-        Clusters handled by a **per-VM** provider (libvirt).
+        Clusters handled by a **per-VM** provider (libvirt), less those this
+        command leaves out (:meth:`leave_out`).
 
         The manager's per-VM / per-network lifecycle helpers iterate this
         instead of ``config['clusters']`` so docker-compose clusters (which
@@ -414,6 +465,7 @@ class BoxmanManager(
             name: cluster
             for name, cluster in (self.config.get('clusters') or {}).items()
             if not self._is_compose_cluster(name)
+            and name not in self._clusters_left_out
         }
 
     @property

@@ -75,9 +75,10 @@ class Run:
     """One run of the CLI on a VirtualBox project in *tmp_path*."""
 
     def __init__(self, tmp_path: Path, capsys, argv: list[str],
-                 boxman_yml: str = "runtime: local\n") -> None:
+                 boxman_yml: str = "runtime: local\n",
+                 project: str = CONF) -> None:
         conf = tmp_path / "conf.yml"
-        conf.write_text(CONF.format(workspace=tmp_path / "ws"))
+        conf.write_text(project.format(workspace=tmp_path / "ws"))
         app_conf = tmp_path / "boxman.yml"
         app_conf.write_text(boxman_yml)
         seen = _Errors()
@@ -111,7 +112,6 @@ REFUSED = [
     (["control", "suspend"], "suspend_vm", 2),
     (["control", "resume"], "resume_vm", 2),
     (["control", "save"], "save_vm", 2),
-    (["pxe-boot", "--vm", "x"], "set_boot_order", 2),
     (["import-image", "--provider", "virtualbox",
       "--uri", "file:///nowhere/manifest.json", "--name", "x"],
      "import_image", 5),
@@ -133,6 +133,9 @@ NEEDS = [
     ("storage compress-snapshots", [], "storage"),
     ("update", [], "update"),
     ("update", ["--dry-run"], "update"),
+    # it ended at the session's set_boot_order, a Phase 2 stub
+    ("pxe-boot", ["--vm", "x"], "install-media"),
+    ("control finish-install", [], "install-media"),
 ]
 
 
@@ -162,6 +165,20 @@ class TestAVerbThatNeedsTheProvider:
             f"(c1: virtualbox)"]
         assert "Traceback" not in run.stdout + run.stderr
         assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("argv", [["up"], ["provision"]],
+                             ids=["up", "provision"])
+    def test_a_template_it_clones_from_is_not_asked_of_it(
+            self, tmp_path, capsys, argv):
+        """The provider builds no images yet, so its session is not asked
+        whether the template its cluster clones from exists: the run ends
+        where it ends with no template declared. It used to end at
+        vm_exists, a Phase 2 stub, asked because the session had one."""
+        project = CONF + "templates:\n  tpl:\n    name: some-template\n"
+        run = Run(tmp_path, capsys, argv, project=project)
+        assert run.code == 2
+        assert run.errors == [REFUSAL.format(operation="define_network",
+                                             phase=3)]
 
     def test_deprovision_names_each_operation_it_could_not_do(
             self, tmp_path, capsys):

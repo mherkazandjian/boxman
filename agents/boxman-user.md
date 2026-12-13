@@ -741,10 +741,10 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   the same name for each of them, on every `up` and `update` of a hybrid
   project: `bprj__<project>__bprj__clstr__<cluster>__clstr__<network>`, on a
   `virbr` bridge that nothing used. A project that has one is told so by the
-  reconcile, in the words it uses for a network dropped from the config (`…
-  is no longer in the config but is still defined`), although the Docker
-  network of that name is still declared. Remove it with `boxman up
-  --prune-networks`; it is not made again.
+  reconcile (`… is no longer one of the project's libvirt networks (<cluster>'s
+  <network> is declared for docker-compose, which makes no libvirt network) but
+  is still defined`). Remove it with `boxman up --prune-networks`; it is not
+  made again.
 
 ---
 
@@ -1082,6 +1082,13 @@ That sets boot order to `[network, hd]`, starts the VM, polls SSH at
 The libvirt network used for PXE must be the same network the PXE server's
 DHCP/TFTP/HTTP serves on.
 
+`pxe-boot` needs a VM cluster whose provider installs guests (libvirt's). The
+domain it is given selects the cluster: the one the config has it in, or the
+VM clusters for a domain the config does not name. When that is a
+VirtualBox cluster, or the project has only docker-compose clusters, it ends
+at once with one line and exit 2 (`'pxe-boot' needs install-media, which no
+selected cluster has (c1: docker-compose)`); it used to end in a traceback.
+
 ---
 
 ## Image management
@@ -1177,7 +1184,7 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 | `control start` | `start` | — |
 | `control save` | *(none)* | explains and skips |
 | `snapshot take` / `list` / `restore` / `delete`, `restore` | `commit` and friends (see **Snapshots** below) | not part of a snapshot |
-| `update`, `snapshot log` / `collapse` / `prune`, `storage df` / `trim` / `compact` / `optimize` / `compress-snapshots` | *(none)* | **refused**: one line, exit 2 |
+| `update`, `snapshot log` / `collapse` / `prune`, `storage df` / `trim` / `compact` / `optimize` / `compress-snapshots`, `control finish-install`, `pxe-boot` | *(none)* | **refused**: one line, exit 2 |
 
 - **What containers cannot do is refused, not passed over in silence.** The
   sub-commands in the last row work on VMs. On a project whose clusters are
@@ -1594,26 +1601,33 @@ there, that the libvirt network is the one its DHCP/TFTP serves, and that
 The sub-command works only on clusters whose provider can do it, and the
 project (or the cluster named with `--cluster`) has none: the line lists each
 selected cluster with its provider. Nothing was run. `update`, `snapshot
-log` / `collapse` / `prune` and the `storage` verbs (all but `pools`) need a
-VM cluster; for docker-compose clusters use `boxman up` to apply a change and
-`snapshot take` / `list` / `restore` / `delete` for snapshots. A script that
-ran one of these on a containers-only project used to get exit 0 and no
-effect; it now gets exit 2.
+log` / `collapse` / `prune`, the `storage` verbs (all but `pools`),
+`control finish-install` and `pxe-boot` need a libvirt VM cluster; for
+docker-compose clusters use `boxman up` to apply a change and `snapshot
+take` / `list` / `restore` / `delete` for snapshots. A script that ran one
+of these on a containers-only project used to get exit 0 and no effect, or
+a traceback; it now gets exit 2.
 
-The line has a second form, when some VM cluster can do it and another,
-with VMs among those selected, cannot (a VirtualBox cluster beside a libvirt
-one):
+On a project where some selected cluster can do it, the sub-command goes on:
+each cluster that cannot is left out, with one warning, and the rest are
+acted on. A VirtualBox cluster beside a libvirt one:
 
 ```
-'storage df' needs storage, which c2 (virtualbox) does not have: leave it out with --vms
+'update' needs update, which c2 (virtualbox) does not have: skipped
 ```
 
-Nothing was run there either: the sub-command would have worked on that
-cluster's VMs too. Name the VMs to act on, cluster-qualified (`--vms
-c1_vm01`; a bare `vm01` matches in every cluster), and the cluster left out
-gets one warning; or, where the line offers it, `--cluster c1`. The line
-names only the flags the sub-command takes. `update` and `restore` take
-neither and say so: they cannot run on such a project.
+`update` then adds and changes the VMs of c1 alone; c2's VMs are neither
+created nor changed, and never taken for VMs removed from the config.
+
+When every VM `--vms` names is in a cluster left out, nothing would be acted
+on, and the line above is the answer, naming those clusters:
+
+```
+'storage df' needs storage, which no selected cluster has (c2: virtualbox)
+```
+
+Name VMs cluster-qualified (`--vms c1_vm01`; a bare `vm01` matches in every
+cluster), or select a cluster with `--cluster c1`.
 
 ### cloud-init password login fails on Python 3.13 / conda
 

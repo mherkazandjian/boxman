@@ -3332,6 +3332,16 @@ class LibVirtSession(SessionConfigMixin):
             self.logger.warning(f"{exc}; waiting {DEFAULT_WAIT_S:g} s")
             return DEFAULT_WAIT_S
 
+    def validate_provider_config(self) -> None:
+        """
+        What the CLI asks of every session before any command runs: here,
+        each ``guest_clock_wait`` (:meth:`validate_guest_clock_wait`).
+
+        Raises:
+            ConfigError: naming every bad one.
+        """
+        self.validate_guest_clock_wait()
+
     def validate_guest_clock_wait(self) -> None:
         """
         Refuse a ``guest_clock_wait`` that is not a number of seconds, 0 or

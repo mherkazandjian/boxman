@@ -45,6 +45,7 @@ from boxman.exceptions import ConfigError, RuntimeUnavailable
 from boxman.manager import BoxmanManager
 from boxman.providers import PROVIDERS
 from boxman.providers.libvirt.import_image import ImageImporter
+from boxman.providers.session_base import SessionConfigMixin
 from boxman.runtime.base import RuntimeBase
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.scripts import app, cli_parser
@@ -177,7 +178,9 @@ class Run:
         flags: Global flags, put before the sub-command.
         other_runtimes_workdir: Leave a workdir last used by this runtime.
         session_refuses: The session's own config check fails.
-        session_checks_itself: Whether the session has such a check at all.
+        session_checks_itself: Whether the session has anything of its own
+            to check; without, its check is the config surface's, which
+            checks nothing.
         not_ready: The docker runtime cannot be started.
         manifest_provider: The provider an image's manifest names.
         manifest_error: The manifest cannot be read, for this reason.
@@ -362,7 +365,8 @@ class Run:
             self.built.append((provider, dict(config["provider"][provider])))
             self.session_configs.append(config)
             if not how.session_checks_itself:
-                return types.SimpleNamespace()
+                # the config surface alone: its check checks nothing
+                return SessionConfigMixin()
             session = MagicMock()
 
             def check():
@@ -371,7 +375,7 @@ class Run:
                     isinstance(session.manager, BoxmanManager))
                 if how.session_refuses:
                     raise ConfigError("guest_clock_wait must be a number")
-            session.validate_guest_clock_wait.side_effect = check
+            session.validate_provider_config.side_effect = check
             return session
         spy(app, "create_session",
             lambda provider, config: f"create session {provider}", instead=build)
