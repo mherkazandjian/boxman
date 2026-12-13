@@ -16,12 +16,16 @@ true): what it is not asked shows that the spec decided.
 
 from __future__ import annotations
 
+import ast
 import logging
+import pathlib
 import queue
+import re
 from unittest.mock import MagicMock
 
 import pytest
 
+import boxman
 from boxman.manager import BoxmanManager
 from conftest import make_bare_manager
 from test_capabilities import TWO_VM_PROVIDERS
@@ -206,6 +210,17 @@ class TestAskedOfTheSpec:
             ("tpl-vm",)]
         compose.vm_exists.assert_not_called()
 
+    def test_a_virtualbox_cluster_is_no_templates_user(self):
+        """VirtualBox builds no images yet: its session, whose vm_exists is
+        a Phase 2 stub, is not asked for a template."""
+        config = _two_providers("virtualbox", vms={"vm01": {}},
+                                base_image="tpl-vm")
+        config["templates"] = {"tpl": {"name": "tpl-vm"}}
+        mgr, libvirt, virtualbox = _manager(config)
+        assert mgr.ensure_templates_exist() is True
+        virtualbox.vm_exists.assert_not_called()
+        virtualbox.template_disks_present.assert_not_called()
+
     def test_a_cluster_left_out_is_no_templates_user(self):
         config = _two_providers("libvirt", vms={"vm01": {}})
         config["clusters"]["c2"]["base_image"] = "tpl-vm"
@@ -254,3 +269,23 @@ class TestLeftOut:
         mgr.leave_out({"c2"})
         assert mgr._declared_network_names() == before
         assert len(before) == 1
+
+
+def test_no_session_is_asked_whether_it_has_a_method():
+    """"Capabilities, not probes": outside ``providers/`` and ``runtime/``,
+    no ``hasattr`` or ``getattr`` is taken of a session. What a provider can
+    do is in its spec (``cluster_can``); what every session has, the
+    protocol says (``ProviderSession``). There were thirteen."""
+    root = pathlib.Path(boxman.__file__).parent
+    probes = []
+    for path in sorted(root.rglob("*.py")):
+        where = path.relative_to(root).as_posix()
+        if where.startswith(("providers/", "runtime/")):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("hasattr", "getattr") and node.args):
+                of = ast.unparse(node.args[0])
+                if "session" in of or re.fullmatch(r"\w+\.provider", of):
+                    probes.append(f"{where}:{node.lineno} {node.func.id}({of}, ...)")
+    assert probes == []
