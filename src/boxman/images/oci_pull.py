@@ -1,6 +1,6 @@
 """Pull and inspect VM disk images from an OCI registry via the ``oras`` CLI.
 
-Counterpart to :mod:`boxman.providers.libvirt.oci_push`. A VM image is stored as
+Counterpart to :mod:`boxman.images.oci_push`. A VM image is stored as
 a plain OCI artifact: a qcow2 blob, optionally accompanied by a ``vmimage.json``
 metadata sidecar.
 

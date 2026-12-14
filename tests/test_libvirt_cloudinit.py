@@ -1328,7 +1328,7 @@ class TestAnOciPullIsStagedBesideItsDestination:
             disk.write_bytes(b"qcow2")
             return str(disk)
 
-        with patch("boxman.providers.libvirt.oci_pull.pull_oci_image",
+        with patch("boxman.images.oci_pull.pull_oci_image",
                    side_effect=pull):
             ok = _make_template(tmp_path)._download_oci_image(
                 "oci://registry.example.com/repo:tag", dst)

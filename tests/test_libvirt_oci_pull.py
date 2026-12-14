@@ -16,15 +16,15 @@ from types import SimpleNamespace
 import pytest
 
 from boxman.exceptions import ProvisionError
-from boxman.manager import BoxmanManager
-from boxman.providers.libvirt import oci_pull
-from boxman.providers.libvirt.oci_pull import (
+from boxman.images import oci_pull
+from boxman.images.oci_pull import (
     VmImageMetadata,
     _repo_without_tag,
     format_inspect,
     inspect_oci_image,
     pull_oci_image,
 )
+from boxman.manager import BoxmanManager
 from conftest import make_bare_manager
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by, shell_answering
@@ -578,14 +578,14 @@ class TestRepoWithoutTag:
 
 class TestMetadataFromDict:
     def test_defaults(self):
-        from boxman.providers.libvirt.oci_pull import _metadata_from_dict
+        from boxman.images.oci_pull import _metadata_from_dict
         md = _metadata_from_dict({})
         assert md == VmImageMetadata()
         assert md.firmware == "uefi"
         assert md.disk_bus == "virtio"
 
     def test_known_fields_and_unknown_ignored(self):
-        from boxman.providers.libvirt.oci_pull import _metadata_from_dict
+        from boxman.images.oci_pull import _metadata_from_dict
         md = _metadata_from_dict(
             {"firmware": "bios", "machine": "q35", "arch": "x86_64", "extra": "ignored"})
         assert md.firmware == "bios"

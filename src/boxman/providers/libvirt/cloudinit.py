@@ -564,7 +564,7 @@ class CloudInitTemplate:
         interrupted multi-GB pull can never leave a truncated file that a later
         run would treat as a valid (checksum-less) cache hit.
         """
-        from boxman.providers.libvirt.oci_pull import pull_oci_image
+        from boxman.images.oci_pull import pull_oci_image
 
         self.logger.info(
             f"pulling base image from OCI registry {image_ref} -> {dst_path}")
