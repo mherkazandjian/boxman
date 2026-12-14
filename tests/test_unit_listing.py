@@ -39,6 +39,13 @@ MIXED_COMPOSE_FIRST = (
 assert MIXED_COMPOSE_FIRST != MIXED
 
 
+def _c2_first(project: str) -> str:
+    """*project* with its cluster c2 before c1 in the config."""
+    head, clusters = project.split("clusters:\n")
+    c1, c2 = clusters.split("  c2:\n")
+    return head + "clusters:\n  c2:\n" + c2 + c1
+
+
 def table(*rows: tuple[str, str, str]) -> str:
     """``virsh list --all`` printing *rows* of (Id, name, state)."""
     return (" Id   Name                         State\n"
@@ -140,6 +147,39 @@ class TestPs:
             "1   c2       vm01  virtualbox  not created"]
         assert len(fake_shell.runs("virsh", "list")) == 1
 
+    @pytest.mark.parametrize("project, text, records", [
+        (_c2_first(MIXED),
+         "Id  Cluster  Name  Provider        State  \n"
+         "--  -------  ----  --------------  -------\n"
+         "0   c1       vm01  libvirt         running\n"
+         "-   c2       web   docker-compose  running\n",
+         [{"id": 0, "cluster": "c1", "vm": "vm01", "provider": "libvirt",
+           "state": "running"},
+          {"id": "-", "cluster": "c2", "vm": "web",
+           "provider": "docker-compose", "state": "running"}]),
+        (_c2_first(TWO_VM_PROVIDERS),
+         "Id  Cluster  Name  Provider    State      \n"
+         "--  -------  ----  ----------  -----------\n"
+         "0   c2       vm01  virtualbox  not created\n"
+         "1   c1       vm01  libvirt     running    \n",
+         [{"id": 0, "cluster": "c2", "vm": "vm01", "provider": "virtualbox",
+           "state": "not created"},
+          {"id": 1, "cluster": "c1", "vm": "vm01", "provider": "libvirt",
+           "state": "running"}]),
+    ], ids=["docker-compose-first", "virtualbox-first"])
+    def test_a_libvirt_cluster_after_one_of_another_kind(
+            self, tmp_path, monkeypatch, capsys, fake_shell, project, text,
+            records):
+        """Its VM is asked of its own session, not of the session of the
+        cluster the config names first."""
+        fake_shell.on("virsh", "list", "--all", stdout=table(("3", VM1, "running")))
+        fake_shell.on("env", "compose", "ps",
+                      stdout=containers("pairs_c2", "running"))
+        assert ps(tmp_path, monkeypatch, capsys, project) == text
+        assert ps(tmp_path, monkeypatch, capsys, project, "--json") == (
+            json.dumps(records, indent=2) + "\n")
+        assert len(fake_shell.runs("virsh", "list")) == 2
+
     def test_one_listing_for_the_clusters_of_one_session(
             self, tmp_path, monkeypatch, capsys, fake_shell):
         two = LIBVIRT.replace("clusters:\n", "clusters:\n  c0:\n    workdir: "
@@ -230,6 +270,17 @@ class TestEachReaderAsksTheClustersSession:
         libvirt.unit_states.return_value = {}
         mgr._get_vm_states()
         libvirt.unit_states.assert_called_once_with([VM1], managed_save=True)
+
+    def test_a_libvirt_cluster_after_a_virtualbox_one_is_asked_of_libvirt(self):
+        """The config names the VirtualBox cluster first."""
+        mgr, libvirt, virtualbox = _manager({"c2": TWO["c2"], "c1": TWO["c1"]})
+        libvirt.unit_states.return_value = {VM1: ("1", "running")}
+        libvirt.unit_names.return_value = [VM1]
+        assert mgr._get_vm_states() == {VM1: "running"}
+        assert mgr._find_existing_project_vms() == [VM1]
+        assert mgr._confirm_project_torn_down() == (
+            False, f"VMs are still defined: {VM1}")
+        assert virtualbox.mock_calls == []
 
     def test_clusters_of_one_session_are_asked_together(self):
         mgr, libvirt, _virtualbox = _manager(
