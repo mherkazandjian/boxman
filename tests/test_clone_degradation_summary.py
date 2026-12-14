@@ -16,7 +16,7 @@ import pytest
 from tests.conftest import make_bare_manager
 
 from boxman.exceptions import ProvisionError
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CloneDegradation,
 )
 from fakes.sessions import session_double

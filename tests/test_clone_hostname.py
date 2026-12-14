@@ -22,14 +22,14 @@ from tests import test_provision_boxes as boxes
 from tests.conftest import make_bare_manager
 
 from boxman.exceptions import CloneSanitizerError, ConfigError
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CLONE_DEGRADATIONS_KEY,
     CLONE_GUEST_HOSTNAME_KEY,
     CLOUD_INIT_HOSTNAME_DROPIN,
     HOSTNAME_SCRIPT,
-    CloneVM,
     render_hostname_script,
 )
+from boxman.providers.libvirt.clone_vm import CloneVM
 from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit

@@ -18,14 +18,15 @@ from types import SimpleNamespace
 import pytest
 from tests.conftest import make_bare_manager
 
+from boxman import guest_identity
 from boxman.exceptions import (
     CloneSanitizerError,
     CloneSanitizerUnavailableError,
 )
+from boxman.guest_identity import CloneDegradation
 from boxman.providers.libvirt import clone_vm
 from boxman.providers.libvirt.clone_vm import (
     UNREADABLE_DISK_REASON,
-    CloneDegradation,
     CloneVM,
 )
 
@@ -167,9 +168,9 @@ class TestUnderAuto:
     def _degraded(self, fake_shell, tmp_path) -> CloneDegradation:
         fake_shell.on("timeout", stderr=STDERR, code=1)
         clone = _clone(tmp_path, use_sudo=False)
-        clone.info[clone_vm.CLONE_DEGRADATIONS_KEY] = []
+        clone.info[guest_identity.CLONE_DEGRADATIONS_KEY] = []
         clone.apply_identity_policies()
-        (record,) = clone.info[clone_vm.CLONE_DEGRADATIONS_KEY]
+        (record,) = clone.info[guest_identity.CLONE_DEGRADATIONS_KEY]
         return record
 
     def test_the_warning_carries_the_whole_cause(self, fake_shell, tmp_path):
@@ -193,9 +194,9 @@ class TestUnderAuto:
             self, fake_shell, tmp_path):
         fake_shell.on("timeout", stderr="virt-sysprep: not found", code=127)
         clone = _clone(tmp_path)
-        clone.info[clone_vm.CLONE_DEGRADATIONS_KEY] = []
+        clone.info[guest_identity.CLONE_DEGRADATIONS_KEY] = []
         clone.apply_identity_policies()
-        (record,) = clone.info[clone_vm.CLONE_DEGRADATIONS_KEY]
+        (record,) = clone.info[guest_identity.CLONE_DEGRADATIONS_KEY]
         assert record.reason == (
             "a required host tool is missing or not permitted")
 
