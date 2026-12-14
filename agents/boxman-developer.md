@@ -265,6 +265,16 @@ The `--provider` choices on `import-image` derive from the registry, so they
 stay in sync automatically, and the CLI refuses a provider under a runtime its
 spec does not name (add its wording to `_RUNTIME_REFUSALS` in `scripts/app.py`).
 
+`tests/test_provider_contract.py` runs every `PROVIDERS` entry through what a
+session owes: the protocol's members, a real config surface, and, for each
+capability the spec declares, the session members `src/` calls behind that
+capability. Its `IMPLIES` map says which members those are, for a per-VM
+provider and for a cluster-scope one; a capability with no entry for a scope
+is one no provider of that scope may declare. A new provider gets a wrong call
+in its `WRONG_CALL` table and a refusal test in `test_capabilities.py`, which
+`REFUSED` names. A new session member that `src/` calls only behind a
+capability goes into `IMPLIES`.
+
 ### A runtime
 
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
@@ -667,6 +677,15 @@ Never fire one off silently; ask, or run it in the background and say so.
 - A test double more than one file uses lives in `tests/fakes/`, imported by
   bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
   lists them.
+- A session double is `session_double(provider_type)` from
+  `tests/fakes/sessions.py`, never a bare `MagicMock()`. It is made from the
+  provider's session class: a member the class does not have, or a call its
+  method would not take, fails the test as it would fail boxman, where a bare
+  mock answers it. Its config surface (`provider_config`, `uri`, `use_sudo`)
+  is real. A test whose manager holds two providers' sessions takes a double
+  of each; assert that a session was asked nothing with
+  `double.mock_calls == []`, not with `assert_not_called()` on a member its
+  class may not have.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
