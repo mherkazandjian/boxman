@@ -26,11 +26,11 @@ import invoke
 import pytest
 
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.images.media import is_install_only
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.install_media import (
     InstallMediaOutcome,
     installed_system_is_up,
-    is_install_only,
     parse_guestinfo,
     root_filesystem_disks,
 )

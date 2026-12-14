@@ -15,12 +15,12 @@ from boxman.exceptions import (
     TemplateError,
 )
 from boxman.image_cache import ImageCache
-from boxman.providers.libvirt.commands import VirshCommand
-from boxman.providers.libvirt.install_media import (
+from boxman.images.media import (
     INSTALL_ONLY_KEY,
     is_install_only,
     media_path,
 )
+from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
