@@ -5,7 +5,8 @@ ps used to construct ``BoxmanManager(config=args.conf)`` without loading
 boxman.yml and without setting the runtime, and built its VirshCommand
 from only the project provider block — so app-level settings (uri, sudo
 lists) and the docker-compose runtime were ignored. ps now goes through
-the same load/merge/inject path as the other verbs.
+the same load/merge/inject path as the other verbs: it asks each cluster's
+session, made from the config the CLI gives a session.
 """
 
 from __future__ import annotations
@@ -79,7 +80,8 @@ def _run_ps(conf_yml: Path, app_config: dict) -> dict:
     with patch("boxman.manager.BoxmanCache"), \
          patch("boxman.scripts.app.load_boxman_config",
                return_value=app_config), \
-         patch("boxman.manager.VirshCommand", side_effect=fake_virsh):
+         patch("boxman.providers.libvirt.session.VirshCommand",
+               side_effect=fake_virsh):
         code = _run_cli(["--conf", str(conf_yml), "ps"])
 
     assert code == 0

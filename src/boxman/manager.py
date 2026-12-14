@@ -24,7 +24,13 @@ from boxman.manager_parts.storage_pools import StoragePoolsMixin
 from boxman.manager_parts.vms import VMsMixin
 from boxman.manager_parts.workspace import WorkspaceMixin
 from boxman.netlab import ContainerlabManager
-from boxman.providers import merge_provider_configs, primary_provider_type, provider_spec
+from boxman.providers import (
+    create_session,
+    effective_provider_config,
+    merge_provider_configs,
+    primary_provider_type,
+    provider_spec,
+)
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import RuntimeBase, create_runtime
 from boxman.utils.jinja_env import create_jinja_env
@@ -358,11 +364,41 @@ class BoxmanManager(
         try:
             return self.session_for_cluster(cluster_name)
         except ValueError:
-            from boxman.providers import create_session
             session = create_session('docker-compose', self.config)
             session.manager = self
             self._get_sessions()['docker-compose'] = session
             return session
+
+    def _viewer_session(self, cluster_name: str) -> "ProviderSession":
+        """
+        The session of *cluster_name* for a verb that only looks (``ps``),
+        which is given none: the registered one, or one made here and
+        registered, from the config the CLI would give it -- boxman.yml's
+        block for the provider, the runtime's keys, the project's block over
+        both (:func:`boxman.providers.effective_provider_config`).
+
+        Making a session runs no command. Unlike the CLI, this neither
+        refuses a provider under the runtime nor checks the provider's
+        config: a verb that only looks never did either.
+        """
+        try:
+            return self.session_for_cluster(cluster_name)
+        except ValueError:
+            pass
+        provider_type = self.provider_type_for_cluster(cluster_name)
+        config = dict(self.config or {})
+        project_providers = config.get('provider') or {}
+        config['provider'] = {
+            **project_providers,
+            provider_type: effective_provider_config(
+                provider_type, (self.app_config or {}).get('providers', {}),
+                {provider_type: (project_providers.get(provider_type) or {}).copy()},
+                self.get_provider_config_with_runtime),
+        }
+        session = create_session(provider_type, config)
+        session.manager = self
+        self._get_sessions()[provider_type] = session
+        return session
 
     def session_for_vm(self, full_vm_name: str) -> Optional["ProviderSession"]:
         """

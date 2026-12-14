@@ -106,6 +106,11 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
             "set_boot_order", "restore_boot_order", "wait_for_ssh",
             "eject_install_media"}),
     },
+    "units": {
+        # which VMs exist and their states, for up, the teardown's
+        # confirmation and ps (``_unit_sessions``, ``_sessions_of_vms``)
+        "vm": frozenset({"unit_names", "unit_states"}),
+    },
 }
 
 #: The members ``ProviderSession`` asks for.

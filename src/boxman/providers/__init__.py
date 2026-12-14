@@ -72,6 +72,11 @@ CAPABILITIES = frozenset({
     # installing a guest: booting it from the network (``pxe-boot``), and
     # ejecting its install-only media once the install is done
     'install-media',
+    # which of its clusters' VMs exist, and the state of each, read from the
+    # provider: what ``up`` decides from, what ``ps`` shows, and what
+    # confirms a teardown. A provider that manages a cluster as a whole
+    # answers for its units with its own cluster verbs
+    'units',
 })
 
 
@@ -122,7 +127,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         app_defaults=_libvirt_app_defaults,
         capabilities=frozenset({'snapshots', 'snapshot-chains', 'networks',
                                 'update', 'storage', 'images',
-                                'install-media'})),
+                                'install-media', 'units'})),
     # a host-local hypervisor: VBoxManage cannot be driven through a
     # container. Not wired for config version 2.0 yet. Phase 1 is the config
     # surface only, so it has no capability yet.

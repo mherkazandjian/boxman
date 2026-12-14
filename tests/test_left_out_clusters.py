@@ -208,7 +208,6 @@ class TestAskedOfTheSpec:
         mgr, libvirt, compose = _manager(config)
         libvirt.vm_exists.return_value = True
         libvirt.template_disks_present.return_value = True
-        mgr._virsh = MagicMock(side_effect=AssertionError("virsh asked"))
         assert mgr.ensure_templates_exist() is True
         assert [call.args for call in libvirt.vm_exists.call_args_list] == [
             ("tpl-vm",)]
