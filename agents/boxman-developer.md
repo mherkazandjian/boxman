@@ -110,6 +110,14 @@ or a `pxe-boot --vm` domain, gets the session the VM clusters share). What
 concerns the project's networks as a whole (removing one dropped from the
 config, and whether there is anything to reconcile at all) asks
 `_networks_session()`, the session the clusters with networks share.
+Which of a cluster's VMs exist, and in what state, is its session's to say
+as well: `unit_names()` and `unit_states(names)` on libvirt's, asked once
+per session through `_unit_sessions()` (the states `up` and `down` decide
+from, the VMs `provision` refuses to clone over) and
+`_sessions_for_every_unit()` (every VM of the project, for the teardown's
+confirmation). The manager has no `virsh` of its own for these. `ps`, a
+verb that is given no session, has `_viewer_session(cluster)` make one from
+the config the CLI would give it.
 `self.provider` is right only where nothing is per-cluster, such as
 `import-image`, which has no project. `tests/test_cluster_sessions.py` runs
 these verbs on a mixed project with its `provider:` section in both orders,
@@ -228,7 +236,9 @@ to `manager_parts/vms.py` and the function name instead.
    `_networks_session()` is None when no session keeps the project's
    networks; the template check asks only clusters with `images`; the
    managed-save refusals skip a VM without `snapshots`; install-only media
-   are ejected only where the provider has `install-media`. Never ask a
+   are ejected only where the provider has `install-media`; which VMs exist
+   and their states are read only from clusters with `units` (VirtualBox's,
+   which has none yet, read as not there). Never ask a
    session with `hasattr`/`getattr` whether it has a method: there is no
    such probe left in `src/` outside `providers/`, and a `MagicMock`
    session answers yes to every one.
