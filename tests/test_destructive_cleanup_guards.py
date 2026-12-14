@@ -41,6 +41,7 @@ from boxman.utils import retained_tree
 from conftest import make_bare_manager
 from fakes import libvirt_pools
 from fakes.libvirt_pools import FakePools
+from fakes.sessions import session_double
 from fakes.shell_doubles import answered_by
 
 pytestmark = pytest.mark.unit
@@ -273,7 +274,7 @@ class TestDestroyVmAndDisksGate(_TeardownGate):
 
     def _manager(self):
         mgr = self._base_manager()
-        session = MagicMock()
+        session = session_double()
         mgr.session_for_cluster = MagicMock(return_value=session)
         return mgr, session
 
@@ -324,7 +325,7 @@ class TestDestroyRemovedVmGate(_TeardownGate):
 
     def _manager(self):
         mgr = self._base_manager()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         return mgr
 
     def test_unconfirmed_absence_preserves_the_disks(self):
@@ -367,7 +368,7 @@ class TestDestroyNetworksWorker:
                 },
             },
         })
-        session = MagicMock()
+        session = session_double()
         session.remove_network.return_value = removed
         mgr.session_for_cluster = MagicMock(return_value=session)
         mgr.full_network_name = MagicMock(return_value=self.NET)
@@ -419,7 +420,7 @@ def _destroy_manager(workspace):
                 "vms": {"node01": {}},
             },
         },
-    }, session=MagicMock())
+    }, session=session_double())
     mgr.config_path = "conf.yml"
     mgr.cache = MagicMock()
     mgr.cache.projects = {"demo": {}}

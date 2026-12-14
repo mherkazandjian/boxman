@@ -62,6 +62,7 @@ import pytest
 
 from boxman.exceptions import ConfigError, NetworkError
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -159,7 +160,7 @@ def _manager(workdir, *, networks=DEFAULT, adapters=None, plan='none'):
 
     mgr = make_bare_manager({'project': 'demo', 'clusters': {'cluster_1': cluster}})
 
-    session = MagicMock()
+    session = session_double()
     _trip_on_the_foreign_network(session)
     session.define_network.return_value = True
     session.remove_network.return_value = True

@@ -17,6 +17,7 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError
 from boxman.netlab import shared_bridges
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by
 
@@ -759,11 +760,10 @@ class TestDockerRuntimeIsRefused:
 
     @staticmethod
     def _manager(runtime_name):
-        from unittest.mock import MagicMock
 
         mgr = make_bare_manager({"shared_networks": {"lab": {"bridge": "br_lab"}}})
         mgr._runtime_name = runtime_name
-        mgr._provider = MagicMock()
+        mgr._provider = session_double()
         mgr._provider.provider_config = {"use_sudo": True}
         return mgr
 

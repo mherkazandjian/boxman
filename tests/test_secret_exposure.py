@@ -14,7 +14,7 @@ import shlex
 import shutil
 import stat
 import subprocess
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -22,6 +22,7 @@ import yaml
 from boxman.manager import BoxmanManager
 from boxman.runtime.docker_compose import docker_exec_wrap
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
@@ -46,7 +47,7 @@ def _manager(tmp_path, runtime_name="local"):
         },
     }
     mgr._runtime_name = runtime_name
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.get_vm_ip_addresses.side_effect = (
         lambda full_name: {"vnet0": "192.168.11.91"})
     return mgr

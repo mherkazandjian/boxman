@@ -24,6 +24,7 @@ from boxman.providers.libvirt.disk_ownership import (
     records_to_xml,
     unowned_disks,
 )
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -465,7 +466,7 @@ def _diff(vm_state='shut off', removed=(), refused=(), unowned=(),
 def _run(diff, allow_restart=False, disks_ok=True, shutdown_ok=True,
          remove_error=None, order=None, deferral=None):
     mgr = make_bare_manager({'project': 'demo'})
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.provider_config = {'uri': 'qemu:///system'}
     mgr.provider.update_vm_disks.return_value = disks_ok
     mgr.provider.update_vm_cpu_memory.return_value = {

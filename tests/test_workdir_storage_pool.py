@@ -25,6 +25,7 @@ from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_mod
 from fakes import libvirt_pools
 from fakes.libvirt_pools import FakePools
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -55,7 +56,7 @@ def _manager(clusters: dict) -> BoxmanManager:
     with patch("boxman.manager.BoxmanCache"):
         mgr = BoxmanManager()
     mgr.config = {"project": "demo", "clusters": clusters}
-    mgr._provider = MagicMock()
+    mgr._provider = session_double()
     mgr._provider.provider_config = {}
     mgr.logger = MagicMock()
     return mgr

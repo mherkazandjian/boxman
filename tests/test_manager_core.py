@@ -28,6 +28,7 @@ import pytest
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.providers import merge_provider_configs
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -288,7 +289,6 @@ class TestCheckTemplatesForClusters:
 
     @staticmethod
     def _mgr_with_template(tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
         with _patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
@@ -308,7 +308,7 @@ class TestCheckTemplatesForClusters:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -780,8 +780,7 @@ class TestCloneVmsExitCodeGuard:
             },
         }
         # provider must expose provider_config (referenced by storage-pool helper)
-        from unittest.mock import MagicMock
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -808,13 +807,12 @@ class TestCloneVmsExitCodeGuard:
     def test_required_clone_sanitizer_failure_is_not_retried(
         self, tmp_path: Path
     ):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from boxman.exceptions import CloneSanitizerError
         from boxman.manager_parts.vms import _clone_with_retry
 
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = CloneSanitizerError(
             "virt-sysprep is not installed"
         )
@@ -892,13 +890,12 @@ class TestCloneVmsExitCodeGuard:
         assert len(warnings) == 1
 
     def test_failed_unsafe_clone_cleanup_is_not_retried(self, tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from boxman.exceptions import CloneCleanupError
         from boxman.manager_parts.vms import _clone_with_retry
 
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = CloneCleanupError(
             "inspection failed; cleanup also failed; manual cleanup required"
         )
@@ -958,7 +955,6 @@ class TestCloneAndConfigureNewVmsExitCodeGuard:
     """
 
     def _mgr_with_one_vm(self, tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
         with _patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
@@ -972,7 +968,7 @@ class TestCloneAndConfigureNewVmsExitCodeGuard:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -1011,7 +1007,6 @@ class TestReconcileNetworksValidationFailures:
 
     @staticmethod
     def _mgr_with_two_networks(tmp_path: Path):
-        from unittest.mock import MagicMock
         with patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
         m.config = {
@@ -1026,7 +1021,7 @@ class TestReconcileNetworksValidationFailures:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 

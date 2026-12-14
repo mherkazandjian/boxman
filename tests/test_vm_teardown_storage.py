@@ -32,6 +32,7 @@ from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
 from conftest import domain_listing, domain_uuid, make_bare_manager
 from fakes.libvirt_host import FakeHost
+from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
@@ -139,7 +140,7 @@ class _Teardown:
             cluster['disk_snapshot_dir'] = str(disk_snapshot_dir)
         self.mgr = make_bare_manager(
             {'project': 'demo', 'clusters': {'cluster_1': cluster}})
-        session = self.session = MagicMock()
+        session = self.session = session_double()
         session.vm_storage_devices.return_value = rows if rows is not None else (
             [DomblkRow('file', 'disk', f'vd{chr(97 + i)}', str(p))
              for i, p in enumerate(disks)]

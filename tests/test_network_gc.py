@@ -25,6 +25,7 @@ from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
 from fakes.libvirt_host import Result
+from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answered_by
 from test_libvirt_net import _installed
 
@@ -54,7 +55,7 @@ def _manager(declared: dict | None = None,
         PROJECT: {"conf": "/tmp/conf.yml",
                   "networks": provisioned if provisioned is not None else {}},
     }
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.network_attached_domains.return_value = []
     mgr.provider.live_network_state.return_value = {
         "mode": "nat", "bridge_name": "virbr2",

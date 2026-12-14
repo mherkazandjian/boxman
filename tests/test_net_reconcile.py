@@ -25,6 +25,7 @@ import pytest
 from boxman.providers.libvirt import net_reconcile as nr
 from boxman.providers.libvirt.net import Network
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -474,7 +475,7 @@ class TestRecreateSequence:
 
         mgr.cache.unregister_network.side_effect = _unregister_network
 
-        provider = MagicMock()
+        provider = session_double()
         provider.remove_network.side_effect = lambda **kw: (
             calls.append('remove') or remove)
         provider.define_network.side_effect = lambda **kw: (

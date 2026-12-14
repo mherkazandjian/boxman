@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 
 def _manager():
@@ -111,7 +112,7 @@ class TestSnapshotDeleteScoping:
 
     def _manager_with_provider(self):
         mgr = _manager()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.logger = MagicMock()
         return mgr
 

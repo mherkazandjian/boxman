@@ -17,12 +17,13 @@ the sudo-list union/eviction semantics end to end:
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import yaml
 
 from conftest import _run_cli
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -71,7 +72,8 @@ class TestSessionCreationMerge:
 
         def fake_create_session(provider_type, config):
             captured[provider_type] = config
-            return MagicMock(name=f"session-{provider_type}")
+            return session_double(provider_type,
+                                  config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
              patch("boxman.scripts.app.load_boxman_config",
@@ -160,7 +162,8 @@ class TestNonLibvirtSessionMerge:
 
         def fake_create_session(provider_type, config):
             captured[provider_type] = config
-            return MagicMock(name=f"session-{provider_type}")
+            return session_double(provider_type,
+                                  config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
              patch("boxman.scripts.app.load_boxman_config",

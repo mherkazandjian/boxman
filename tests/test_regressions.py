@@ -27,6 +27,7 @@ from boxman.providers.libvirt.shared_folder import SharedFolderManager
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _result
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.regression
 
@@ -165,7 +166,7 @@ class TestDockerRuntimeSshProxyJump5e96515:
         mgr.runtime_instance._project_name = "demo"
 
         # stub IP lookup so the VM block is actually written
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.get_vm_ip_addresses.return_value = {"default": "192.168.1.100"}
 
         mgr.write_ssh_config()

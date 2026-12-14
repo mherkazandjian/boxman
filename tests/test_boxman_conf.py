@@ -16,6 +16,7 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError
 from boxman.manager import BoxmanManager
 from boxman.scripts.app import load_boxman_config
+from fakes.sessions import session_double
 from fakes.shell_doubles import answered_by
 
 
@@ -572,7 +573,6 @@ class TestWriteSshConfig:
 
     @staticmethod
     def _make_manager(tmp_path, runtime_name="local"):
-        from unittest.mock import MagicMock
         mgr = BoxmanManager()
         mgr.config = {
             "project": "test-proj",
@@ -592,7 +592,7 @@ class TestWriteSshConfig:
         }
         mgr._runtime_name = runtime_name
         # Stub provider.get_vm_ip_addresses so write_ssh_config gets IPs.
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.get_vm_ip_addresses.side_effect = (
             lambda full_name: {"vnet0": "192.168.11.91"}
             if full_name.endswith("_vm1")

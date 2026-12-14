@@ -19,6 +19,7 @@ import pytest
 
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.vm_diff import _diff
 
 pytestmark = pytest.mark.unit
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.unit
 def _run_worker(diff, vm_info, allow_restart=False, **provider_returns):
     """Drive ``_update_single_vm`` over *diff*; return (mgr, result)."""
     mgr = make_bare_manager({'project': 'demo'})
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.provider_config = {'uri': 'qemu:///system'}
     mgr.provider.update_vm_cpu_memory.return_value = provider_returns.get(
         'cpu_memory', {'success': True, 'restart_needed': False})

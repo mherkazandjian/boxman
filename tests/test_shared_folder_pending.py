@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -295,7 +296,7 @@ class TestCancellationDoesNotForceARestart:
         from conftest import make_bare_manager
 
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.update_vm_shared_folders.return_value = folder_result
         mgr.provider.update_vm_cpu_memory.return_value = {

@@ -19,6 +19,7 @@ import pytest
 
 from boxman.exceptions import ProvisionError
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +99,7 @@ class _Virsh:
 
 def _manager(virsh):
     mgr = make_bare_manager(_config())
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.provider_config = {'uri': 'qemu:///system'}
     mgr._virsh = MagicMock(return_value=virsh)
     return mgr
@@ -549,7 +550,7 @@ class TestSnapshotManagedSaveConflict:
     def _mgr(self, saved, has_memory):
         mgr = make_bare_manager(_config())
         mgr.logger = MagicMock()
-        session = MagicMock()
+        session = session_double()
         session.has_managed_save.return_value = saved
         session.snapshot_has_memory.return_value = has_memory
         mgr.session_for_vm = MagicMock(return_value=session)
@@ -792,7 +793,7 @@ def _iso_manager(tmp_path, isos, cdroms):
     mgr = make_bare_manager(cfg)
     mgr.app_config = {'cache': {'enabled': True,
                                 'cache_dir': str(tmp_path)}}
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     return mgr
 
 
@@ -1469,7 +1470,7 @@ class TestCreationTimeResolutionIsScoped:
         mgr._ensure_libvirt_storage_pool = MagicMock()
         mgr._run_parallel = MagicMock(return_value=({}, {}))
         mgr.wait_for_vm_ips = MagicMock()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr._resolve_iso_config = MagicMock()
 
         mgr._clone_and_configure_new_vms({VM1})

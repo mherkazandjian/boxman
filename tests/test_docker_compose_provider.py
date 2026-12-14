@@ -52,6 +52,7 @@ from boxman.providers.docker_compose.session import (
     _sanitize_project_name,
     _snapshot_tag,
 )
+from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
@@ -1454,7 +1455,7 @@ class TestSnapshotDcWiring:
 
     def test_take_routes_to_cluster_session(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", snapshot_descr="d", cluster=None, vms="all")
         with mock.patch.object(BoxmanManager, "_select_vm_targets", lambda self, a: []):
@@ -1463,7 +1464,7 @@ class TestSnapshotDcWiring:
 
     def test_delete_routes_to_cluster_session(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", cluster=None, vms="all")
         with mock.patch.object(BoxmanManager, "_select_vm_targets", lambda self, a: []):
@@ -1472,7 +1473,7 @@ class TestSnapshotDcWiring:
 
     @staticmethod
     def _restore_session(latest="new", valid=True, errors=()):
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.snapshot_resolve_cluster.return_value = latest
         sess.validate_snapshot_cluster.return_value = (valid, list(errors))
         return sess
@@ -1561,7 +1562,7 @@ class TestSnapshotDcWiring:
                 raise ProvisionError("cluster is not up")
             return True
 
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.snapshot_take_cluster.side_effect = _take
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", snapshot_descr="", cluster=None, vms="all")
@@ -1845,7 +1846,7 @@ class TestPhase6CliParity:
     # -- exec verb -----------------------------------------------------
     def test_exec_container_builds_and_runs(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.exec_command_for.return_value = ["docker", "compose", "exec", "web", "sh"]
         m._dc_session = lambda c: sess
         args = SimpleNamespace(target="services.web", cmd=[], shell=None)
@@ -1862,7 +1863,7 @@ class TestPhase6CliParity:
     # -- control -------------------------------------------------------
     def test_control_suspend_pauses_dc(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         m.process_vm_list = lambda a: []
         m.suspend_vm(SimpleNamespace())
@@ -1870,7 +1871,7 @@ class TestPhase6CliParity:
 
     def test_control_resume_unpauses_dc(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         m.process_vm_list = lambda a: []
         m.resume_vm(SimpleNamespace())
@@ -1887,7 +1888,7 @@ class TestPhase6CliParity:
         """--cluster scopes the dc control op to that cluster only."""
         m = self._mgr({"other": {"provider": "docker-compose", "boxes": {"z": {}}}})
         paused = []
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         def _record_pause(name, _cfg):
             paused.append(name)
             return True   # the real session is -> bool
@@ -1922,7 +1923,7 @@ class TestPhase6CliParity:
     # -- ps ------------------------------------------------------------
     def test_ps_includes_containers(self, capsys):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.container_status.return_value = [
             {"service": "web", "name": "demo_services-web-1", "state": "running",
              "health": "healthy", "ports": ""},
