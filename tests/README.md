@@ -200,8 +200,17 @@ package, one module each:
   domains that name them.
 - `fakes.libvirt_cdrom_domain` — `FakeDomain`, one domain and its CD-ROM
   drives, live and persistent.
-- `fakes.ssh_lab` — `Lab`, a bare manager with one cluster and a mocked
-  session, for tests that run the ssh flow.
+- `fakes.sessions` — `session_double(provider_type, provider_config)`: a
+  double of a provider's session, made from the class `PROVIDERS` builds for
+  it. A member the class does not have raises `AttributeError`, and a call
+  its method would not take raises `TypeError`; `provider_config`, `uri` and
+  `use_sudo` are a real config surface. A session double is one of these,
+  never a bare `MagicMock()`, which answers any name and any call. A test
+  whose manager holds two providers' sessions takes a double of each.
+  `test_provider_contract.py` holds each session class to the
+  `ProviderSession` protocol and to what its spec's capabilities imply.
+- `fakes.ssh_lab` — `Lab`, a bare manager with one cluster and a double of
+  the libvirt session, for tests that run the ssh flow.
 - `fakes.vm_diff` — a `diff_vm` result with nothing changed.
 
 Import them by bare name, as `from fakes.libvirt_host import FakeHost`.
