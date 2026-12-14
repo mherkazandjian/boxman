@@ -51,8 +51,11 @@ src/boxman/
     local.py           # commands run on the host (no-op wrapping)
     docker_compose.py  # commands wrapped with docker exec into a libvirt container
   netlab/              # containerlab integration + host shared bridges
+  images/              # image code any VM provider can use: OCI pull/push, the ISO
+                       # builder, cloud-init presets, cdroms: entry helpers (media.py)
+  guest_identity.py    # clone identity: policies, hand-off keys, rename script, plan records
   utils/               # jinja env, references, io, shell, hostnames, HTTP download,
-                       # descriptor-based tree removal (retained_tree.py)
+                       # durations, descriptor-based tree removal (retained_tree.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
   image_cache.py       # base-image / ISO download cache
   exceptions.py        # the error hierarchy
@@ -269,7 +272,10 @@ verbs (`up_cluster`, `down_cluster` and the rest). Then register a
 provider today (the runtimes it runs under, the key its units are under, the
 config versions it is wired for, and the capabilities it has: a name goes into
 `capabilities` when the provider can do every verb that asks for it, not
-before). Factories import their session class **inside** the function so
+before). What a second VM provider would share with libvirt does not live in
+`providers/libvirt/`: image code is in `images/`, clone identity in
+`guest_identity.py`, and neither imports a provider package
+(`tests/test_neutral_packages.py`). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
 stay in sync automatically, and the CLI refuses a provider under a runtime its
@@ -401,7 +407,9 @@ one on an argv, where `ps` and `/proc` show it.
 
 Every libvirt clone gets one offline `virt-sysprep` pass, run on the shut-off
 clone right after `virt-clone`, that gives it its own machine ID, SSH host keys
-and hostname. It lives in `providers/libvirt/clone_vm.py`. Each property has a
+and hostname. The pass runs in `providers/libvirt/clone_vm.py`; its policies,
+the rename script and the plan's records (`IdentityProperty`, `IdentityPlan`,
+`CloneDegradation`) are in `guest_identity.py`. Each property has a
 per-VM `clone_*` policy key (`auto | required | off`, default `auto`), and
 `CloneVM.build_identity_plan()` folds the enabled ones into one
 `IdentityPlan`. To add a property:
