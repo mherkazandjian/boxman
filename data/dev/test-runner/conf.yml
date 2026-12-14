@@ -156,7 +156,7 @@ templates:
         #
         # oras is not in the Ubuntu archive either. A box whose base image
         # is an oci:// reference pulls it with oras
-        # (providers/libvirt/oci_pull.py); without it that box fails in
+        # (images/oci_pull.py); without it that box fails in
         # create-templates. It is taken from the project's release, pinned,
         # and checked against the sha256 its checksum file lists
         # (oras_<version>_checksums.txt).

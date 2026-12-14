@@ -21,16 +21,16 @@ from boxman.exceptions import (
     ProvisionError,
     SSHAccessError,
 )
-from boxman.loggers.logger import suppressed
-from boxman.manager_parts.images import ImagesMixin
-from boxman.providers import primary_provider_type, provider_spec
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CLONE_DEGRADATIONS_KEY,
     CLONE_GUEST_HOSTNAME_KEY,
     CLONE_WARNINGS_KEY,
     IDENTITY_POLICIES,
     CloneDegradation,
 )
+from boxman.loggers.logger import suppressed
+from boxman.manager_parts.images import ImagesMixin
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.disk import disk_path_for
 from boxman.providers.libvirt.disk_cleanup import (

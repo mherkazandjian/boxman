@@ -38,8 +38,8 @@ from xml.etree import ElementTree as ET
 import jinja2
 
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.providers.libvirt.install_media import INSTALL_ONLY_KEY
-from boxman.providers.libvirt.iso_image import build_iso
+from boxman.images.iso_image import build_iso
+from boxman.images.media import INSTALL_ONLY_KEY
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.jinja_env import create_jinja_env
 from boxman.utils.shell import run

@@ -15,12 +15,12 @@ from boxman.exceptions import (
     TemplateError,
 )
 from boxman.image_cache import ImageCache
-from boxman.providers.libvirt.commands import VirshCommand
-from boxman.providers.libvirt.install_media import (
+from boxman.images.media import (
     INSTALL_ONLY_KEY,
     is_install_only,
     media_path,
 )
+from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
@@ -76,7 +76,7 @@ class ImagesMixin:
         Provider-agnostic — delegates to the ``oras`` CLI. ``self`` is unused
         but kept for signature consistency with the other CLI dispatchers.
         """
-        from boxman.providers.libvirt.oci_push import push_oci_image
+        from boxman.images.oci_push import push_oci_image
         try:
             push_oci_image(
                 image_ref=cli_args.image_ref,
@@ -98,7 +98,7 @@ class ImagesMixin:
         full blob download). ``self`` is unused but kept for signature
         consistency with the other CLI dispatchers.
         """
-        from boxman.providers.libvirt.oci_pull import (
+        from boxman.images.oci_pull import (
             format_inspect,
             inspect_oci_image,
         )
@@ -905,7 +905,7 @@ class ImagesMixin:
         ``boxman-oci-ubuntu-24.04-latest-<8 hex>``. The hash keeps distinct refs
         that share a tag/name from colliding.
         """
-        from boxman.providers.libvirt.oci_pull import _strip_scheme
+        from boxman.images.oci_pull import _strip_scheme
         ref = _strip_scheme(image_ref)
         digest = hashlib.sha256(ref.encode('utf-8')).hexdigest()[:8]
         readable = ref.rsplit('/', 1)[-1]  # e.g. 'ubuntu-24.04:latest'

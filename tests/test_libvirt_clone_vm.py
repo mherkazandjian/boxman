@@ -24,13 +24,13 @@ from boxman.exceptions import (
     ConfigError,
     ProvisionError,
 )
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CLONE_DEGRADATIONS_KEY,
     SSH_HOST_KEY_ARCHIVE,
     SSH_HOST_KEY_TYPES,
     CloneDegradation,
-    CloneVM,
 )
+from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _result
 from fakes.shell_doubles import shell_answering

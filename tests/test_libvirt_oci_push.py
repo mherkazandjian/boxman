@@ -2,7 +2,7 @@
 
 Originally authored by Orski174 (omareljamal17@gmail.com) on the
 ``oci-feat`` branch (PR #30, commit ac8310fe). Ported here to the
-current architecture: ``boxman.images.resolver`` → ``boxman.providers.libvirt.oci_push``,
+current architecture: ``boxman.images.resolver`` → ``boxman.images.oci_push``,
 ``boxman.images.cli.image_push`` → ``BoxmanManager.push_image``,
 unittest.TestCase → pytest style.
 """
@@ -16,8 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from boxman.exceptions import ProvisionError
+from boxman.images.oci_push import push_oci_image
 from boxman.manager import BoxmanManager
-from boxman.providers.libvirt.oci_push import push_oci_image
 from conftest import make_bare_manager
 from fakes.shell_doubles import shell_answered_by, shell_answering
 

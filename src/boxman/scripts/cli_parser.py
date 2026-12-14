@@ -29,7 +29,7 @@ SUPPORTED_PROVIDERS = list(PROVIDERS)
 
 def _prune_min_age(text: str) -> int:
     """``snapshot prune --min-age``: seconds, or ``30m``, ``1h``, ``2d``."""
-    from boxman.providers.libvirt.snapshot_prune import parse_duration
+    from boxman.utils.durations import parse_duration
     try:
         return parse_duration(text)
     except ValueError as exc:

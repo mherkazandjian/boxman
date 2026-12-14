@@ -8,7 +8,7 @@ Creates template VMs from cloud images by:
 
 Preset user-data / meta-data / network-config strings and the
 ``hash_password`` helper were moved to
-:mod:`boxman.providers.libvirt.cloudinit_presets` in Phase 2.7 to shrink
+:mod:`boxman.images.cloudinit_presets` in Phase 2.7 to shrink
 this module. They remain importable from here for backwards
 compatibility.
 """
@@ -30,24 +30,24 @@ import invoke
 from boxman import log
 from boxman.exceptions import ProvisionError, TemplateError
 from boxman.image_cache import ImageCache
-from boxman.loggers.logger import is_verbose
-from boxman.utils.http_download import download_url
-from boxman.utils.jinja_env import substitute_env
-from boxman.utils.shell import run as _shell_run
-
-from .cloudinit_presets import (  # noqa: F401 — re-exported for back-compat
+from boxman.images.cloudinit_presets import (  # noqa: F401 — re-exported for back-compat
     DEFAULT_DONE_MARKER,
     DEFAULT_META_DATA,
     DEFAULT_NETWORK_CONFIG,
     DEFAULT_USER_DATA,
 )
-from .cloudinit_presets import (
+from boxman.images.cloudinit_presets import (
     hash_password as _hash_password,
 )
+from boxman.images.iso_image import build_iso
+from boxman.loggers.logger import is_verbose
+from boxman.utils.http_download import download_url
+from boxman.utils.jinja_env import substitute_env
+from boxman.utils.shell import run as _shell_run
+
 from .commands import VirshCommand, VirtInstallCommand, virt_install_path
 from .destroy_vm import shutdown_and_wait as _shutdown_and_wait
 from .destroy_vm import wait_until_shut_off as _wait_until_shut_off
-from .iso_image import build_iso
 from .virsh_parse import parse_domblklist
 
 #: A guest-exec that does nothing: it succeeds once the guest agent allows
@@ -564,7 +564,7 @@ class CloudInitTemplate:
         interrupted multi-GB pull can never leave a truncated file that a later
         run would treat as a valid (checksum-less) cache hit.
         """
-        from boxman.providers.libvirt.oci_pull import pull_oci_image
+        from boxman.images.oci_pull import pull_oci_image
 
         self.logger.info(
             f"pulling base image from OCI registry {image_ref} -> {dst_path}")
@@ -1313,7 +1313,7 @@ class CloudInitTemplate:
     def hash_password(plain_password: str) -> str:
         """Hash a plain-text password using SHA-512 for use in cloud-init passwd field.
 
-        Delegates to :func:`boxman.providers.libvirt.cloudinit_presets.hash_password`
+        Delegates to :func:`boxman.images.cloudinit_presets.hash_password`
         so the ``crypt`` dependency lives in one place (see Phase 2.7).
         """
         return _hash_password(plain_password)

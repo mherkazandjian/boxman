@@ -33,8 +33,8 @@ import invoke
 import pytest
 import yaml
 
+from boxman.guest_identity import SSH_HOST_KEY_TYPES
 from boxman.providers import primary_provider_type, provider_spec
-from boxman.providers.libvirt.clone_vm import SSH_HOST_KEY_TYPES
 from boxman.utils.hostnames import hostname_or_key, hostname_problem
 from boxman.utils.jinja_env import create_jinja_env
 

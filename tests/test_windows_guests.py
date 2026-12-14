@@ -26,6 +26,7 @@ import pytest
 import yaml
 
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.images.iso_image import build_iso
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import guest_os
 from boxman.manager_parts.guest_os import (
@@ -39,7 +40,6 @@ from boxman.manager_parts.guest_os import (
 )
 from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.install_media import InstallMediaOutcome
-from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
 from fakes.sessions import session_double
 from fakes.shell import FakeShell

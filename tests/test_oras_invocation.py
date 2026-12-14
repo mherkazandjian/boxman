@@ -16,8 +16,8 @@ from unittest.mock import patch
 
 import pytest
 
-from boxman.providers.libvirt import oci_pull
-from boxman.providers.libvirt.oci_push import push_oci_image
+from boxman.images import oci_pull
+from boxman.images.oci_push import push_oci_image
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answering
 

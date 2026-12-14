@@ -3,6 +3,7 @@ from typing import Any
 
 from boxman import log
 from boxman.exceptions import ProvisionError
+from boxman.images.media import is_install_only, media_path
 
 from .cdrom import cdroms_awaiting_boot
 from .commands import VirshCommand
@@ -15,7 +16,6 @@ from .disk_ownership import (
     read_disk_records,
     unowned_disks,
 )
-from .install_media import is_install_only, media_path
 from .virsh_edit import VirshEdit
 from .virsh_parse import parse_domblklist
 
