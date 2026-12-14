@@ -55,16 +55,15 @@ from boxman.providers.libvirt.snapshot_prune import (
     VmFacts,
     decide,
     find_candidates,
-    format_duration,
     keep_unnamed,
     owner_of,
-    parse_duration,
     parse_kinds,
     prune,
     removal_order,
     save_image_owner,
     save_image_xml,
 )
+from boxman.utils.durations import format_duration, parse_duration
 from conftest import domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost, Result
 from fakes.shell_doubles import shell_answered_by
