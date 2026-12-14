@@ -29,8 +29,8 @@ import pytest
 import yaml
 from tests import test_provision_boxes as boxes
 
+from boxman.images.cloudinit_presets import DEFAULT_NETWORK_CONFIG
 from boxman.netlab.shared_bridges import BRIDGE_NAME_RE
-from boxman.providers.libvirt.cloudinit_presets import DEFAULT_NETWORK_CONFIG
 
 pytestmark = pytest.mark.unit
 

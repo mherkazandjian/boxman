@@ -447,7 +447,7 @@ class TestVerificationFailureLeavesCleanState:
     def test_the_default_marker_is_written_last_not_early(self):
         # write_files runs in the config stage, before runcmd: a marker from
         # there would be found while the template was still being built
-        from boxman.providers.libvirt.cloudinit_presets import DEFAULT_USER_DATA
+        from boxman.images.cloudinit_presets import DEFAULT_USER_DATA
         assert DEFAULT_DONE_MARKER not in DEFAULT_USER_DATA.split("runcmd:")[0]
         last_runcmd = DEFAULT_USER_DATA.rstrip().splitlines()[-1]
         assert DEFAULT_DONE_MARKER in last_runcmd, last_runcmd
