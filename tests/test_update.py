@@ -21,6 +21,7 @@ from boxman.providers.libvirt.virsh_edit import VirshEdit
 from boxman.providers.libvirt.virsh_parse import DomblkRow, parse_domblklist
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
@@ -828,7 +829,7 @@ class TestDestroyRemovedVm:
     def _make_manager(self):
         """Bare BoxmanManager instance with a mocked provider."""
         mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.vm_storage_devices.return_value = self.SAMPLE_ROWS
         mgr.provider.backing_chains.side_effect = (
@@ -979,7 +980,7 @@ class TestRemovedVmLeftoverDisks:
         mgr = make_bare_manager(
             {'project': 'demo',
              'clusters': {'cluster_1': {'workdir': str(workdir)}}})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.confirm_vm_absent.return_value = True
         mgr.provider.disk_paths_in_use.return_value = in_use or {}
         mgr.provider.snapshot_memory_images.return_value = {}
@@ -1437,7 +1438,7 @@ class TestUpdatingAVmWhoseDataDiskHasASnapshot:
             return {s: chains[s] for s in sources if s in chains}
 
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': False}
@@ -1607,7 +1608,7 @@ class TestMemballoonUpdateResult:
 
     def _run_update(self, vm_state):
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.configure_vm_memballoon.return_value = True
         result_queue = MagicMock()
@@ -1656,7 +1657,7 @@ class TestMemballoonUpdateResult:
         diff = self._balloon_only_diff('running')
         diff['memballoon_changed'] = False
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         result_queue = MagicMock()
 
@@ -1713,7 +1714,7 @@ class TestUpdateRestartFailures:
 
     def _run(self, shutdown_ok, start_ok):
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         # the cold-only change that makes the restart necessary
         mgr.provider.update_vm_cpu_memory.return_value = {
@@ -1791,7 +1792,7 @@ class TestMemballoonUpdateSummary:
                     'vms': {'node01': {'memballoon': {'autodeflate': True}}},
                 },
             },
-        }, session=MagicMock())
+        }, session=session_double())
         full = 'bprj__demo__bprj_cluster_1_node01'
         for name, replacement in (
                 ('_update_sessions_with_runtime', lambda self: None),
