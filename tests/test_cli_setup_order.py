@@ -34,7 +34,6 @@ import sys
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -49,6 +48,7 @@ from boxman.providers.session_base import SessionConfigMixin
 from boxman.runtime.base import RuntimeBase
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.scripts import app, cli_parser
+from fakes.sessions import session_double
 
 # ---------------------------------------------------------------------------
 # Projects
@@ -367,7 +367,7 @@ class Run:
             if not how.session_checks_itself:
                 # the config surface alone: its check checks nothing
                 return SessionConfigMixin()
-            session = MagicMock()
+            session = session_double(provider, config["provider"][provider])
 
             def check():
                 self.steps.append("validate session")

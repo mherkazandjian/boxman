@@ -52,6 +52,7 @@ from boxman.providers.libvirt.disk_ownership import (
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from boxman.utils.shell import run as shell_run
+from fakes.sessions import session_double
 from fakes.shell import FakeShell
 from fakes.shell_doubles import answered_by
 
@@ -772,7 +773,7 @@ class TestARefusedCloneIsNotRetried:
 
         sleeps: list = []
         monkeypatch.setattr(vms.time, "sleep", sleeps.append)
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = exceptions.DiskPathOccupiedError(
             "refusing to create the disk image /w/pxe01.qcow2")
 

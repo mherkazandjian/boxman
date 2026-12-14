@@ -41,6 +41,7 @@ from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.install_media import InstallMediaOutcome
 from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by, shell_answering
 from fakes.ssh_lab import Lab, full
@@ -800,7 +801,7 @@ class TestBuildingTheAnswerMedia:
     def test_provision_checks_the_password_before_anything_is_built(
             self, tmp_path):
         mgr = _manager(tmp_path, vms={'win01': _win_vm(admin_pass='weak')})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         for name in ('_update_sessions_with_runtime',
                      'validate_direct_boot_config',
                      'validate_clone_identity_config', 'validate_iso_runtime'):
@@ -829,7 +830,7 @@ class TestRemovingIt:
     def test_it_goes_with_the_vm(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         mgr._destroy_vm_and_disks('c1', cluster, 'win01',
                                   cluster['vms']['win01'])
@@ -838,7 +839,7 @@ class TestRemovingIt:
     def test_not_if_the_domain_could_not_be_confirmed_gone(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock(side_effect=ProvisionError('still there'))
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         with pytest.raises(ProvisionError):
             mgr._destroy_vm_and_disks('c1', cluster, 'win01',
@@ -848,7 +849,7 @@ class TestRemovingIt:
     def test_a_vm_removed_from_the_config_loses_it_too(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr._destroy_removed_vm('bprj__demo__bprj_c1_win01')
         assert not iso.exists()
 
@@ -868,7 +869,7 @@ class TestRemovingIt:
         # left the ISO behind at destroy
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         mgr._destroy_vm_and_disks('c1', cluster, 'win01',
                                   {'boot_order': ['hd'], 'base_image': 'x'})
@@ -878,7 +879,7 @@ class TestRemovingIt:
             self, tmp_path):
         mgr, _iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         with patch('os.lstat',
                    side_effect=PermissionError(13, 'Permission denied')):
@@ -899,7 +900,7 @@ class TestRemovingIt:
         mgr.build_answer_media = MagicMock(side_effect=build)
         mgr._resolve_iso_config = MagicMock()
         mgr._ensure_libvirt_storage_pool = MagicMock()
-        session = MagicMock()
+        session = session_double()
         session.vm_exists.return_value = domain_exists
         mgr.session_for_cluster = MagicMock(return_value=session)
         mgr.provider = session
@@ -946,7 +947,7 @@ class TestRemovingIt:
                                     [str(tmp_path / 'ws')])
 
     def _eject(self, mgr, outcome, dry_run=False):
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = outcome
         session.virsh_invocation.side_effect = (
             lambda *args: 'virsh ' + ' '.join(args))
@@ -966,7 +967,7 @@ class TestRemovingIt:
 
     def test_finish_install_deletes_it_as_the_agent_path_does(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = InstallMediaOutcome(
             held=[('sdc', str(iso))], ejected=[('sdc', str(iso))])
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -980,7 +981,7 @@ class TestRemovingIt:
 
     def test_a_finish_install_dry_run_keeps_it(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = InstallMediaOutcome(
             held=[('sdc', str(iso))], would_eject=[('sdc', str(iso))])
         mgr.session_for_cluster = MagicMock(return_value=session)

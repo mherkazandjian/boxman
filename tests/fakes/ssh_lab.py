@@ -11,6 +11,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 
 def full(vm: str) -> str:
@@ -48,7 +49,7 @@ class Lab:
         self.mgr.app_config = app_config
         self.states = {full(vm): "running" for vm in vms}
         self.addresses: dict[str, str | list[str]] = {}
-        self.session = MagicMock()
+        self.session = session_double()
         self.session.get_vm_ip_addresses.side_effect = self._addresses_of
         self.mgr.provider = self.session
         self.mgr._docker_ssh_jump_stanza = lambda: None

@@ -21,6 +21,7 @@ import logging
 import pathlib
 import queue
 import re
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,6 +29,7 @@ import pytest
 import boxman
 from boxman.manager import BoxmanManager
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from test_capabilities import TWO_VM_PROVIDERS
 from test_cluster_sessions import Libvirt, _errors, _in_process, _run
 
@@ -156,9 +158,10 @@ def _two_providers(c2_provider: str, **c2) -> dict:
     }
 
 
-def _manager(config: dict) -> tuple[BoxmanManager, MagicMock, MagicMock]:
-    """A manager with a stand-in session for each provider: c1's, c2's."""
-    first, second = MagicMock(name="c1"), MagicMock(name="c2")
+def _manager(config: dict) -> tuple[BoxmanManager, Any, Any]:
+    """A manager with a double of each provider's session: c1's, c2's."""
+    first = session_double("libvirt")
+    second = session_double(config["clusters"]["c2"]["provider"])
     mgr = make_bare_manager(config)
     mgr.register_session("libvirt", first)
     mgr.register_session(config["clusters"]["c2"]["provider"], second)
@@ -173,7 +176,8 @@ class TestAskedOfTheSpec:
         libvirt.has_managed_save.return_value = False
         mgr._refuse_taking_managed_saves([VM1, VM2], "s1")
         mgr._refuse_managed_save_conflicts([(VM1, "s1"), (VM2, "s1")])
-        virtualbox.has_managed_save.assert_not_called()
+        # it has no such method to be asked for, nor anything else
+        assert virtualbox.mock_calls == []
         assert [call.args for call in libvirt.has_managed_save.call_args_list] == [
             (VM1,), (VM1,)]
 
@@ -190,7 +194,7 @@ class TestAskedOfTheSpec:
         monkeypatch.setattr(BoxmanManager, "_forget_answer_iso",
                             lambda self, *args: [])
         assert mgr.eject_install_media() == []
-        virtualbox.eject_install_media.assert_not_called()
+        assert virtualbox.mock_calls == []
         assert libvirt.eject_install_media.call_args.args[0] == VM1
 
     def test_a_docker_compose_cluster_is_no_templates_user(self):
@@ -208,7 +212,7 @@ class TestAskedOfTheSpec:
         assert mgr.ensure_templates_exist() is True
         assert [call.args for call in libvirt.vm_exists.call_args_list] == [
             ("tpl-vm",)]
-        compose.vm_exists.assert_not_called()
+        assert compose.mock_calls == []
 
     def test_a_virtualbox_cluster_is_no_templates_user(self):
         """VirtualBox builds no images yet: its session, whose vm_exists is
@@ -226,7 +230,7 @@ class TestAskedOfTheSpec:
         config["clusters"]["c2"]["base_image"] = "tpl-vm"
         config["templates"] = {"tpl": {"name": "tpl-vm"}}
         mgr = make_bare_manager(config)
-        session = MagicMock()
+        session = session_double()
         mgr.register_session("libvirt", session)
         mgr.leave_out({"c2"})
         assert mgr.ensure_templates_exist() is True
@@ -236,7 +240,7 @@ class TestAskedOfTheSpec:
         config = _two_providers("virtualbox", vms={"vm01": {}})
         del config["clusters"]["c1"]
         config["provider"] = {"virtualbox": {}}
-        mgr = make_bare_manager(config, MagicMock())
+        mgr = make_bare_manager(config, session_double())
         assert mgr._networks_session() is None
         assert mgr.reconcile_networks() == {}
         mgr.provider.plan_network.assert_not_called()

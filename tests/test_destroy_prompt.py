@@ -13,6 +13,7 @@ import pytest
 
 from boxman.manager import BoxmanManager
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -26,7 +27,7 @@ def _manager():
                 "vms": {"node01": {}},
             },
         },
-    }, session=MagicMock())
+    }, session=session_double())
     mgr.cache = MagicMock()
     # Registered project → destroy gets past the "nothing to do" gate.
     mgr.cache.projects = {"demo": {}}

@@ -15,6 +15,7 @@ from boxman.providers.libvirt import direct_vm
 from boxman.providers.libvirt.direct_vm import normalize_disk_size
 from boxman.providers.libvirt.iso_boot_vm import IsoBootVM
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -354,7 +355,7 @@ class TestTheConfigureStepLeavesIsoBootCdromsAlone:
     @staticmethod
     def _configure(vm_info):
         mgr = make_bare_manager({"project": "demo", "clusters": {
-            "c1": {"workdir": "/tmp/ws", "vms": {"vm1": vm_info}}}}, session=MagicMock())
+            "c1": {"workdir": "/tmp/ws", "vms": {"vm1": vm_info}}}}, session=session_double())
         mgr.provider.has_managed_save.return_value = False
         mgr.cache = MagicMock()
         mgr.cache.projects = {}
@@ -479,7 +480,7 @@ class TestAFailedInstallThatLeftItsDomain:
 
         sleeps: list = []
         monkeypatch.setattr(vms.time, "sleep", sleeps.append)
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = PartialInstallError(self.FAILED)
 
         with pytest.raises(PartialInstallError):
@@ -543,7 +544,7 @@ class TestANameTakenBeforeVirtInstallRan:
 
         sleeps: list = []
         monkeypatch.setattr(vms.time, "sleep", sleeps.append)
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = DomainExistsError(self.IN_USE)
 
         with pytest.raises(DomainExistsError):

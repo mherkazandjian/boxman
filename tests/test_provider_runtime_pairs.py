@@ -37,6 +37,7 @@ from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.scripts import app
 from boxman.scripts.app import main
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 from fakes.shell_doubles import answered_by
 
 LIBVIRT = """
@@ -752,7 +753,7 @@ class TestSharedBridgesAreMadeOnTheHost:
     @staticmethod
     def _manager(runtime):
         manager = _named({"shared_networks": {"lab": {"bridge": "br_lab"}}}, runtime)
-        manager._provider = MagicMock()
+        manager._provider = session_double()
         manager._provider.provider_config = {"use_sudo": True}
         return manager
 

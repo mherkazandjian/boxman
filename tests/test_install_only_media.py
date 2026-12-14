@@ -37,6 +37,7 @@ from boxman.providers.libvirt.install_media import (
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import make_bare_manager
 from fakes.libvirt_cdrom_domain import VM, FakeDomain, Result, _diff, _virsh
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -525,7 +526,7 @@ class TestTheManagerPass:
         config['clusters']['c1']['vms']['linux01'] = {
             'boot_order': ['cdrom'], 'cdroms': [{'name': 'drivers'}]}
         mgr = _manager(config, tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = outcome
         session.virsh_invocation.side_effect = (
             lambda *args: 'virsh ' + ' '.join(args))
@@ -622,7 +623,7 @@ class TestTheVerbsAsk:
     def test_an_up_that_starts_vms_asks_for_the_ones_that_came_up(
             self, monkeypatch):
         mgr = self._up_manager(monkeypatch, 'shut off')
-        session = MagicMock()
+        session = session_double()
         session.start_vm.return_value = True
         mgr.session_for_vm = MagicMock(return_value=session)
         monkeypatch.setattr(BoxmanManager, "_refuse_stale_external_save",
@@ -709,7 +710,7 @@ class TestTheVerbsAsk:
         mgr.ensure_templates_exist = MagicMock(return_value=True)
         mgr._get_project_vm_names = MagicMock(return_value=[FULL])
         mgr._get_vm_states = MagicMock(return_value={FULL: 'running'})
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         mgr.eject_install_media = MagicMock(return_value=[])
         return mgr
 
@@ -782,7 +783,7 @@ class TestDeclaringTheInstallDone:
         config['clusters']['c1']['vms']['linux01'] = {
             'boot_order': ['cdrom'], 'cdroms': [{'name': 'drivers'}]}
         mgr = _manager(config, tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = (
             outcome or InstallMediaOutcome())
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -880,7 +881,7 @@ class TestNoRestartMidInstall:
         from boxman.providers.libvirt.vm_differ import VMStateDiffer
         from fakes.vm_diff import _diff
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': True}
         mgr.provider.shutdown_and_wait.return_value = True

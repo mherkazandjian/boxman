@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from tests.conftest import make_bare_manager
@@ -25,6 +24,7 @@ from boxman.providers.libvirt import direct_vm
 from boxman.providers.libvirt.bare_vm import BareVM
 from boxman.providers.libvirt.iso_boot_vm import IsoBootVM
 from boxman.providers.libvirt.session import LibVirtSession
+from fakes.sessions import session_double
 from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
@@ -269,7 +269,7 @@ class TestARefusedIsoIsNotRetried:
 
         sleeps: list = []
         monkeypatch.setattr(vms.time, "sleep", sleeps.append)
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = InstallRefusedError(
             f"vm {VM}: the boot ISO does not exist: /isos/missing.iso")
 

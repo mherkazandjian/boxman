@@ -30,6 +30,7 @@ from boxman.providers.libvirt.clone_vm import (
     CloneVM,
     render_hostname_script,
 )
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -170,7 +171,7 @@ class TestSshAliasOfANullHostname:
                 "ssh_config": "ssh_config",
             }},
         })
-        session = MagicMock()
+        session = session_double()
         session.get_vm_ip_addresses.side_effect = (
             lambda name: {"eth0": f"192.168.10.{name[-1]}"})
         manager.session_for_cluster = lambda cluster_name: session

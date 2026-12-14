@@ -13,6 +13,7 @@ import pytest
 from boxman.exceptions import ConfigError, ProvisionError, SnapshotError
 from boxman.manager import BoxmanManager
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -26,7 +27,7 @@ def _manager():
                 "vms": {"service01": {}, "node01": {}},
             },
         },
-    }, session=MagicMock())
+    }, session=session_double())
     # No managed saved state by default: these helpers build managers for
     # tests about other things, and a MagicMock would otherwise answer the
     # managed-save/snapshot conflict probe with a truthy mock (#164 FB-3).
