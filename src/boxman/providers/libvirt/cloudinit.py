@@ -30,6 +30,7 @@ import invoke
 from boxman import log
 from boxman.exceptions import ProvisionError, TemplateError
 from boxman.image_cache import ImageCache
+from boxman.images.iso_image import build_iso
 from boxman.loggers.logger import is_verbose
 from boxman.utils.http_download import download_url
 from boxman.utils.jinja_env import substitute_env
@@ -47,7 +48,6 @@ from .cloudinit_presets import (
 from .commands import VirshCommand, VirtInstallCommand, virt_install_path
 from .destroy_vm import shutdown_and_wait as _shutdown_and_wait
 from .destroy_vm import wait_until_shut_off as _wait_until_shut_off
-from .iso_image import build_iso
 from .virsh_parse import parse_domblklist
 
 #: A guest-exec that does nothing: it succeeds once the guest agent allows
