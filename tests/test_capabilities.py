@@ -144,7 +144,8 @@ class TestTheFacts:
 
     def test_the_capabilities_there_are(self):
         assert CAPABILITIES == {"snapshots", "snapshot-chains", "networks",
-                                "update", "storage", "images", "install-media"}
+                                "update", "storage", "images", "install-media",
+                                "units"}
 
     def test_what_each_provider_has(self):
         assert {name: spec.capabilities for name, spec in PROVIDERS.items()} == {

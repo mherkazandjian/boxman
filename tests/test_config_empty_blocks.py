@@ -151,7 +151,8 @@ def _run_ps(conf_path: str, *extra: str) -> int:
     with patch("boxman.manager.BoxmanCache"), \
          patch("boxman.scripts.app.load_boxman_config",
                return_value=APP_CONFIG), \
-         patch("boxman.manager.VirshCommand", return_value=virsh):
+         patch("boxman.providers.libvirt.session.VirshCommand",
+               return_value=virsh):
         code = _run_cli(["--conf", conf_path, "ps", *extra])
     assert not virsh.execute.called
     return code

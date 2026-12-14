@@ -23,6 +23,7 @@ from boxman.exceptions import (
 )
 from boxman.loggers.logger import suppressed
 from boxman.manager_parts.images import ImagesMixin
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.clone_vm import (
     CLONE_DEGRADATIONS_KEY,
     CLONE_GUEST_HOSTNAME_KEY,
@@ -1718,82 +1719,117 @@ class VMsMixin:
                 vm_names.append(f"{prj_name}_{cluster_name}_{vm_name}")
         return vm_names
 
+    def _unit_sessions(self) -> list[tuple[Any, list[str]]]:
+        """
+        Each session that reads which of its clusters' VMs exist (its
+        provider has ``units``), once, with the full names of the VMs of
+        its clusters, in config order. Clusters of one provider share a
+        session, so a project of several asks it once.
+
+        The clusters are those :attr:`_vm_clusters` hands on, so a cluster
+        this command leaves out is not asked. One whose provider cannot
+        read its VMs yet (VirtualBox, which has no capability) is not asked
+        either: its VMs read as not there, as they always have.
+        """
+        prj_name = f'bprj__{self.config["project"]}__bprj'
+        groups: list[tuple[Any, list[str]]] = []
+        for cluster_name, cluster in self._vm_clusters.items():
+            if not self.cluster_can(cluster_name, 'units'):
+                continue
+            session = self.session_for_cluster(cluster_name)
+            names = [f"{prj_name}_{cluster_name}_{vm_name}"
+                     for vm_name in (cluster.get('vms') or {})]
+            for known, known_names in groups:
+                if known is session:
+                    known_names.extend(names)
+                    break
+            else:
+                groups.append((session, names))
+        return groups
+
+    def _sessions_for_every_unit(self) -> list[Any]:
+        """
+        The sessions to ask for every VM of this project, those the config
+        no longer names among them: each one :meth:`_unit_sessions` gives.
+        A VM the config lacks is in no cluster; with no VM cluster left, it
+        is the default session's, as for :meth:`_shared_session`, when the
+        project's provider has ``units``.
+        """
+        sessions = [session for session, _names in self._unit_sessions()]
+        if sessions or self.provider is None:
+            return sessions
+        spec = provider_spec(primary_provider_type(self.config))
+        return ([self.provider]
+                if spec is not None and 'units' in spec.capabilities else [])
+
     def _find_existing_project_vms(self) -> list[str]:
         """
-        Query libvirt and return the subset of project VM names that
-        already exist (in any state).
+        The full names of the project's VMs that already exist (in any
+        state), as each cluster's session lists them.
         """
-        expected = self._get_project_vm_names()
+        groups = self._unit_sessions()
+        expected = [name for _session, names in groups for name in names]
         if not expected:
             return []
-        if not self._has_libvirt_clusters():
-            return []
 
-        result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            self.logger.warning("could not query existing VMs via virsh")
-            return []
-
-        existing = {
-            v.strip() for v in result.stdout.strip().split("\n") if v.strip()
-        }
+        existing: set[str] = set()
+        for session, _names in groups:
+            try:
+                existing.update(session.unit_names())
+            except ProvisionError:
+                self.logger.warning("could not query existing VMs via virsh")
+                return []
         return [vm for vm in expected if vm in existing]
 
     def _find_all_existing_project_vms(self) -> list[str]:
         """
-        Query libvirt and return ALL VM names that belong to this project
-        (match the project prefix), regardless of whether they appear in
-        the current config.
+        Every VM that exists and belongs to this project (carries its
+        prefix), whether or not the current config still names it.
         """
         project = self.config.get("project", "")
         prj_prefix = f"bprj__{project}__bprj_"
 
-        if not self._has_libvirt_clusters():
-            return []
-
-        result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            self.logger.warning("could not query existing VMs via virsh")
-            return []
-
-        return [
-            v.strip() for v in result.stdout.strip().split("\n")
-            if v.strip() and v.strip().startswith(prj_prefix)
-        ]
+        found: list[str] = []
+        for session in self._sessions_for_every_unit():
+            try:
+                names = session.unit_names()
+            except ProvisionError:
+                self.logger.warning("could not query existing VMs via virsh")
+                return []
+            found.extend(name for name in names
+                         if name.startswith(prj_prefix) and name not in found)
+        return found
 
     def _confirm_project_torn_down(self) -> tuple[bool, str]:
         """
-        Positively confirm that no libvirt VM of this project is left.
+        Positively confirm that no VM of this project is left.
 
-        Fails closed, and is provider-aware: a docker-compose-only project has
-        no libvirt domains to look for and must not acquire a libvirt
-        dependency, so it confirms immediately. Otherwise the evidence has to
-        be a **successful** ``virsh list --all --name`` with no domain
-        carrying this project's prefix. A query that could not be answered is
-        reported as "not confirmed", never as "nothing left" — the callers use
-        this to decide whether it is safe to delete the workspace and forget
-        the project, and both are unrecoverable if resources actually survived.
+        Fails closed. The evidence has to be a **successful** listing, from
+        each session that can give one (:meth:`_sessions_for_every_unit`),
+        with no VM carrying this project's prefix. A docker-compose-only
+        project has no VMs to look for and must not acquire a libvirt
+        dependency, so it confirms immediately. A listing that could not be
+        had is reported as "not confirmed", never as "nothing left" — the
+        callers use this to decide whether it is safe to delete the
+        workspace and forget the project, and both are unrecoverable if
+        resources actually survived.
 
         Returns:
             ``(True, '')`` when the teardown is confirmed complete, otherwise
             ``(False, reason)``.
         """
-        if not self._has_libvirt_clusters():
-            return True, ''
-
-        result = self._virsh().execute(
-            "list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            return False, ("could not query libvirt to confirm the teardown "
-                           "completed")
-
         prj_prefix = f"bprj__{self.config.get('project', '')}__bprj_"
-        survivors = sorted(
-            v.strip() for v in (result.stdout or "").splitlines()
-            if v.strip() and v.strip().startswith(prj_prefix)
-        )
+        survivors: set[str] = set()
+        for session in self._sessions_for_every_unit():
+            try:
+                names = session.unit_names()
+            except ProvisionError:
+                return False, ("could not query libvirt to confirm the "
+                               "teardown completed")
+            survivors.update(name for name in names
+                             if name.startswith(prj_prefix))
         if survivors:
-            return False, f"VMs are still defined: {', '.join(survivors)}"
+            return False, f"VMs are still defined: {', '.join(sorted(survivors))}"
         return True, ''
 
     #: How libvirt spells a domain that is defined but not running. Both
@@ -1814,68 +1850,34 @@ class VMsMixin:
 
     def _get_vm_states(self) -> dict[str, str]:
         """
-        Query libvirt and return a mapping of project VM name -> state string
-        for all project VMs that exist.
+        A mapping of project VM name -> state string for the project VMs
+        that exist, as each cluster's session reads them
+        (:meth:`_unit_sessions`).
 
         State strings are as returned by ``virsh list --all`` — 'running',
-        'shut off', 'paused', … — with one addition boxman makes itself: a
-        domain libvirt reports as 'shut off' that also holds managed saved
-        state is reported as ``'managedsave'``.
-
-        That addition is the whole point. The State column of
-        ``virsh list --all`` has no 'saved' value to report, so without the
-        second query every saved guest reads as an ordinary cold 'shut off'
-        one, and ``up`` boots it from scratch — silently discarding the
-        memory image ``down`` had just written (#164 FB-3).
+        'shut off', 'paused', … — with one addition: a domain libvirt
+        reports as 'shut off' that also holds managed saved state is
+        reported as ``'managedsave'`` (the session's ``unit_states``, with
+        ``managed_save``). Without it, ``up`` would boot a saved guest from
+        scratch, discarding the memory image ``down`` had just written
+        (#164 FB-3).
 
         Returns:
             Dict mapping full VM name to its state, only for VMs that exist.
 
         Raises:
-            ProvisionError: if libvirt cannot be queried. Returning an empty
+            ProvisionError: if a session cannot be asked. Returning an empty
                 mapping used to read as "no VM exists", which sends ``up``
                 down the full-provision path against a project whose domains
                 are merely unreachable (#164 FB-3).
         """
-        expected = set(self._get_project_vm_names())
-        if not expected:
-            return {}
-        if not self._has_libvirt_clusters():
-            return {}
-
-        # Use the table output to get both name and state
-        result = self._virsh().execute("list", "--all", hide=True, warn=True)
-        if not result.ok:
-            raise ProvisionError(
-                f"could not query VM states via virsh (exit "
-                f"{result.return_code}): "
-                f"{(result.stderr or '').strip() or 'no error output'}")
-
         states: dict[str, str] = {}
-        for line in result.stdout.strip().splitlines():
-            # Skip header and separator lines
-            line = line.strip()
-            if not line or line.startswith('---') or line.startswith('Id'):
+        for session, names in self._unit_sessions():
+            if not names:
                 continue
-            # Format: " Id   Name                 State"
-            # e.g.  " -    my-vm                shut off"
-            #       " 3    my-vm                running"
-            parts = line.split(None, 2)
-            if len(parts) >= 3:
-                vm_name = parts[1]
-                vm_state = parts[2].strip()
-                if vm_name in expected:
-                    states[vm_name] = vm_state
-
-        # Only ask about managed saved state when something is actually shut
-        # off — a running or paused domain cannot have a managed save waiting
-        # for it, so the extra query would be pure cost.
-        if any(state in self._SHUT_OFF_STATES for state in states.values()):
-            saved = self._managed_save_domains()
-            for vm_name, vm_state in states.items():
-                if vm_state in self._SHUT_OFF_STATES and vm_name in saved:
-                    states[vm_name] = 'managedsave'
-
+            for vm_name, (_id, vm_state) in session.unit_states(
+                    names, managed_save=True).items():
+                states[vm_name] = vm_state
         return states
 
     def _vm_states_if_known(self) -> dict[str, str] | None:
@@ -1886,11 +1888,11 @@ class VMsMixin:
         ssh setup, the wait for addresses -- and must not turn a failed
         query into a failed command: None, logged, leaves them treating
         every VM as running, which is how they behaved before they asked.
-        A project without libvirt clusters has no states to ask for, and
-        gets None too rather than an empty mapping, which would read as
-        "no VM exists".
+        A project with no cluster whose VMs' states can be read has no
+        states to ask for, and gets None too rather than an empty mapping,
+        which would read as "no VM exists".
         """
-        if not self._has_libvirt_clusters():
+        if not any(self.cluster_can(name, 'units') for name in self._vm_clusters):
             return None
         try:
             return self._get_vm_states()
@@ -1899,34 +1901,6 @@ class VMsMixin:
                 f"could not read the VMs' states, so every VM is treated as "
                 f"running: {exc}")
             return None
-
-    def _managed_save_domains(self) -> set[str]:
-        """
-        Names of the domains that currently hold managed saved state.
-
-        One bulk query, not one per VM.
-
-        A failed query raises rather than returning an empty set, because an
-        empty set means "nothing is saved" — and acting on that would cold-boot
-        a guest whose memory image is sitting on disk. ``virsh list --all
-        --managed-save`` would fold this into the first query, but its display
-        logic reports a domain whose save-presence probe *failed* as an
-        ordinary shut-off one, which is exactly the fail-open answer this
-        method exists to avoid (#164 FB-3).
-        """
-        result = self._virsh().execute(
-            "list", "--all", "--with-managed-save", "--name",
-            hide=True, warn=True)
-        if not result.ok:
-            raise ProvisionError(
-                f"could not determine which domains hold managed saved state "
-                f"(exit {result.return_code}): "
-                f"{(result.stderr or '').strip() or 'no error output'}\n"
-                f"Refusing to continue: treating this as 'nothing is saved' "
-                f"would cold-boot guests whose memory image is on disk.")
-        return {
-            line.strip() for line in result.stdout.splitlines() if line.strip()
-        }
 
     ### end netlab CLI handlers ####
     ### update (runtime modification) functions ####

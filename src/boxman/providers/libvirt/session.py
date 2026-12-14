@@ -539,6 +539,11 @@ class _ChainReads:
         return targets
 
 
+#: How libvirt spells a domain that is defined but not running. Both
+#: spellings appear across virsh versions and output modes.
+_SHUT_OFF_STATES = frozenset({'shut off', 'shutoff'})
+
+
 class LibVirtSession(SessionConfigMixin):
     """
     Live session against the libvirt (KVM/QEMU) backend.
@@ -1203,6 +1208,106 @@ class LibVirtSession(SessionConfigMixin):
                 f"Failed to clone VM {src_vm_name} to {new_vm_name}"
             )
         return True
+
+    def unit_names(self) -> list[str]:
+        """
+        The name of every domain this session's libvirt has, in any state,
+        as ``virsh list --all --name`` lists them: the VMs of its clusters,
+        and any other domain on the connection, which a caller tells apart
+        by its name.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked. No domain is an
+                empty list; a listing that failed is no answer.
+        """
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", "--name", hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not list the domains via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        return [name.strip() for name in (result.stdout or '').splitlines()
+                if name.strip()]
+
+    def unit_states(self, names, managed_save: bool = False,
+                    ) -> dict[str, tuple[str, str]]:
+        """
+        The virsh Id and the state of each domain of *names* that this
+        session's libvirt has, as ``virsh list --all`` prints them: the Id
+        a number, or '-' for one that is not running; the state 'running',
+        'shut off', 'paused', ... A name it does not list is not in the
+        answer.
+
+        With *managed_save*, a domain libvirt calls shut off that also holds
+        managed saved state reads ``'managedsave'``. The State column has no
+        'saved' value to report, so without that every saved guest reads as
+        an ordinary cold one, and ``up`` boots it from scratch, discarding
+        the memory image ``down`` had just written (#164 FB-3). The second
+        query is asked only when one of *names* is shut off: a running or
+        paused domain cannot have a managed save waiting for it.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked, either time. An
+                empty answer reads as "no such VM" or "nothing is saved",
+                and acting on that after a failed query would provision over
+                an unreachable project, or cold-boot a saved guest.
+        """
+        wanted = set(names)
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not query VM states via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        found: dict[str, tuple[str, str]] = {}
+        for line in result.stdout.strip().splitlines():
+            # the header (" Id   Name   State") and the line under it
+            line = line.strip()
+            if not line or line.startswith('---') or line.startswith('Id'):
+                continue
+            # " -    my-vm   shut off", " 3    my-vm   running"
+            parts = line.split(None, 2)
+            if len(parts) >= 3 and parts[1] in wanted:
+                found[parts[1]] = (parts[0], parts[2].strip())
+        if managed_save and any(state in _SHUT_OFF_STATES
+                                for _id, state in found.values()):
+            saved = self._managed_saves(virsh)
+            for name, (dom_id, state) in found.items():
+                if state in _SHUT_OFF_STATES and name in saved:
+                    found[name] = (dom_id, 'managedsave')
+        return found
+
+    @staticmethod
+    def _managed_saves(virsh: VirshCommand) -> set[str]:
+        """
+        The names of the domains that hold managed saved state, in one
+        query, not one per domain.
+
+        ``virsh list --all --managed-save`` would fold this into the first
+        query of :meth:`unit_states`, but its display logic reports a
+        domain whose save-presence probe *failed* as an ordinary shut-off
+        one, which is exactly the fail-open answer this avoids (#164 FB-3).
+
+        Raises:
+            ProvisionError: when it cannot be asked. Treating that as
+                "nothing is saved" would cold-boot guests whose memory image
+                is on disk.
+        """
+        result = virsh.execute(
+            "list", "--all", "--with-managed-save", "--name",
+            hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not determine which domains hold managed saved state "
+                f"(exit {result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}\n"
+                f"Refusing to continue: treating this as 'nothing is saved' "
+                f"would cold-boot guests whose memory image is on disk.")
+        return {
+            line.strip() for line in result.stdout.splitlines() if line.strip()
+        }
 
     def vm_exists(self, vm_name: str) -> bool:
         """Whether a domain named *vm_name* is registered with libvirt."""

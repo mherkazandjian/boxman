@@ -1,10 +1,11 @@
 """Inspection and ad-hoc execution handlers (ps, show-conf, run-task, ...) for BoxmanManager."""
 
 import json
+from typing import Any
 
 import yaml
 
-from boxman.exceptions import ConfigError
+from boxman.exceptions import BoxmanError, ConfigError
 from boxman.task_runner import TaskRunner
 from boxman.utils.hostnames import ssh_alias
 
@@ -257,6 +258,25 @@ class MiscMixin:
                 vms.append((cluster_name, vm_name, full_name))
         return vms
 
+    def _sessions_of_vms(self, vm_list) -> list[tuple[Any, list[str]]]:
+        """
+        Each session of the clusters of *vm_list* (:meth:`_get_vm_list`'s
+        rows) that reads its VMs' states, once, with the full names of its
+        VMs, for a verb that only looks (:meth:`_viewer_session`).
+        """
+        groups: list[tuple[Any, list[str]]] = []
+        for cluster_name, _vm_name, full_name in vm_list:
+            if not self.cluster_can(cluster_name, 'units'):
+                continue
+            session = self._viewer_session(cluster_name)
+            for known, names in groups:
+                if known is session:
+                    names.append(full_name)
+                    break
+            else:
+                groups.append((session, [full_name]))
+        return groups
+
     def resolve_vm_name(self, identifier: str) -> str:
         """
         Resolve a VM identifier to the name ``boxman ssh`` hands to ssh: the
@@ -341,20 +361,15 @@ class MiscMixin:
                 print("No VMs or containers defined in configuration")
             return
 
-        # Query virsh for VM states — only when the project has libvirt
-        # clusters (a dc-only project has no libvirt to talk to).
+        # The VMs' Ids and states, from each session that reads them (its
+        # provider has ``units``), once per session. A VM no session lists,
+        # or whose session cannot be asked, is "not created".
         vm_info: dict[str, tuple[str, str]] = {}
-        if vm_list and self._has_libvirt_clusters():
-            result = self._virsh().execute("list", "--all", hide=True, warn=True)
-            if result.ok:
-                for line in result.stdout.strip().splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("---") or line.startswith("Id"):
-                        continue
-                    parts = line.split(None, 2)
-                    if len(parts) >= 3:
-                        virsh_id, virsh_name, state = parts[0], parts[1], parts[2].strip()
-                        vm_info[virsh_name] = (virsh_id, state)
+        for session, names in self._sessions_of_vms(vm_list):
+            try:
+                vm_info.update(session.unit_states(names))
+            except BoxmanError:
+                continue
 
         # Build records: libvirt VMs first (numeric ids), then dc containers.
         records = []
