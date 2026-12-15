@@ -16,6 +16,7 @@ from invoke.runners import Result
 from boxman.exceptions import ConfigError
 from boxman.manager import BoxmanManager
 from boxman.scripts.app import load_boxman_config
+from boxman.utils.io import write_files
 from fakes.sessions import session_double
 from fakes.shell_doubles import answered_by
 
@@ -311,6 +312,22 @@ class TestConfigurableOutputPaths:
         ws_files = config["workspace"]["files"]
         assert custom_env in ws_files
         assert "env.sh" not in ws_files
+
+    def test_a_relative_env_file_under_a_relative_workspace_path(
+            self, tmp_path, monkeypatch):
+        """Both relative: the file is written once under the workspace, in
+        the directory boxman runs in, where ``ssh`` and ``run`` read it --
+        not under the workspace a second time."""
+        monkeypatch.chdir(tmp_path)
+        config = self._base_config("ws", env_file="myenv.sh")
+
+        mgr = BoxmanManager()
+        mgr.config = config
+        mgr.resolve_workspace_defaults()
+        write_files(config["workspace"]["files"], rootdir="ws")
+
+        assert (tmp_path / "ws" / "myenv.sh").is_file()
+        assert not (tmp_path / "ws" / "ws").exists()
 
     def test_custom_inventory_path(self, tmp_path):
         """workspace.inventory redirects inventory output to dir/01-hosts.yml."""
