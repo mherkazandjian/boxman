@@ -135,7 +135,7 @@ class TestMixedProjectUsesLibvirtBlock:
 
         # the pre-check probe builds its VirshCommand from the images
         # mixin's top-level import (via _libvirt_provider_config)
-        with patch("boxman.manager_parts.images.VirshCommand",
+        with patch("boxman.providers.libvirt.session.VirshCommand",
                    return_value=virsh) as ctor, \
              patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate") as tpl:
             failed = mgr._create_templates_impl()

@@ -1351,6 +1351,15 @@ class LibVirtSession(SessionConfigMixin):
                 return False
         return True
 
+    def template_builder(self, entry: dict[str, Any], **template_kwargs):
+        """
+        The builder of the template *entry* declares, over this session's
+        provider config (:func:`.templates.template_builder`). Its
+        ``create_template(force=...)`` builds it.
+        """
+        from .templates import template_builder
+        return template_builder(self, entry, **template_kwargs)
+
     def destroy_disks(self,
                       workdir : str,
                       vm_name: str,

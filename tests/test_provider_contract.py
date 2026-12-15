@@ -95,8 +95,9 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     },
     "images": {
         # ``ensure_templates_exist`` (``manager_parts/images.py``), whose
-        # template users are the clusters with ``images``
-        "vm": frozenset({"template_disks_present"}),
+        # template users are the clusters with ``images``, and the template
+        # build it and create-templates run (``_create_templates_impl``)
+        "vm": frozenset({"template_disks_present", "template_builder"}),
     },
     "install-media": {
         # pxe-boot (``manager_parts/images.py``), and the eject of

@@ -20,34 +20,11 @@ from boxman.images.media import (
     is_install_only,
     media_path,
 )
-from boxman.providers.libvirt.commands import VirshCommand
+from boxman.providers import create_session
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
 from boxman.utils.shell import run
-
-#: The keys of a ``templates:`` entry that go to ``CloudInitTemplate`` as
-#: they are written, each under the parameter named here. One that is absent
-#: is not passed, which leaves that parameter's own default. ``name``,
-#: ``image`` and ``workdir`` are not here: each has a rule of its own in
-#: :meth:`ImagesMixin._create_templates_impl`.
-TEMPLATE_KEYS = {
-    'cloudinit': 'cloudinit_userdata',
-    'cloudinit_metadata': 'cloudinit_metadata',
-    'cloudinit_network_config': 'cloudinit_network_config',
-    'cloudinit_done_marker': 'cloudinit_done_marker',
-    'cloudinit_agent_timeout': 'cloudinit_agent_timeout',
-    'cloudinit_guest_exec_timeout': 'cloudinit_guest_exec_timeout',
-    'cloudinit_done_timeout': 'cloudinit_done_timeout',
-    'cloudinit_fallback_timeout': 'cloudinit_fallback_timeout',
-    'memory': 'memory',
-    'vcpus': 'vcpus',
-    'os_variant': 'os_variant',
-    'disk_format': 'disk_format',
-    'disk_size': 'disk_size',
-    'network': 'network',
-    'bridge': 'bridge',
-}
 
 
 class ImagesMixin:
@@ -227,15 +204,17 @@ class ImagesMixin:
         # the template disk images that other clusters may still reference.
         default_workdir = '~/boxman-templates'
 
+        # the libvirt session the templates are built with
+        session = self._template_session(provider_config)
+
         # --- Pre-check: detect already-existing templates ----------------
-        # Build a temporary VirshCommand to query existing VMs once.
-        _virsh = VirshCommand(provider_config=provider_config)
+        # Ask libvirt once which domains exist; a listing that fails is
+        # taken for none, as it always was.
         _existing_vms: set = set()
-        result = _virsh.execute("list", "--all", "--name", hide=True, warn=True)
-        if result.ok:
-            _existing_vms = {
-                v.strip() for v in result.stdout.strip().split("\n") if v.strip()
-            }
+        try:
+            _existing_vms = set(session.unit_names())
+        except ProvisionError:
+            pass
 
         # Identify which of the requested templates already exist
         existing_templates: list[str] = []
@@ -289,16 +268,12 @@ class ImagesMixin:
             ct = None
             try:
                 ct = self._prepare_template(
-                    tpl_key, tpl_name, tpl_workdir,
+                    session, tpl_key, tpl_name, tpl_workdir, tpl_conf,
                     template_name=tpl_name,
                     image_path=image_path,
                     workdir=tpl_workdir,
-                    provider_config=provider_config,
                     image_checksum=image_checksum,
                     image_cache=image_cache,
-                    **{parameter: tpl_conf[key]
-                       for key, parameter in TEMPLATE_KEYS.items()
-                       if key in tpl_conf},
                 )
                 success = ct.create_template(force=force)
             except (ValueError, OSError, TemplateError) as exc:
@@ -324,8 +299,22 @@ class ImagesMixin:
 
         return failed
 
-    def _prepare_template(self, tpl_key: str, tpl_name: str,
-                          tpl_workdir: str, **template_kwargs):
+    def _template_session(self, provider_config):
+        """
+        The libvirt session templates are built with, over *provider_config*:
+        the block :meth:`_libvirt_provider_config` resolves, which templates
+        were always built with. Not a cluster's session: ``create-templates``
+        builds none, and a cluster's session lays the project's block over
+        the runtime's keys rather than under them.
+        """
+        session = create_session(
+            'libvirt', {**(self.config or {}),
+                        'provider': {'libvirt': provider_config}})
+        session.manager = self
+        return session
+
+    def _prepare_template(self, session, tpl_key: str, tpl_name: str,
+                          tpl_workdir: str, entry, **template_kwargs):
         """
         Prepare one template's directories, and return its builder.
 
@@ -355,10 +344,8 @@ class ImagesMixin:
         if os.path.isdir(nocloud):
             self._normalize_ownership(nocloud, sweep_foreign=False)
 
-        from boxman.providers.libvirt.cloudinit import CloudInitTemplate
-
         self.logger.info(f"creating template '{tpl_key}' -> VM name '{tpl_name}'")
-        return CloudInitTemplate(**template_kwargs)
+        return session.template_builder(entry, **template_kwargs)
 
     def _ensure_writable_dir(self, path: str,
                              sweep_foreign: bool = True) -> None:
