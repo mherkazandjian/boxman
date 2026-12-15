@@ -181,10 +181,12 @@ class NetlabMixin:
         """``boxman netlab destroy`` — destroy only the containerlab lab.
 
         Unlike ``destroy``, which goes on with its own teardown when
-        containerlab is gone, a missing tool ends it: nothing was destroyed.
+        containerlab is gone, or fails, a missing tool or a failed destroy
+        ends it: the lab is what was asked for.
         """
-        self._lab().preflight()
-        self.destroy_netlab()
+        lab = self._lab()
+        lab.preflight()
+        lab.destroy(check=True)
 
     def netlab_inspect(self, cli_args):
         """``boxman netlab inspect`` — print lab state as JSON."""

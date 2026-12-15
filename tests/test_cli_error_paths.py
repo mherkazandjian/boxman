@@ -30,6 +30,9 @@ and exit 1, and it does not log an error and exit 0.
   ``FileNotFoundError`` one, ``up`` and ``provision`` once the VMs were
   made. Both are refused before anything runs; ``deprovision`` skips the
   lab, as it does without containerlab.
+* ``netlab inspect`` printed ``{}`` and exited 0 when ``containerlab
+  inspect`` failed, and ``netlab destroy`` exited 0 when ``containerlab
+  destroy`` did: each ends in one line with what containerlab said.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -448,3 +451,41 @@ class TestAContainerlabBlock:
         assert not fake_shell.runs("containerlab")
         # and it went on to the VMs
         assert fake_shell.runs("virsh")
+
+
+class TestAContainerlabCommand:
+
+    @pytest.mark.parametrize("verb", ["inspect", "destroy"])
+    def test_that_fails(self, project, fake_shell, captured_logs, capsys,
+                        containerlab, verb):
+        fake_shell.on("containerlab", verb, code=1,
+                      stderr="INFO reading lab\nError: permission denied\n")
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab {verb} failed for lab 'lab1' "
+            f"(Error: permission denied)"]
+        assert capsys.readouterr().out == ""
+        assert len(fake_shell.runs("containerlab")) == 1
+
+    def test_inspect_that_works_prints_the_lab(self, project, fake_shell,
+                                               capsys, containerlab):
+        fake_shell.on("containerlab", "inspect",
+                      stdout='{"containers": []}\n')
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "inspect"]) == 0
+
+        assert capsys.readouterr().out == '{\n  "containers": []\n}\n'
+
+    def test_destroy_that_works(self, project, fake_shell, captured_logs,
+                                containerlab):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert fake_shell.ran("containerlab").argv[:3] == [
+            "containerlab", "destroy", "--name"]
