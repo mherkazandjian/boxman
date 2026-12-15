@@ -157,7 +157,7 @@ workspace:
       ...
     inventory/01-hosts.yml: |
       ...
-  env_file: <path>            # alternative: point at an existing env.sh
+  env_file: <path>            # where env.sh is written and read; relative: under path
   inventory: <path>           # override default inventory dir
   ansible_config: <path>      # override default ansible.cfg path
 
@@ -447,8 +447,11 @@ read the generated `ssh_config`.
 - **`workspace.files`** → written to `workspace.path`. **`env.sh` must live
   here** for `boxman ssh` / `boxman run` to source it. The env loader checks
   exactly two places: `workspace.env_file:` and `workspace.files['env.sh']`.
-  A `workspace.env_file:` that is not there, or a file bash cannot source,
-  ends `ssh` / `run` in one line naming the key, exit 2.
+  A relative `workspace.env_file:` is under `workspace.path`, wherever
+  `ssh` / `run` are started: boxman writes its generated `env.sh` there when
+  it provisions the project (the first `up`). One that is not there, or a
+  file bash cannot source, ends `ssh` / `run` in one line naming the key and
+  the path, exit 2; before the first `up` it says that `up` writes it.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
 - **Auto-generated workspace files** when not declared: `env.sh`,
@@ -470,7 +473,8 @@ read the generated `ssh_config`.
   …`) and leaves the file unchanged.
 - ⚠ The preserve guard matches on **basename**, not the configured path. A
   `workspace.ansible_config: conf/my.cfg` has basename `my.cfg`, which is not
-  in the preserve list and **will be clobbered**.
+  in the preserve list and **will be clobbered**; so is a
+  `workspace.env_file:` not named `env.sh`.
 
 If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
 (one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
