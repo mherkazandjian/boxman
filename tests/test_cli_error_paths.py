@@ -33,6 +33,10 @@ and exit 1, and it does not log an error and exit 0.
 * ``netlab inspect`` printed ``{}`` and exited 0 when ``containerlab
   inspect`` failed, and ``netlab destroy`` exited 0 when ``containerlab
   destroy`` did: each ends in one line with what containerlab said.
+* ``--vms`` naming no VM of the project selected nothing, and the command
+  did nothing and exited 0 (``snapshot log --json --vms nope`` printed
+  ``[]``); an unknown ``--cluster`` ended ``control`` in a ``ValueError``
+  traceback. Both are refused.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -489,3 +493,54 @@ class TestAContainerlabCommand:
         assert _errors(captured_logs) == []
         assert fake_shell.ran("containerlab").argv[:3] == [
             "containerlab", "destroy", "--name"]
+
+
+class TestVmsNamingNoVm:
+
+    @pytest.mark.parametrize("verb", [
+        ["snapshot", "log", "--json"], ["snapshot", "take"],
+        ["storage", "df"], ["control", "start"]], ids=" ".join)
+    def test_is_refused(self, project, fake_shell, captured_logs, capsys,
+                        verb):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), *verb,
+                         "--vms", "vm01,nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "--vms: this project has no VM named 'nope'"]
+        assert capsys.readouterr().out == ""
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("vms", ["vm01", "c1_vm01"])
+    def test_a_name_the_project_has(self, project, printed, vms):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json",
+                         "--vms", vms]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_cluster_the_project_has_not(self, project, fake_shell,
+                                           captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "start",
+                         "--cluster", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "cluster 'nope' not found in config (available: c1)"]
+        assert fake_shell.calls == []
+
+    def test_finish_install_says_it_in_its_own_words(
+            self, project, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "finish-install",
+                         "--vms", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "control finish-install: there is no VM 'nope' -- nothing was "
+            "ejected"]
+        assert fake_shell.calls == []
+
