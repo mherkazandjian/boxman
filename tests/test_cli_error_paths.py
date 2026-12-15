@@ -24,6 +24,12 @@ and exit 1, and it does not log an error and exit 0.
 * ``workspace.env_file`` naming a file that is not there ended ``ssh`` and
   ``run`` in a ``FileNotFoundError`` traceback, and one that bash cannot
   source in a ``RuntimeError`` one. Both are refused, naming the key.
+* A ``containerlab:`` block without ``lab_name`` ended every ``netlab``
+  verb, and ``deprovision``, in a ``ValueError`` traceback, and a
+  ``startup-config: *.j2`` that is not there ended ``netlab deploy`` in a
+  ``FileNotFoundError`` one, ``up`` and ``provision`` once the VMs were
+  made. Both are refused before anything runs; ``deprovision`` skips the
+  lab, as it does without containerlab.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -381,3 +387,64 @@ class TestAWorkspaceEnvFile:
             f"workspace.files.env.sh: failed to source env file {env_sh}: "
             f"env.sh: line 1: syntax error"]
         assert not fake_shell.runs("ssh")
+
+
+#: a lab whose block names no lab
+NAMELESS = LAB.format(enabled="true").replace("  lab_name: lab1\n", "")
+#: a lab whose sw1 has a startup-config template that is not there
+TEMPLATED = LAB.format(enabled="true").replace(
+    "        image: alpine\n",
+    "        image: alpine\n        startup-config: configs/sw1.cfg.j2\n")
+
+
+@pytest.fixture
+def containerlab(monkeypatch):
+    """containerlab and docker are on PATH: the commands are the fake
+    shell's to answer."""
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: (
+        f"/usr/bin/{name}" if name in ("containerlab", "docker")
+        else which(name, *args, **kwargs)))
+
+
+class TestAContainerlabBlock:
+
+    @pytest.mark.parametrize("verb", [
+        *(["netlab", *verb] for verb in TestNetlab.VERBS), ["up"],
+        ["provision"]], ids=" ".join)
+    def test_without_lab_name(self, project, fake_shell, captured_logs,
+                              containerlab, verb):
+        conf = project(extra=NAMELESS)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == ["containerlab.lab_name is required"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["netlab", "deploy"], ["up"],
+                                      ["provision"]], ids=" ".join)
+    def test_with_a_template_that_is_not_there(
+            self, project, fake_shell, captured_logs, containerlab,
+            tmp_path, verb):
+        conf = project(extra=TEMPLATED)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab.topology.nodes.sw1.startup-config: template not "
+            f"found: {tmp_path / 'configs' / 'sw1.cfg.j2'}"]
+        assert fake_shell.calls == []
+
+    def test_deprovision_skips_a_lab_without_lab_name(
+            self, project, fake_shell, captured_logs, containerlab):
+        """As it skips the lab when containerlab is gone: the VMs are
+        still torn down."""
+        conf = project(extra=NAMELESS)
+
+        _run_cli(["--conf", str(conf), "deprovision"])
+
+        assert ("skipping containerlab destroy: containerlab.lab_name is "
+                "required") in [r.getMessage() for r in captured_logs.records]
+        assert not fake_shell.runs("containerlab")
+        # and it went on to the VMs
+        assert fake_shell.runs("virsh")
