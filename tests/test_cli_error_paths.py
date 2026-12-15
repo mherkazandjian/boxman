@@ -21,6 +21,9 @@ and exit 1, and it does not log an error and exit 0.
   ``KeyError`` once the VM had been cloned. It is refused before anything is
   made. One without ``link_state`` failed the same way: its link is up, as
   libvirt's is when the interface has no ``<link>``.
+* ``workspace.env_file`` naming a file that is not there ended ``ssh`` and
+  ``run`` in a ``FileNotFoundError`` traceback, and one that bash cannot
+  source in a ``RuntimeError`` one. Both are refused, naming the key.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -314,3 +317,67 @@ class TestNetworkAdapters:
         xml = attached.read_text()
         assert f"<source network='{NETWORK}'/>" in xml
         assert f"<link state='{state}'/>" in xml
+
+
+#: a task for ``run hello``
+TASKS = "tasks:\n  hello:\n    command: echo hi\n"
+
+
+def _with_env_file(conf: Path, env_file) -> Path:
+    """*conf* with ``workspace.env_file: <env_file>``."""
+    conf.write_text(conf.read_text().replace(
+        "workspace:\n", f"workspace:\n  env_file: {env_file}\n", 1))
+    return conf
+
+
+class TestAWorkspaceEnvFile:
+
+    @pytest.mark.parametrize("argv", [
+        ["ssh", "vm01"], ["run", "hello"], ["run", "--cmd", "true"]],
+        ids=" ".join)
+    def test_that_is_not_there(self, project, fake_shell, captured_logs,
+                               tmp_path, argv):
+        missing = tmp_path / "nowhere" / "env.sh"
+        conf = _with_env_file(project(extra=TASKS), missing)
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: {missing}"]
+        assert fake_shell.calls == []
+
+    def test_that_bash_cannot_source(self, project, fake_shell, captured_logs,
+                                     tmp_path):
+        env_file = tmp_path / "env.sh"
+        env_file.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = _with_env_file(project(), env_file)
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: failed to source env file {env_file}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
+
+
+    def test_the_workspace_env_sh_that_bash_cannot_source(
+            self, project, fake_shell, captured_logs, tmp_path):
+        """Without ``env_file``, the ``env.sh`` the workspace's ``files:``
+        declare is sourced, once it is there."""
+        env_sh = tmp_path / "ws" / "env.sh"
+        env_sh.parent.mkdir(parents=True)
+        env_sh.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            "workspace:\n", "workspace:\n  files:\n    env.sh: ''\n", 1))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.files.env.sh: failed to source env file {env_sh}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
