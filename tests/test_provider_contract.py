@@ -21,7 +21,7 @@ from __future__ import annotations
 import inspect
 import re
 from pathlib import Path
-from unittest.mock import call
+from unittest.mock import call, patch
 
 import pytest
 
@@ -83,11 +83,10 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
             "network_bridges"}),
     },
     "update": {
-        # update (``_update_single_vm``, ``manager_parts/vms.py``)
-        "vm": frozenset({
-            "shutdown_and_wait", "update_vm_cpu_memory", "update_vm_disks",
-            "update_vm_cdroms", "update_vm_shared_folders", "cdroms_pending",
-            "shared_folders_pending", "remove_vm_disks"}),
+        # update (``_update_single_vm``, ``manager_parts/vms.py``): one VM's
+        # diff and changes are the session's, which runs them with members
+        # of its own (``providers/libvirt/vm_update.py``)
+        "vm": frozenset({"update_vm"}),
     },
     "storage": {
         # storage df / trim, and storage compress-snapshots
@@ -310,3 +309,21 @@ class TestTheSessionDouble:
         assert double.validate_provider_config.return_value != "an answer"
         assert double.update_provider_config_with_runtime.side_effect is None
 
+
+def test_the_double_runs_a_member_that_only_asks_the_session():
+    """``update_vm`` runs its own body, with the double as the session: the
+    members it asks are the double's to answer, and its own call is
+    recorded. Every other member is a mock."""
+    double = session_double("libvirt")
+    args = ("vm01", "full", {}, "/wd", "finish", "queue")
+    with patch("boxman.providers.libvirt.vm_update.update_vm") as body:
+        double.update_vm(*args, dry_run=True)
+    body.assert_called_once_with(
+        double, *args, dry_run=True, allow_restart=False,
+        force_restart=False, install_done=False)
+    double.update_vm.assert_called_once_with(*args, dry_run=True)
+    double.reset_mock(side_effect=True)
+    with patch("boxman.providers.libvirt.vm_update.update_vm") as body:
+        double.update_vm(*args)
+    body.assert_called_once()
+    assert double.start_vm("vm01") is double.start_vm.return_value

@@ -1439,6 +1439,9 @@ class TestUpdatingAVmWhoseDataDiskHasASnapshot:
 
         mgr = make_bare_manager({'project': 'demo'})
         mgr.provider = session_double()
+        # the worker logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        mgr.provider.logger = mgr.logger
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': False}
@@ -1816,3 +1819,36 @@ class TestMemballoonUpdateSummary:
         # and it must not also be reported as a finished update
         infos = [c.args[0] for c in mgr.logger.info.call_args_list if c.args]
         assert not any(m.startswith('updated:') for m in infos)
+
+
+class TestTheWorkerIsTheSessions:
+    """``_update_single_vm`` hands one VM's update to its cluster's session
+    (``update_vm``), and keeps what is the manager's: the VM's names, its
+    workdir, and the command that declares its install done."""
+
+    def test_it_hands_the_vm_to_its_session(self):
+        mgr = make_bare_manager({'project': 'demo'})
+        mgr.provider = session_double()
+        queue = MagicMock()
+        with patch("boxman.providers.libvirt.vm_update.update_vm") as body:
+            mgr._update_single_vm(
+                'c1', {'workdir': '~/wd'}, 'vm01', {'cpus': 2}, queue,
+                dry_run=True, allow_restart=True, install_done=True)
+        mgr.provider.update_vm.assert_called_once_with(
+            'vm01', 'bprj__demo__bprj_c1_vm01', {'cpus': 2},
+            os.path.abspath(os.path.expanduser('~/wd')),
+            'boxman control finish-install --vms c1_vm01', queue,
+            dry_run=True, allow_restart=True, force_restart=False,
+            install_done=True)
+        body.assert_called_once()
+
+    def test_a_vm_whose_session_is_not_found_fails_alone(self):
+        mgr = make_bare_manager({'project': 'demo'})
+        queue = MagicMock()
+        with patch.object(mgr, 'session_for_cluster',
+                          side_effect=ValueError("no session for c1")):
+            mgr._update_single_vm('c1', {}, 'vm01', {}, queue)
+        queue.put.assert_called_once_with(
+            ('vm01', {'status': 'failed', 'details': 'no session for c1'}))
+        mgr.logger.error.assert_called_once_with(
+            "VM vm01: update failed: no session for c1")

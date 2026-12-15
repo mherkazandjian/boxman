@@ -882,6 +882,9 @@ class TestNoRestartMidInstall:
         from fakes.vm_diff import _diff
         mgr = make_bare_manager({'project': 'demo'})
         mgr.provider = session_double()
+        # the worker logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        mgr.provider.logger = mgr.logger
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': True}
         mgr.provider.shutdown_and_wait.return_value = True
