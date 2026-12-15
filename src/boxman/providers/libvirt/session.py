@@ -1351,6 +1351,15 @@ class LibVirtSession(SessionConfigMixin):
                 return False
         return True
 
+    def template_builder(self, entry: dict[str, Any], **template_kwargs):
+        """
+        The builder of the template *entry* declares, over this session's
+        provider config (:func:`.templates.template_builder`). Its
+        ``create_template(force=...)`` builds it.
+        """
+        from .templates import template_builder
+        return template_builder(self, entry, **template_kwargs)
+
     def destroy_disks(self,
                       workdir : str,
                       vm_name: str,
@@ -4639,6 +4648,25 @@ class LibVirtSession(SessionConfigMixin):
         return shutdown_and_wait(virsh, vm_name, timeout=timeout,
                                  force_after=force_after,
                                  logger=self.logger)
+
+    def update_vm(self, vm_name: str, full_vm_name: str,
+                  vm_info: dict[str, Any], workdir: str,
+                  finish_install: str, result_queue,
+                  dry_run: bool = False, allow_restart: bool = False,
+                  force_restart: bool = False,
+                  install_done: bool = False) -> None:
+        """
+        Diff the domain *full_vm_name* against *vm_info*, its declaration,
+        and apply what changed (:func:`.vm_update.update_vm`): its result
+        goes on *result_queue* as ``(vm_name, {'status': ..., 'details':
+        ...})``. *finish_install* is the command that declares its install
+        done, for the message that names it.
+        """
+        from .vm_update import update_vm
+        update_vm(self, vm_name, full_vm_name, vm_info, workdir,
+                  finish_install, result_queue, dry_run=dry_run,
+                  allow_restart=allow_restart, force_restart=force_restart,
+                  install_done=install_done)
 
     def update_vm_cpu_memory(self,
                              vm_name: str,

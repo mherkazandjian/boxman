@@ -395,7 +395,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
                     13, "Permission denied", "nocloud/user-data")
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir"), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -435,7 +435,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
             built.append(template.template_name)
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir",
                            side_effect=ensure_writable_dir), \
@@ -473,7 +473,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
             if path.endswith('/one'):
                 raise PermissionError(13, "Permission denied", path)
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir", side_effect=ensure), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -499,7 +499,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
                 raise OSError(5, "Input/output error")
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir"), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -571,7 +571,7 @@ class TestATemplateWhoseCloudInitWasNotSeenToFinish:
         virsh.execute.return_value = MagicMock(ok=True, stdout="")
         stack = ExitStack()
         stack.enter_context(_patch(
-            "boxman.manager_parts.images.VirshCommand", return_value=virsh))
+            "boxman.providers.libvirt.session.VirshCommand", return_value=virsh))
         stack.enter_context(_patch(
             "boxman.manager_parts.images.ImagesMixin._ensure_writable_dir"))
         stack.enter_context(_patch(
@@ -677,7 +677,7 @@ class TestPreparingTheTemplateDirKeepsTheOldTemplate:
         virsh = MagicMock()
         virsh.execute.return_value = MagicMock(ok=True, stdout="one\ntwo\n")
         uid = os.getuid() + (1 if foreign else 0)
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch("boxman.manager_parts.images.os.getuid",
                     return_value=uid), \

@@ -88,7 +88,7 @@ def _build(templates: dict) -> tuple[list[str], dict[str, dict], MagicMock, Magi
         }
         return True
 
-    with patch("boxman.manager_parts.images.VirshCommand", return_value=virsh), \
+    with patch("boxman.providers.libvirt.session.VirshCommand", return_value=virsh), \
          patch.object(m, "_ensure_writable_dir") as ensure_dir, \
          patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
                "create_template", create_template):
