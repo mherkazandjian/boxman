@@ -133,8 +133,8 @@ class TestMixedProjectUsesLibvirtBlock:
         # the template already exists -> early return before any build
         virsh.execute.return_value = _virsh_result("rocky-template\n")
 
-        # the pre-check probe builds its VirshCommand from the images
-        # mixin's top-level import (via _libvirt_provider_config)
+        # the pre-check asks the template session, built over
+        # _libvirt_provider_config, whose VirshCommand is the session module's
         with patch("boxman.providers.libvirt.session.VirshCommand",
                    return_value=virsh) as ctor, \
              patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate") as tpl:
@@ -145,6 +145,42 @@ class TestMixedProjectUsesLibvirtBlock:
         provider_config = ctor.call_args.kwargs["provider_config"]
         assert provider_config["uri"] == "qemu+ssh://hv.example/system"
         assert provider_config["use_sudo"] is True
+
+    def test_templates_are_built_with_the_runtimes_keys_over_the_projects(
+        self, mgr: BoxmanManager, tmp_path: Path
+    ):
+        """As ``_libvirt_provider_config`` resolves the block: a key the
+        runtime sets wins over the project's, where a cluster's session
+        lets the project's win. A project block naming a container of its
+        own does not take the template build into it."""
+        class _Runtime:
+            def inject_into_provider_config(self, cfg):
+                return {**cfg, "runtime": "docker-compose",
+                        "runtime_container": "the-runtimes"}
+
+        config = dict(MIXED_DC_FIRST_CONFIG)
+        config["provider"] = {
+            **config["provider"],
+            "libvirt": {**config["provider"]["libvirt"],
+                        "runtime_container": "the-projects"}}
+        config["templates"] = {
+            "tpl1": {"name": "rocky-template", "workdir": str(tmp_path)}}
+        mgr.config = config
+        mgr._runtime_instance = _Runtime()
+        virsh = MagicMock()
+        virsh.execute.return_value = _virsh_result("")
+
+        with patch("boxman.providers.libvirt.session.VirshCommand",
+                   return_value=virsh) as ctor, \
+             patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate") as tpl:
+            tpl.return_value.create_template.return_value = True
+            failed = mgr._create_templates_impl()
+
+        assert failed == []
+        resolved = mgr._libvirt_provider_config()
+        assert resolved["runtime_container"] == "the-runtimes"
+        assert ctor.call_args.kwargs["provider_config"] == resolved
+        assert tpl.call_args.kwargs["provider_config"] == resolved
 
 
 class TestDcOnlyProjectSkipsProbes:
