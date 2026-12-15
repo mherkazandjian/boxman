@@ -663,7 +663,7 @@ def an_invalid_conf(case, run):
 
 def a_conf_without_tasks(case, run):
     if case.handler == "run_task":
-        return Outcome(PROJECT, 1, [NO_TASKS_SECTION])
+        return Outcome(PROJECT, 2, [NO_TASKS_SECTION])
     return _ok(case, run)
 
 

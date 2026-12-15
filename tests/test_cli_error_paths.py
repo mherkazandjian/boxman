@@ -37,6 +37,8 @@ and exit 1, and it does not log an error and exit 0.
   did nothing and exited 0 (``snapshot log --json --vms nope`` printed
   ``[]``); an unknown ``--cluster`` ended ``control`` in a ``ValueError``
   traceback. Both are refused.
+* ``run <task>`` on a project with no ``tasks:`` logged its error and exited
+  1: it is a ``ConfigError``, exit 2.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -543,4 +545,15 @@ class TestVmsNamingNoVm:
             "control finish-install: there is no VM 'nope' -- nothing was "
             "ejected"]
         assert fake_shell.calls == []
+
+
+def test_run_without_tasks(project, fake_shell, captured_logs):
+    conf = project()
+
+    assert _run_cli(["--conf", str(conf), "run", "hello"]) == 2
+
+    assert _errors(captured_logs) == [
+        "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
+        "for ad-hoc commands."]
+    assert fake_shell.calls == []
 
