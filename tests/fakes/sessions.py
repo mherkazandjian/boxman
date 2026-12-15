@@ -17,6 +17,11 @@ and ``use_sudo`` read it and write it through the class's own properties, so
 ``session.use_sudo``. ``config``, ``logger`` and ``manager`` are what the
 constructor makes them.
 
+A member whose body only asks the session itself (:data:`RUN_ON_THE_DOUBLE`)
+is run, against the double: a test answers the members it asks, as it
+would if the manager asked them, and reads back what was asked. Its own
+call is recorded too.
+
 A double is one provider's session. A test whose manager holds sessions of
 two providers needs a double of each: some members are libvirt's alone and
 some docker-compose's alone, and a double of the wrong class says so.
@@ -30,6 +35,7 @@ the double's ``mock_calls`` as they would be.
 
 from __future__ import annotations
 
+import functools
 import inspect
 from typing import Any
 from unittest.mock import DEFAULT, NonCallableMagicMock, create_autospec
@@ -38,6 +44,11 @@ from boxman.providers import PROVIDERS
 
 #: the members of the config surface whose values are real, not mocks
 SURFACE = ("provider_config", "uri", "use_sudo")
+
+#: by provider, the members whose body only asks the session itself: the
+#: double runs the body, with itself as the session (``update_vm``: one VM's
+#: update, ``providers/libvirt/vm_update.py``)
+RUN_ON_THE_DOUBLE = {"libvirt": frozenset({"update_vm"})}
 
 
 class _SessionDouble(NonCallableMagicMock):
@@ -61,7 +72,15 @@ class _SessionDouble(NonCallableMagicMock):
         self.attach_mock(child, name)
         if inspect.isfunction(child):
             self.__dict__.setdefault("_double_methods", {})[name] = child
+            self._run_on_the_double(name, child)
         return child
+
+    def _run_on_the_double(self, name, child):
+        """Make *child* run the member's own body when the class's member
+        is one of :data:`RUN_ON_THE_DOUBLE`."""
+        cls = type(self.__dict__["_double_of"])
+        if name in RUN_ON_THE_DOUBLE.get(cls.provider_key, ()):
+            child.side_effect = functools.partial(getattr(cls, name), self)
 
     def reset_mock(self, *args, return_value=False, side_effect=False,
                    **kwargs):
@@ -82,6 +101,10 @@ class _SessionDouble(NonCallableMagicMock):
             for child in self.__dict__.get("_double_methods", {}).values():
                 # asked for, the mock makes a fresh one and hands it back
                 child.mock.return_value  # noqa: B018 - asked for its effect
+        if side_effect:
+            for name, child in self.__dict__.get("_double_methods",
+                                                  {}).items():
+                self._run_on_the_double(name, child)
 
 
 def session_class(provider_type: str) -> type:
