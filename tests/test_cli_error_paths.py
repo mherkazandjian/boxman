@@ -21,6 +21,25 @@ and exit 1, and it does not log an error and exit 0.
   ``KeyError`` once the VM had been cloned. It is refused before anything is
   made. One without ``link_state`` failed the same way: its link is up, as
   libvirt's is when the interface has no ``<link>``.
+* ``workspace.env_file`` naming a file that is not there ended ``ssh`` and
+  ``run`` in a ``FileNotFoundError`` traceback, and one that bash cannot
+  source in a ``RuntimeError`` one. Both are refused, naming the key.
+* A ``containerlab:`` block without ``lab_name`` ended every ``netlab``
+  verb, and ``deprovision``, in a ``ValueError`` traceback, and a
+  ``startup-config: *.j2`` that is not there ended ``netlab deploy`` in a
+  ``FileNotFoundError`` one, ``up`` and ``provision`` once the VMs were
+  made. Both are refused before anything runs; ``deprovision`` skips the
+  lab, as it does without containerlab.
+* ``netlab inspect`` printed ``{}`` and exited 0 when ``containerlab
+  inspect`` failed, and ``netlab destroy`` exited 0 when ``containerlab
+  destroy`` did: each ends in one line with what containerlab said, but
+  for a lab that is already gone, which is nothing to destroy.
+* ``--vms`` naming no VM of the project selected nothing, and the command
+  did nothing and exited 0 (``snapshot log --json --vms nope`` printed
+  ``[]``); an unknown ``--cluster`` ended ``control`` in a ``ValueError``
+  traceback. Both are refused.
+* ``run <task>`` on a project with no ``tasks:`` logged its error and exited
+  1: it is a ``ConfigError``, exit 2.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -314,3 +333,243 @@ class TestNetworkAdapters:
         xml = attached.read_text()
         assert f"<source network='{NETWORK}'/>" in xml
         assert f"<link state='{state}'/>" in xml
+
+
+#: a task for ``run hello``
+TASKS = "tasks:\n  hello:\n    command: echo hi\n"
+
+
+def _with_env_file(conf: Path, env_file) -> Path:
+    """*conf* with ``workspace.env_file: <env_file>``."""
+    conf.write_text(conf.read_text().replace(
+        "workspace:\n", f"workspace:\n  env_file: {env_file}\n", 1))
+    return conf
+
+
+class TestAWorkspaceEnvFile:
+
+    @pytest.mark.parametrize("argv", [
+        ["ssh", "vm01"], ["run", "hello"], ["run", "--cmd", "true"]],
+        ids=" ".join)
+    def test_that_is_not_there(self, project, fake_shell, captured_logs,
+                               tmp_path, argv):
+        missing = tmp_path / "nowhere" / "env.sh"
+        conf = _with_env_file(project(extra=TASKS), missing)
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: {missing}"]
+        assert fake_shell.calls == []
+
+    def test_that_bash_cannot_source(self, project, fake_shell, captured_logs,
+                                     tmp_path):
+        env_file = tmp_path / "env.sh"
+        env_file.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = _with_env_file(project(), env_file)
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: failed to source env file {env_file}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
+
+
+    def test_the_workspace_env_sh_that_bash_cannot_source(
+            self, project, fake_shell, captured_logs, tmp_path):
+        """Without ``env_file``, the ``env.sh`` the workspace's ``files:``
+        declare is sourced, once it is there."""
+        env_sh = tmp_path / "ws" / "env.sh"
+        env_sh.parent.mkdir(parents=True)
+        env_sh.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            "workspace:\n", "workspace:\n  files:\n    env.sh: ''\n", 1))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.files.env.sh: failed to source env file {env_sh}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
+
+
+#: a lab whose block names no lab
+NAMELESS = LAB.format(enabled="true").replace("  lab_name: lab1\n", "")
+#: a lab whose sw1 has a startup-config template that is not there
+TEMPLATED = LAB.format(enabled="true").replace(
+    "        image: alpine\n",
+    "        image: alpine\n        startup-config: configs/sw1.cfg.j2\n")
+
+
+@pytest.fixture
+def containerlab(monkeypatch):
+    """containerlab and docker are on PATH: the commands are the fake
+    shell's to answer."""
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: (
+        f"/usr/bin/{name}" if name in ("containerlab", "docker")
+        else which(name, *args, **kwargs)))
+
+
+class TestAContainerlabBlock:
+
+    @pytest.mark.parametrize("verb", [
+        *(["netlab", *verb] for verb in TestNetlab.VERBS), ["up"],
+        ["provision"]], ids=" ".join)
+    def test_without_lab_name(self, project, fake_shell, captured_logs,
+                              containerlab, verb):
+        conf = project(extra=NAMELESS)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == ["containerlab.lab_name is required"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["netlab", "deploy"], ["up"],
+                                      ["provision"]], ids=" ".join)
+    def test_with_a_template_that_is_not_there(
+            self, project, fake_shell, captured_logs, containerlab,
+            tmp_path, verb):
+        conf = project(extra=TEMPLATED)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab.topology.nodes.sw1.startup-config: template not "
+            f"found: {tmp_path / 'configs' / 'sw1.cfg.j2'}"]
+        assert fake_shell.calls == []
+
+    def test_deprovision_skips_a_lab_without_lab_name(
+            self, project, fake_shell, captured_logs, containerlab):
+        """As it skips the lab when containerlab is gone: the VMs are
+        still torn down."""
+        conf = project(extra=NAMELESS)
+
+        _run_cli(["--conf", str(conf), "deprovision"])
+
+        assert ("skipping containerlab destroy: containerlab.lab_name is "
+                "required") in [r.getMessage() for r in captured_logs.records]
+        assert not fake_shell.runs("containerlab")
+        # and it went on to the VMs
+        assert fake_shell.runs("virsh")
+
+
+class TestAContainerlabCommand:
+
+    @pytest.mark.parametrize("verb", ["inspect", "destroy"])
+    def test_that_fails(self, project, fake_shell, captured_logs, capsys,
+                        containerlab, verb):
+        fake_shell.on("containerlab", verb, code=1,
+                      stderr="INFO reading lab\nError: permission denied\n")
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab {verb} failed for lab 'lab1' "
+            f"(Error: permission denied)"]
+        assert capsys.readouterr().out == ""
+        assert len(fake_shell.runs("containerlab")) == 1
+
+    @pytest.mark.parametrize("said", [
+        {"stderr": "Error: no containers found\n"},
+        {"stdout": "INFO No containers found\n"}], ids=["stderr", "stdout"])
+    def test_destroy_of_a_lab_that_is_gone(self, project, fake_shell,
+                                           captured_logs, containerlab, said):
+        """Nothing to destroy is not a failure to destroy it."""
+        fake_shell.on("containerlab", "destroy", code=1, **said)
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert ("containerlab lab 'lab1' was not running: nothing to "
+                "destroy") in [r.getMessage() for r in captured_logs.records]
+
+    def test_inspect_that_works_prints_the_lab(self, project, fake_shell,
+                                               capsys, containerlab):
+        fake_shell.on("containerlab", "inspect",
+                      stdout='{"containers": []}\n')
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "inspect"]) == 0
+
+        assert capsys.readouterr().out == '{\n  "containers": []\n}\n'
+
+    def test_destroy_that_works(self, project, fake_shell, captured_logs,
+                                containerlab):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert fake_shell.ran("containerlab").argv[:3] == [
+            "containerlab", "destroy", "--name"]
+
+
+class TestVmsNamingNoVm:
+
+    @pytest.mark.parametrize("verb", [
+        ["snapshot", "log", "--json"], ["snapshot", "take"],
+        ["storage", "df"], ["control", "start"]], ids=" ".join)
+    def test_is_refused(self, project, fake_shell, captured_logs, capsys,
+                        verb):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), *verb,
+                         "--vms", "vm01,nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "--vms: this project has no VM named 'nope'"]
+        assert capsys.readouterr().out == ""
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("vms", ["vm01", "c1_vm01"])
+    def test_a_name_the_project_has(self, project, printed, vms):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json",
+                         "--vms", vms]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_cluster_the_project_has_not(self, project, fake_shell,
+                                           captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "start",
+                         "--cluster", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "cluster 'nope' not found in config (available: c1)"]
+        assert fake_shell.calls == []
+
+    def test_finish_install_says_it_in_its_own_words(
+            self, project, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "finish-install",
+                         "--vms", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "control finish-install: there is no VM 'nope' -- nothing was "
+            "ejected"]
+        assert fake_shell.calls == []
+
+
+def test_run_without_tasks(project, fake_shell, captured_logs):
+    conf = project()
+
+    assert _run_cli(["--conf", str(conf), "run", "hello"]) == 2
+
+    assert _errors(captured_logs) == [
+        "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
+        "for ad-hoc commands."]
+    assert fake_shell.calls == []
+

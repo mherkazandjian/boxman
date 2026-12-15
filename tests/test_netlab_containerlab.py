@@ -301,10 +301,15 @@ class TestDeployDestroyInspect:
         with shell_answering(stdout=json.dumps(sample)):
             assert mgr.inspect() == sample
 
-    def test_inspect_returns_empty_on_failure(self, simple_lab_config, tmp_path):
+    def test_an_inspect_that_fails_raises(self, simple_lab_config, tmp_path):
+        """It used to give ``{}``, which ``netlab inspect`` printed with
+        exit 0."""
         mgr = ContainerlabManager(simple_lab_config, tmp_path)
-        with shell_answering(code=1):
-            assert mgr.inspect() == {}
+        with shell_answering(code=1, stderr="INFO x\nError: no lab netlab\n"):
+            with pytest.raises(ProvisionError, match=(
+                    r"^containerlab inspect failed for lab 'netlab' "
+                    r"\(Error: no lab netlab\)$")):
+                mgr.inspect()
 
     def test_inspect_returns_empty_on_non_json(self, simple_lab_config, tmp_path):
         mgr = ContainerlabManager(simple_lab_config, tmp_path)

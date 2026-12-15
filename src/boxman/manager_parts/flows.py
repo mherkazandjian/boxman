@@ -69,6 +69,7 @@ class FlowsMixin:
         # guest at a prompt nobody answers
         self.validate_guest_os_config()
         self.validate_answer_media()
+        self.validate_netlab_config()
 
         # --- Pre-check: detect state that would block a clean provision ---
         # Block on either (a) live VMs from this project, or (b) a stale
@@ -270,9 +271,10 @@ class FlowsMixin:
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
         """
-        # provision makes this check itself, but a project already there
-        # never reaches it
+        # provision makes these checks itself, but a project already there
+        # never reaches them
         self.validate_snapshot_dirs()
+        self.validate_netlab_config()
         config = self.config
         expected_vms = self._get_project_vm_names()
 

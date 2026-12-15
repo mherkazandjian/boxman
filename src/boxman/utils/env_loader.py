@@ -11,6 +11,7 @@ import shlex
 import subprocess
 
 from boxman import log
+from boxman.exceptions import ConfigError
 
 
 def source_env_file(env_file_path: str) -> dict[str, str]:
@@ -107,6 +108,10 @@ def load_workspace_env(
 
     Returns:
         A merged dict of environment variables ready for task execution.
+
+    Raises:
+        ConfigError: The file ``workspace.env_file`` names is not there, or
+            it, or the workspace's ``env.sh``, cannot be sourced.
     """
     env_vars: dict[str, str] = {}
     workspace_config = workspace_config or {}
@@ -125,7 +130,10 @@ def load_workspace_env(
     if env_file:
         env_file = os.path.expanduser(env_file)
         log.info(f"sourcing workspace env_file: {env_file}")
-        env_vars.update(source_env_file(env_file))
+        try:
+            env_vars.update(source_env_file(env_file))
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise ConfigError(f"workspace.env_file: {exc}") from exc
 
     # 2. Fall back to workspace files.env.sh if no explicit env_file
     elif "files" in workspace_config and "env.sh" in workspace_config["files"]:
@@ -133,7 +141,10 @@ def load_workspace_env(
         env_sh_path = os.path.join(ws_path, "env.sh")
         if os.path.isfile(env_sh_path):
             log.info(f"sourcing workspace env.sh: {env_sh_path}")
-            env_vars.update(source_env_file(env_sh_path))
+            try:
+                env_vars.update(source_env_file(env_sh_path))
+            except RuntimeError as exc:
+                raise ConfigError(f"workspace.files.env.sh: {exc}") from exc
         else:
             log.warning(
                 f"workspace defines files.env.sh but {env_sh_path} does not exist "

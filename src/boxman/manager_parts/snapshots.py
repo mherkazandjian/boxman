@@ -8,6 +8,7 @@ import time
 
 from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
+from boxman.providers import provider_spec
 
 
 def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
@@ -555,7 +556,8 @@ class SnapshotsMixin:
                 f"[{vm_list}]{disk_marker}{cur_marker}"
             )
 
-    def _select_vm_targets(self, cli_args, *, with_left_out: bool = False):
+    def _select_vm_targets(self, cli_args, *, with_left_out: bool = False,
+                           refuse_unknown: bool = True):
         """
         Resolve the VMs selected by the ``--cluster`` / ``--vms`` flags.
 
@@ -563,10 +565,13 @@ class SnapshotsMixin:
         tuples, filtered by:
 
         * ``--cluster <name>`` — restrict to a single cluster (raises
-          :class:`ValueError` if the cluster is unknown);
+          :class:`ConfigError` if the cluster is unknown);
         * ``--vms <csv>`` — restrict to specific VMs, each matched against
           either the bare VM name (``node01``) or the cluster-qualified short
           name (``cluster_1_node01``). The default ``'all'`` selects every VM.
+          A name no VM of the project has, in any cluster, selects nothing
+          and is refused (:class:`ConfigError`), unless *refuse_unknown* is
+          false: for a caller that refuses it in its own words.
 
         Both filters compose: ``--cluster cluster_2 --vms node01`` selects
         only ``cluster_2``'s ``node01``. With neither flag the result is every
@@ -594,10 +599,27 @@ class SnapshotsMixin:
 
         clusters = self.config['clusters']
         if cluster_filter is not None and cluster_filter not in clusters:
-            raise ValueError(
+            raise ConfigError(
                 f"cluster '{cluster_filter}' not found in config "
                 f"(available: {', '.join(clusters) or '(none)'})"
             )
+        if vm_filter is not None and refuse_unknown:
+            # the VMs of every cluster whose units are VMs, as its provider's
+            # spec says (scope 'vm'); one whose provider no spec names, as
+            # before, is taken for one
+            specs = {name: provider_spec(self.provider_type_for_cluster(name))
+                     for name in clusters}
+            known = {name
+                     for cluster_name, cluster in clusters.items()
+                     if specs[cluster_name] is None
+                     or specs[cluster_name].scope == 'vm'
+                     for vm_name in (cluster.get('vms') or {})
+                     for name in (vm_name, f"{cluster_name}_{vm_name}")}
+            unknown = sorted(vm_filter - known)
+            if unknown:
+                raise ConfigError(
+                    f"--vms: this project has no VM named "
+                    f"{', '.join(repr(name) for name in unknown)}")
 
         targets = []
         for cluster_name, cluster in clusters.items():

@@ -298,7 +298,10 @@ that names the VM and the adapter (`c1.vms.vm01.network_adapters[0] has no
 network_source …`), exit 2.
 
 **containerlab startup configs.** boxman renders a `startup-config:` that ends
-in `.j2` through Jinja and gives containerlab the rendered file.
+in `.j2` through Jinja and gives containerlab the rendered file. A `.j2` that is
+not there, or a `containerlab:` block without `lab_name`, is refused by `netlab`,
+`up` and `provision` before anything is made, in one line naming the key (and
+the node), exit 2.
 
 ⚠ **Nokia SR Linux: no `'` or `"` in a comment of a CLI startup config** (one of
 `set …` lines). `sr_cli` reads a quote character as opening a string even on a
@@ -364,7 +367,7 @@ template time:
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
 | `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`. Not for containers. |
 | `boxman exec <cluster>.<box> [--shell sh] [-- <cmd>]` | `docker compose exec` into a **container**. No command opens a shell. Put a command with its own flags after `--`. |
-| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. |
+| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. With no `tasks:` and no `--cmd` it is refused in one line, exit 2, before anything runs. |
 | `boxman create-templates [--templates a,b] [--force]` | Build `templates:` base images. `--force` rebuilds one that exists: the new disk and seed are built first, and the old template is removed only once they are ready, so a failure before that (no DHCP, an image that cannot be had, a seed file that cannot be written) leaves it in place. One template's failure does not stop the others (#238). |
 | `boxman import-image --uri <file://\|http(s)://> [--name N] [--directory D] [--provider libvirt]` | Import a VM from a `manifest.json` package (XML + qcow2), local or remote. Strict schema validation; every failure exits 2. |
 | `boxman image push <ref> --qcow2 <path> [--metadata vmimage.json]` | Push a qcow2 to an OCI registry via `oras`. |
@@ -376,7 +379,7 @@ template time:
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
 | `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. |
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
-| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. |
+| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
 | `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
@@ -386,8 +389,10 @@ template time:
 Where both exist they compose. Each `--vms` entry matches either the bare VM
 name (`node01`) or the cluster-qualified short name (`cluster_1_node01`); the
 default `all` selects everything. An unknown `--cluster` is an error, not a
-silent empty selection. `--vms` names **libvirt VMs only**, so it skips
-container clusters entirely.
+silent empty selection, and so is a `--vms` name no VM of the project has in
+any cluster: one line naming it, exit 2, nothing done. A name one cluster has,
+outside the cluster `--cluster` selects, still selects nothing. `--vms` names
+**libvirt VMs only**, so it skips container clusters entirely.
 
 **Gotchas.**
 - `-p` means `--pretty` on `list` but provider-info on `ps`.
@@ -442,6 +447,8 @@ read the generated `ssh_config`.
 - **`workspace.files`** → written to `workspace.path`. **`env.sh` must live
   here** for `boxman ssh` / `boxman run` to source it. The env loader checks
   exactly two places: `workspace.env_file:` and `workspace.files['env.sh']`.
+  A `workspace.env_file:` that is not there, or a file bash cannot source,
+  ends `ssh` / `run` in one line naming the key, exit 2.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
 - **Auto-generated workspace files** when not declared: `env.sh`,

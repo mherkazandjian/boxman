@@ -237,14 +237,17 @@ class Needs(enum.IntEnum):
 
 def _require_tasks(manager: BoxmanManager, args) -> None:
     """``run`` has something to run: the project's ``tasks:``, or ``--cmd``.
-    ``--list`` only lists them, and may find none."""
+    ``--list`` only lists them, and may find none.
+
+    Raises:
+        ConfigError: there is neither, before anything runs.
+    """
     if not manager.config.get("tasks") and not getattr(args, "cmd", None):
         if not getattr(args, "list_tasks", False):
-            log.error(
+            raise ConfigError(
                 "no 'tasks' section found in conf.yml. "
                 "Define tasks or use --cmd for ad-hoc commands."
             )
-            sys.exit(1)
 
 
 def _merged_primary_provider(manager: BoxmanManager, boxman_config: dict) -> dict:

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from boxman.exceptions import ConfigError
 from conftest import make_bare_manager
 from fakes.sessions import session_double
 
@@ -95,12 +96,38 @@ class TestSelectVmTargets:
 
     def test_unknown_cluster_raises(self):
         mgr = _manager()
-        with pytest.raises(ValueError, match="cluster 'nope' not found"):
+        with pytest.raises(ConfigError, match="cluster 'nope' not found"):
             _select(mgr, cluster="nope", vms="all")
 
     def test_unmatched_vms_filter_returns_empty(self):
+        """A VM the project has, in another cluster than ``--cluster``,
+        is not selected, and not refused."""
         mgr = _manager()
-        assert _select(mgr, cluster=None, vms="does-not-exist") == []
+        assert _select(mgr, cluster="cluster_2", vms="cluster_1_node01") == []
+
+    def test_a_name_no_vm_has_is_refused(self):
+        """It selected nothing, and the command did nothing and exited 0."""
+        mgr = _manager()
+        with pytest.raises(ConfigError, match=(
+                r"^--vms: this project has no VM named 'ghost', 'nope'$")):
+            _select(mgr, cluster=None, vms="node01,nope,ghost")
+
+    def test_a_name_is_known_by_its_providers_spec(self):
+        """A VM of a provider whose units are VMs (scope ``vm``) is known,
+        VirtualBox's as libvirt's; a docker-compose box is no VM."""
+        mgr = make_bare_manager({
+            "project": "demo",
+            "clusters": {
+                "c1": {"workdir": "/tmp/ws/c1", "vms": {"vm01": {}}},
+                "c2": {"provider": "virtualbox", "workdir": "/tmp/ws/c2",
+                       "vms": {"vm02": {}}},
+                "c3": {"provider": "docker-compose", "workdir": "/tmp/ws/c3",
+                       "boxes": {"web": {}}},
+            },
+        })
+        assert _select(mgr, cluster=None, vms="vm02") == [("c2", "vm02")]
+        with pytest.raises(ConfigError, match="no VM named 'web'"):
+            _select(mgr, cluster=None, vms="web")
 
 
 class TestSnapshotDeleteScoping:
@@ -136,6 +163,6 @@ class TestSnapshotDeleteScoping:
     def test_delete_no_match_is_noop(self):
         mgr = self._manager_with_provider()
         ns = types.SimpleNamespace(
-            snapshot_name="s1", cluster=None, vms="ghost")
+            snapshot_name="s1", cluster="cluster_2", vms="cluster_1_node01")
         mgr.snapshot_delete(ns)
         mgr.provider.snapshot_delete.assert_not_called()

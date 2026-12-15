@@ -728,7 +728,8 @@ class VMsMixin:
         """
         self._update_sessions_with_runtime()
         dry_run = getattr(cli_args, 'dry_run', False)
-        targets = self._select_vm_targets(cli_args)
+        # a name no VM has is refused below, with the others
+        targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 
         vms_raw = getattr(cli_args, 'vms', None) or 'all'
         named = (set() if str(vms_raw).strip().lower() == 'all' else
@@ -736,7 +737,8 @@ class VMsMixin:
         # a VM of a cluster left out of this command is there, and skipped
         # with the rest of its cluster
         found = {name for _full, cluster_name, vm_name, _wd
-                 in self._select_vm_targets(cli_args, with_left_out=True)
+                 in self._select_vm_targets(cli_args, with_left_out=True,
+                                            refuse_unknown=False)
                  for name in (vm_name, f"{cluster_name}_{vm_name}")}
         problems = [f"there is no VM '{name}'"
                     for name in sorted(named - found)]
