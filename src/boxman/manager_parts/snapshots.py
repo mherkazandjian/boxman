@@ -8,6 +8,7 @@ import time
 
 from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
+from boxman.providers import provider_spec
 
 
 def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
@@ -603,9 +604,15 @@ class SnapshotsMixin:
                 f"(available: {', '.join(clusters) or '(none)'})"
             )
         if vm_filter is not None and refuse_unknown:
+            # the VMs of every cluster whose units are VMs, as its provider's
+            # spec says (scope 'vm'); one whose provider no spec names, as
+            # before, is taken for one
+            specs = {name: provider_spec(self.provider_type_for_cluster(name))
+                     for name in clusters}
             known = {name
                      for cluster_name, cluster in clusters.items()
-                     if not self._is_compose_cluster(cluster_name)
+                     if specs[cluster_name] is None
+                     or specs[cluster_name].scope == 'vm'
                      for vm_name in (cluster.get('vms') or {})
                      for name in (vm_name, f"{cluster_name}_{vm_name}")}
             unknown = sorted(vm_filter - known)

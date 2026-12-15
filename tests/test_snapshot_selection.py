@@ -112,6 +112,23 @@ class TestSelectVmTargets:
                 r"^--vms: this project has no VM named 'ghost', 'nope'$")):
             _select(mgr, cluster=None, vms="node01,nope,ghost")
 
+    def test_a_name_is_known_by_its_providers_spec(self):
+        """A VM of a provider whose units are VMs (scope ``vm``) is known,
+        VirtualBox's as libvirt's; a docker-compose box is no VM."""
+        mgr = make_bare_manager({
+            "project": "demo",
+            "clusters": {
+                "c1": {"workdir": "/tmp/ws/c1", "vms": {"vm01": {}}},
+                "c2": {"provider": "virtualbox", "workdir": "/tmp/ws/c2",
+                       "vms": {"vm02": {}}},
+                "c3": {"provider": "docker-compose", "workdir": "/tmp/ws/c3",
+                       "boxes": {"web": {}}},
+            },
+        })
+        assert _select(mgr, cluster=None, vms="vm02") == [("c2", "vm02")]
+        with pytest.raises(ConfigError, match="no VM named 'web'"):
+            _select(mgr, cluster=None, vms="web")
+
 
 class TestSnapshotDeleteScoping:
     """
