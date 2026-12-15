@@ -137,9 +137,9 @@ live in `manager_parts/`:
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
-| `images.py` | templates, base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
+| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
 | `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
-| `vms.py` | clone/configure/start, the `update` diff and its application, clone-identity validation and the closing degradation summary |
+| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
 | `compose.py` | docker-compose-provider cluster lifecycle |
@@ -402,6 +402,7 @@ one on an argv, where `ps` and `/proc` show it.
   one error rather than dying halfway through a parallel clone.
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
+  One VM's plan and its application are in `providers/libvirt/vm_update.py`.
 
 ### A clone identity property
 
@@ -703,7 +704,9 @@ Never fire one off silently; ask, or run it in the background and say so.
   is real. A test whose manager holds two providers' sessions takes a double
   of each; assert that a session was asked nothing with
   `double.mock_calls == []`, not with `assert_not_called()` on a member its
-  class may not have.
+  class may not have. A member whose body only asks the session itself
+  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`) runs on the double: answer the
+  members it asks, and read back what it asked.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
