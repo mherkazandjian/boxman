@@ -32,7 +32,8 @@ and exit 1, and it does not log an error and exit 0.
   lab, as it does without containerlab.
 * ``netlab inspect`` printed ``{}`` and exited 0 when ``containerlab
   inspect`` failed, and ``netlab destroy`` exited 0 when ``containerlab
-  destroy`` did: each ends in one line with what containerlab said.
+  destroy`` did: each ends in one line with what containerlab said, but
+  for a lab that is already gone, which is nothing to destroy.
 * ``--vms`` naming no VM of the project selected nothing, and the command
   did nothing and exited 0 (``snapshot log --json --vms nope`` printed
   ``[]``); an unknown ``--cluster`` ended ``control`` in a ``ValueError``
@@ -475,6 +476,21 @@ class TestAContainerlabCommand:
             f"(Error: permission denied)"]
         assert capsys.readouterr().out == ""
         assert len(fake_shell.runs("containerlab")) == 1
+
+    @pytest.mark.parametrize("said", [
+        {"stderr": "Error: no containers found\n"},
+        {"stdout": "INFO No containers found\n"}], ids=["stderr", "stdout"])
+    def test_destroy_of_a_lab_that_is_gone(self, project, fake_shell,
+                                           captured_logs, containerlab, said):
+        """Nothing to destroy is not a failure to destroy it."""
+        fake_shell.on("containerlab", "destroy", code=1, **said)
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert ("containerlab lab 'lab1' was not running: nothing to "
+                "destroy") in [r.getMessage() for r in captured_logs.records]
 
     def test_inspect_that_works_prints_the_lab(self, project, fake_shell,
                                                capsys, containerlab):

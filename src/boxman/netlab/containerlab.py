@@ -313,7 +313,9 @@ class ContainerlabManager:
         """Run ``containerlab destroy --name <lab_name>`` (graceful if absent).
 
         With *check*, a destroy that fails raises: what is asked is the
-        destroy alone, not a teardown that goes on without it.
+        destroy alone, not a teardown that goes on without it. A lab that is
+        already gone is not that: containerlab's "no containers found" is
+        nothing to destroy, and says so.
 
         Raises
         ------
@@ -331,6 +333,12 @@ class ContainerlabManager:
             result = run(f"containerlab destroy --name "
                          f"{shlex.quote(self.lab_name)} --cleanup", warn=True)
         if check and not getattr(result, "ok", False):
+            said = (f"{getattr(result, 'stdout', '') or ''}\n"
+                    f"{getattr(result, 'stderr', '') or ''}")
+            if "no containers found" in said.lower():
+                self.logger.status(f"containerlab lab {self.lab_name!r} was "
+                                   f"not running: nothing to destroy")
+                return
             raise ProvisionError(
                 f"containerlab destroy failed for lab {self.lab_name!r} "
                 f"({_last_line(result)})")
