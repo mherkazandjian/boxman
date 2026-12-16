@@ -40,6 +40,11 @@ and exit 1, and it does not log an error and exit 0.
   traceback. Both are refused.
 * ``run <task>`` on a project with no ``tasks:`` logged its error and exited
   1: it is a ``ConfigError``, exit 2.
+* A relative ``workspace.env_file`` was sourced from the directory ``ssh``
+  and ``run`` were started in, but boxman writes its generated ``env.sh``
+  to it under ``workspace.path``: from anywhere else, it was not found,
+  even after ``up``. It is read where it is written, and a file boxman
+  writes that is not there yet says when it is written.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -55,6 +60,7 @@ from pathlib import Path
 
 import pytest
 
+from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
 from test_no_projects_cache import printed  # noqa: F401 - a fixture
@@ -339,6 +345,23 @@ class TestNetworkAdapters:
 TASKS = "tasks:\n  hello:\n    command: echo hi\n"
 
 
+#: what the message adds for a ``workspace.env_file`` boxman writes
+NOT_YET = ("; boxman writes it when it provisions the project "
+           "(its first 'boxman up')")
+#: ``workspace.env_file`` as written, and where the file is: ``project``'s
+#: workspace is ``<tmp>/ws``, and the tests run in ``<tmp>``
+SPELLINGS = [
+    ("relative", "myenv.sh", "{ws}/myenv.sh"),
+    ("relative-up", "../shared/myenv.sh", "{tmp}/shared/myenv.sh"),
+    ("absolute", "{tmp}/elsewhere/myenv.sh", "{tmp}/elsewhere/myenv.sh"),
+    ("home", "~/envs/myenv.sh", "{home}/envs/myenv.sh"),
+]
+
+
+def _spelled(template: str, tmp_path: Path) -> str:
+    return template.format(tmp=tmp_path, ws=tmp_path / "ws", home=Path.home())
+
+
 def _with_env_file(conf: Path, env_file) -> Path:
     """*conf* with ``workspace.env_file: <env_file>``."""
     conf.write_text(conf.read_text().replace(
@@ -359,7 +382,85 @@ class TestAWorkspaceEnvFile:
         assert _run_cli(["--conf", str(conf), *argv]) == 2
 
         assert _errors(captured_logs) == [
-            f"workspace.env_file: env file not found: {missing}"]
+            f"workspace.env_file: env file not found: {missing}{NOT_YET}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("argv", [["ssh"], ["run", "--cmd", "true"]],
+                             ids=" ".join)
+    @pytest.mark.parametrize("written, where", [s[1:] for s in SPELLINGS],
+                             ids=[s[0] for s in SPELLINGS])
+    def test_read_where_boxman_writes_it(self, project, fake_shell, tmp_path,
+                                         written, where, argv):
+        """``ssh`` and ``run``, started in another directory than
+        ``workspace.path``, source the file where ``up`` writes boxman's
+        generated env.sh: a relative path is under ``workspace.path``."""
+        where = Path(_spelled(where, tmp_path))
+        conf = _with_env_file(project(), _spelled(written, tmp_path))
+        files = BoxmanManager(config=str(conf)).config["workspace"]["files"]
+        assert str(where) in files
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.write_text("export GATEWAYHOST=c1_vm01\n")
+        fake_shell.on("source", stdout="GATEWAYHOST=c1_vm01\0")
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 0
+
+        assert fake_shell.ran("source").argv[-1] == str(where)
+        # run --cmd hands the command to ansible, on every host
+        command = fake_shell.ran("ssh" if argv == ["ssh"] else "ansible")
+        assert command.kwargs["env"]["GATEWAYHOST"] == "c1_vm01"
+
+    def test_under_a_relative_workspace_path(self, project, fake_shell,
+                                             tmp_path):
+        """A relative ``workspace.path`` is under the directory boxman runs
+        in, for the file written and the file read alike."""
+        where = tmp_path / "ws" / "myenv.sh"
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            f"  path: {tmp_path / 'ws'}\n", "  path: ws\n", 1))
+        _with_env_file(conf, "myenv.sh")
+        files = BoxmanManager(config=str(conf)).config["workspace"]["files"]
+        assert str(where) in files
+        where.parent.mkdir(parents=True)
+        where.write_text("export GATEWAYHOST=c1_vm01\n")
+        fake_shell.on("source", stdout="GATEWAYHOST=c1_vm01\0")
+
+        assert _run_cli(["--conf", str(conf), "ssh"]) == 0
+
+        assert fake_shell.ran("source").argv[-1] == str(where)
+        assert fake_shell.ran("ssh").argv[-1] == "c1_vm01"
+
+    @pytest.mark.parametrize("argv", [["ssh", "vm01"], ["run", "--cmd", "true"]],
+                             ids=" ".join)
+    @pytest.mark.parametrize("written, where", [s[1:] for s in SPELLINGS],
+                             ids=[s[0] for s in SPELLINGS])
+    def test_that_boxman_has_not_written_yet(self, project, fake_shell,
+                                             captured_logs, tmp_path,
+                                             written, where, argv):
+        """Before the first ``up`` the file boxman writes is not there: the
+        message names it where it will be, and says when it is written."""
+        conf = _with_env_file(project(), _spelled(written, tmp_path))
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: "
+            f"{_spelled(where, tmp_path)}{NOT_YET}"]
+        assert fake_shell.calls == []
+
+    def test_that_boxman_does_not_write(self, project, fake_shell,
+                                        captured_logs, tmp_path):
+        """Without ``workspace.path`` boxman writes no workspace file: a
+        relative ``env_file`` is under the directory boxman runs in, and the
+        message does not send anyone to ``up`` for it."""
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            f"  path: {tmp_path / 'ws'}\n", "", 1))
+        _with_env_file(conf, "myenv.sh")
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: {tmp_path / 'myenv.sh'}"]
         assert fake_shell.calls == []
 
     def test_that_bash_cannot_source(self, project, fake_shell, captured_logs,
