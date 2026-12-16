@@ -766,6 +766,11 @@ python -m pytest tests
   `docker-compose.yml`, `ssh_config` and `inventory/01-hosts.yml` are rewritten
   from config; fix the generator, never the output. `conf.rendered.yml` holds
   every `env()` value resolved, so it is created 0600 — keep it that way.
+- **Teardown removes only folders boxman owns.** `_remove_files()` (what
+  `deprovision --cleanup` and `destroy` remove generated files with) removes a
+  folder only if it is empty and strictly inside the root it was given,
+  resolved (`os.path.commonpath`, no symlink followed out). A generated file
+  elsewhere goes, its folders stay: nothing records which folders boxman made.
 - **`env.sh` and `ansible.cfg` are preserved once they exist** (matched by
   basename). That is intentional, and it means a stale hand-edited `env.sh`
   silently shadows config changes — worth remembering when a bug report says
