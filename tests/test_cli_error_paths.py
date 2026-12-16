@@ -106,6 +106,20 @@ containerlab:
         image: alpine
 """
 NO_LAB = "no 'containerlab:' block in conf.yml (or enabled: false)"
+#: a project with a docker-compose cluster only: boxes, no VM
+COMPOSE_ONLY = """\
+version: '2.0'
+project: pairs
+workspace:
+  path: {ws}
+clusters:
+  c1:
+    provider: docker-compose
+    workdir: {ws}/c1
+    boxes:
+      web:
+        image: debian:12
+"""
 
 
 @pytest.fixture
@@ -169,6 +183,19 @@ class TestSsh:
         assert _run_cli(["--conf", str(conf), "ssh", "7"]) == 2
 
         assert _errors(captured_logs) == ["VM id 7 out of range (0-0)"]
+        assert not fake_shell.runs("ssh")
+
+    def test_an_id_on_a_project_with_no_vm(self, project, fake_shell,
+                                           captured_logs, tmp_path):
+        """A docker-compose-only project has boxes, no VM: an id is none of
+        them (its range used to read ``(0--1)``)."""
+        project()
+        conf = tmp_path / "conf.yml"
+        conf.write_text(COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "0"]) == 2
+
+        assert _errors(captured_logs) == ["VM id 0: this project has no VMs"]
         assert not fake_shell.runs("ssh")
 
 

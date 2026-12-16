@@ -287,11 +287,15 @@ class MiscMixin:
         - A VM name (returned as-is)
 
         Raises:
-            ConfigError: If the numeric id is out of range.
+            ConfigError: If the numeric id is out of range, or the project
+                has no VM for it to be one of.
         """
         if identifier.isdigit():
             vm_list = self._get_vm_list()
             idx = int(identifier)
+            if not vm_list:
+                # its range would read (0--1)
+                raise ConfigError(f"VM id {idx}: this project has no VMs")
             if idx < 0 or idx >= len(vm_list):
                 raise ConfigError(
                     f"VM id {idx} out of range (0-{len(vm_list) - 1})"
