@@ -260,6 +260,39 @@ class TestSnapshotLogJson:
         assert "unsupported config version: '9'" in err
 
 
+class TestSnapshotLogText:
+    """``snapshot log`` silences the logger for the whole verb and prints
+    its rows: with no snapshot it says so, printed too."""
+
+    def test_no_snapshot_is_said_once(self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == "no snapshots found\n"
+
+    def test_the_json_of_no_snapshot_is_only_the_list(
+            self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_snapshot_is_its_row_alone(self, project, printed,  # noqa: F811
+                                         monkeypatch):
+        monkeypatch.setattr(LibVirtSession, "snapshot_log_data", lambda _s, vm: {
+            "chain": [{"name": "s1", "description": "d", "parent": None,
+                       "depth": 0, "creation_time": "2026-12-12 10:00:00"}],
+            "current": "s1"})
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == (
+            '* s1  2026-12-12 10:00:00  "d"  [c1_vm01]  ← current\n')
+
+
 class TestNetworkAdapters:
 
     @pytest.fixture
