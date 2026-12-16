@@ -627,7 +627,21 @@ class WorkspaceMixin:
     @staticmethod
     def _remove_files(files: dict[str, str], rootdir: str = None,
                       scan=None) -> None:
-        rootdir_abs = os.path.normpath(os.path.expanduser(rootdir)) if rootdir else None
+        """
+        Remove each of *files* (``files:`` keys, under *rootdir*), then
+        each directory they leave empty that is strictly inside *rootdir*.
+        A file elsewhere (an absolute key, one through ``..``) is removed,
+        but its directories are left: boxman does not know it made them.
+        *rootdir* itself is not removed here, and with no *rootdir* no
+        directory is.
+        """
+        # resolved, so that no symlink is followed out of rootdir
+        root = os.path.realpath(os.path.expanduser(rootdir)) if rootdir else None
+
+        def inside(dirpath: str) -> bool:
+            real = os.path.realpath(dirpath)
+            return real != root and os.path.commonpath([real, root]) == root
+
         candidate_dirs: set = set()
         for _fpath in files:
             if rootdir:
@@ -640,12 +654,10 @@ class WorkspaceMixin:
             elif os.path.exists(fpath):
                 os.remove(fpath)
                 log.info(f'removed file {fpath}')
-            # Collect all ancestor directories up to (but excluding) rootdir,
-            # even if the file was already gone — the dirs may still be empty.
+            # Collect the ancestor directories strictly inside rootdir, even
+            # if the file was already gone — the dirs may still be empty.
             dirpath = os.path.dirname(fpath)
-            while dirpath and dirpath != os.path.sep:
-                if rootdir_abs and dirpath == rootdir_abs:
-                    break
+            while root and dirpath and inside(dirpath):
                 candidate_dirs.add(dirpath)
                 dirpath = os.path.dirname(dirpath)
 
