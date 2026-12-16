@@ -256,7 +256,7 @@ clusters:
           - { name: installer, source: /iso/ubuntu.iso }   # machine type has
         network_adapters:
           - name: adapter_1              # decorative label
-            link_state: 'up'             # optional: 'up' (default) or 'down'
+            link_state: 'up'             # optional: 'up' (default) or 'down', nothing else
             network_source: <network_name | shared_network_name>
                                          # required; also '<cluster>::<network>'
                                          # or '<project>::<cluster>::<network>'
@@ -295,7 +295,8 @@ control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
 `is_global`. An adapter without `network_source` (or written `network:`) is
 refused by `up`, `provision` and `update` before anything is made, in one line
 that names the VM and the adapter (`c1.vms.vm01.network_adapters[0] has no
-network_source …`), exit 2.
+network_source …`), exit 2. So is a `link_state` other than `up` or `down`
+(`… has link_state 'upp'; it must be 'up' or 'down'`).
 
 **containerlab startup configs.** boxman renders a `startup-config:` that ends
 in `.j2` through Jinja and gives containerlab the rendered file. A `.j2` that is
@@ -489,8 +490,9 @@ there is no `env.sh` yet, so run `boxman up`. After one, the `env.sh` that
   boxman writes its generated `env.sh`, which lands there first on a fresh
   `up`, and a file named `env.sh` is then not written over, so yours is lost.
 
-A name with shell metacharacters, or an id `boxman ps` does not show, also
-ends in one line, exit 2.
+A name with shell metacharacters, or an id `boxman ps` does not show
+(`VM id 7 out of range (0-0)`; on a project with no VM, `VM id 0: this project
+has no VMs`), also ends in one line, exit 2.
 
 ---
 
@@ -1750,8 +1752,9 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 - `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
   (`list`, `ps`, `conf`, `snapshot log`) prints only the JSON document on
   stdout, an empty one when there is nothing to show (`snapshot log --json`
-  with no snapshot prints `[]`); its log lines, warnings and errors go to
-  stderr, so read the exit code for failure.
+  with no snapshot prints `[]`, and the text `snapshot log` prints `no
+  snapshots found`); its log lines, warnings and errors go to stderr, so read
+  the exit code for failure.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.

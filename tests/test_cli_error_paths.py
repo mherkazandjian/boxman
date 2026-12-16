@@ -106,6 +106,20 @@ containerlab:
         image: alpine
 """
 NO_LAB = "no 'containerlab:' block in conf.yml (or enabled: false)"
+#: a project with a docker-compose cluster only: boxes, no VM
+COMPOSE_ONLY = """\
+version: '2.0'
+project: pairs
+workspace:
+  path: {ws}
+clusters:
+  c1:
+    provider: docker-compose
+    workdir: {ws}/c1
+    boxes:
+      web:
+        image: debian:12
+"""
 
 
 @pytest.fixture
@@ -169,6 +183,19 @@ class TestSsh:
         assert _run_cli(["--conf", str(conf), "ssh", "7"]) == 2
 
         assert _errors(captured_logs) == ["VM id 7 out of range (0-0)"]
+        assert not fake_shell.runs("ssh")
+
+    def test_an_id_on_a_project_with_no_vm(self, project, fake_shell,
+                                           captured_logs, tmp_path):
+        """A docker-compose-only project has boxes, no VM: an id is none of
+        them (its range used to read ``(0--1)``)."""
+        project()
+        conf = tmp_path / "conf.yml"
+        conf.write_text(COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "0"]) == 2
+
+        assert _errors(captured_logs) == ["VM id 0: this project has no VMs"]
         assert not fake_shell.runs("ssh")
 
 
@@ -260,6 +287,39 @@ class TestSnapshotLogJson:
         assert "unsupported config version: '9'" in err
 
 
+class TestSnapshotLogText:
+    """``snapshot log`` silences the logger for the whole verb and prints
+    its rows: with no snapshot it says so, printed too."""
+
+    def test_no_snapshot_is_said_once(self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == "no snapshots found\n"
+
+    def test_the_json_of_no_snapshot_is_only_the_list(
+            self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_snapshot_is_its_row_alone(self, project, printed,  # noqa: F811
+                                         monkeypatch):
+        monkeypatch.setattr(LibVirtSession, "snapshot_log_data", lambda _s, vm: {
+            "chain": [{"name": "s1", "description": "d", "parent": None,
+                       "depth": 0, "creation_time": "2026-12-12 10:00:00"}],
+            "current": "s1"})
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == (
+            '* s1  2026-12-12 10:00:00  "d"  [c1_vm01]  ← current\n')
+
+
 class TestNetworkAdapters:
 
     @pytest.fixture
@@ -317,6 +377,50 @@ class TestNetworkAdapters:
 
         assert _errors(captured_logs) == [
             f"invalid network adapter configuration: {problem}"]
+        assert made() == []
+
+    @pytest.mark.parametrize("verb", ["provision", "up", "update"])
+    def test_a_link_state_libvirt_has_not_is_refused_before_anything_is_made(
+            self, project, captured_logs, made, verb):
+        conf = project(adapters="          - name: adapter_1\n"
+                                "            link_state: upp\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), verb]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] ('adapter_1') has link_state "
+            "'upp'; it must be 'up' or 'down'"]
+        assert made() == []
+
+    @pytest.mark.parametrize("written,read", [
+        ("UP", "'UP'"), ("on", "True"), ("active", "'active'"), ("", "None")],
+        ids=["upper case", "yaml on", "active", "empty"])
+    def test_what_is_no_link_state(self, project, captured_logs, made,
+                                   written, read):
+        conf = project(adapters="          - link_state: " + written + "\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            f"c1.vms.vm01.network_adapters[0] has link_state {read}; it must "
+            "be 'up' or 'down'"]
+        assert made() == []
+
+    def test_both_problems_of_one_adapter_are_named(self, project,
+                                                     captured_logs, made):
+        conf = project(adapters="          - link_state: upp")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] has link_state 'upp'; it must "
+            "be 'up' or 'down'; c1.vms.vm01.network_adapters[0] has no "
+            "network_source, the network it attaches to"]
         assert made() == []
 
     @pytest.mark.parametrize("link_state,state", [
