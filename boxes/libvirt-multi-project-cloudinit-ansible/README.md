@@ -54,6 +54,14 @@ note that this will fail for centos7 since it is does not have python3 installed
 
 ## Development
 
+> ⚠ `ansible.cfg`, `env.sh` and `inventory/01-hosts.yml` are boxman's own output: both projects
+> name them in `workspace:` (`ansible_config`, `env_file`, `inventory`). `deprovision` (and
+> `destroy`) of **either** project removes all three, edits included, so the commands above, which
+> start with `deprovision`, remove them before they are made again. The inventory is rewritten by
+> every `provision`, so it lists only the project provisioned last; `env.sh` and `ansible.cfg` are
+> kept once they exist, so they are the project's that made them (its `GATEWAYHOST` too). Keep your
+> edits in version control, and restore them after a `deprovision`.
+
 Once the resources are provisioned, it is recommended to version control the following files once
 adjusted to the needs of the user:
 
