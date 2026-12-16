@@ -53,10 +53,16 @@ class ConfigMixin:
         config_filename = os.path.basename(config_path)
 
         # expose the config file location as env vars so templates can use
-        # {{ env("BOXMAN_CONF_FILE") }} and {{ env("BOXMAN_CONF_DIR") }}.
-        # setdefault lets a user-defined value take precedence.
-        os.environ.setdefault('BOXMAN_CONF_FILE', os.path.abspath(config_path))
-        os.environ.setdefault('BOXMAN_CONF_DIR', config_dir)
+        # {{ env("BOXMAN_CONF_FILE") }} and {{ env("BOXMAN_CONF_DIR") }}: the
+        # conf being loaded, unless the user set one, which stays. What
+        # boxman set is kept beside it (BOXMAN_OWN_*), so that a later load
+        # -- in this process, or in a boxman a task or a hook starts, which
+        # inherits both -- tells boxman's value from the user's and replaces it.
+        for name, value in (('BOXMAN_CONF_FILE', os.path.abspath(config_path)),
+                            ('BOXMAN_CONF_DIR', config_dir)):
+            own = name.replace('BOXMAN_', 'BOXMAN_OWN_', 1)
+            if os.environ.get(name) in (None, os.environ.get(own)):
+                os.environ[name] = os.environ[own] = value
 
         # create jinja environment with boxman helpers (env(), env_required(), etc.)
         env = create_jinja_env(config_dir)

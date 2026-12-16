@@ -340,6 +340,10 @@ Helpers available while rendering `conf.yml` and the app config:
 - `{{ env("VAR", default="...") }}`
 - `{{ env_required("VAR") }}` — raises if unset or empty
 - `{{ env_is_set("VAR") }}` — boolean
+- `{{ env("BOXMAN_CONF_DIR") }}` / `{{ env("BOXMAN_CONF_FILE") }}` — the folder
+  and the path of the `conf.yml` being rendered, also in a `boxman` that a
+  `run` task starts for another conf. A value you export yourself is used
+  instead, for every conf.
 
 Reference syntax inside field values, resolved at provision time rather than
 template time:
