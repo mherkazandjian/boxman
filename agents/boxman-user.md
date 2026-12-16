@@ -478,10 +478,19 @@ read the generated `ssh_config`.
 
 If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
 (one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
-there is no `env.sh` yet, so run `boxman up`; after one, `env.sh` is in the
-wrong place: move it from `cluster.files` to `workspace.files`, or set
-`workspace.env_file:` to where it actually lands. A name with shell
-metacharacters, or an id `boxman ps` does not show, ends the same way.
+there is no `env.sh` yet, so run `boxman up`. After one, the `env.sh` that
+`ssh` sources has no `GATEWAYHOST`:
+- a docker-compose-only project has none: reach its boxes with `boxman exec`;
+- an `env.sh` of your own (`workspace.files['env.sh']`, or one already on
+  disk, which boxman does not write over) must export it;
+- without `workspace.path`, boxman writes no `env.sh` at all;
+- an `env.sh` written by `cluster.files` is not sourced: move it to
+  `workspace.files`. Do not point `workspace.env_file:` at it: that is where
+  boxman writes its generated `env.sh`, which lands there first on a fresh
+  `up`, and a file named `env.sh` is then not written over, so yours is lost.
+
+A name with shell metacharacters, or an id `boxman ps` does not show, also
+ends in one line, exit 2.
 
 ---
 
@@ -1489,8 +1498,11 @@ recreate it.
 ### `boxman ssh` says "GATEWAYHOST is not set in the workspace environment"
 
 Before the first `up` there is no `env.sh`: name a VM, or run `boxman up`.
-After one, `env.sh` is not where the loader looks. Move it to
-`workspace.files`, or set `workspace.env_file:`.
+After one, the `env.sh` that is sourced has no `GATEWAYHOST`. A
+docker-compose-only project has none (use `boxman exec`), and an `env.sh` of
+your own must export it. One written by `cluster.files` is not sourced: move
+it to `workspace.files`, not to `workspace.env_file:`, which is where boxman
+writes its own. See *Workspace vs cluster files* above.
 
 ### `ssh node01` (bare) → "Could not resolve hostname"
 
