@@ -1,4 +1,10 @@
 ---
+{#- The workspaces of the box's two projects. One ansible run from either
+    project reaches the VMs of both: it reads both projects' inventories,
+    and ssh_config.both, which includes both projects' ssh configs (see the
+    box's README). -#}
+{% set workspaces = "~/workspaces/boxmandev/libvirt_multi_project_cloudinit_ansible" %}
+{% set inventories = "-i " ~ workspaces ~ "/rocky9/inventory -i " ~ workspaces ~ "/centos7/inventory" %}
 version: '1.0'
 project: libvirt_project_rocky9_cloudinit_ansible
 provider:
@@ -92,15 +98,22 @@ templates:
         - [ sh, -c, "mkdir -p /admin/.ssh && chmod 700 /admin/.ssh && chown -R admin:admin /admin/.ssh" ]
         - [ sh, -c, "echo ran at $(date -Is) >> /var/log/hello-cloudinit.log" ]
 
+# Everything boxman writes for this project is in its own workspace: env.sh,
+# ansible.cfg, inventory/, ssh_config, the key pair, and ssh_config.both.
 workspace:
-  path: ~/workspaces/boxmandev/libvirt_multi_project_cloudinit_ansible/rocky9
-  env_file: {{ env("BOXMAN_CONF_DIR") }}/../../env.sh
-  ansible_config: {{ env("BOXMAN_CONF_DIR") }}/../../ansible.cfg
-  inventory: {{ env("BOXMAN_CONF_DIR") }}/../../inventory
-  ansible_site: {{ env("BOXMAN_CONF_DIR") }}/../../ansible/site.yml
+  path: {{ workspaces }}/rocky9
+  files:
+    # the ssh config of one ansible run over both projects (the tasks below
+    # hand it to ansible): each VM is reached through its own project's
+    # ssh_config. OpenSSH skips one that is not there yet.
+    ssh_config.both: |
+      Include {{ workspaces }}/rocky9/ssh_config
+      Include {{ workspaces }}/centos7/ssh_config
 
 clusters:
-  cluster_1:
+  # the inventory group, and the prefix of every host's name, so the
+  # two projects' hosts never share one
+  rocky9:
     base_image: rocky-9.8-minimal-base-template-cloudinit
     proxy_host: localhost
     admin_user: admin
@@ -181,21 +194,21 @@ clusters:
 
 tasks:
   ping:
-    description: "ping all hosts via ansible"
-    command: ansible all {{ flags }} -m ansible.builtin.ping
+    description: "ping the VMs of both projects via ansible"
+    command: ANSIBLE_SSH_ARGS="-F ssh_config.both" ansible all {{ inventories }} {{ flags }} -m ansible.builtin.ping
 
   cmd:
-    description: "run a shell command on all hosts"
-    command: ansible all {{ flags }} -m ansible.builtin.shell -a
+    description: "run a shell command on the VMs of both projects"
+    command: ANSIBLE_SSH_ARGS="-F ssh_config.both" ansible all {{ inventories }} {{ flags }} -m ansible.builtin.shell -a
 
   site:
-    description: "run the full site playbook"
-    command: ansible-playbook {{ flags }} --become {{ env("ANSIBLE_SITE", default="ansible") }}/site.yml {{ tags }} --
+    description: "run the box's site playbook over both projects"
+    command: ANSIBLE_SSH_ARGS="-F ssh_config.both" ansible-playbook {{ inventories }} {{ flags }} --become {{ env("BOXMAN_CONF_DIR") }}/../../ansible/site.yml {{ tags }} --
 
   playbook:
-    description: "run a specific playbook"
-    command: ansible-playbook {{ flags }} --become {{ env("ANSIBLE_SITE", default="ansible") }}/{{ playbook }} {{ tags }} --
+    description: "run a playbook of the box's ansible/ folder over both projects"
+    command: ANSIBLE_SSH_ARGS="-F ssh_config.both" ansible-playbook {{ inventories }} {{ flags }} --become {{ env("BOXMAN_CONF_DIR") }}/../../ansible/{{ playbook }} {{ tags }} --
 
   ssh:
-    description: "ssh to the gateway host"
+    description: "ssh to this project's gateway host"
     command: ssh -F "${SSH_CONFIG}" -t ${GATEWAYHOST}
