@@ -352,6 +352,50 @@ class TestNetworkAdapters:
             f"invalid network adapter configuration: {problem}"]
         assert made() == []
 
+    @pytest.mark.parametrize("verb", ["provision", "up", "update"])
+    def test_a_link_state_libvirt_has_not_is_refused_before_anything_is_made(
+            self, project, captured_logs, made, verb):
+        conf = project(adapters="          - name: adapter_1\n"
+                                "            link_state: upp\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), verb]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] ('adapter_1') has link_state "
+            "'upp'; it must be 'up' or 'down'"]
+        assert made() == []
+
+    @pytest.mark.parametrize("written,read", [
+        ("UP", "'UP'"), ("on", "True"), ("active", "'active'"), ("", "None")],
+        ids=["upper case", "yaml on", "active", "empty"])
+    def test_what_is_no_link_state(self, project, captured_logs, made,
+                                   written, read):
+        conf = project(adapters="          - link_state: " + written + "\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            f"c1.vms.vm01.network_adapters[0] has link_state {read}; it must "
+            "be 'up' or 'down'"]
+        assert made() == []
+
+    def test_both_problems_of_one_adapter_are_named(self, project,
+                                                     captured_logs, made):
+        conf = project(adapters="          - link_state: upp")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] has link_state 'upp'; it must "
+            "be 'up' or 'down'; c1.vms.vm01.network_adapters[0] has no "
+            "network_source, the network it attaches to"]
+        assert made() == []
+
     @pytest.mark.parametrize("link_state,state", [
         ("", "up"), ("            link_state: down\n", "down")],
         ids=["left out", "down"])

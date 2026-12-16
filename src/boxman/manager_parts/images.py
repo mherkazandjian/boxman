@@ -724,7 +724,11 @@ class ImagesMixin:
         and there is no network to fall back on. One without it passed every
         check, and each VM it was on failed with a ``KeyError`` once it had
         been cloned. ``link_state`` may be left out: the link is then up.
+        Given, it is what libvirt's ``<link state=…>`` takes, ``up`` or
+        ``down``: any other value (a typo, a YAML ``on``) passed every check
+        and failed each VM's ``attach-device`` after its clone.
         """
+        link_states = ('up', 'down')
         problems = []
         for cluster_name, cluster in (self.config.get('clusters') or {}).items():
             for vm_name, vm_info in (cluster.get('vms') or {}).items():
@@ -746,6 +750,12 @@ class ImagesMixin:
                         continue
                     if adapter.get('name'):
                         where += f" ('{adapter['name']}')"
+                    if ('link_state' in adapter
+                            and adapter['link_state'] not in link_states):
+                        problems.append(
+                            f"{where} has link_state "
+                            f"{adapter['link_state']!r}; it must be 'up' or "
+                            f"'down'")
                     source = adapter.get('network_source')
                     if isinstance(source, str) and source.strip():
                         continue
