@@ -23,6 +23,36 @@ Each project has its own networks (rocky9: `192.168.20.0/24` and `10.0.20.0/24`;
 `192.168.21.0/24` and `10.0.21.0/24`) and its own workspace. `boxman --conf <project> destroy` tears
 one down and leaves the other as it is.
 
+## Coming from the earlier layout
+
+Before this layout, both projects named their cluster `cluster_1` and wrote `env.sh`, `ansible.cfg`
+and `inventory/01-hosts.yml` into this folder. If you brought the box up then, the host still has
+those VMs (`bprj__<project>__bprj_cluster_1_node01`, …) and their networks, on the subnets the new
+layout uses, and boxman's cache still holds both projects. The new confs name none of it, so they
+refuse rather than touch it:
+- `up` says the project is already registered;
+- `destroy` and `up --force` say the old VMs are still defined;
+- `update` says the new networks' addresses are already used by the old networks.
+
+Tear the old layout down with the conf that made it, taken back from git. From this folder:
+
+```bash
+for p in rocky9 centos7; do
+  rev=$(git log -1 --format=%h -G'^  cluster_1:' -- projects/$p/conf.yml)
+  git show "$rev^:./projects/$p/conf.yml" > projects/$p/conf.old.yml
+  boxman --conf projects/$p/conf.old.yml destroy
+  rm -f projects/$p/conf.old.yml projects/$p/conf.old.rendered.yml
+done
+rmdir inventory
+```
+
+`rev` is the commit that renamed `cluster_1`, and its parent holds the old conf. The copy sits where
+the old conf did, so that its paths (`../../env.sh`, …) resolve as before.
+
+Each `destroy` removes that project's old VMs and networks, its workspace and its cache entry, and
+the three files in this folder, your edits to them included. The templates stay. The last line
+removes the then empty `inventory/` folder. Then bring the two up as above.
+
 ## What each project writes
 
 Everything boxman writes for a project is in that project's workspace,
