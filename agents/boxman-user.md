@@ -455,6 +455,14 @@ read the generated `ssh_config`.
   the path, exit 2; before the first `up` it says that `up` writes it.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
+- **Several projects, one ansible run:** do not point their
+  `workspace.env_file:` / `inventory:` / `ansible_config:` at one shared path.
+  boxman writes those files, so the last project provisioned wins, and a
+  `deprovision --cleanup` or `destroy` of either removes them. Give each project
+  its own workspace, hand ansible every project's inventory (`-i`), and reach
+  each host through a file that `Include`s every project's `ssh_config`
+  (`ANSIBLE_SSH_ARGS="-F …"`). Give their clusters distinct names: a host is
+  `<cluster>_<vm>`. `boxes/libvirt-multi-project-cloudinit-ansible` does this.
 - **Auto-generated workspace files** when not declared: `env.sh`,
   `inventory/01-hosts.yml`, `ansible.cfg`. The generated inventory groups VMs
   by cluster under `<cluster>_<vm>` host keys (the VM key: `--limit` and
