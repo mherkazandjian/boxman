@@ -79,13 +79,14 @@ Usage::
 import os
 import re
 import shlex
+import stat
 import subprocess
 from typing import Any
 
 from boxman import log
 from boxman.exceptions import ConfigError
 from boxman.utils.env_loader import load_workspace_env
-from boxman.utils.shell import default_stop_signals
+from boxman.utils.shell import default_stop_signals, run
 
 #: Names (VMs, clusters, hosts) that will be interpolated into a shell
 #: command must match this pattern. Alphanumerics, underscore, hyphen,
@@ -186,7 +187,7 @@ class TaskRunner:
         # Access self.env to ensure _workspace_vars is populated
         _ = self.env
         for key in sorted(self._workspace_vars):
-            log.info(f"  {key}={self._workspace_vars[key]}")
+            log.info(f"  {key}")
 
     @staticmethod
     def extract_placeholders(command: str) -> list[str]:
@@ -194,7 +195,7 @@ class TaskRunner:
 
         Placeholders use the ``{name}`` syntax (single curly braces).
         """
-        return re.findall(r"\{(\w+)\}", command)
+        return re.findall(r"(?<!\$)\{(\w+)\}", command)
 
     def run(
         self,
@@ -205,6 +206,7 @@ class TaskRunner:
         extra_env: dict[str, str] | None = None,
         cwd: str | None = None,
         workspace_env: bool = True,
+        stoppable: bool = False,
     ) -> int:
         """
         Execute a named task.
@@ -220,6 +222,8 @@ class TaskRunner:
             workspace_env: False runs with the process environment only,
                 without sourcing the workspace env file (a ``pre_up`` hook
                 runs before the workspace exists).
+            stoppable: Stop a lifecycle hook with boxman and wait for cleanup;
+                ordinary foreground tasks keep their existing signal behaviour.
 
         Returns:
             The exit code of the task process.
@@ -246,7 +250,7 @@ class TaskRunner:
                 return f"{lead}{task_flags[name]}{trail}"
             return " " if lead and trail else ""
 
-        command = re.sub(r"( ?)\{(\w+)\}( ?)", _replace, command).strip()
+        command = re.sub(r"( ?)(?<!\$)\{(\w+)\}( ?)", _replace, command).strip()
 
         # Append extra arguments (everything after -- on the CLI).
         # "quoted" mode joins them into a single shell-quoted argument
@@ -260,7 +264,7 @@ class TaskRunner:
 
         # Resolve workdir: task-level > the caller's cwd > workspace.workdir
         # > workspace.path > cluster workdir > cwd
-        if "workdir" in task:
+        if "workdir" in task and (task["workdir"] or cwd is None):
             workdir = task["workdir"]
         elif cwd is not None:
             workdir = cwd
@@ -285,6 +289,14 @@ class TaskRunner:
             env = {**env, **extra_env}
         log.info(f"workdir: {workdir or os.getcwd()}")
         log.info(f"command: {command}")
+
+        if stoppable:
+            if workdir:
+                if not stat.S_ISDIR(os.stat(workdir).st_mode):
+                    raise NotADirectoryError(workdir)
+                command = f"cd {shlex.quote(workdir)} && {command}"
+            return run(command, shell="/bin/sh", env=env, replace_env=True,
+                       warn=True, hide=False, echo=False).exited
 
         with default_stop_signals():
             result = subprocess.run(

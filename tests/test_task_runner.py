@@ -868,3 +868,13 @@ class TestRunTaskArgparseMisclassification:
         assert cmd == (
             "ansible all --limit -m ansible.builtin.shell --become -a hostname"
         )
+
+
+@pytest.mark.unit
+def test_shell_parameter_braces_survive_task_flag_substitution(fake_shell):
+    command = 'echo "${SSH_CONFIG}" "${GATEWAYHOST}" {flags}'
+    runner = TaskRunner({"tasks": {"check": {"command": command}}})
+    fake_shell.on("echo")
+    assert runner.extract_placeholders(command) == ["flags"]
+    assert runner.run("check", task_flags={"flags": "chosen"}, workspace_env=False) == 0
+    assert fake_shell.ran("echo").command == 'echo "${SSH_CONFIG}" "${GATEWAYHOST}" chosen'
