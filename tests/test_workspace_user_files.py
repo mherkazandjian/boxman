@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -373,7 +374,7 @@ class TestExtraEnvFiles:
 
         assert env["GATEWAYHOST"] == "from-conf"      # the conf key wins
         assert env["ANSIBLE_CONFIG"] == "first.cfg"   # over the env file's
-        assert env["SEEN_SSH_CONFIG"] == "ssh_config"  # the env file's, seen
+        assert env["SEEN_SSH_CONFIG"] == f"{project.ws}/ssh_config"  # seen
         assert env["ORDER"] == "second"
         assert env["SEEN_ANSIBLE_CONFIG"] == "first.cfg"
 
@@ -861,3 +862,170 @@ class TestAFileProvisionCannotWrite:
 
         assert _errors(captured_logs)[-1] == (
             f"workspace.path: cannot write {full}: No space left on device")
+
+
+# ---------------------------------------------------------------------------
+# the env's paths: absolute under workspace.path, wherever a task runs
+# ---------------------------------------------------------------------------
+
+#: the env file boxman wrote before the comment line (dfbc04e)
+OLD_ENV_SH = ("export INVENTORY=inventory\nexport SSH_CONFIG=ssh_config\n"
+              "export GATEWAYHOST=c1_vm01\nexport ANSIBLE_CONFIG=ansible.cfg\n"
+              'export ANSIBLE_INVENTORY="$INVENTORY"\n'
+              'export ANSIBLE_SSH_ARGS="-F $SSH_CONFIG"\n')
+
+
+def _a_task_elsewhere(project) -> Path:
+    """A task ``elsewhere`` with a ``workdir:`` of its own, and no cluster
+    ``ssh_config:`` (the env file's is the one in play)."""
+    elsewhere = project.user / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    project.conf.write_text(
+        project.conf.read_text().replace("    ssh_config: ssh_config\n", "")
+        + f"  elsewhere:\n    description: a folder of its own\n"
+          f"    workdir: {elsewhere}\n    command: \"true\"\n")
+    return elsewhere
+
+
+def _task(project, name):
+    project.shell.calls.clear()
+    assert project.cli("run", name) == 0
+    [call] = [c for c in project.shell.calls if c.command == "true"]
+    return call.kwargs["env"], call.kwargs["cwd"]
+
+
+class TestEnvPathsResolvedAtLoad:
+
+    def test_a_task_elsewhere_reaches_its_files(self, project):
+        elsewhere = _a_task_elsewhere(project)
+        project.provisioned()
+
+        env, cwd = _task(project, "elsewhere")
+
+        ws = project.ws
+        assert cwd == str(elsewhere)
+        assert env["SSH_CONFIG"] == f"{ws}/ssh_config"
+        assert env["ANSIBLE_SSH_ARGS"] == f"-F {ws}/ssh_config"
+        assert env["ANSIBLE_CONFIG"] == f"{ws}/ansible.cfg"
+        for name in ("SSH_CONFIG", "ANSIBLE_CONFIG", "INVENTORY"):
+            assert os.path.exists(os.path.join(cwd, env[name])), name
+
+    @pytest.mark.skipif(not shutil.which("ssh"), reason="no ssh client")
+    def test_ssh_reads_it_from_there(self, project):
+        _a_task_elsewhere(project)
+        project.provisioned()
+        env, cwd = _task(project, "elsewhere")
+
+        seen = subprocess.run(
+            ["ssh", "-G", *shlex.split(env["ANSIBLE_SSH_ARGS"]), "c1_vm01"],
+            cwd=cwd, capture_output=True, text=True)
+
+        assert seen.returncode == 0, seen.stderr
+        assert "hostname 10.77.0.10" in seen.stdout.splitlines()
+
+    def test_a_kept_env_file_is_read_so_untouched(self, project,
+                                                  captured_logs):
+        """One from before (relative, no comment line): kept by provision,
+        not warned about, and its paths reach a task elsewhere."""
+        _a_task_elsewhere(project)
+        (project.ws).mkdir(parents=True)
+        env_sh = project.ws / "env.sh"
+        env_sh.write_text(OLD_ENV_SH)
+        project.provisioned()
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env_sh.read_text() == OLD_ENV_SH
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert env["ANSIBLE_CONFIG"] == f"{project.ws}/ansible.cfg"
+        assert not [w for w in _warnings(captured_logs)
+                    if w.startswith("kept the env file")]
+
+    def test_what_the_user_set_is_left_alone(self, project):
+        """In extra_env_files, and a hand-set ANSIBLE_SSH_ARGS: as written."""
+        project.write("  extra_env_files: [mine.env]\n")
+        _a_task_elsewhere(project)
+        project.provisioned()
+        (project.ws / "mine.env").write_text(
+            "export ANSIBLE_CONFIG=mine.cfg\n"
+            'export ANSIBLE_SSH_ARGS="-F my_ssh -o ForwardAgent=yes"\n')
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env["ANSIBLE_CONFIG"] == "mine.cfg"
+        assert env["ANSIBLE_SSH_ARGS"] == "-F my_ssh -o ForwardAgent=yes"
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+
+    def test_a_value_the_env_file_does_not_set_is_left_alone(
+            self, project, monkeypatch):
+        """Only what the env file assigns is boxman's: a relative
+        ANSIBLE_CONFIG the user's environment exports, beside a kept env
+        file that sets none, reaches the task as written."""
+        _a_task_elsewhere(project)
+        project.ws.mkdir(parents=True)
+        (project.ws / "env.sh").write_text(
+            "export INVENTORY=inventory\nexport SSH_CONFIG=ssh_config\n"
+            "export GATEWAYHOST=c1_vm01\n")
+        project.provisioned()
+        monkeypatch.setenv("ANSIBLE_CONFIG", "theirs.cfg")
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env["ANSIBLE_CONFIG"] == "theirs.cfg"
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+
+    def test_one_already_sourced_in_the_users_shell(self, project,
+                                                    monkeypatch):
+        """The user sourced env.sh before ``boxman run``: its values are
+        the process's already (sourcing it changes none), and still
+        resolved."""
+        _a_task_elsewhere(project)
+        project.provisioned()
+        for name, value in (("SSH_CONFIG", "ssh_config"),
+                            ("ANSIBLE_SSH_ARGS", "-F ssh_config"),
+                            ("ANSIBLE_CONFIG", "ansible.cfg")):
+            monkeypatch.setenv(name, value)
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert env["ANSIBLE_SSH_ARGS"] == f"-F {project.ws}/ssh_config"
+        assert env["ANSIBLE_CONFIG"] == f"{project.ws}/ansible.cfg"
+
+    def test_the_workspace_keys(self, project):
+        project.write("  ansible_config: conf/my.cfg\n"
+                      "  ssh_config: sshdir/ssh_config\n")
+        _a_task_elsewhere(project)
+        project.provisioned()
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env["ANSIBLE_CONFIG"] == f"{project.ws}/conf/my.cfg"
+        assert env["SSH_CONFIG"] == f"{project.ws}/sshdir/ssh_config"
+        assert env["ANSIBLE_SSH_ARGS"] == f"-F {project.ws}/sshdir/ssh_config"
+
+    def test_an_env_file_elsewhere_is_read_against_workspace_path(
+            self, project):
+        """Its relative paths name what boxman writes under workspace.path,
+        not beside the env file."""
+        project.write(f"  env_file: {project.user}/my.env\n")
+        _a_task_elsewhere(project)
+        project.provisioned()
+
+        env, _cwd = _task(project, "elsewhere")
+
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert env["ANSIBLE_CONFIG"] == f"{project.ws}/ansible.cfg"
+
+    def test_with_no_workspace_path_as_written(self, project):
+        """boxman writes no env file then: the one sourced is the user's."""
+        mine = project.user / "my.env"
+        mine.write_text("export ANSIBLE_CONFIG=my.cfg\n")
+        project.conf.write_text(project.conf.read_text().replace(
+            f"workspace:\n  path: {project.ws}\n",
+            f"workspace:\n  env_file: {mine}\n"))
+        project.provisioned()
+
+        env, _cwd = _task(project, "show")
+
+        assert env["ANSIBLE_CONFIG"] == "my.cfg"
