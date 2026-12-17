@@ -122,6 +122,15 @@ def test_config_passes_boot_validation(monkeypatch):
     mgr.validate_base_images()   # ISO declared, MACs well formed and unique
 
 
+def test_control_templates_are_distinct_between_projects(monkeypatch):
+    first = _render(monkeypatch, TALOS_PROJECT="first-lab")
+    second = _render(monkeypatch, TALOS_PROJECT="second-lab")
+    assert first["templates"]["control-base"]["name"] == "first-lab-control-base"
+    assert second["templates"]["control-base"]["name"] == "second-lab-control-base"
+    for config in (first, second):
+        assert config["clusters"]["management"]["base_image"] == config["templates"]["control-base"]["name"]
+
+
 # ---- the pinned version set ------------------------------------------------ #
 def test_versions_env_is_plain_key_value_data():
     # read by Jinja (conf.yml) and by gen-config.sh as data, never sourced:

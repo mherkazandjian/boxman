@@ -11,7 +11,7 @@ DOMAINs this box's project network and VMs. The record must be this run's
 NETWORK as present. Then it says which kind of up this was:
 
     mode created    every DOMAIN and the NETWORK were created by this up
-    mode resumed    all creation receipts were carried from an earlier up
+    mode resumed    at least one receipt was carried from an earlier up
     mode existing   none of them was: they were all there already
 
 With --pending, the preflight inspects the earlier successful run's pending
@@ -72,7 +72,7 @@ def main(argv: list[str]) -> int:
     made = [name for kind, name in wanted if name in created[kind]]
     if len(made) == len(wanted):
         carried = record.get("carried") or {}
-        mode = ("resumed" if all(isinstance(carried.get(kind), dict)
+        mode = ("resumed" if any(isinstance(carried.get(kind), dict)
                                  and carried[kind].get(name) == present[kind][name]
                                  for kind, name in wanted) else "created")
     elif not made:

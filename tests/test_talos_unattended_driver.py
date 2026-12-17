@@ -1549,6 +1549,10 @@ def test_a_post_up_failure_before_driver_ownership_uses_boxmans_pending_receipt(
     _refused(lab.run_boxman("--conf", str(path), "up", extra=inputs), "post_up", status=2)
     assert not (lab.driver / "run.env").exists()
     path.write_text(original)
+    # A failed retry body must not erase the successful first up's receipt.
+    lab.edit(lambda w: w["boxman"].update(rc=1))
+    _refused(lab.run_boxman("--conf", str(path), "up", extra=inputs), "up failed", status=2)
+    lab.edit(lambda w: w["boxman"].pop("rc"))
     _ok(lab.run_boxman("--conf", str(path), "up", extra=inputs))
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
@@ -1589,3 +1593,53 @@ def test_the_effective_docker_runtime_is_refused_before_host_queries(lab):
                             "up", extra=_sourced_inputs(lab)), "local runtime only", status=2)
     assert not lab.calls("virsh")
     assert "calls" not in lab.world()["boxman"]
+
+
+@pytest.mark.slow
+def test_mixed_carried_and_fresh_receipts_cannot_bless_a_late_disk_observation(lab):
+    lab.set_world(fail=["virsh domuuid"])
+    _refused(_install(lab), "cannot read the uuid")
+    (lab.driver / "run.env").unlink()
+    lab.set_world(fail=[])
+    _edit_node(lab, "192.168.53.11", volumes_forbidden=True)
+    lab.edit(lambda w: w["domains"][CP1]["disks"][0].update(allocation=64 << 20))
+    # A recreated network can be fresh while the existing VMs are carried.
+    mixed = _record(ALL, ALL, carried={"domains": ALL["domains"], "networks": {}})
+    _refused(_post_up(lab, mixed), "no evidence /dev/vda is unwritten")
+    assert "alloc.cp-01=unknown" in (lab.driver / "run.env").read_text()
+    assert not _talos_calls(lab, "apply-config")
+    assert "bootstrap_calls" not in lab.world()["talos"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("driver_receipt", [False, True])
+@pytest.mark.parametrize("backup_name", ["state", "state.old"])
+def test_pending_ownership_cannot_overwrite_an_unrecorded_backup_identity(lab, driver_receipt, backup_name):
+    lab.set_world(fail=["virsh domuuid"])
+    _refused(_install(lab), "cannot read the uuid")
+    if not driver_receipt:
+        (lab.driver / "run.env").unlink()
+    lab.set_world(fail=[])
+    backup = lab.backup / backup_name
+    backup.mkdir(mode=0o700)
+    secret = backup / "secrets.yaml"
+    secret.write_text("synthetic-identity-from-another-lab\n")
+    secret.chmod(0o600)
+    _refused(_install(lab), "already backs up a cluster identity")
+    assert secret.read_text() == "synthetic-identity-from-another-lab\n"
+    assert not lab.calls("ssh")
+
+
+@pytest.mark.slow
+def test_post_hook_also_protects_a_backup_identity_without_a_driver_identity(lab):
+    lab.set_world(fail=["virsh domuuid"])
+    _refused(_install(lab), "cannot read the uuid")
+    lab.set_world(fail=[])
+    backup = lab.backup / "state"
+    backup.mkdir(mode=0o700)
+    secret = backup / "secrets.yaml"
+    secret.write_text("synthetic-unrecorded-identity\n")
+    secret.chmod(0o600)
+    _refused(_post_up(lab, _record(ALL, ALL)), "backup contains a cluster identity", status=3)
+    assert secret.read_text() == "synthetic-unrecorded-identity\n"
+    assert not lab.calls("ssh")

@@ -129,6 +129,9 @@ private_dir "$BACKUP"
 if [ ! -e "$BACKUP/state" ] && [ -d "$BACKUP/state.old" ]; then
     mv "$BACKUP/state.old" "$BACKUP/state" || die "cannot recover the interrupted backup swap"
 fi
+if [ -z "$(record_get identity)" ] && [ -e "$BACKUP/state/secrets.yaml" ]; then
+    drift "backup contains a cluster identity but this driver has none recorded; use a separate TALOS_BACKUP_DIR"
+fi
 
 # ---- ownership, from boxman's record of this up ------------------------------------
 stage "ownership: from boxman's up record"

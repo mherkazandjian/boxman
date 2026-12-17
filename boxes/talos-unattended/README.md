@@ -154,13 +154,20 @@ checkout. The driver keeps its own record, the pinned host key and a copy
 of the kubeconfig (0600) in `<workspace>/driver`. An interrupted backup
 rename that leaves only `state.old` is repaired before restore or replacement
 of `state.new`, preserving the last complete backup.
+Pending VM ownership is not a recorded cluster identity: both preflight and
+the post-hook refuse an existing backup identity when the driver has none
+recorded, including a backup supplied through changed inputs.
 
 Boxman retains unconsumed UUID receipts in its user cache until every
 post-hook succeeds; a failed workspace record write or failure before this
 driver starts can therefore be retried. A persistent inventory failure that
 prevents boxman ever observing a UUID cannot establish ownership: inspect
 and recover that project explicitly. A failed up body is also not a valid
-Talos install handoff. Never adopt resources merely because names match.
+Talos install handoff. A failed retry keeps an unchanged receipt from an
+earlier successful up. If any creation receipt was carried, late disk
+allocation readings cannot supply creation-time empty-disk evidence; the
+maintenance API must prove the disk empty. Never adopt resources merely
+because names match.
 
 `boxman up` and `make install` exit **2** for a failed hook. The message
 includes the hook's underlying status: **1** for a failed stage, **3** for

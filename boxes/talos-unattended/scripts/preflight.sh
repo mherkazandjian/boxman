@@ -229,9 +229,6 @@ if [ "$owned_record" = 0 ]; then
             problem "ownership: $dir already holds disks; a new run starts from an empty workspace"
         fi
     done
-    if [ -e "$TALOS_BACKUP_DIR/state/secrets.yaml" ] || [ -e "$TALOS_BACKUP_DIR/state.old/secrets.yaml" ]; then
-        problem "ownership: $TALOS_BACKUP_DIR already backs up a cluster identity; a new cluster needs its own TALOS_BACKUP_DIR"
-    fi
 else
     [ "$(ownership_get project)" = "$PROJECT" ] \
         || problem "ownership: $RECORD belongs to project $(ownership_get project), not $PROJECT"
@@ -259,6 +256,13 @@ else
         problem "ownership: $NETWORK is not the network this driver created (uuid differs from $want); refusing to touch it"; owned=0
     fi
     [ $owned = 1 ] && ok "ownership: the domains and network of $PROJECT are the ones this driver created (by uuid)"
+fi
+
+# A pending VM claim is not a recorded cluster identity. Do not let a
+# changed/shared backup path be overwritten when recovery creates one.
+if { [ "$owned_record" = 0 ] || [ -z "$(ownership_get identity)" ]; } \
+    && { [ -e "$TALOS_BACKUP_DIR/state/secrets.yaml" ] || [ -e "$TALOS_BACKUP_DIR/state.old/secrets.yaml" ]; }; then
+    problem "ownership: $TALOS_BACKUP_DIR already backs up a cluster identity; a new cluster needs its own TALOS_BACKUP_DIR"
 fi
 
 # ---- capacity -----------------------------------------------------------------------
