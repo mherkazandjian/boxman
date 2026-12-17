@@ -7,7 +7,7 @@
 # Inputs are read the way gen-config.sh reads them: versions.env pins are
 # defaults for any variable the environment does not set, then the inputs
 # file (--inputs, default inputs.env beside conf.yml when it exists) is
-# sourced over them.
+# sourced over them. In a boxman hook, only the exported environment is used.
 
 BOX_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 SCRIPTS=$BOX_DIR/scripts
@@ -31,6 +31,12 @@ load_inputs() {
         PINNED+=("$key=$value")
         [ -n "${!key+set}" ] || export "$key=$value"
     done < "$versions"
+    # Hooks share the environment that rendered conf.yml. Re-sourcing a
+    # file here could check one project and provision another.
+    if [ -n "${BOXMAN_HOOK:-}" ]; then
+        INPUTS_FILE=""
+        return
+    fi
     if [ -z "$file" ] && [ -e "$BOX_DIR/inputs.env" ]; then
         file=$BOX_DIR/inputs.env
     fi
@@ -46,8 +52,9 @@ load_inputs() {
 
 # read_facts: the rendered conf.yml, as box-facts.py prints it
 read_facts() {
-    local out kind a b c d e f g h
-    out=$(cd "$BOX_DIR" && "$PYTHON" "$SCRIPTS/box-facts.py" ${TALOS_CONF:+"$TALOS_CONF"}) \
+    local out kind a b c d e f g h conf=${TALOS_CONF:-$BOX_DIR/conf.yml}
+    [ -z "${BOXMAN_HOOK:-}" ] || conf=${BOXMAN_CONF_FILE:?hook needs BOXMAN_CONF_FILE}
+    out=$(cd "$BOX_DIR" && "$PYTHON" "$SCRIPTS/box-facts.py" "$conf") \
         || die "cannot render conf.yml (is boxman importable by $PYTHON, and are the inputs complete?)"
     VM_DOMAIN=(); VM_CLUSTER=(); VM_NAME=(); VM_VCPUS=(); VM_MEM=(); VM_DISK=(); VM_MAC=(); VM_ROLE=()
     while read -r kind a b c d e f g h; do
@@ -186,7 +193,9 @@ record_set() {
     local tmp
     tmp=$(mktemp "$RECORD.XXXXXX") || die "cannot write $RECORD"
     { [ -r "$RECORD" ] && awk -F= -v k="$1" '$1 != k' "$RECORD"; printf '%s=%s\n' "$1" "$2"; } > "$tmp"
-    chmod 0600 "$tmp" && mv -f "$tmp" "$RECORD" || die "cannot write $RECORD"
+    if ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$RECORD"; then
+        die "cannot write $RECORD"
+    fi
 }
 
 # domain_state DOMAIN: running, shut off, ... or "absent"

@@ -7,7 +7,7 @@
 #
 # conf.yml names the two hook modes in `hooks:` (doc/hooks.md), so a plain
 # `boxman up` does the whole install: the pre_up hook checks everything
-# before boxman changes anything, boxman creates or starts the VMs, and the
+# before project provisioning, boxman creates or starts the VMs, and the
 # post_up hook configures, bootstraps and checks the cluster. Without a mode
 # this script is that `boxman up` (BOXMAN, default boxman), with the inputs
 # file exported for the hooks (TALOS_INPUTS). Safe to run again: a second
@@ -15,7 +15,7 @@
 # right. It never regenerates the cluster identity, re-sends a node's
 # initial config or bootstraps etcd twice.
 #
-# --pre-up: scripts/preflight.sh, before boxman changes anything. boxman up
+# --pre-up: scripts/preflight.sh, before project provisioning. boxman up
 #   --force (BOXMAN_UP_FORCE=1) is refused: on a partly provisioned project
 #   it would deprovision and provision the VMs again, while the cluster
 #   identity lives on in the backup.
@@ -52,7 +52,8 @@
 #   status      status.sh on the control VM
 #
 # Exit status: 0 converged; 1 a stage failed (the message names it; rerun
-# after fixing the cause); 3 drift that needs a person.
+# after fixing the cause); 3 drift that needs a person. Through boxman up
+# (including make install), any failed hook exits 2 and reports that status.
 set -euo pipefail
 PROG=install
 # shellcheck source=lib.sh
@@ -69,8 +70,12 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-[ -n "$INPUTS" ] || INPUTS=${TALOS_INPUTS:-}
-[ -z "$INPUTS" ] || INPUTS=$(cd -P -- "$(dirname -- "$INPUTS")" && pwd -P)/$(basename -- "$INPUTS")
+if [ -n "${BOXMAN_HOOK:-}" ]; then
+    INPUTS=""  # never source inputs again after boxman rendered its config
+else
+    [ -n "$INPUTS" ] || INPUTS=${TALOS_INPUTS:-}
+    [ -z "$INPUTS" ] || INPUTS=$(cd -P -- "$(dirname -- "$INPUTS")" && pwd -P)/$(basename -- "$INPUTS")
+fi
 
 stage() { log "== $*"; }
 # step NAME COMMAND...: run a stage's command; its failure ends the run with
@@ -120,6 +125,11 @@ private_dir "$BACKUP"
 [ "$(cd -P -- "$BACKUP" && pwd -P)" = "$BACKUP" ] \
     || die "TALOS_BACKUP_DIR $BACKUP changed under us (a component was swapped for a link); refusing to write the identity there"
 
+# Recover an interrupted backup swap before either restore or backup reads it.
+if [ ! -e "$BACKUP/state" ] && [ -d "$BACKUP/state.old" ]; then
+    mv "$BACKUP/state.old" "$BACKUP/state" || die "cannot recover the interrupted backup swap"
+fi
+
 # ---- ownership, from boxman's record of this up ------------------------------------
 stage "ownership: from boxman's up record"
 boot_disk() {   # boot_disk DOMAIN: "<source> <allocation>" of its one disk, vda
@@ -144,50 +154,62 @@ esac
 up_mode=$(awk '$1 == "mode" {print $2}' <<< "$handoff")
 # handed_uuid NAME: the uuid boxman recorded for NAME in this up
 handed_uuid() { awk -v n="$1" '$1 == "uuid" && $2 == n {print $3}' <<< "$handoff"; }
-if [ "$up_mode" = created ]; then
-    # every VM and the network are this up's own: record them from boxman's
-    # record; libvirt must agree, and the record must start fresh
-    [ "$(record_get created)" != yes ] \
-        || drift "boxman up created this project's VMs and network anew while this driver holds a cluster on earlier ones ($RECORD); its identity in $BACKUP cannot be reused. Destroy the project, move TALOS_BACKUP_DIR away, then boxman up"
-    entries=("project=$PROJECT" "profile=$PROFILE" "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-             "up_run=$BOXMAN_UP_RUN_ID")
-    for i in "${!VM_DOMAIN[@]}"; do
-        dom=${VM_DOMAIN[$i]} name=${VM_NAME[$i]}
-        uuid=$(handed_uuid "$dom")
-        [ -n "$uuid" ] && [ "$(domain_uuid "$dom")" = "$uuid" ] \
-            || drift "$dom is not the domain boxman's up record says this up created (uuid ${uuid:-?})"
-        entries+=("uuid.$name=$uuid")
-        if [ "${VM_ROLE[$i]}" != control ]; then
-            bd=$(boot_disk "$dom") || exit $?
-            read -r src alloc <<< "$bd"
-            entries+=("disk.$name=$src" "alloc.$name=$alloc")
+fresh_claim=0
+if [ "$up_mode" = created ] || [ "$up_mode" = resumed ]; then
+    if [ "$(record_get created)" = yes ]; then
+        [ "$up_mode" = resumed ] \
+            || drift "boxman up created this project's VMs and network anew while this driver holds a cluster on earlier ones ($RECORD); destroy the project and move TALOS_BACKUP_DIR away first"
+    elif [ "$(record_get created)" != pending ]; then
+        # Persist the complete handed UUID set atomically BEFORE any libvirt
+        # query. A failed query must not consume our only ownership evidence.
+        entries=("project=$PROJECT" "profile=$PROFILE" "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                 "up_run=$BOXMAN_UP_RUN_ID" "created=pending" "net.uuid=$(handed_uuid "$NETWORK")")
+        for i in "${!VM_DOMAIN[@]}"; do
+            entries+=("uuid.${VM_NAME[$i]}=$(handed_uuid "${VM_DOMAIN[$i]}")")
+        done
+        tmp=$(mktemp "$RECORD.XXXXXX") || die "cannot write $RECORD"
+        printf '%s\n' "${entries[@]}" > "$tmp"
+        if ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$RECORD"; then
+            die "cannot write $RECORD"
         fi
-    done
-    net_uuid=$(handed_uuid "$NETWORK")
-    [ -n "$net_uuid" ] && [ "$(vsh net-uuid "$NETWORK" | sed -n '1{s/[[:space:]]*$//;p}')" = "$net_uuid" ] \
-        || drift "$NETWORK is not the network boxman's up record says this up created"
-    entries+=("net.uuid=$net_uuid")
-    rm -f "$RECORD"
-    for entry in "${entries[@]}"; do record_set "${entry%%=*}" "${entry#*=}"; done
-    record_set created yes
-    log "ownership: boxman created the ${#VM_DOMAIN[@]} VMs and the network in this up (run $BOXMAN_UP_RUN_ID); recorded by uuid"
-else
-    # nothing new: everything must be what this driver recorded before
-    [ "$(record_get created)" = yes ] \
-        || drift "boxman up found this project's VMs in place, but this driver never recorded creating them; a run never takes over what it cannot prove it created -- destroy them and start again"
-    [ "$(record_get profile)" = "$PROFILE" ] \
-        || drift "this lab was built with the $(record_get profile) profile, not $PROFILE; v0 does not change a cluster's size"
-    for i in "${!VM_DOMAIN[@]}"; do
-        dom=${VM_DOMAIN[$i]} want=$(record_get "uuid.${VM_NAME[$i]}")
-        [ "$(handed_uuid "$dom")" = "$want" ] && [ "$(domain_uuid "$dom")" = "$want" ] \
-            || drift "$dom is not the domain this driver created (uuid $want)"
-    done
-    want=$(record_get net.uuid)
-    [ "$(handed_uuid "$NETWORK")" = "$want" ] \
-        && [ "$(vsh net-uuid "$NETWORK" | sed -n '1{s/[[:space:]]*$//;p}')" = "$want" ] \
-        || drift "$NETWORK is not the network this driver created"
-    log "ownership: the ${#VM_DOMAIN[@]} VMs and the network are the ones this driver recorded"
+        [ "$up_mode" != created ] || fresh_claim=1
+    fi
 fi
+case "$(record_get created)" in
+    pending|yes) ;;
+    *) drift "boxman up found this project's VMs in place, but this driver never recorded creating them; destroy them and start again" ;;
+esac
+[ "$(record_get project)" = "$PROJECT" ] && [ "$(record_get profile)" = "$PROFILE" ] \
+    || drift "this lab was built with the $(record_get profile) profile, not $PROFILE; v0 does not change a cluster's size"
+for i in "${!VM_DOMAIN[@]}"; do
+    dom=${VM_DOMAIN[$i]} name=${VM_NAME[$i]} want=$(record_get "uuid.${VM_NAME[$i]}")
+    uuid=$(vsh domuuid "$dom" | sed -n '1{s/[[:space:]]*$//;p}') && [ -n "$uuid" ] \
+        || die "cannot read the uuid of $dom; ownership remains pending for the next boxman up"
+    [ -n "$want" ] && [ "$(handed_uuid "$dom")" = "$want" ] && [ "$uuid" = "$want" ] \
+        || drift "$dom is not the domain this driver created (uuid $want)"
+    if [ "$(record_get created)" = pending ] && [ "${VM_ROLE[$i]}" != control ]; then
+        bd=$(boot_disk "$dom") || exit $?
+        read -r src alloc <<< "$bd"
+        recorded_disk=$(record_get "disk.$name")
+        [ -z "$recorded_disk" ] || [ "$recorded_disk" = "$src" ] \
+            || drift "$name: its boot disk changed while ownership was pending"
+        record_set "disk.$name" "$src"
+        # A late observation is not proof the disk stayed empty since up.
+        # On recovery, require the maintenance API's positive empty-volume
+        # evidence instead of blessing the current allocation as a baseline.
+        if [ -z "$(record_get "alloc.$name")" ]; then
+            [ "$fresh_claim" = 1 ] || alloc=unknown
+            record_set "alloc.$name" "$alloc"
+        fi
+    fi
+done
+want=$(record_get net.uuid)
+uuid=$(vsh net-uuid "$NETWORK" | sed -n '1{s/[[:space:]]*$//;p}') && [ -n "$uuid" ] \
+    || die "cannot read the uuid of $NETWORK; ownership remains pending for the next boxman up"
+[ -n "$want" ] && [ "$(handed_uuid "$NETWORK")" = "$want" ] && [ "$uuid" = "$want" ] \
+    || drift "$NETWORK is not the network this driver created"
+[ "$(record_get created)" = yes ] || record_set created yes
+log "ownership: the ${#VM_DOMAIN[@]} VMs and the network are the ones this driver recorded by uuid"
 
 # ---- control --------------------------------------------------------------------
 stage "control: verify the control VM"
@@ -209,7 +231,7 @@ log "control: talosctl $TALOS_VERSION, kubectl $KUBECTL_VERSION, flux $FLUX_VERS
 
 # ---- nodes: identity from libvirt, before anything reaches them ------------------
 stage "nodes: check each Talos node's NIC, disk and lease"
-"$PYTHON" "$SCRIPTS/nodes-from-conf.py" > "$DRIVER_DIR/nodes.txt" \
+"$PYTHON" "$SCRIPTS/nodes-from-conf.py" "${BOXMAN_CONF_FILE:-${TALOS_CONF:-$BOX_DIR/conf.yml}}" > "$DRIVER_DIR/nodes.txt" \
     || die "cannot write the node table from conf.yml"
 : > "$DRIVER_DIR/disks.txt"
 WS_PHYS=$(physical_path "$WORKSPACE") || die "cannot resolve the workspace $WORKSPACE"

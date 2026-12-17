@@ -110,7 +110,9 @@ esac
 [ $v_ok = 1 ] && ok "versions: Talos $TALOS_VERSION, Kubernetes $KUBERNETES_VERSION, flux $FLUX_VERSION, all checksums pinned"
 
 # ---- host tools ---------------------------------------------------------------
-for tool in virsh ssh ssh-keygen tar flock sha256sum awk df ip "$PYTHON"; do
+tools=(virsh ssh ssh-keygen tar flock sha256sum awk df ip "$PYTHON")
+[ "${TALOS_LIBVIRT_USE_SUDO:-true}" != true ] || tools+=(sudo)
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || problem "$tool is not installed on this host"
 done
 
@@ -124,12 +126,21 @@ case "$LIBVIRT_URI" in
     qemu:///system|qemu:///session) ;;
     *) problem "provider.libvirt.uri $LIBVIRT_URI: v0 supports a local libvirt only" ;;
 esac
-boxman_conf=${BOXMAN_APP_CONF:-$HOME/.config/boxman/boxman.yml}
-if [ -r "$boxman_conf" ]; then
-    runtime=$("$PYTHON" -c 'import sys, yaml; print((yaml.safe_load(open(sys.argv[1])) or {}).get("runtime") or "local")' "$boxman_conf") \
-        || runtime=unreadable
-    [ "$runtime" = local ] || problem "boxman runtime is $runtime ($boxman_conf); v0 supports the local runtime only"
+if [ -n "${BOXMAN_HOOK:-}" ]; then
+    [ "${BOXMAN_RUNTIME:-unknown}" = local ] \
+        || problem "boxman runtime is ${BOXMAN_RUNTIME:-unknown}; v0 supports the local runtime only"
+else
+    boxman_conf=${BOXMAN_APP_CONF:-$HOME/.config/boxman/boxman.yml}
+    if [ -r "$boxman_conf" ]; then
+        runtime=$("$PYTHON" -c 'import sys, yaml; print((yaml.safe_load(open(sys.argv[1])) or {}).get("runtime") or "local")' "$boxman_conf") \
+            || runtime=unreadable
+        [ "$runtime" = local ] || problem "boxman runtime is $runtime ($boxman_conf); v0 supports the local runtime only"
+    fi
 fi
+[ -z "${BOXMAN_PROJECT:-}" ] || [ "$BOXMAN_PROJECT" = "$PROJECT" ] \
+    || problem "hook project $PROJECT differs from boxman's rendered project $BOXMAN_PROJECT"
+# Do not query the host's libvirt when boxman selected a container runtime.
+[ ${#PROBLEMS[@]} = 0 ] || die "${#PROBLEMS[@]} problem(s); project provisioning has not started"
 [ "$USE_SUDO" = "${TALOS_LIBVIRT_USE_SUDO:-true}" ] || problem "rendered use_sudo $USE_SUDO differs from TALOS_LIBVIRT_USE_SUDO"
 n_control=0 n_cp=0 n_worker=0
 for i in "${!VM_DOMAIN[@]}"; do
@@ -152,7 +163,7 @@ below "$WORKSPACE" "$TALOS_LAB_DIR" || problem "workspace $WORKSPACE is not TALO
 # read as "absent" (and so as a free name).
 ALL_DOMAINS=$(vsh list --all --name) || die "ownership: cannot list the libvirt domains; nothing was changed"
 ALL_NETS=$(vsh net-list --all --name) || die "ownership: cannot list the libvirt networks; nothing was changed"
-listed() { printf '%s\n' "$2" | grep -qxF -- "$1"; }
+listed() { grep -qxF -- "$1" <<< "$2"; }
 STATES=()
 present=()
 for i in "${!VM_DOMAIN[@]}"; do
@@ -170,12 +181,35 @@ net_present=0
 listed "$NETWORK" "$ALL_NETS" && net_present=1
 template_present=0
 listed "$TEMPLATE" "$ALL_DOMAINS" && template_present=1
-# A domain or the network may be touched only with positive evidence that
-# this driver created them: their UUIDs, which install.sh records all at once
-# after `boxman up` succeeded on the run that created them (created=yes).
-# Matching names prove nothing, and neither does a record whose `up` never
-# finished: then nothing of the project may exist yet.
-if [ ! -e "$RECORD" ] || [ "$(record_get created)" != yes ]; then
+# A pending post_up receipt is read-only evidence handed by boxman. It
+# must cover the whole topology and all UUIDs must still match below.
+pending_handoff=""
+if [ ! -e "$RECORD" ] && [ -n "${BOXMAN_UP_PENDING_RECORD:-}" ] \
+    && { [ ${#present[@]} -gt 0 ] || [ "$net_present" = 1 ]; }; then
+    pending_handoff=$("$PYTHON" "$SCRIPTS/up-record.py" --pending "$BOXMAN_UP_PENDING_RECORD" \
+        ignored "$PROJECT" "$NETWORK" "${VM_DOMAIN[@]}") \
+        || die "ownership: pending boxman handoff is not usable; inspect the earlier failed up"
+    case "$pending_handoff" in
+        'mode created'*|'mode resumed'*) ;;
+        *) pending_handoff="" ;;
+    esac
+fi
+ownership_get() {
+    local key=$1 name i
+    if [ -z "$pending_handoff" ]; then record_get "$key"; return; fi
+    case "$key" in
+        created) echo pending ;;
+        project) echo "$PROJECT" ;;
+        net.uuid) name=$NETWORK ;;
+        uuid.*)
+            for i in "${!VM_NAME[@]}"; do
+                [ "${VM_NAME[$i]}" != "${key#uuid.}" ] || name=${VM_DOMAIN[$i]}
+            done ;;
+    esac
+    [ -z "${name:-}" ] || awk -v n="$name" '$1 == "uuid" && $2 == n {print $3}' <<< "$pending_handoff"
+}
+case "$(ownership_get created)" in pending|yes) owned_record=1 ;; *) owned_record=0 ;; esac
+if [ "$owned_record" = 0 ]; then
     if [ ${#present[@]} -gt 0 ] || [ $net_present = 1 ]; then
         found=${present[*]:-}
         [ $net_present = 0 ] || found="$found $NETWORK"
@@ -195,15 +229,15 @@ if [ ! -e "$RECORD" ] || [ "$(record_get created)" != yes ]; then
             problem "ownership: $dir already holds disks; a new run starts from an empty workspace"
         fi
     done
-    if [ -e "$TALOS_BACKUP_DIR/state/secrets.yaml" ]; then
+    if [ -e "$TALOS_BACKUP_DIR/state/secrets.yaml" ] || [ -e "$TALOS_BACKUP_DIR/state.old/secrets.yaml" ]; then
         problem "ownership: $TALOS_BACKUP_DIR already backs up a cluster identity; a new cluster needs its own TALOS_BACKUP_DIR"
     fi
 else
-    [ "$(record_get project)" = "$PROJECT" ] \
-        || problem "ownership: $RECORD belongs to project $(record_get project), not $PROJECT"
+    [ "$(ownership_get project)" = "$PROJECT" ] \
+        || problem "ownership: $RECORD belongs to project $(ownership_get project), not $PROJECT"
     owned=1
     for i in "${!VM_DOMAIN[@]}"; do
-        dom=${VM_DOMAIN[$i]} want=$(record_get "uuid.${VM_NAME[$i]}")
+        dom=${VM_DOMAIN[$i]} want=$(ownership_get "uuid.${VM_NAME[$i]}")
         if [ -z "$want" ]; then
             problem "ownership: $RECORD records no uuid for $dom; refusing to touch a domain this driver cannot prove it created"; owned=0
         elif [ "${STATES[$i]}" = absent ]; then
@@ -214,7 +248,7 @@ else
             problem "ownership: $dom is not the domain this driver created (uuid differs from $want); refusing to touch it"; owned=0
         fi
     done
-    want=$(record_get net.uuid)
+    want=$(ownership_get net.uuid)
     if [ -z "$want" ]; then
         problem "ownership: $RECORD records no uuid for the network $NETWORK"; owned=0
     elif [ $net_present = 0 ]; then

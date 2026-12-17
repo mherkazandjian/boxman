@@ -31,7 +31,6 @@ import sys
 import pytest
 import yaml
 
-from boxman.manager import BoxmanManager
 from boxman.utils.jinja_env import create_jinja_env
 
 pytestmark = pytest.mark.unit
@@ -116,7 +115,8 @@ def test_api_only_group_has_no_ssh_credentials(monkeypatch):
 
 
 def test_config_passes_boot_validation(monkeypatch):
-    mgr = BoxmanManager.__new__(BoxmanManager)
+    from conftest import make_bare_manager
+    mgr = make_bare_manager()
     mgr.config = _render(monkeypatch)
     mgr.app_config = {}
     mgr.validate_base_images()   # ISO declared, MACs well formed and unique
@@ -190,7 +190,8 @@ def test_boxmans_own_loader_reads_the_pins(tmp_path, monkeypatch):
     monkeypatch.setenv("BOXMAN_CONF_DIR", str(tmp_path))
     for name in ("conf.yml", "versions.env"):
         (tmp_path / name).write_text(open(os.path.join(BOX, name)).read())
-    mgr = BoxmanManager.__new__(BoxmanManager)
+    from conftest import make_bare_manager
+    mgr = make_bare_manager()
     mgr.logger = logging.getLogger(__name__)
     cfg = mgr.load_config(str(tmp_path / "conf.yml"))
     assert cfg["isos"]["talos-install"]["checksum"] == _pins()["TALOS_ISO_CHECKSUM"]
@@ -202,14 +203,15 @@ def test_boxman_up_runs_the_preflight_and_the_driver_as_its_hooks(tmp_path, monk
     monkeypatch.setenv("BOXMAN_CONF_DIR", str(tmp_path))
     for name in ("conf.yml", "versions.env"):
         (tmp_path / name).write_text(open(os.path.join(BOX, name)).read())
-    mgr = BoxmanManager.__new__(BoxmanManager)
+    from conftest import make_bare_manager
+    mgr = make_bare_manager()
     mgr.logger = logging.getLogger(__name__)
     mgr.config = mgr.load_config(str(tmp_path / "conf.yml"))
     mgr.validate_hooks_config()
     assert mgr.config["hooks"] == {"pre_up": ["talos-preflight"], "post_up": ["talos-install"]}
     tasks = mgr.config["tasks"]
-    assert tasks["talos-preflight"]["command"] == '"$BOXMAN_CONF_DIR/scripts/install.sh" --pre-up'
-    assert tasks["talos-install"]["command"] == '"$BOXMAN_CONF_DIR/scripts/install.sh" --post-up'
+    assert tasks["talos-preflight"]["command"] == './scripts/install.sh --pre-up'
+    assert tasks["talos-install"]["command"] == './scripts/install.sh --post-up'
 
 
 def _template_userdata(monkeypatch, **env) -> dict:
@@ -1466,7 +1468,8 @@ def test_the_smoke_profile_renders_one_plus_one_plus_control(monkeypatch):
     full = _render(monkeypatch)
     for name in SMOKE:   # the same VMs as in the full profile, not resized
         assert cfg["clusters"]["talos"]["vms"][name] == full["clusters"]["talos"]["vms"][name]
-    mgr = BoxmanManager.__new__(BoxmanManager)
+    from conftest import make_bare_manager
+    mgr = make_bare_manager()
     mgr.config = cfg
     mgr.app_config = {}
     mgr.validate_base_images()

@@ -4,7 +4,7 @@ The boxes/talos-unattended install driver, run for real against fakes.
 The host scripts (preflight.sh, control-exec.sh, install.sh, status.sh) and
 the control-VM scripts (apply-config.sh, bootstrap.sh, flux.sh) execute
 unchanged. virsh, ip, df, boxman, ssh, talosctl, kubectl, flux and curl on
-PATH are tests/talos_unattended_fakes.py, sharing one JSON world that each
+PATH are tests/fakes/talos_unattended.py, sharing one JSON world that each
 test arranges and then inspects. The fake ssh runs the remote command
 locally in a directory standing in for the control VM, after checking the
 pinned host key and the operator key. Nothing touches libvirt, the network
@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -32,7 +33,7 @@ pytestmark = pytest.mark.unit
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOX = os.path.join(REPO, "boxes", "talos-unattended")
 SCRIPTS = os.path.join(BOX, "scripts")
-FAKES = os.path.join(REPO, "tests", "talos_unattended_fakes.py")
+FAKES = os.path.join(REPO, "tests", "fakes", "talos_unattended.py")
 
 PROJECT = "lab353"
 PREFIX = f"bprj__{PROJECT}__bprj"
@@ -66,7 +67,7 @@ def _host_world(tmp_path) -> dict:
     """A shared host with unrelated networks, before the smoke project exists."""
     return {
         "domains": {},
-        "other_domains": ["someone-elses-vm", "talos-unattended-control-base"],
+        "other_domains": ["someone-elses-vm", f"{PROJECT}-control-base"],
         "networks": {
             "default": {"address": "192.168.122.1", "bridge": "virbr0"},
             "other-lab": {"address": "198.51.100.1", "bridge": "virbr9"},
@@ -556,7 +557,7 @@ def test_install_converges_from_nothing(lab):
     stages = [line.split("== ", 1)[1].split(":")[0] for line in err.splitlines() if "install: == " in line]
     assert stages == ["preflight", "ownership", "control", "nodes", "ship", "restore", "generate",
                       "apply", "bootstrap", "status"]
-    assert "ownership: boxman created the 3 VMs and the network in this up" in err
+    assert "ownership: the 3 VMs and the network are the ones this driver recorded by uuid" in err
     world = lab.world()
     assert world["boxman"]["calls"] == 1
     # each node got its config once, through the maintenance API, then authenticated
@@ -647,7 +648,7 @@ def test_a_failed_preflight_stops_before_boxman(lab):
 @pytest.mark.slow
 def test_a_failed_boxman_up_stops_the_run(lab):
     lab.edit(lambda w: w["boxman"].update(rc=1))
-    _refused(_install(lab), "fake boxman: up failed")
+    _refused(_install(lab), "fake boxman: up failed", status=2)
     assert not lab.calls("ssh")
 
 
@@ -924,7 +925,6 @@ def test_an_unhealthy_cluster_fails_the_run_and_a_rerun_resumes(lab, kube, messa
 # ---- identity: restore, drift ------------------------------------------------
 @pytest.mark.slow
 def test_a_control_vm_that_lost_its_state_gets_it_back_from_the_backup(lab):
-    import shutil
     _ok(_install(lab))
     secrets = (lab.backup / "state" / "secrets.yaml").read_bytes()
     shutil.rmtree(lab.root / STATE)
@@ -937,7 +937,6 @@ def test_a_control_vm_that_lost_its_state_gets_it_back_from_the_backup(lab):
 
 @pytest.mark.slow
 def test_an_identity_lost_everywhere_stops_the_run(lab):
-    import shutil
     _ok(_install(lab))
     shutil.rmtree(lab.root / STATE)
     shutil.rmtree(lab.backup / "state")
@@ -1060,12 +1059,12 @@ def test_flux_sh_refuses_to_run_unless_flux_is_on(lab):
 def test_a_failed_up_that_created_domains_blocks_every_later_run(lab):
     """Domains from an up that never finished are not provably ours."""
     lab.edit(lambda w: w["boxman"].update(fail_after_create=True))
-    _refused(_install(lab), "up failed after creating the domains")
+    _refused(_install(lab), "up failed after creating the domains", status=2)
     assert not (lab.driver / "run.env").exists()     # no post_up hook ran
     assert json.loads((lab.lab_dir / "boxman-up-record.json").read_text())["status"] == "failed"
     lab.edit(lambda w: w["boxman"].update(fail_after_create=False))
     before = len(lab.calls())
-    proc = _refused(_install(lab), "this driver has no record of project lab353")
+    proc = _refused(_install(lab), "pending boxman handoff is not usable")
     assert "pre_up hook 'talos-preflight' failed" in proc.stderr
     new = lab.calls()[before:]
     # boxman up is called, and its pre_up hook refuses before it changes
@@ -1077,17 +1076,17 @@ def test_a_failed_up_that_created_domains_blocks_every_later_run(lab):
 @pytest.mark.slow
 def test_an_incomplete_record_never_adopts_a_replaced_domain(lab):
     lab.edit(lambda w: w["boxman"].update(fail_after_create=True))
-    _refused(_install(lab), "up failed after creating the domains")
+    _refused(_install(lab), "up failed after creating the domains", status=2)
     lab.edit(lambda w: (w["boxman"].update(fail_after_create=False),
                         w["domains"][W1].update(uuid="someone-elses")))
-    _refused(_install(lab), "this driver has no record of project lab353")
+    _refused(_install(lab), "pending boxman handoff is not usable")
     assert lab.world()["boxman"]["calls"] == 1
 
 
 @pytest.mark.slow
 def test_an_up_that_created_nothing_may_be_retried(lab):
     lab.edit(lambda w: w["boxman"].update(rc=1))
-    _refused(_install(lab), "fake boxman: up failed")
+    _refused(_install(lab), "fake boxman: up failed", status=2)
     lab.edit(lambda w: w["boxman"].pop("rc"))
     proc = _ok(_install(lab))
     assert "ok: ownership: new project lab353" in proc.stderr
@@ -1150,7 +1149,6 @@ def test_a_workspace_reached_through_a_link_into_a_checkout_is_refused(lab):
 
 @pytest.mark.slow
 def test_a_restore_never_writes_into_a_checkout_on_the_control_vm(lab):
-    import shutil
     _ok(_install(lab))
     shutil.rmtree(lab.root / STATE)
     repo = _checkout(lab.root / "control-home" / "repo")
@@ -1442,10 +1440,10 @@ def test_boxman_up_force_is_refused_by_the_pre_up_hook(lab):
 
 @pytest.mark.slow
 def test_the_driver_takes_ownership_from_the_record_not_from_libvirt(lab):
-    """A record that names another uuid than libvirt's: nothing is recorded."""
+    """A bad receipt stays pending; no resource is adopted or configured."""
     lab.edit(lambda w: w["boxman"].update(record_tamper={W1: "uuid-not-in-libvirt"}))
-    _refused(_install(lab), "is not the domain boxman's up record says this up created", status=3)
-    assert not (lab.driver / "run.env").exists()
+    _refused(_install(lab), "is not the domain this driver created", status=3)
+    assert "created=pending" in (lab.driver / "run.env").read_text()
     assert not lab.calls("ssh")
 
 
@@ -1465,7 +1463,8 @@ def _post_up(host, record: dict, run_id="run-1"):
     path = host.root / "record.json"
     path.write_text(json.dumps(record))
     return host.run("install.sh", "--post-up", BOXMAN_HOOK="post_up", BOXMAN_UP_RUN_ID=run_id,
-                    BOXMAN_UP_RECORD=str(path))
+                    BOXMAN_UP_RECORD=str(path), BOXMAN_CONF_FILE=os.path.join(BOX, "conf.yml"),
+                    **_sourced_inputs(host))
 
 
 def _record(created, present, **extra):
@@ -1510,3 +1509,83 @@ def test_an_existing_project_must_match_the_driver_record(lab):
     lab.edit(lambda w: w["domains"][CP1].update(uuid="uuid-swapped"))
     _refused(_post_up(lab, _record({"domains": {}, "networks": {}}, present)),
              f"{CP1} is not the domain this driver created", status=3)
+
+@pytest.mark.slow
+@pytest.mark.parametrize("query", ["virsh domuuid", "virsh net-uuid", "virsh domblklist"])
+def test_a_failed_ownership_query_on_creation_is_recoverable(lab, query):
+    lab.set_world(fail=[query])
+    _refused(_install(lab), "cannot", status=1)
+    record = (lab.driver / "run.env").read_text()
+    assert "created=pending" in record
+    assert "uuid.worker-01=uuid-worker-01" in record
+    assert not lab.calls("ssh")
+    lab.set_world(fail=[])
+    _ok(_install(lab))
+    assert "created=yes" in (lab.driver / "run.env").read_text()
+    assert lab.world()["talos"]["bootstrap_calls"] == 1
+    _ok(_install(lab))
+    assert lab.world()["talos"]["bootstrap_calls"] == 1
+
+
+@pytest.mark.slow
+def test_a_pending_claim_refuses_a_replacement_uuid(lab):
+    lab.set_world(fail=["virsh domuuid"])
+    _refused(_install(lab), "cannot read the uuid")
+    lab.set_world(fail=[])
+    lab.edit(lambda w: w["domains"][W1].update(uuid="replaced"))
+    _refused(_install(lab), "uuid differs")
+    assert not lab.calls("ssh")
+
+
+@pytest.mark.slow
+def test_a_post_up_failure_before_driver_ownership_uses_boxmans_pending_receipt(lab):
+    # The driver has never started, but boxman has a durable handoff.
+    inputs = _sourced_inputs(lab)
+    conf = lab.root / "box"
+    shutil.copytree(BOX, conf, ignore=shutil.ignore_patterns("inputs.env", ".boxman"))
+    path = conf / "conf.yml"
+    original = path.read_text()
+    path.write_text(original.replace("./scripts/install.sh --post-up", "exit 1"))
+    _refused(lab.run_boxman("--conf", str(path), "up", extra=inputs), "post_up", status=2)
+    assert not (lab.driver / "run.env").exists()
+    path.write_text(original)
+    _ok(lab.run_boxman("--conf", str(path), "up", extra=inputs))
+    assert lab.world()["talos"]["bootstrap_calls"] == 1
+
+
+@pytest.mark.slow
+def test_an_interrupted_backup_swap_recovers_before_restoring_lost_control_state(lab):
+    _ok(_install(lab))
+    before = (lab.backup / "state" / "secrets.sha256").read_bytes()
+    (lab.backup / "state").rename(lab.backup / "state.old")
+    (lab.backup / "state.new").mkdir()
+    (lab.backup / "state.new" / "incomplete").write_text("interrupted")
+    shutil.rmtree(lab.root / STATE)
+    _ok(_install(lab))
+    assert (lab.backup / "state" / "secrets.sha256").read_bytes() == before
+    assert lab.world()["talos"]["bootstrap_calls"] == 1
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("exported", [False, True])
+def test_plain_up_never_sources_inputs_beside_conf_behind_boxmans_back(lab, exported):
+    conf = lab.root / "box"
+    shutil.copytree(BOX, conf, ignore=shutil.ignore_patterns("inputs.env", ".boxman"))
+    (conf / "inputs.env").write_text(lab.inputs_file.read_text().replace("TALOS_PROJECT=lab353", "TALOS_PROJECT=wrong-lab"))
+    extra = _sourced_inputs(lab) if exported else {}
+    result = lab.run_boxman("--conf", str(conf / "conf.yml"), "up", extra=extra)
+    if exported:
+        _ok(result)
+        assert "converged: project lab353" in result.stderr
+    else:
+        _refused(result, "TALOS_LAB_DIR is not set", status=2)
+        assert "calls" not in lab.world()["boxman"]
+    assert "ready: project wrong-lab" not in result.stderr
+
+
+@pytest.mark.slow
+def test_the_effective_docker_runtime_is_refused_before_host_queries(lab):
+    _refused(lab.run_boxman("--runtime", "docker", "--conf", os.path.join(BOX, "conf.yml"),
+                            "up", extra=_sourced_inputs(lab)), "local runtime only", status=2)
+    assert not lab.calls("virsh")
+    assert "calls" not in lab.world()["boxman"]

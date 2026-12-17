@@ -12,9 +12,9 @@
                  fall through to the shared Talos metal ISO and wait in
                  maintenance mode on management::fabric.
 
-  `boxman up` only creates and starts the VMs. Talos configuration is
-  generated on the control VM (scripts/gen-config.sh) and delivered through
-  the Talos API by the install driver; see README.md.
+  `boxman up` creates or starts the VMs, then its post_up hook generates
+  Talos configuration on the control VM and installs through the Talos API.
+  Its pre_up hook checks the host before project provisioning; see README.md.
 
   TALOS_PROFILE picks the node set: `full` (default) is the seven VMs above;
   `smoke` keeps cp-01, worker-01 and the control VM for a small first run.
@@ -67,7 +67,8 @@ version: '1.0'
 # TALOS_PROJECT names the project (and so its domains and networks), for a
 # second lab beside the first; TALOS_LIBVIRT_USE_SUDO=false for a user in
 # the libvirt group, who reaches qemu:///system without sudo.
-project: {{ env("TALOS_PROJECT", default="talos_unattended") }}
+{% set project = env("TALOS_PROJECT", default="talos_unattended") %}
+project: {{ project }}
 
 provider:
   libvirt:
@@ -90,7 +91,7 @@ isos:
 
 templates:
   control-base:
-    name: talos-unattended-control-base
+    name: {{ project }}-control-base
     image:
       uri: http://cloud-images-archive.ubuntu.com/releases/noble/release-20240423/ubuntu-24.04-server-cloudimg-amd64.img
       checksum: sha256:32a9d30d18803da72f5936cf2b7b9efcb4d0bb63c67933f17e3bdfd1751de3f3
@@ -102,8 +103,7 @@ templates:
     cloudinit_done_timeout: 900   # package install plus three tool downloads
     # Non-secret recipe only: the operator's public key, the guest agent and
     # talosctl/kubectl/flux pinned in versions.env, each verified against its
-    # sha256. No
-    # Talos secrets, machine configs or Git credentials belong here -- the
+    # sha256. No Talos secrets, machine configs or Git credentials belong here -- the
     # template is reusable and its user-data is logged by boxman.
     cloudinit: |
       #cloud-config
@@ -185,7 +185,7 @@ templates:
 
 clusters:
   management:
-    base_image: talos-unattended-control-base
+    base_image: {{ project }}-control-base
     workdir: {{ lab }}/management
     admin_user: admin
     # The template authorizes the operator key; there is deliberately no
@@ -247,17 +247,17 @@ clusters:
 {% endfor %}
 
 # A plain `boxman up` installs the cluster (doc/hooks.md): the preflight runs
-# as its pre_up hook, before boxman changes anything, and the install driver
+# as its pre_up hook, before project provisioning, and the install driver
 # as its post_up hook, taking ownership of the VMs and the network from
-# boxman's record of what that up created. `boxman run talos-preflight` runs
+# boxman's creation receipts. `make preflight` runs
 # the checks on their own; talos-install only runs inside boxman up.
 tasks:
   talos-preflight:
     description: "check inputs, versions, capacity, network and ownership; changes nothing"
-    command: '"$BOXMAN_CONF_DIR/scripts/install.sh" --pre-up'
+    command: './scripts/install.sh --pre-up'
   talos-install:
     description: "configure, bootstrap and check the Talos cluster (boxman up's post_up hook)"
-    command: '"$BOXMAN_CONF_DIR/scripts/install.sh" --post-up'
+    command: './scripts/install.sh --post-up'
 
 hooks:
   pre_up: [talos-preflight]

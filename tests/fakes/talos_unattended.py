@@ -2,7 +2,7 @@
 Fake host and cluster commands for tests/test_talos_unattended_driver.py.
 
 One script stands in for virsh, ip, df, boxman, ssh, talosctl, kubectl, flux
-and curl: ``python talos_unattended_fakes.py <tool> ARGS...``. They share one
+and curl: ``python tests/fakes/talos_unattended.py <tool> ARGS...``. They share one
 JSON "world" (``FAKE_WORLD``) that the test sets up and inspects, and append
 every call to ``FAKE_LOG`` as ``<tool> <args>``. Nothing here touches libvirt,
 the network or a real cluster.
@@ -30,7 +30,6 @@ import json
 import os
 import subprocess
 import sys
-import uuid
 
 WORLD = os.environ.get("FAKE_WORLD", "")
 
@@ -208,71 +207,74 @@ def _inventory(world: dict, project: str) -> dict:
                          if n.startswith(prefix + "__")}}
 
 
-def _run_hooks(phase: str, cfg: dict, conf: str, env: dict) -> None:
-    for name in (cfg.get("hooks") or {}).get(phase) or []:
-        task = cfg["tasks"][name]
-        rc = subprocess.run(["bash", "-c", task["command"]], cwd=task.get("workdir", os.path.dirname(conf)),
-                            env=dict(env, BOXMAN_HOOK=phase)).returncode
-        if rc:
-            fail(f"HookError: {phase} hook '{name}' failed (exit {rc}); boxman up stopped", 2)
-
-
 def boxman(world: dict, argv: list[str]) -> None:
-    """boxman up with the hooks of doc/hooks.md: pre_up, create, record, post_up."""
+    """Real up hooks/runner/receipts, with only provisioning and inventory faked."""
+    import logging
+    from types import SimpleNamespace
+
+    from boxman.config_cache import BoxmanCache
+    from boxman.exceptions import BoxmanError, ProvisionError
+    from boxman.manager import BoxmanManager
+
     if "up" not in argv:
         fail("fake boxman: unexpected " + " ".join(argv))
     conf = os.path.abspath(opt(argv, "--conf") or "conf.yml")
     cfg = _render_conf(conf)
     project = cfg["project"]
-    # the project's up lock, held to the end, as boxman holds it
-    import fcntl
-    lock = os.path.expanduser(f"~/.config/boxman/cache/locks/up-{project}.lock")
-    os.makedirs(os.path.dirname(lock), exist_ok=True)
-    lock_fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fail(f"HookError: another boxman up of project '{project}' is running (it holds {lock}); "
-             "this one changed nothing", 2)
-    run_id = world.get("boxman", {}).get("run_id_override") or uuid.uuid4().hex
-    env = dict(os.environ, BOXMAN_UP_RUN_ID=run_id, BOXMAN_UP_FORCE="1" if "--force" in argv else "0")
-    _run_hooks("pre_up", cfg, conf, env)
+    # This subprocess uses a real logger and no pytest fixtures. The actual
+    # hook implementation is the boundary under test, never a second copy.
+    manager = BoxmanManager.__new__(BoxmanManager)
+    manager.config, manager.config_path = cfg, conf
+    manager.logger = logging.getLogger("talos-fake-boxman")
+    manager.cache = BoxmanCache()
+    manager.app_config = {}
+    manager.runtime = opt(argv, "--runtime") or "local"
+    manager.project_inventory = lambda: _inventory(load(), project)
 
-    world = load()
-    up = world.setdefault("boxman", {})
-    up["calls"] = up.get("calls", 0) + 1
-    save(world)
-    before = _inventory(world, project)
-    if up.get("rc"):
-        fail("fake boxman: up failed", up["rc"])
-    workspace = os.path.expanduser(cfg["workspace"]["path"])
-    os.makedirs(workspace, exist_ok=True)
-    for name, dom in (up.get("creates") or {}).items():
-        world["domains"].setdefault(name, json.loads(json.dumps(dom)))
-        world["domains"][name]["state"] = "running"
-    for name, net in (up.get("networks") or {}).items():
-        world["networks"].setdefault(name, net)
-    for net, leases in (up.get("leases") or {}).items():
-        world.setdefault("leases", {})[net] = leases
-    save(world)
-    after = _inventory(world, project)
-    created = {k: {n: u for n, u in after[k].items() if before[k].get(n) != u} for k in after}
-    # a record that disagrees with libvirt: the driver must notice
-    for name, value in (up.get("record_tamper") or {}).items():
-        if name in created["domains"]:
-            created["domains"][name] = value
-        after["domains"][name] = value
-    status = "failed" if up.get("fail_after_create") else "succeeded"
-    record = {"boxman_up_record": 1, "project": up.get("record_project", project),
-              "run_id": up.get("record_run_id", run_id), "status": status,
-              "force": "--force" in argv, "finished_at": "2026-01-01T00:00:00Z",
-              "created": created, "present": after}
-    path = os.path.join(workspace, "boxman-up-record.json")
-    with open(path, "w") as fobj:
-        json.dump(record, fobj)
-    if up.get("fail_after_create"):
-        fail("fake boxman: up failed after creating the domains", 1)
-    _run_hooks("post_up", cfg, conf, dict(env, BOXMAN_UP_RECORD=path))
+    def body(args):
+        world = load()
+        up = world.setdefault("boxman", {})
+        up["calls"] = up.get("calls", 0) + 1
+        save(world)
+        if up.get("rc"):
+            raise ProvisionError("fake boxman: up failed")
+        os.makedirs(os.path.expanduser(cfg["workspace"]["path"]), exist_ok=True)
+        manager._provision_ran = True
+        for name, dom in (up.get("creates") or {}).items():
+            world["domains"].setdefault(name, json.loads(json.dumps(dom)))
+            world["domains"][name]["state"] = "running"
+        for name, net in (up.get("networks") or {}).items():
+            world["networks"].setdefault(name, net)
+        for net, leases in (up.get("leases") or {}).items():
+            world.setdefault("leases", {})[net] = leases
+        save(world)
+        if up.get("fail_after_create"):
+            raise ProvisionError("fake boxman: up failed after creating the domains")
+
+    write_record = manager.write_up_record
+
+    def tampered_record(*args, **kwargs):
+        path = write_record(*args, **kwargs)
+        if path is None:
+            return path
+        up = load().get("boxman", {})
+        with open(path) as stream:
+            record = json.load(stream)
+        for name, value in (up.get("record_tamper") or {}).items():
+            if name in record["created"]["domains"]:
+                record["created"]["domains"][name] = value
+            record["present"]["domains"][name] = value
+        record["project"] = up.get("record_project", record["project"])
+        record["run_id"] = up.get("record_run_id", record["run_id"])
+        with open(path, "w") as stream:
+            json.dump(record, stream)
+        return path
+
+    manager.write_up_record = tampered_record
+    try:
+        manager.up_with_hooks(SimpleNamespace(force="--force" in argv), body)
+    except BoxmanError as exc:
+        fail(str(exc), 2)
 
 
 # --------------------------------------------------------------------------- #
