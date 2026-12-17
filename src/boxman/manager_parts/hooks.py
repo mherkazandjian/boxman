@@ -1,30 +1,10 @@
-"""Lifecycle hooks for ``boxman up``: named tasks run before and after it.
+"""Host-side lifecycle tasks around ``boxman up``.
 
-A project may declare, beside its ``tasks:``::
-
-    hooks:
-      pre_up: [check-inputs]       # before up changes anything
-      post_up: [configure, smoke]  # after up brought everything up
-
-Each entry names a task of the same config. A hooked ``boxman up`` holds an
-exclusive lock on its project from the first hook to the last, so two of
-them never interleave. ``boxman up`` runs the
-``pre_up`` tasks, in order, before any side effect, and the ``post_up``
-tasks, in order, after an ``up`` that succeeded: a fresh provision, a start
-or resume of stopped VMs, or the "all VMs already running" path. A task that
-exits non-zero stops the run and makes ``up`` exit non-zero; later tasks do
-not run. With no ``hooks:`` key, ``up`` behaves exactly as before.
-
-Before the ``post_up`` tasks run, boxman writes a record of this ``up`` to
-``<workspace>/boxman-up-record.json`` (0600): the UUIDs of the project's
-libvirt domains and networks that this ``up`` created, and of all of them
-that are present afterwards. Only a provision run by this ``up`` creates:
-an ``up`` that found the project in place records nothing as created, even
-if resources appeared while it ran. A hook can take ownership of what
-boxman created from that record instead of trusting whatever it finds under
-the project's names. The record carries this run's id, which the hooks receive
-in ``BOXMAN_UP_RUN_ID``, so a record left by an earlier ``up`` is never
-mistaken for this one's. See doc/hooks.md.
+The CLI may prepare its runtime before entering the manager. A hooked up
+holds a per-user project lock, records UUID receipts, and acknowledges them
+only after all post_up tasks complete. Unconsumed receipts survive a retry
+only for resources whose UUID is unchanged. See doc/hooks.md for ordering,
+environment, interruption and recovery limits.
 """
 
 from __future__ import annotations
@@ -32,13 +12,16 @@ from __future__ import annotations
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import tempfile
 import uuid
 from typing import Any
 
+from boxman import config_cache
 from boxman.exceptions import ConfigError, HookError, ProvisionError
+from boxman.providers.libvirt.virsh_parse import parse_domain_listing
 from boxman.task_runner import TaskRunner
 
 #: the phases ``hooks:`` may name, in the order ``up`` runs them
@@ -53,6 +36,9 @@ UP_RECORD_VERSION = 1
 
 class HooksMixin:
     """``hooks:`` validation, hook execution and the ``up`` record."""
+
+    _networks_created: set[str] | None
+    _up_carried: dict[str, dict[str, str]]
 
     def validate_hooks_config(self) -> None:
         """Check ``hooks:`` before anything runs.
@@ -127,35 +113,40 @@ class HooksMixin:
         task's own ``workdir`` if it sets one, else in the directory of
         conf.yml (the workspace may not exist yet). ``post_up`` hooks get the
         workspace environment as ``boxman run`` does; ``pre_up`` hooks run
-        before anything exists, with the process environment only. Both get
+        before project provisioning, with the process environment only. Both get
         *env* and ``BOXMAN_HOOK=<phase>``.
 
         Raises:
-            HookError: a hook exited non-zero.
+            HookError: a hook exited non-zero or could not be launched.
         """
         names = self._hook_tasks(phase)
         if not names:
             return
         runner = TaskRunner(config=self.config)
         for name in names:
-            self.logger.info(f"{phase} hook: running task '{name}'")
-            rc = runner.run(
-                name,
-                extra_env=dict(env, BOXMAN_HOOK=phase),
-                cwd=self._config_dir(),
-                workspace_env=(phase != 'pre_up'),
-            )
+            self.logger.status(f"{phase} hook: running task '{name}'")
+            where = ("before provisioning or starting project resources"
+                     if phase == 'pre_up' else
+                     "after boxman up brought the infrastructure up; "
+                     "it stays as it is, and the next boxman up runs "
+                     "the post_up hooks again")
+            try:
+                rc = runner.run(
+                    name,
+                    extra_env=dict(env, BOXMAN_HOOK=phase),
+                    cwd=self._config_dir(),
+                    workspace_env=(phase != 'pre_up'),
+                    stoppable=True,
+                )
+            except (OSError, RuntimeError, ConfigError) as exc:
+                raise HookError(
+                    f"{phase} hook '{name}' could not be run: {exc}; "
+                    f"boxman up stopped {where}") from exc
             if rc != 0:
-                if phase == 'pre_up':
-                    where = "before boxman up changed anything"
-                else:
-                    where = ("after boxman up brought the infrastructure up; "
-                             "it stays as it is, and the next boxman up runs "
-                             "the post_up hooks again")
                 raise HookError(
                     f"{phase} hook '{name}' failed (exit {rc}); boxman up "
                     f"stopped {where}")
-            self.logger.info(f"{phase} hook: task '{name}' succeeded")
+            self.logger.status(f"{phase} hook: task '{name}' succeeded")
 
     # ---- the up record ------------------------------------------------------
     def _project_network_names(self) -> list[str]:
@@ -163,7 +154,7 @@ class HooksMixin:
         clusters declare."""
         names = []
         for cluster_name, cluster in self._vm_clusters.items():
-            if self.provider_type_for_cluster(cluster_name) != 'libvirt':
+            if not self._has_networks(cluster_name):
                 continue
             for network_name in (cluster.get('networks') or {}):
                 names.append(self.full_network_name(
@@ -187,10 +178,9 @@ class HooksMixin:
         inventory: dict[str, dict[str, str]] = {'domains': {}, 'networks': {}}
         if not self._has_libvirt_clusters():
             return inventory
-        from boxman.providers.libvirt.session import _listed_domains
         virsh = self._virsh()
         listing = virsh.execute('list', '--all', '--uuid', '--name', warn=True)
-        domains = _listed_domains(listing.stdout) if listing.ok else None
+        domains = parse_domain_listing(listing.stdout) if listing.ok else None
         if domains is None:
             raise ProvisionError(
                 "cannot record what boxman up created: the libvirt domain "
@@ -238,7 +228,7 @@ class HooksMixin:
         """The per-project lock every hooked ``up`` holds, in boxman's
         per-user cache: independent of the workspace, which may not exist."""
         cache = getattr(getattr(self, 'cache', None), 'cache_dir', None) \
-            or os.path.expanduser('~/.config/boxman/cache')
+            or os.path.expanduser(config_cache.DEFAULT_CACHE_DIR)
         project = str((self.config or {}).get('project') or 'unnamed')
         safe = ''.join(c if c.isalnum() or c in '._-' else '_' for c in project)
         return os.path.join(cache, 'locks', f'up-{safe}.lock')
@@ -247,19 +237,25 @@ class HooksMixin:
     def _up_lock(self):
         """Hold the project's up lock, or fail at once if another has it."""
         path = self.up_lock_path()
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = None
         try:
             try:
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise HookError(
                     f"another boxman up of project "
                     f"'{(self.config or {}).get('project')}' is running "
-                    f"(it holds {path}); this one changed nothing") from exc
+                    f"(it holds {path}); project provisioning has not started") from exc
+            except OSError as exc:
+                raise HookError(
+                    f"cannot take the up lock {path}: {exc}; "
+                    "project provisioning has not started") from exc
             yield
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
     def write_up_record(self, run_id: str, status: str, force: bool,
                         created: dict | None, present: dict | None) -> str | None:
@@ -284,7 +280,14 @@ class HooksMixin:
             'created': created,
             'present': present,
         }
-        fd, tmp = tempfile.mkstemp(prefix='.boxman-up-record.', dir=directory)
+        record['carried'] = getattr(self, '_up_carried', {'domains': {}, 'networks': {}})
+        self._write_up_json(path, record)
+        return path
+
+    @staticmethod
+    def _write_up_json(path: str, record: dict) -> None:
+        """Publish a private record atomically; failed writes keep the old one."""
+        fd, tmp = tempfile.mkstemp(prefix='.boxman-up-record.', dir=os.path.dirname(path))
         try:
             with os.fdopen(fd, 'w') as fobj:
                 os.fchmod(fobj.fileno(), 0o600)
@@ -299,29 +302,63 @@ class HooksMixin:
             except OSError:
                 pass
             raise
-        return path
+
+    def up_pending_path(self) -> str:
+        """A durable, unconsumed handoff, independent of workspace writes."""
+        scope = json.dumps(self._up_scope(), sort_keys=True).encode()
+        digest = hashlib.sha256(scope).hexdigest()[:20]
+        return self.up_lock_path() + f'.{digest}.pending.json'
+
+    def _up_scope(self) -> dict:
+        return {
+            'config': os.path.abspath(self.config_path) if self.config_path else self._config_dir(),
+            'runtime': self.runtime_instance.name,
+            'libvirt': self._libvirt_provider_config().get('uri') or 'qemu:///system',
+        }
+
+    def _read_up_pending(self) -> dict | None:
+        path = self.up_pending_path()
+        try:
+            with open(path) as stream:
+                record = json.load(stream)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise HookError(f"cannot read pending up record {path}: {exc}") from exc
+        if (not isinstance(record, dict) or record.get('boxman_up_record') != 1
+                or record.get('project') != self.config.get('project')
+                or record.get('scope') != self._up_scope()
+                or not record.get('post_up_pending')
+                or not isinstance(record.get('created'), dict)
+                or any(not isinstance(record['created'].get(kind), dict)
+                       for kind in ('domains', 'networks'))):
+            raise HookError(f"invalid pending up record {path}; inspect it before retrying")
+        return record
+
+    def _save_up_pending(self, run_id, status, force, created, present) -> None:
+        self._write_up_json(self.up_pending_path(), {
+            'boxman_up_record': UP_RECORD_VERSION, 'scope': self._up_scope(),
+            'project': self.config.get('project'), 'run_id': run_id,
+            'status': status, 'force': force, 'post_up_pending': True,
+            'created': created, 'present': present,
+        })
+
+    def _inventory_after_up(self) -> dict:
+        # A transient observation must not discard the only chance to record
+        # creation. Retry while this run still owns the project lock. Never
+        # infer UUIDs later from names if both reads failed.
+        try:
+            return self.project_inventory()
+        except ProvisionError as exc:
+            self.logger.warning(f"retrying the inventory after up: {exc}")
+            return self.project_inventory()
 
     def up_with_hooks(self, cli_args: Any, up_body) -> None:
-        """Run *up_body* (the hook-less ``up``) between the hooks.
+        """Run *up_body* between hooks while holding the per-project lock.
 
-        - no hooks configured: *up_body* alone, nothing else changes;
-        - otherwise the project's up lock is held from here to the end; a
-          second hooked ``up`` of the project fails at once, changing
-          nothing;
-        - ``pre_up`` hooks, in order, before *up_body* changes anything; a
-          failure stops here;
-        - with ``post_up`` hooks, the project's domain and network UUIDs are
-          read before and after *up_body*, and the difference -- what this
-          ``up`` created -- is written to the up record, with what is present.
-          Only a provision run by *up_body* creates: on a start, resume or
-          reconcile nothing is recorded as created;
-          If *up_body* fails, the record is written with status ``failed``
-          (best effort, never hiding the original error) and no ``post_up``
-          hook runs;
-        - the ``post_up`` hooks, in order, with ``BOXMAN_UP_RECORD``.
-
-        Every hook also gets ``BOXMAN_UP_RUN_ID`` (this run, also in the
-        record) and ``BOXMAN_UP_FORCE`` (``1`` when ``--force`` was given).
+        Without hooks, call the body alone. With post-hooks, persist the
+        observed creation UUIDs before dispatch and acknowledge them only
+        after the last hook succeeds. A failed body runs no post-hooks.
         """
         self.validate_hooks_config()
         if not self.has_hooks():
@@ -351,30 +388,66 @@ class HooksMixin:
     def _run_hooked_up(self, cli_args: Any, up_body) -> None:
         run_id = uuid.uuid4().hex
         force = bool(getattr(cli_args, 'force', False))
-        env = {'BOXMAN_UP_RUN_ID': run_id, 'BOXMAN_UP_FORCE': '1' if force else '0'}
+        has_post = bool(self._hook_tasks('post_up'))
+        pending = self._read_up_pending() if has_post else None
+        env = {
+            'BOXMAN_UP_RUN_ID': run_id, 'BOXMAN_UP_FORCE': '1' if force else '0',
+            'BOXMAN_CONF_DIR': self._config_dir(),
+            'BOXMAN_CONF_FILE': os.path.abspath(self.config_path) if self.config_path else '',
+            'BOXMAN_RUNTIME': self.runtime_instance.name,
+            'BOXMAN_PROJECT': str(self.config.get('project') or ''),
+            'BOXMAN_UP_RECORD': '',
+            'BOXMAN_UP_PENDING_RECORD': self.up_pending_path() if pending else '',
+        }
         self.run_hooks('pre_up', env)
-        if not self._hook_tasks('post_up'):
+        if not has_post:
             return up_body(cli_args)
         before = self.project_inventory()
         self._provision_ran = False
         self._networks_created = set()
+        self._up_carried = {'domains': {}, 'networks': {}}
+
+        def claims(after):
+            # Keep only receipts whose UUID survived both observations. A
+            # different resource under an old name is never carried forward.
+            previous = pending['created'] if pending else {'domains': {}, 'networks': {}}
+            self._up_carried = {
+                kind: {name: uid for name, uid in previous[kind].items()
+                       if before[kind].get(name) == uid and after[kind].get(name) == uid}
+                for kind in ('domains', 'networks')}
+            fresh = self._created_by_this_up(before, after)
+            return {kind: {**self._up_carried[kind], **fresh[kind]}
+                    for kind in ('domains', 'networks')}
+
         try:
             result = up_body(cli_args)
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             try:
-                after = self.project_inventory()
-                self.write_up_record(run_id, 'failed', force,
-                                     self._created_by_this_up(before, after), after)
+                after = self._inventory_after_up()
+                created = claims(after)
+                self._save_up_pending(run_id, 'failed', force, created, after)
+                self.write_up_record(run_id, 'failed', force, created, after)
             except Exception as exc:   # never hide why up failed
                 self.logger.warning(f"could not write the up record of a failed up: {exc}")
             raise
-        after = self.project_inventory()
-        path = self.write_up_record(
-            run_id, 'succeeded', force, self._created_by_this_up(before, after), after)
+        after = self._inventory_after_up()
+        created = claims(after)
+        try:
+            self._save_up_pending(run_id, 'succeeded', force, created, after)
+            path = self.write_up_record(run_id, 'succeeded', force, created, after)
+        except OSError as exc:
+            raise HookError(
+                f"cannot write the up record: {exc}; the infrastructure is up; "
+                "the next boxman up runs the post_up hooks again") from exc
         if path is None:
             raise HookError(
                 f"cannot hand the post_up hooks a record: {os.path.dirname(self.up_record_path())} "
                 "does not exist after boxman up")
         self.logger.info(f"up record written to {path}")
         self.run_hooks('post_up', dict(env, BOXMAN_UP_RECORD=path))
+        try:
+            os.unlink(self.up_pending_path())
+        except OSError as exc:
+            raise HookError(f"post_up hooks succeeded but cannot acknowledge {self.up_pending_path()}: "
+                            f"{exc}; hooks may run again") from exc
         return result

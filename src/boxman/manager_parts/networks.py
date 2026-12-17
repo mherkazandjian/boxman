@@ -216,6 +216,12 @@ class NetworksMixin:
                         allow_recreate=allow_recreate,
                         auto_accept=auto_accept)
 
+        # a hooked `up` records the networks it created (manager_parts/hooks.py)
+        created = getattr(self, '_networks_created', None)
+        if created is not None and not dry_run:
+            created.update(name for name, outcome in results.items()
+                           if outcome in ('created', 'recreated', 'partial'))
+
         # Isolation rules are host iptables state, not libvirt state, so they
         # do not survive a reboot or a manual flush while the network itself
         # autostarts happily without them. Re-assert them on every reconcile
@@ -227,11 +233,6 @@ class NetworksMixin:
             if outcome == 'failed':
                 results[full_name] = 'failed'
 
-        # a hooked `up` records the networks it created (manager_parts/hooks.py)
-        created = getattr(self, '_networks_created', None)
-        if created is not None and not dry_run:
-            created.update(name for name, outcome in results.items()
-                           if outcome in ('created', 'recreated', 'partial'))
         return results
 
     def _reconcile_network_isolation(

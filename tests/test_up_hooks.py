@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import stat
 from types import SimpleNamespace
 
@@ -18,7 +19,6 @@ import pytest
 
 from boxman.config_cache import BoxmanCache
 from boxman.exceptions import ConfigError, HookError, ProvisionError
-from boxman.manager import BoxmanManager
 from boxman.manager_parts.hooks import UP_RECORD_NAME
 
 pytestmark = pytest.mark.unit
@@ -192,7 +192,7 @@ def test_a_failing_pre_up_hook_stops_before_anything_changes(mgr):
              "b": {"command": 'echo b >> "$HOOK_LOG"'},
              "c": {"command": 'echo c >> "$HOOK_LOG"'}}
     m = mgr(hooks={"pre_up": ["a", "b"], "post_up": ["c"]}, tasks=tasks)
-    with pytest.raises(HookError, match="pre_up hook 'a' failed .exit 3.*before boxman up changed anything"):
+    with pytest.raises(HookError, match="pre_up hook 'a' failed .exit 3.*before provisioning or starting project resources"):
         m.up(_args())
     assert m.events == []
     assert _hook_lines(m) == ["a"]
@@ -339,39 +339,28 @@ def test_empty_hooks_never_validate_unrelated_tasks(mgr, hooks):
 
 
 # ---- the inventory behind the record ------------------------------------------------
-class _FakeVirsh:
-    def __init__(self, answers):
-        self.answers = answers
-        self.calls = []
-
-    def execute(self, *args, warn=False):
-        self.calls.append(args)
-        ok, out = self.answers.get(args[0], (True, ""))
-        if callable(out):
-            ok, out = out(args)
-        return SimpleNamespace(ok=ok, stdout=out, stderr="" if ok else "virsh failed")
+def _inventory_mgr(tmp_path, fake_shell, answers):
+    from conftest import make_bare_manager
+    m = make_bare_manager(_config(tmp_path))
+    m.app_config = {}
+    m.runtime = "local"
+    for verb, (ok, out) in answers.items():
+        fake_shell.on("virsh", verb, stdout=out, code=0 if ok else 1,
+                      stderr="" if ok else "virsh failed")
+    return m, fake_shell
 
 
-def _inventory_mgr(tmp_path, answers):
-    m = BoxmanManager.__new__(BoxmanManager)
-    m.config = _config(tmp_path)
-    m.logger = logging.getLogger("test-up-hooks")
-    fake = _FakeVirsh(answers)
-    m._virsh = lambda: fake
-    return m, fake
-
-
-def test_the_inventory_holds_only_the_projects_resources(tmp_path):
+def test_the_inventory_holds_only_the_projects_resources(tmp_path, fake_shell):
     u1, ux = "0d381ade-3d0e-4868-92f9-acc00ca7595a", "8bcbdcb4-0679-4267-96ea-c08bcea48b06"
     listing = f"{u1} {D1}\n{ux} bprj__other__bprj_c1_vm1\n"
-    m, fake = _inventory_mgr(tmp_path, {
+    m, fake = _inventory_mgr(tmp_path, fake_shell, {
         "list": (True, listing),
         "net-list": (True, f"default\n{N1}\nbprj__other__bprj__clstr__c1__clstr__net1\n"),
         "net-uuid": (True, "net-uuid-1\n"),
     })
     assert m.project_inventory() == {"domains": {D1: u1}, "networks": {N1: "net-uuid-1"}}
-    assert ("net-uuid", N1) in fake.calls
-    assert not [c for c in fake.calls if c[0] == "net-uuid" and c[1] != N1]
+    assert len(fake.runs("virsh", "net-uuid")) == 1
+    assert N1 in fake.ran("virsh", "net-uuid").argv
 
 
 @pytest.mark.parametrize("answers,message", [
@@ -380,8 +369,8 @@ def test_the_inventory_holds_only_the_projects_resources(tmp_path):
     ({"list": (True, ""), "net-list": (False, "")}, "network list could not be read"),
     ({"list": (True, ""), "net-list": (True, f"{N1}\n"), "net-uuid": (False, "")}, f"uuid of network {N1}"),
 ])
-def test_an_unreadable_inventory_is_an_error_not_an_empty_one(tmp_path, answers, message):
-    m, _ = _inventory_mgr(tmp_path, answers)
+def test_an_unreadable_inventory_is_an_error_not_an_empty_one(tmp_path, fake_shell, answers, message):
+    m, _ = _inventory_mgr(tmp_path, fake_shell, answers)
     with pytest.raises(ProvisionError, match=message):
         m.project_inventory()
 
@@ -480,7 +469,7 @@ def _running_project(m, plan_action, define_outcome="created"):
     (m.record.parent).mkdir(parents=True)
 
 
-@pytest.mark.parametrize("outcome", ["created"])
+@pytest.mark.parametrize("outcome", ["created", "recreated", "partial"])
 def test_a_network_this_up_defined_on_the_running_path_is_recorded_as_created(mgr, outcome):
     """reconcile_networks created it, so this up made it."""
     before = {"domains": {D1: "uuid-1", D2: "uuid-2"}, "networks": {}}
@@ -556,13 +545,14 @@ note("returned")
 
 
 @pytest.mark.parametrize("phase", ["pre_up", "post_up"])
-def test_a_ctrl_c_during_a_hook_stops_the_hook_and_boxman_up(tmp_path, phase):
+@pytest.mark.parametrize("how", ["terminal", "alone", "sigterm", ("alone", signal.SIGHUP)])
+@pytest.mark.parametrize("compound", [False, True])
+def test_a_ctrl_c_during_a_hook_stops_the_hook_and_boxman_up(tmp_path, phase, how, compound):
     """A Ctrl-C at the terminal while a hook runs (#302): the hook has the
     terminal's SIGINT and is stopped, boxman up ends by SIGINT there, the
     hooks after it and, during pre_up, up itself never run, and the
     project's up lock is free again, held by no hook left behind."""
     import fcntl
-    import signal
 
     from tests.test_utils_shell import (
         _TRAPS_SIGINT,
@@ -575,10 +565,11 @@ def test_a_ctrl_c_during_a_hook_stops_the_hook_and_boxman_up(tmp_path, phase):
     up = tmp_path / "up"
     try:
         out, err, code = _interrupt(
-            tmp_path, _HOOKED_UP_IN_A_CHILD, [tmp_path, phase, _program(_TRAPS_SIGINT, up)],
-            [up], how="terminal")
+            tmp_path, _HOOKED_UP_IN_A_CHILD, [tmp_path, phase, _program(_TRAPS_SIGINT, up) + ("; true" if compound else "")],
+            [up], how=how)
         assert code == -signal.SIGINT, err
         assert (tmp_path / "up.stopping").exists()
+        assert (tmp_path / "up.sigint").exists()
         assert _gone_within(up, 5)
     finally:
         # a hook a failing run left behind would sleep on for a minute
@@ -598,3 +589,244 @@ def test_a_ctrl_c_during_a_hook_stops_the_hook_and_boxman_up(tmp_path, phase):
     lock = out.split("lock ", 1)[1].split()[0]
     with open(lock, "rb+") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+# Review 1/10 and Dec 12: exercise the CLI's actual error boundary.
+def _through_main(monkeypatch, m):
+    from boxman.scripts import app
+    from conftest import _run_cli
+    monkeypatch.setattr(app, "_main", lambda: m.up(_args()))
+    return _run_cli(["up"])
+
+
+@pytest.mark.parametrize("phase,problem", [
+    ("pre_up", "workdir"), ("post_up", "workdir"),
+    ("post_up", "missing-env"), ("post_up", "bad-env"),
+    ("pre_up", "exit"), ("post_up", "exit"),
+])
+def test_hook_launch_and_env_errors_leave_main_as_exit_2(mgr, tmp_path, monkeypatch, caplog, phase, problem):
+    task = {"command": "exit 7" if problem == "exit" else "true"}
+    if problem == "workdir":
+        task["workdir"] = str(tmp_path / "absent")
+    m = mgr(hooks={phase: ["a"]}, tasks={"a": task})
+    if problem.endswith("env"):
+        env_file = tmp_path / "hook.env"
+        if problem == "bad-env":
+            env_file.write_text("return 7\n")
+        m.config["workspace"]["env_file"] = str(env_file)
+    assert _through_main(monkeypatch, m) == 2
+    assert f"{phase} hook 'a'" in caplog.text
+    assert "Traceback" not in caplog.text
+    assert ("up" in m.events) == (phase == "post_up")
+
+
+@pytest.mark.parametrize("site", ["mkdir", "open", "flock"])
+def test_an_unwritable_up_lock_is_one_cli_error(mgr, monkeypatch, caplog, site):
+    from boxman.manager_parts import hooks
+    m = mgr(hooks={"pre_up": ["a"]})
+    target, name = (hooks.fcntl, "flock") if site == "flock" else (hooks.os, "makedirs" if site == "mkdir" else "open")
+    def fail(*args, **kwargs):
+        raise PermissionError("read-only cache")
+    monkeypatch.setattr(target, name, fail)
+    assert _through_main(monkeypatch, m) == 2
+    assert "cannot take the up lock" in caplog.text
+    assert not m.events and not m.log.exists()
+
+
+def test_a_record_write_failure_is_exit_2_after_up_and_before_hooks(mgr, monkeypatch, caplog):
+    m = mgr(hooks={"post_up": ["c"]})
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(m, "write_up_record", fail)
+    assert _through_main(monkeypatch, m) == 2
+    assert "the infrastructure is up" in caplog.text
+    assert "next boxman up" in caplog.text
+    assert "up" in m.events and not m.log.exists()
+
+
+def test_no_hooks_never_takes_an_up_lock(mgr, monkeypatch):
+    m = mgr()
+    monkeypatch.setattr(m, "_up_lock", lambda: pytest.fail("hookless up took a lock"))
+    m.up(_args())
+    assert not os.path.exists(m.up_lock_path())
+
+
+def test_different_projects_do_not_share_an_up_lock(mgr):
+    m = mgr(hooks={"pre_up": ["a"]})
+    with m._up_lock():
+        other = mgr(hooks={"pre_up": ["a"]})
+        other.config["project"] = "different-project"
+        assert other.up_lock_path() != m.up_lock_path()
+        other.up(_args())
+
+
+@pytest.mark.parametrize("workdir", [123, [], {}])
+def test_a_hook_workdir_must_be_a_string(mgr, workdir):
+    m = mgr(hooks={"pre_up": ["a"]}, tasks={"a": {"command": "true", "workdir": workdir}})
+    with pytest.raises(ConfigError, match="workdir.*not a path"):
+        m.up(_args())
+    assert not m.events
+
+
+def test_a_successful_up_without_a_record_directory_stops_before_post_up(mgr, tmp_path):
+    m = mgr(hooks={"post_up": ["c"]})
+    m.config["workspace"]["path"] = str(tmp_path / "never-created")
+    with pytest.raises(HookError, match="cannot hand the post_up hooks a record"):
+        m.up(_args())
+    assert not m.log.exists()
+
+
+def test_without_a_workspace_the_record_is_beside_conf_not_the_callers_cwd(mgr, tmp_path, monkeypatch):
+    m = mgr(hooks={"post_up": ["c"]})
+    m.config.pop("workspace")
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    m.up(_args())
+    assert (tmp_path / "project" / UP_RECORD_NAME).is_file()
+    assert not (caller / UP_RECORD_NAME).exists()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("other failure"), KeyboardInterrupt()])
+def test_a_non_provision_error_also_records_failed_up(mgr, error):
+    m = mgr(hooks={"post_up": ["c"]}, up_error=error)
+    with pytest.raises(type(error)):
+        m.up(_args())
+    record = json.loads(m.record.read_text())
+    assert record["status"] == "failed" and record["created"] == CREATED
+    assert not m.log.exists()
+
+
+@pytest.mark.parametrize("phase", ["pre_up", "post_up"])
+def test_hook_context_beats_inherited_and_workspace_values(mgr, tmp_path, monkeypatch, phase):
+    keys = ["BOXMAN_CONF_DIR", "BOXMAN_CONF_FILE", "BOXMAN_HOOK", "BOXMAN_RUNTIME", "BOXMAN_PROJECT"]
+    for key in keys:
+        monkeypatch.setenv(key, "stale")
+    task = {"command": 'printf "%s\\n" ' + " ".join('"${' + k + '}"' for k in keys) + ' >> "$HOOK_LOG"'}
+    m = mgr(hooks={phase: ["a"]}, tasks={"a": task})
+    env_file = tmp_path / "ws.env"
+    env_file.write_text("\n".join(f"{key}=also-stale" for key in keys))
+    m.config["workspace"]["env_file"] = str(env_file)
+    m.up(_args())
+    assert _hook_lines(m) == [str(tmp_path / "project"), m.config_path, phase, "local", PROJECT]
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_an_empty_hook_workdir_uses_the_config_directory(mgr, tmp_path, value):
+    m = mgr(hooks={"pre_up": ["a"]}, tasks={"a": {"command": 'pwd >> "$HOOK_LOG"', "workdir": value}})
+    m.up(_args())
+    assert _hook_lines(m) == [str(tmp_path / "project")]
+
+
+def test_env_logging_names_variables_without_printing_values(mgr, tmp_path, caplog):
+    m = mgr(hooks={"post_up": ["c"]})
+    env_file = tmp_path / "ws.env"
+    env_file.write_text("WS_SECRET=never-show-this-value\n")
+    m.config["workspace"]["env_file"] = str(env_file)
+    with caplog.at_level(logging.INFO, logger="boxman"):
+        m.up(_args())
+    assert "WS_SECRET" in caplog.text
+    assert "never-show-this-value" not in caplog.text
+
+# Review 2: UUID receipts remain claimable until all post_up hooks complete.
+def test_a_failed_post_up_handoff_survives_a_new_manager_and_is_consumed_once(mgr):
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    pending = first.up_pending_path()
+    assert stat.S_IMODE(os.stat(pending).st_mode) == 0o600
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    retry.up(_args())
+    record = json.loads(retry.record.read_text())
+    assert record["created"] == CREATED and record["carried"] == CREATED
+    assert not os.path.exists(pending)
+    again = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    again.up(_args())
+    assert json.loads(again.record.read_text())["created"] == EMPTY
+
+
+def test_a_pending_handoff_never_claims_a_replacement_uuid(mgr):
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    changed = {"domains": {D1: "replacement", D2: "uuid-2"}, "networks": CREATED["networks"]}
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(changed, changed), provisions=False)
+    retry.up(_args())
+    record = json.loads(retry.record.read_text())
+    assert D1 not in record["created"]["domains"]
+    assert record["created"]["domains"] == {D2: "uuid-2"}
+
+
+def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt(mgr):
+    m = mgr(hooks={"post_up": ["c"]})
+    reads = iter([EMPTY, ProvisionError("temporary inventory failure"), CREATED])
+    def inventory():
+        value = next(reads)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    m.project_inventory = inventory
+    m.up(_args())
+    assert json.loads(m.record.read_text())["created"] == CREATED
+    assert _hook_lines(m)
+
+
+def test_a_workspace_write_failure_keeps_the_receipt_for_a_retry(mgr, monkeypatch):
+    first = mgr(hooks={"post_up": ["c"]})
+    def fail(*args, **kwargs):
+        raise OSError("workspace quota")
+    monkeypatch.setattr(first, "write_up_record", fail)
+    with pytest.raises(HookError, match="infrastructure is up"):
+        first.up(_args())
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    retry.up(_args())
+    assert json.loads(retry.record.read_text())["created"] == CREATED
+
+
+def test_pre_up_gets_the_pending_receipt_before_a_retry_changes_anything(mgr):
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    retry = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]},
+                tasks={"a": {"command": 'test -f "$BOXMAN_UP_PENDING_RECORD" || exit 9'},
+                       "c": {"command": "true"}},
+                inventories=(CREATED, CREATED), provisions=False)
+    retry.up(_args())
+
+
+def test_an_unreadable_pending_receipt_stops_before_hooks(mgr):
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    with open(first.up_pending_path(), "w") as stream:
+        stream.write("not json")
+    retry = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
+    with pytest.raises(HookError, match="cannot read pending up record"):
+        retry.up(_args())
+    assert not retry.events
+
+
+def test_inventory_does_not_query_networks_of_a_provider_without_network_capability(tmp_path, fake_shell):
+    m, fake = _inventory_mgr(tmp_path, fake_shell, {
+        "list": (True, ""), "net-list": (True, f"{N1}\nnot-a-libvirt-net\n"),
+        "net-uuid": (True, "net-uuid-1\n")})
+    m.config["version"] = "2.0"
+    m.config["clusters"]["containers"] = {
+        "provider": "docker-compose", "networks": {"not-a-libvirt-net": {}}, "vms": {}}
+    assert m.project_inventory()["networks"] == {N1: "net-uuid-1"}
+    assert len(fake.runs("virsh", "net-uuid")) == 1
+
+
+def test_a_created_network_is_recorded_even_when_its_isolation_fails(mgr):
+    before = {"domains": CREATED["domains"], "networks": {}}
+    m = mgr(hooks={"post_up": ["c"]}, inventories=(before, CREATED), provisions=False)
+    _running_project(m, "create")
+    m._reconcile_network_isolation = lambda **kwargs: {N1: "failed"}
+    def fail(results):
+        assert results[N1] == "failed"
+        raise ProvisionError("isolation failed")
+    m.raise_on_network_failures = fail
+    with pytest.raises(ProvisionError, match="isolation failed"):
+        m.up(_args())
+    record = json.loads(m.record.read_text())
+    assert record["status"] == "failed"
+    assert record["created"]["networks"] == CREATED["networks"]

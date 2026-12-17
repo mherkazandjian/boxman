@@ -68,6 +68,7 @@ from .virsh_parse import (
     parse_domifaddr,
     parse_domiflist,
 )
+from .virsh_parse import parse_domain_listing as _listed_domains
 
 #: what :func:`_absence_probe` prints once it has established that a path
 #: has no directory entry at all
@@ -141,29 +142,6 @@ class _NamedOnce:
 _NAMED = _NamedOnce()
 
 
-#: a domain's UUID, as ``virsh list --uuid`` prints it
-_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
-                   re.IGNORECASE)
-
-
-def _listed_domains(output: str) -> list[tuple[str, str]] | None:
-    """
-    The ``(name, uuid)`` of every domain ``virsh list --uuid --name``
-    printed in *output* — one ``<uuid> <name>`` line each, and a blank
-    line to end them on libvirt 10; blanks around a name are not part of
-    it — in the order listed, the UUID in lower case; ``None`` when a line
-    is not one.
-    """
-    listed = []
-    for line in output.splitlines():
-        uid, _, name = line.strip().partition(" ")
-        if not uid:
-            continue
-        name = name.strip()
-        if not _UUID.fullmatch(uid) or not name:
-            return None
-        listed.append((name, uid.lower()))
-    return listed
 
 
 class _DomainGoneError(Exception):
