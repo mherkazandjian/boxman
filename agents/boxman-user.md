@@ -299,12 +299,15 @@ reconciliation. Hooks run on the host in the task's nonempty `workdir`, or
 conf.yml's directory. Pre-hooks use the process environment; post-hooks also
 load the workspace env. The Docker runtime may already have prepared its
 container/workdirs before the first hook. Hooks have no execution timeout.
+Their stdin is `/dev/null`; commands needing input must supply a pipe or
+redirection. An explicit relative `workdir` uses boxman's starting directory.
 A per-user project lock lasts through hook cleanup on Ctrl-C/SIGTERM/SIGHUP.
 
 Hooks get authoritative `BOXMAN_CONF_DIR`, `BOXMAN_CONF_FILE`,
 `BOXMAN_PROJECT`, `BOXMAN_RUNTIME`, `BOXMAN_HOOK`, `BOXMAN_UP_RUN_ID`,
 `BOXMAN_UP_FORCE`, `BOXMAN_UP_RECORD` (post only) and
-`BOXMAN_UP_PENDING_RECORD` (an unfinished earlier handoff, if any). Shell
+`BOXMAN_UP_PENDING_RECORD` (pre-hooks only: an unfinished earlier handoff,
+if any; empty for post-hooks). Shell
 `${NAME}` works alongside task `{name}` placeholders. The mode-0600 up
 record is in the workspace, or beside conf.yml when no workspace is set.
 Check its project/run ID and UUIDs before taking ownership. Unconsumed

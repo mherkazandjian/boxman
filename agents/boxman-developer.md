@@ -817,12 +817,15 @@ old body directly. Keep Talos logic in its box. Hook launch/env and lock/record
 I/O errors become `HookError`, preserving the phase and whether resources
 are already up. Do not catch a stop without re-raising it. The CLI may prepare
 the Docker runtime before the manager runs a pre-hook; hooks run on the host.
+The stoppable hook path supplies stdin EOF through `/dev/null`; task pipes
+and redirections can still supply input. `BOXMAN_UP_PENDING_RECORD` is only
+for pre-hooks; post-hooks use the current `BOXMAN_UP_RECORD`.
 
 The pending receipt is private, atomic and scoped to the config and effective
 runtime/libvirt URI. It is acknowledged only after all post-hooks succeed.
 Carry UUIDs only when both inventories match; record network creation before
 an isolation failure can replace its outcome. No inventory or storage error
-is evidence of absence. The post-up inventory is retried once; persistent
+is evidence of absence. The post-up inventory is retried once after two seconds; persistent
 failure still requires operator inspection, never adoption by name.
 
 `tests/test_up_hooks.py` covers the real CLI error boundary, signal cleanup,
