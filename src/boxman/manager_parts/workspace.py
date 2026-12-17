@@ -602,7 +602,9 @@ class WorkspaceMixin:
         ``up`` on a project already there: write each workspace and cluster
         file (the env file, ``ansible.cfg``, the inventories, the declared
         ``files:``) that is missing, and leave every one there as it is. Not
-        the key pair, which the VMs trust: one missing is named in a warning.
+        the key pair, which the VMs trust: one missing is named in a warning,
+        which points at ``update``, the verb that makes a new one and adds it
+        to the VMs.
         """
         self.provision_files(missing_only=True)
         ws_path = self.config.get('workspace', {}).get('path', '')
@@ -612,8 +614,8 @@ class WorkspaceMixin:
                 for cluster in self._vm_clusters.values()}):
             if not os.path.exists(key):
                 self.logger.warning(
-                    f"the ssh key pair {key} is missing; the VMs trust the "
-                    f"one it replaced, restore it")
+                    f"the ssh key pair {key} is missing; restore it, or run "
+                    f"'boxman update' to make a new one and add it to the VMs")
 
     def deprovision_files(self, scan=None) -> None:
         """

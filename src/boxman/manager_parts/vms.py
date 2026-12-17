@@ -2342,7 +2342,8 @@ class VMsMixin:
             # `fresh`: whatever the ssh config says about their aliases
             # belongs to a domain that no longer exists.
             try:
-                self.setup_ssh_access(fresh=new_vm_names)
+                self.setup_ssh_access(fresh=new_vm_names,
+                                      hold_untrusted_pairs=True)
             except SSHAccessError as exc:
                 update_failures.extend(exc.failures)
             self.connect_info()

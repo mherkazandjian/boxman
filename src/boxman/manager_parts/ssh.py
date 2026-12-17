@@ -710,7 +710,41 @@ class SSHMixin:
         return (f"{notice} `boxman up` brings it up and refreshes the entry; "
                 f"`boxman update` refreshes it once it runs.")
 
-    def generate_ssh_keys(self) -> bool:
+    def _pairs_some_vm_never_gets(self) -> set[str]:
+        """
+        ``update``'s check before it makes a key pair that is missing: one
+        that a VM sharing it could never be given -- a Windows VM, whose key
+        came from its answer ISO, or one of a cluster without an
+        ``admin_pass``, to which boxman adds no key -- is not made: a warning
+        names it and those VMs, as ``up`` names a missing pair. A VM that is
+        not running does not count: a later ``update`` adds the key once it
+        runs.
+
+        Returns:
+            The paths of the private keys held back.
+        """
+        ws_path = self.config.get('workspace', {}).get('path', '')
+        missed: dict[str, list[str]] = {}
+        for cluster_name, cluster in self._vm_clusters.items():
+            key = os.path.join(os.path.expanduser(ws_path or cluster['workdir']),
+                               cluster.get('admin_key_name', 'id_ed25519_boxman'))
+            if os.path.exists(key):
+                continue
+            for vm_name, vm_info in cluster['vms'].items():
+                why = ("Windows: its key came from its answer ISO"
+                       if self.is_windows(vm_info) else
+                       "its cluster has no admin_pass"
+                       if _no_password(cluster.get('admin_pass')) else None)
+                if why:
+                    missed.setdefault(key, []).append(
+                        f"{cluster_name}/{vm_name} ({why})")
+        for key, labels in sorted(missed.items()):
+            self.logger.warning(
+                f"the ssh key pair {key} is missing, and boxman makes no new "
+                f"one: {', '.join(labels)} could never be given it; restore it")
+        return set(missed)
+
+    def generate_ssh_keys(self, skip=()) -> bool:
         """
         Generate SSH keys for connecting to VMs.
 
@@ -721,6 +755,10 @@ class SSHMixin:
         ssh config names the private key as the IdentityFile, and only a
         host problem stops ssh-keygen here -- a missing binary, a directory
         that cannot be written, a full disk -- never a configuration.
+
+        Args:
+            skip: the private keys of pairs not to make (``update``'s
+                :meth:`_pairs_some_vm_never_gets`).
 
         Returns:
             bool: True if successful, False otherwise
@@ -734,6 +772,8 @@ class SSHMixin:
 
             admin_priv_key = os.path.join(base_path, admin_key_name)
             admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            if admin_priv_key in skip:
+                continue
 
             # create directory if it doesn't exist -- the ssh config is
             # written there too. A directory that cannot be created used to
@@ -840,7 +880,7 @@ class SSHMixin:
 
     def _push_ssh_keys(self,
                        vm_states: dict[str, str] | None = None,
-                       unreachable=()) -> list[str]:
+                       unreachable=(), held=()) -> list[str]:
         """
         Add the cluster admin key to every VM boxman expects to reach.
 
@@ -874,6 +914,9 @@ class SSHMixin:
             vm_states: full VM name -> state, as for write_ssh_config. None
                 treats every VM as running.
             unreachable: full names of the VMs not expected to answer.
+            held: the private keys of pairs ``update`` did not make
+                (:meth:`_pairs_some_vm_never_gets`, which named them):
+                their clusters are left out.
 
         Returns:
             One line per problem, naming the VMs boxman expected to reach
@@ -889,6 +932,8 @@ class SSHMixin:
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
             admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
             admin_user = cluster.get('admin_user', 'admin')
+            if os.path.join(base_path, admin_key_name) in held:
+                continue
 
             targets = []
             left_out = []
@@ -1132,7 +1177,8 @@ class SSHMixin:
             self.logger.error(f"ssh connection failed for {hostname}: {result.stderr.strip()}")
             return False
 
-    def setup_ssh_access(self, fresh=(), unreachable=()) -> bool:
+    def setup_ssh_access(self, fresh=(), unreachable=(),
+                         hold_untrusted_pairs=False) -> bool:
         """
         Set up SSH access to all VMs.
 
@@ -1189,7 +1235,10 @@ class SSHMixin:
                     f"the global authorized keys of cluster {cluster_name} "
                     f"could not be written to {global_keys_path}: {reason}")
 
-        if not self.generate_ssh_keys():
+        # update's: a missing pair some VM could never be given is not made
+        held = (self._pairs_some_vm_never_gets() if hold_untrusted_pairs
+                else set())
+        if not self.generate_ssh_keys(skip=held):
             self.logger.error("failed to generate ssh keys")
             failures.append(
                 "the admin ssh key pair could not be generated, see the "
@@ -1205,7 +1254,7 @@ class SSHMixin:
         unreachable = (set(unreachable)
                        | set(getattr(self, '_reattach_failed_vms', ())))
         failures.extend(self._push_ssh_keys(
-            vm_states=vm_states, unreachable=unreachable))
+            vm_states=vm_states, unreachable=unreachable, held=held))
 
         if failures:
             raise SSHAccessError(failures)

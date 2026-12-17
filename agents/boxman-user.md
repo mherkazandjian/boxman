@@ -506,8 +506,15 @@ read the generated `ssh_config`.
   `files:`) and leaves every one that is there as it is; one it cannot write
   is named (`could not write the missing file <path>: <reason>`) and `up`
   goes on. Not the key pair, which the VMs trust: a missing one is named,
-  `the ssh key pair <path> is missing; the VMs trust the one it replaced,
-  restore it`.
+  `the ssh key pair <path> is missing; restore it, or run 'boxman update' to
+  make a new one and add it to the VMs`.
+- **A missing key pair and `update`:** `update` makes a new one and adds it
+  to every VM that is running; a stopped one gets it from a later `update`,
+  once it runs (`up` adds no key). It makes none when a VM sharing the pair
+  could never be given it (a Windows VM, whose key came from its answer ISO,
+  or a cluster without `admin_pass`):
+  `the ssh key pair <path> is missing, and boxman makes no new one: <vm>
+  (<why>) could never be given it; restore it`.
 - **A VM that is not running keeps its `ssh_config` block** with the address
   from the previous file, marked `# boxman: <vm> was not running (<state>) …
   from an earlier run`. Only a block exactly as boxman wrote it is reused.

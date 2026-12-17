@@ -3,12 +3,11 @@ Workspace files and the user's own files, through ``main()``.
 
 The host is a fake whose domains and networks are kept in a file under a lock
 (the workers boxman forks share it): ``virt-clone`` and ``net-define`` add,
-``undefine`` and ``net-undefine`` remove, ``start`` runs a domain, and
-``ssh-keygen`` writes a key pair. ``provision`` and ``update`` run to their
-ends but for the ssh key copy into the VM, which the fake host does not answer
-(exit 2: "ssh key not added"); ``up``, ``deprovision --cleanup`` and
-``destroy`` run to their ends (exit 0). Every file is a real one under
-``tmp_path``, and an env file is really sourced by bash.
+``undefine`` and ``net-undefine`` remove, ``start`` runs a domain,
+``ssh-keygen`` writes a key pair of its own and ``ssh-copy-id`` adds its
+public half to the VM, whose login then works with that pair only. Every verb
+runs to its end. Every file is a real one under ``tmp_path``, and an env file
+is really sourced by bash.
 """
 
 from __future__ import annotations
@@ -48,11 +47,17 @@ MINE = "# mine\nexport MINE=1\n"
 
 
 class Host:
-    """The fake host's domains and networks, in *path*."""
+    """The fake host's domains and networks, in *path*; the public keys the
+    VM authorizes (``ssh-copy-id``), and a login that works with *key* only
+    while the VM authorizes its public half."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = str(path)
-        self.save({"domains": {}, "networks": []})
+    def __init__(self, path: Path, key: Path) -> None:
+        self.path, self.key = str(path), key
+        self.save({"domains": {}, "networks": [], "authorized": []})
+
+    def trusts_the_pair(self) -> bool:
+        pub = self.key.with_name(self.key.name + ".pub")
+        return pub.is_file() and pub.read_text().strip() in self.state()["authorized"]
 
     def state(self) -> dict:
         with open(self.path) as f:
@@ -88,9 +93,20 @@ class Host:
         if progs[0] == "ssh-keygen" and "-f" in argv:
             key = Path(argv[argv.index("-f") + 1])
             key.write_text("a private key\n")
+            # each pair a key of its own, as ssh-keygen makes them
             key.with_name(key.name + ".pub").write_text(
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake boxman\n")
+                f"ssh-ed25519 AAAAC3Nza{os.urandom(6).hex()} boxman\n")
             return None
+        if progs[0] == "sshpass" and "ssh-copy-id" in argv:
+            s["authorized"].append(
+                Path(argv[argv.index("-i") + 1]).read_text().strip())
+            self.save(s)
+            return None
+        if progs[0] == "ssh" and argv[-1] == "hostname":
+            if not self.trusts_the_pair():
+                return Answer(stderr="Permission denied (publickey).\n",
+                              code=255)
+            return "vm01\n"
         if "virt-clone" in progs:
             # its flags come as --name=<name>
             name = next(a.split("=", 1)[1] for a in argv
@@ -238,7 +254,7 @@ def project(tmp_path, monkeypatch, fake_shell):
     monkeypatch.setattr(time, "sleep", lambda *_: None)
     monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
     monkeypatch.chdir(tmp_path)
-    host = Host(tmp_path / "host.json")
+    host = Host(tmp_path / "host.json", tmp_path / "ws" / "id_ed25519_boxman")
     fake_shell.on(when=lambda call: True, does=host.answer)
     (tmp_path / "boxman.yml").write_text("runtime: local\n")
     return Project(tmp_path, host, fake_shell)
@@ -264,7 +280,7 @@ class TestKeptByKey:
         env.write_text(MINE)
         cfg.write_text("[defaults]\nforks = 3\n")
 
-        assert project.cli("provision") == 2      # the fake host's key copy
+        assert project.cli("provision") == 0
 
         assert env.read_text() == MINE
         assert cfg.read_text() == "[defaults]\nforks = 3\n"
@@ -303,12 +319,11 @@ def _errors(captured_logs) -> list[str]:
             if r.levelno >= logging.ERROR]
 
 
-#: verb -> (from a provisioned project with its VM running, its exit code
-#: on the fake host: 2 for the ssh key copy it does not answer)
+#: verb -> (from a provisioned project with its VM running, its exit code)
 VERBS = {
-    "provision": (False, 2),
+    "provision": (False, 0),
     "up": (True, 0),
-    "update -y": (True, 2),
+    "update -y": (True, 0),
     "deprovision --cleanup": (True, 0),
     "destroy -y": (True, 0),
 }
@@ -493,8 +508,8 @@ class TestUpWritesWhatIsMissing:
 
         assert not key.exists()
         assert [w for w in _warnings(captured_logs) if "key pair" in w] == [
-            f"the ssh key pair {key} is missing; the VMs trust the one it "
-            f"replaced, restore it"]
+            f"the ssh key pair {key} is missing; restore it, or run 'boxman "
+            f"update' to make a new one and add it to the VMs"]
 
     def test_one_it_cannot_write_is_named(self, project, captured_logs):
         """A missing file that cannot be written (its folder is now a file)
@@ -658,3 +673,105 @@ class TestAnsibleSshArgs:
         env = project.task_env()
 
         assert env["ANSIBLE_SSH_ARGS"] == "-o ForwardAgent=yes -F ssh_config"
+
+
+
+# ---------------------------------------------------------------------------
+# update and a missing key pair: made only when every VM can be given it
+# ---------------------------------------------------------------------------
+
+class TestUpdateAndAMissingKeyPair:
+    """``up`` names a missing pair and points at ``update``. ``update`` makes
+    a new one and adds it to the VMs, a stopped one once it runs (a later
+    ``update``); not when a VM sharing it could never be given it."""
+
+    def _lose_the_pair(self, project):
+        key = project.ws / "id_ed25519_boxman"
+        key.unlink()
+        key.with_name(key.name + ".pub").unlink()
+        return key
+
+    def test_a_running_vm_is_given_the_new_one(self, project):
+        project.provisioned()
+        key = self._lose_the_pair(project)
+
+        assert project.cli("update", "-y") == 0
+
+        assert key.is_file()
+        assert project.host.trusts_the_pair()
+
+    def test_a_stopped_vm_is_given_it_by_a_later_update(self, project):
+        project.provisioned()
+        state = project.host.state()
+        state["domains"][DOMAIN] = "shut off"
+        project.host.save(state)
+        key = self._lose_the_pair(project)
+
+        assert project.cli("update", "-y") == 0
+        assert key.is_file() and not project.host.trusts_the_pair()
+        assert project.cli("up") == 0              # adds no key
+        assert not project.host.trusts_the_pair()
+        assert project.cli("update", "-y") == 0
+
+        assert project.host.trusts_the_pair()
+
+    def test_none_for_a_cluster_without_an_admin_pass(self, project,
+                                                     captured_logs):
+        project.conf.write_text(project.conf.read_text().replace(
+            "    admin_pass: secret\n", ""))
+        project.provisioned()
+        key = self._lose_the_pair(project)
+        captured_logs.clear()
+
+        assert project.cli("update", "-y") == 0
+
+        assert not key.exists()
+        assert [w for w in _warnings(captured_logs) if "key pair" in w] == [
+            f"the ssh key pair {key} is missing, and boxman makes no new one: "
+            f"c1/vm01 (its cluster has no admin_pass) could never be given it; "
+            f"restore it"]
+
+    def test_a_cluster_that_shares_it_is_left_out_too(self, project,
+                                                      captured_logs):
+        """c2 has no admin_pass, so the workspace's pair is not made; c1,
+        which shares it, is not asked for a key it does not have: a warning,
+        exit 0, not one failure per VM."""
+        text = project.conf.read_text()
+        c2 = text[text.index("  c1:\n"):text.index("tasks:\n")]
+        c2 = (c2.replace("  c1:\n", "  c2:\n").replace("/c1\n", "/c2\n")
+              .replace("    admin_pass: secret\n", "")
+              .replace("        network: 10.77.0.0/24\n",
+                       "        ip:\n          address: '10.78.0.1'\n"
+                       "          netmask: '255.255.255.0'\n")
+              .replace("      mgmt:\n", "      mgmt2:\n")
+              .replace("network_source: mgmt\n", "network_source: mgmt2\n"))
+        project.conf.write_text(text.replace("tasks:\n", c2 + "tasks:\n"))
+        project.provisioned()
+        key = self._lose_the_pair(project)
+        captured_logs.clear()
+
+        assert project.cli("update", "-y") == 0
+
+        assert not key.exists()
+        assert _errors(captured_logs) == []
+        assert [w for w in _warnings(captured_logs) if "key pair" in w] == [
+            f"the ssh key pair {key} is missing, and boxman makes no new one: "
+            f"c2/vm01 (its cluster has no admin_pass) could never be given it; "
+            f"restore it"]
+
+
+def test_none_for_a_windows_vm(tmp_path):
+    """Its key came from its answer ISO: ``update`` holds a missing pair."""
+    from conftest import make_bare_manager
+    mgr = make_bare_manager({
+        "project": PROJECT, "workspace": {"path": str(tmp_path)},
+        "provider": {"libvirt": {}},
+        "clusters": {"c1": {"workdir": str(tmp_path / "c1"),
+                            "admin_pass": "secret",
+                            "vms": {"vm01": {}, "win": {"os": "windows"}}}}})
+
+    assert mgr._pairs_some_vm_never_gets() == {str(tmp_path / "id_ed25519_boxman")}
+    mgr.logger.warning.assert_called_once_with(
+        f"the ssh key pair {tmp_path / 'id_ed25519_boxman'} is missing, and "
+        f"boxman makes no new one: c1/win (Windows: its key came from its "
+        f"answer ISO) could never be given it; restore it")
