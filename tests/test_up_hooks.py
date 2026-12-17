@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from boxman.config_cache import BoxmanCache
 from boxman.exceptions import ConfigError, HookError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.manager_parts.hooks import UP_RECORD_NAME
@@ -54,17 +55,19 @@ def _config(tmp_path, hooks=None, tasks=None):
 @pytest.fixture
 def mgr(tmp_path, monkeypatch):
     """A manager on a synthetic config whose up body and libvirt are stubs."""
+    from conftest import make_bare_manager
     conf_dir = tmp_path / "project"
     conf_dir.mkdir()
     log = tmp_path / "hooks.log"
     monkeypatch.setenv("HOOK_LOG", str(log))
 
     def make(hooks=None, tasks=None, inventories=(EMPTY, CREATED), up_error=None, provisions=True):
-        m = BoxmanManager.__new__(BoxmanManager)
-        m.config = _config(tmp_path, hooks, tasks)
+        m = make_bare_manager(_config(tmp_path, hooks, tasks))
         m.config_path = str(conf_dir / "conf.yml")
         m.logger = logging.getLogger("test-up-hooks")
-        m.cache = SimpleNamespace(cache_dir=str(tmp_path / "cache"))
+        m.cache = BoxmanCache()
+        m.app_config = {}
+        m.runtime = "local"
         m.events = []
         # the real provision() (which marks that this up provisioned), with
         # the provider work stubbed
@@ -530,7 +533,12 @@ m.config = _config(tmp, {phase: ["stopped", "later"], other: ["later"]},
                    {"stopped": {"command": hook}, "later": later})
 m.config_path = str(tmp / "conf.yml")
 m.logger = logging.getLogger("test-up-hooks")
-m.cache = SimpleNamespace(cache_dir=str(tmp / "cache"))
+from boxman import config_cache
+from boxman.config_cache import BoxmanCache
+config_cache.DEFAULT_CACHE_DIR = str(tmp / "cache")
+m.cache = BoxmanCache()
+m.app_config = {}
+m.runtime = "local"
 m.report_clone_degradations = lambda: None
 def inventory():
     note("inventory")
