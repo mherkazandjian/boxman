@@ -373,7 +373,7 @@ template time:
 | `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. Before the first `provision` there is no cache file: the list is empty (`{}` with `--json`), and that is not a warning. |
 | `boxman ps [-p] [--json]` | Show VM/container states. `-p` adds provider info. |
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
-| `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`. Not for containers. |
+| `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`, reached through its own cluster's `ssh_config`. Not for containers. With no `<vm>` and no `--cluster`, the whole project (see *Multi-cluster projects*). |
 | `boxman exec <cluster>.<box> [--shell sh] [-- <cmd>]` | `docker compose exec` into a **container**. No command opens a shell. Put a command with its own flags after `--`. |
 | `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. With no `tasks:` and no `--cmd` it is refused in one line, exit 2, before anything runs. |
 | `boxman create-templates [--templates a,b] [--force]` | Build `templates:` base images. `--force` rebuilds one that exists: the new disk and seed are built first, and the old template is removed only once they are ready, so a failure before that (no DHCP, an image that cannot be had, a seed file that cannot be written) leaves it in place. One template's failure does not stop the others (#238). |
@@ -841,6 +841,14 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   `ssh_config`, `ansible.cfg`) at one cluster's tree on `run` and `ssh`, and
   restricts `snapshot take` / `restore` / `delete` and `control` to one
   cluster. The `storage` verbs do not take it.
+- With no `--cluster`, `run`, `run --cmd` and `ssh` cover the whole project:
+  the combined inventory and the workspace's `ssh_config` / `ansible.cfg`
+  (in a project of one cluster, that cluster's tree). They are refused, one
+  line, exit 2, nothing run, when that cannot reach every host: the project
+  has no `workspace.path` (so no inventory of the whole project), or its VM
+  clusters write more than one `ssh_config` file (clusters naming different
+  `ssh_config:`). Each message names `--cluster`. `ssh <vm>` is never
+  refused for that: it reads the `ssh_config` of the VM's own cluster.
 - `--vms a,b` targets individual VMs by bare or cluster-qualified name.
 
 ---
@@ -1558,6 +1566,19 @@ Usual root causes: a NetworkManager profile bound to the *template's* old MAC
 cloud-init that does not match by MAC; or no DHCP client running at all. Fix
 the template — install `qemu-guest-agent`, add match-by-MAC config — and
 recreate it.
+
+### `the project's clusters write N ssh_config files (…), so a run over the whole project cannot reach every host: name one with --cluster`
+
+A `run`, `run --cmd` or bare `ssh` with no `--cluster` covers the whole
+project, and its clusters name different `ssh_config:` files, so no one
+file reaches every host. Name a cluster (`--cluster c2`), `ssh` to a VM by
+name, or give the clusters one `ssh_config:`.
+
+### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
+
+Without `workspace.path`, boxman writes no combined inventory (nor
+`env.sh`); with several clusters a plain `run` / `ssh` has no whole
+project to cover. Name a cluster, or set `workspace.path`.
 
 ### `boxman ssh` says "GATEWAYHOST is not set in the workspace environment"
 
