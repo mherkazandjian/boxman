@@ -76,9 +76,12 @@ foreground-program signal behaviour.
 ## Environment and working directory
 
 A hook uses its nonempty task `workdir`, otherwise conf.yml's directory.
+An explicit relative `workdir` is relative to boxman's starting directory.
 An empty string or `null` counts as unset. `pre_up` uses the process
 environment; `post_up` adds the workspace environment as `boxman run` does.
 Workspace env logging prints names, not values.
+Hooks receive EOF on stdin (`/dev/null`). Commands needing input must supply
+their own pipe or redirection; they cannot read from boxman's terminal.
 
 The following values override inherited and workspace values:
 
@@ -92,7 +95,7 @@ The following values override inherited and workspace values:
 | `BOXMAN_UP_RUN_ID` | Unique ID of this invocation |
 | `BOXMAN_UP_FORCE` | `1` for `--force`, otherwise `0` |
 | `BOXMAN_UP_RECORD` | Absolute current record path for post-hooks; empty for pre-hooks |
-| `BOXMAN_UP_PENDING_RECORD` | Prior unconsumed receipt, if any; otherwise empty |
+| `BOXMAN_UP_PENDING_RECORD` | Pre-hooks only: prior unconsumed receipt, if any; empty for post-hooks |
 
 Shell `$NAME` and `${NAME}` both work. Task `{name}` placeholders still apply;
 hooks supply no CLI task flags, so an unset placeholder is removed. Boxman
@@ -128,6 +131,9 @@ ignore it in version control. The containing directory must exist after up.
 - `carried` identifies the subset handed over from an earlier unfinished
   post-up phase. Both the before and after inventories must still match its
   UUID. A replacement under an old name is never carried forward.
+  For generic hooks, carried entries can also come from a failed up body's
+  observed creations; a carried UUID alone does not certify that the
+  creating run succeeded. Talos requires a successful pending handoff.
 - `present` contains the declared project resources found after up.
 - `status` describes the up body: `succeeded` or `failed`, not hook success.
 
@@ -138,10 +144,14 @@ succeed. A pre-hook can inspect `BOXMAN_UP_PENDING_RECORD` read-only to allow
 recovery before its own ownership file was saved. It must check the project,
 status, full expected topology and every UUID; names alone are not proof.
 After a successful post-up phase, the next unchanged up has empty `created`.
+If an intervening retry's up body fails without changing those claims, the
+earlier receipt remains valid; the workspace record separately reports the
+failed invocation. If the cache cannot save a receipt at all, boxman reports
+that ownership needs inspection rather than promising automatic recovery.
 
 Check the current record's project and `run_id == BOXMAN_UP_RUN_ID` before
 using it. Every inventory query checks its exit status. A failed after-up
-inventory is retried once while the lock is held, so one transient failure
+inventory is retried once after two seconds while the lock is held, so one transient failure
 does not discard the creation receipt. If both observations fail, boxman
 stops: it cannot safely invent UUIDs or later adopt resources by name.
 Persistent inventory/storage failures may still require operator recovery.

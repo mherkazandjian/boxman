@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import signal
 import stat
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -756,7 +758,7 @@ def test_a_pending_handoff_never_claims_a_replacement_uuid(mgr):
     assert record["created"]["domains"] == {D2: "uuid-2"}
 
 
-def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt(mgr):
+def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt(mgr, monkeypatch):
     m = mgr(hooks={"post_up": ["c"]})
     reads = iter([EMPTY, ProvisionError("temporary inventory failure"), CREATED])
     def inventory():
@@ -765,7 +767,10 @@ def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt
             raise value
         return value
     m.project_inventory = inventory
+    waits = []
+    monkeypatch.setattr("boxman.manager_parts.hooks.time", SimpleNamespace(sleep=waits.append))
     m.up(_args())
+    assert waits == [2]
     assert json.loads(m.record.read_text())["created"] == CREATED
     assert _hook_lines(m)
 
@@ -788,7 +793,7 @@ def test_pre_up_gets_the_pending_receipt_before_a_retry_changes_anything(mgr):
         first.up(_args())
     retry = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]},
                 tasks={"a": {"command": 'test -f "$BOXMAN_UP_PENDING_RECORD" || exit 9'},
-                       "c": {"command": "true"}},
+                       "c": {"command": 'test -z "$BOXMAN_UP_PENDING_RECORD"'}},
                 inventories=(CREATED, CREATED), provisions=False)
     retry.up(_args())
 
@@ -830,3 +835,56 @@ def test_a_created_network_is_recorded_even_when_its_isolation_fails(mgr):
     record = json.loads(m.record.read_text())
     assert record["status"] == "failed"
     assert record["created"]["networks"] == CREATED["networks"]
+
+
+@pytest.mark.parametrize("error", [ProvisionError("reconcile failed"), KeyboardInterrupt()])
+def test_a_failed_retry_keeps_the_last_successful_creation_receipt(mgr, error):
+    first = mgr(hooks={"post_up": ["a"]}, tasks={"a": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    pending_path = first.up_pending_path()
+    with open(pending_path) as stream:
+        first_receipt = json.load(stream)
+
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED),
+                up_error=error)
+    with pytest.raises(type(error)):
+        retry.up(_args())
+    with open(pending_path) as stream:
+        assert json.load(stream) == first_receipt
+    assert json.loads(retry.record.read_text())["status"] == "failed"
+
+    last = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED))
+    last.up(_args())
+    assert json.loads(last.record.read_text())["created"] == CREATED
+
+
+def test_pending_storage_failure_does_not_promise_automatic_ownership_recovery(mgr, monkeypatch, caplog):
+    m = mgr(hooks={"post_up": ["c"]})
+    def full(*args):
+        raise OSError("pending storage full")
+    monkeypatch.setattr(m, "_save_up_pending", full)
+    assert _through_main(monkeypatch, m) == 2
+    assert "cannot persist pending up receipt" in caplog.text
+    assert "inspect ownership before retrying" in caplog.text
+    assert not _hook_lines(m)
+
+
+@pytest.mark.parametrize("phase", ["pre_up", "post_up"])
+def test_hooks_read_eof_instead_of_waiting_on_an_open_stdin_pipe(mgr, phase):
+    script = ('import select, sys; '
+              'assert select.select([sys.stdin], [], [], 1)[0], "stdin never reaches EOF"; '
+              'assert sys.stdin.read() == ""')
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    m = mgr(hooks={phase: ["a"]}, tasks={"a": {"command": command}})
+    m.up(_args())
+
+
+def test_explicit_relative_hook_workdir_uses_boxmans_starting_directory(mgr, tmp_path, monkeypatch):
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    monkeypatch.chdir(tmp_path)
+    m = mgr(hooks={"pre_up": ["a"]},
+            tasks={"a": {"workdir": "chosen", "command": 'pwd > "$HOOK_LOG"'}})
+    m.up(_args())
+    assert m.log.read_text().strip() == str(chosen)

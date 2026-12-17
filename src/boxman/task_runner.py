@@ -295,6 +295,11 @@ class TaskRunner:
                 if not stat.S_ISDIR(os.stat(workdir).st_mode):
                     raise NotADirectoryError(workdir)
                 command = f"cd {shlex.quote(workdir)} && {command}"
+            # invoke disables its stdin pump for noninteractive commands,
+            # but leaves the child pipe open. Give hooks EOF instead of a
+            # pipe that an accidental read would wait on forever. Explicit
+            # task pipelines/redirections still supply their own input.
+            command = f"exec </dev/null; {command}"
             return run(command, shell="/bin/sh", env=env, replace_env=True,
                        warn=True, hide=False, echo=False).exited
 

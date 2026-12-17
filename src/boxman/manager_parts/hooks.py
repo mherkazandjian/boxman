@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import uuid
 from typing import Any
 
@@ -350,7 +351,8 @@ class HooksMixin:
         try:
             return self.project_inventory()
         except ProvisionError as exc:
-            self.logger.warning(f"retrying the inventory after up: {exc}")
+            self.logger.warning(f"retrying the inventory after up in 2 seconds: {exc}")
+            time.sleep(2)
             return self.project_inventory()
 
     def up_with_hooks(self, cli_args: Any, up_body) -> None:
@@ -425,7 +427,13 @@ class HooksMixin:
             try:
                 after = self._inventory_after_up()
                 created = claims(after)
-                self._save_up_pending(run_id, 'failed', force, created, after)
+                # A failed retry must not invalidate an unchanged receipt
+                # from an earlier successful up. Pre-hooks may need that
+                # success evidence before the post-hook ever saved its own
+                # ownership file. The workspace record still describes this
+                # failed invocation, with its own run ID.
+                if not (pending and pending['created'] == created):
+                    self._save_up_pending(run_id, 'failed', force, created, after)
                 self.write_up_record(run_id, 'failed', force, created, after)
             except Exception as exc:   # never hide why up failed
                 self.logger.warning(f"could not write the up record of a failed up: {exc}")
@@ -434,6 +442,11 @@ class HooksMixin:
         created = claims(after)
         try:
             self._save_up_pending(run_id, 'succeeded', force, created, after)
+        except OSError as exc:
+            raise HookError(
+                f"cannot persist pending up receipt: {exc}; the infrastructure is up; "
+                "post_up hooks did not run; inspect ownership before retrying") from exc
+        try:
             path = self.write_up_record(run_id, 'succeeded', force, created, after)
         except OSError as exc:
             raise HookError(
@@ -444,7 +457,7 @@ class HooksMixin:
                 f"cannot hand the post_up hooks a record: {os.path.dirname(self.up_record_path())} "
                 "does not exist after boxman up")
         self.logger.info(f"up record written to {path}")
-        self.run_hooks('post_up', dict(env, BOXMAN_UP_RECORD=path))
+        self.run_hooks('post_up', dict(env, BOXMAN_UP_RECORD=path, BOXMAN_UP_PENDING_RECORD=''))
         try:
             os.unlink(self.up_pending_path())
         except OSError as exc:
