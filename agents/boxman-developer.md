@@ -141,6 +141,7 @@ live in `manager_parts/`:
 | `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
+| `hooks.py` | validates `hooks:`, runs pre/post tasks under the project lock, records and acknowledges UUID receipts |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
 | `compose.py` | docker-compose-provider cluster lifecycle |
 | `control.py` | suspend / resume / save / start |
@@ -350,7 +351,8 @@ commands calls `stop_commands()`, as `InOrder` does. The main thread clears
 the flag when it starts a command again. The flag takes no lock, because the
 signal handlers set it: a handler that runs while its own thread is inside
 `threading.Event.set()` waits for that Event's lock for good. Keep whatever
-a handler changes to plain values. A program that takes over the
+a handler changes to plain values. Lifecycle hooks use `TaskRunner.run(stoppable=True)` and the same stoppable
+shell runner, preserving the up lock until cleanup ends. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
@@ -459,6 +461,7 @@ Use the hierarchy in `exceptions.py` rather than bare `Exception`:
 
 ```
 BoxmanError
+├── HookError              # lifecycle hook, up-lock or up-record failure
 ├── ConfigError            # bad conf.yml / boxman.yml, unresolvable ${env:VAR}
 ├── ProvisionError         # a provisioning step failed
 │   ├── CloneSanitizerError    # the clone identity pass failed
@@ -805,3 +808,25 @@ python -m pytest tests
   more than the code does?
 - Is there a test at the right tier, with the right marker?
 - Does `ruff check src tests scripts` pass, and the default pytest selection?
+
+
+### Lifecycle hook changes
+
+`manager_parts/hooks.py` wraps only `up`; without named hooks it calls the
+old body directly. Keep Talos logic in its box. Hook launch/env and lock/record
+I/O errors become `HookError`, preserving the phase and whether resources
+are already up. Do not catch a stop without re-raising it. The CLI may prepare
+the Docker runtime before the manager runs a pre-hook; hooks run on the host.
+
+The pending receipt is private, atomic and scoped to the config and effective
+runtime/libvirt URI. It is acknowledged only after all post-hooks succeed.
+Carry UUIDs only when both inventories match; record network creation before
+an isolation failure can replace its outcome. No inventory or storage error
+is evidence of absence. The post-up inventory is retried once; persistent
+failure still requires operator inspection, never adoption by name.
+
+`tests/test_up_hooks.py` covers the real CLI error boundary, signal cleanup,
+context precedence, receipt recovery and the actual VirshCommand inventory
+through `fake_shell`. The Talos driver tests run real hooks with fake
+provisioning and tool boundaries; four contract cases stay default, the
+remaining matrix is `slow` and has a path-selected CI job.

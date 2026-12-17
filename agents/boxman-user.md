@@ -286,7 +286,31 @@ tasks:
   <name>:
     description: ...
     command: ...
+
+# Optional: only `boxman up` runs these named tasks, in order
+hooks:
+  pre_up: [check-host]
+  post_up: [configure]
 ```
+
+**Lifecycle hooks.** `pre_up` runs before provisioning or starting project
+resources; `post_up` runs after successful provision, start, resume or
+reconciliation. Hooks run on the host in the task's nonempty `workdir`, or
+conf.yml's directory. Pre-hooks use the process environment; post-hooks also
+load the workspace env. The Docker runtime may already have prepared its
+container/workdirs before the first hook. Hooks have no execution timeout.
+A per-user project lock lasts through hook cleanup on Ctrl-C/SIGTERM/SIGHUP.
+
+Hooks get authoritative `BOXMAN_CONF_DIR`, `BOXMAN_CONF_FILE`,
+`BOXMAN_PROJECT`, `BOXMAN_RUNTIME`, `BOXMAN_HOOK`, `BOXMAN_UP_RUN_ID`,
+`BOXMAN_UP_FORCE`, `BOXMAN_UP_RECORD` (post only) and
+`BOXMAN_UP_PENDING_RECORD` (an unfinished earlier handoff, if any). Shell
+`${NAME}` works alongside task `{name}` placeholders. The mode-0600 up
+record is in the workspace, or beside conf.yml when no workspace is set.
+Check its project/run ID and UUIDs before taking ownership. Unconsumed
+creation receipts persist until all post-hooks succeed and are carried
+forward only for unchanged UUIDs. Hooks must tolerate being run again.
+See `doc/hooks.md` for the record schema and recovery limits.
 
 **Parsed-but-inert keys.** These appear in examples but the code does not act
 on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
@@ -360,7 +384,7 @@ template time:
 
 | Command | Purpose |
 |---|---|
-| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call. A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
+| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point; the only verb that runs `hooks.pre_up` / `hooks.post_up`.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call. A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` permits reprovisioning a partial project or stale registration; a complete project is not recreated. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
 | `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is with a line saying so; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
 | `boxman provision [--force] [--rebuild-templates]` | Full provision from scratch. Refuses if state exists unless `--force`. |
 | `boxman update [--dry-run] [-y] [--restart] [--force-restart] [--recreate-networks]` | Non-destructive reconcile: add new VMs, hot-scale CPU/memory, add/grow/detach disks, attach/detach shared folders and cdroms, remove orphaned VMs, plus the network reconcile. Runs the network pass even when no VM changed. A change that cannot reach a running guest is written to the persistent config and the VM reported as needing a restart; `--restart` lets `update` power-cycle it (`-y` does not imply it). |
@@ -1488,6 +1512,17 @@ qcow2 disks grow and do not shrink on their own.
 ---
 
 ## Common failure modes
+
+- `pre_up hook '<task>' failed (exit N)` or `could not be run`: project
+  provisioning has not started; fix the task, workdir or inputs. Runtime
+  preparation and the hook itself may already have had side effects.
+- `post_up hook '<task>' failed` or `cannot write the up record`: the
+  infrastructure remains up. Fix the cause and retry; do not destroy it
+  merely because a post-hook failed. The pending UUID receipt supports
+  retry where it was successfully saved.
+- `another boxman up of project ... is running`: the same user's hooked
+  up holds the project lock. Wait for it to finish or stop it cleanly.
+  Hook/lock/record failures are CLI exit 2, without a traceback.
 
 ### `boxman up` waits forever for an IP, logs `Guest agent is not responding`
 

@@ -1,119 +1,110 @@
-# `hooks:` -- tasks that `boxman up` runs before and after itself
+# `hooks:` — tasks before and after `boxman up`
 
-A project can name some of its `tasks:` as hooks of `boxman up`:
+A project can name existing tasks as lifecycle hooks:
 
 ```yaml
 tasks:
   check:
-    description: "check inputs and capacity, change nothing"
-    command: scripts/check.sh
+    command: ./scripts/check-host.sh
   configure:
-    description: "configure what boxman up brought up"
-    command: scripts/configure.sh
-
+    command: ./scripts/configure.sh
 hooks:
-  pre_up: [check]          # before up changes anything
-  post_up: [configure]     # after up succeeded
+  pre_up: [check]
+  post_up: [configure]
 ```
 
-With no `hooks:` key, `boxman up` behaves exactly as without this feature:
-no hook runs, libvirt is not read for a record, and no file is written.
+Only `boxman up` runs hooks. `provision`, `update` and other verbs do not.
+With no hooks, or empty phase lists, `up` takes no hook lock, reads no hook
+inventory and writes no hook record. Its ordinary provisioning behaviour
+is unchanged.
 
-## The key
+## Schema and order
 
-- `hooks` is a mapping with at most two keys, `pre_up` and `post_up`. Each
-  is a list of task names, run in the order given. An empty list, or `null`,
-  is the same as no entry.
-- Every name must be a task of the same config whose `command` is a
-  non-empty string. Anything else -- another phase, a name that is not a
-  task, a task without a string command -- stops `boxman up` with a
-  configuration error before it does anything.
-- Only `boxman up` runs hooks. `boxman provision`, `update` and the rest do
-  not, and `boxman run <task>` still runs any of these tasks on its own.
+`hooks` is a mapping with only `pre_up` and `post_up`. Each value is a list
+of task names, or `null`. Every named task must have a nonempty string
+`command`; its optional `workdir` must be a string or `null`. Invalid hooks
+raise `ConfigError` before the manager runs a hook or provisions resources.
 
-## When the hooks run
+1. Take a nonblocking, per-project lock in the user's boxman cache.
+2. Run `pre_up` tasks in order, before provisioning or starting project
+   resources. These tasks cannot depend on a newly generated workspace.
+3. If there are `post_up` tasks, read the project's declared libvirt domain
+   and network UUIDs.
+4. Run the normal `up`: provision, start, resume or reconcile an already
+   running project.
+5. Read the UUIDs again and save the creation receipt and up record.
+6. Run `post_up` tasks in order, then acknowledge the receipt when all succeed.
 
-0. boxman takes the project's up lock (`~/.config/boxman/cache/locks/up-<project>.lock`)
-   and holds it until the last hook has finished. A second `boxman up` of the
-   same project with hooks fails at once, before any hook, changing nothing.
-1. The `pre_up` hooks run first, before `boxman up` changes anything: no
-   template is built, no network defined, no VM created or started. A
-   `pre_up` hook is the place for checks that must pass before anything
-   exists.
-2. With `post_up` hooks configured, boxman reads the UUIDs of the project's
-   libvirt domains and networks (only the names the config declares).
-3. `boxman up` itself runs, unchanged: a fresh provision, a start or resume
-   of stopped VMs, or the "all VMs already running" path.
-4. boxman reads the UUIDs again and writes the [up record](#the-up-record).
-5. The `post_up` hooks run, after an `up` that succeeded on any of those
-   paths.
+**Docker runtime:** CLI runtime preparation precedes this sequence. It may
+create workdirs and start or recreate the libvirt container even if a
+`pre_up` hook later fails. Hooks always run on the **host**, as shell tasks;
+a hook's bare `virsh` does not address the container's libvirt automatically.
+Use `BOXMAN_RUNTIME` to reject a runtime your hook cannot support.
 
-A hook that exits non-zero stops `boxman up` there: the hooks after it do
-not run, and `boxman up` exits non-zero (2, like any boxman error).
+The lock is `~/.config/boxman/cache/locks/up-<project>.lock` (under the
+configured cache directory). It serializes hooked ups by the same user,
+not separate users or other tools. A second hooked up fails immediately
+with `another boxman up of project ... is running`. A hook must not invoke
+another hooked up of its own project.
 
-- A failed `pre_up` hook: nothing was changed.
-- A failed `post_up` hook: the infrastructure stays as `boxman up` left it;
-  the next `boxman up` takes the "already running" path and runs the
-  `post_up` hooks again, so `post_up` hooks should be safe to rerun.
+## Failures and interruption
 
-A Ctrl-C while a hook runs reaches the hook as well, as it does a
-`boxman run` task: the hook is stopped, the hooks after it do not run, and
-`boxman up` ends as any interrupted boxman command does (by SIGINT, exit
-status 130), with its up lock released.
+A hook's nonzero exit, missing workdir, or missing/broken workspace env file
+becomes one `HookError` and CLI exit **2**. The error names the phase and task;
+later hooks do not run. Lock and record filesystem errors are also reported
+without a traceback. After a post-hook failure, infrastructure remains up;
+fix the cause and run `boxman up` again. Hooks must be safe to repeat,
+including a hook that succeeded before a later hook failed.
 
-## What a failed or partial `up` does
+A failure or Ctrl-C in the up body runs no post-hook. Boxman tries to write a
+`failed` record containing the observed resources, without hiding the
+original error if recording also fails. This is best effort: an unavailable
+inventory, unwritable storage, a second interruption or SIGKILL can prevent
+it. A stale record must never be treated as the current run's.
 
-- `boxman up` itself fails (a VM that never started, a partial state
-  without `--force`, a provider error): no `post_up` hook runs, the error is
-  reported as before, and the up record is written with `"status":
-  "failed"`, listing what had been created by then. If the workspace does
-  not exist yet, nothing was created and no record is written.
-- Some project VMs exist and others do not, without `--force`: `boxman up`
-  refuses as it always has; the `pre_up` hooks have run, no `post_up` hook
-  does.
-
-## `--force`
-
-`--force` changes `boxman up` exactly as it does without hooks, on two
-paths, where `up` otherwise refuses:
-
-- some of the project's VMs exist and others do not: `up --force`
-  deprovisions the project and provisions it again;
-- no VM exists but the project is still registered in boxman's cache (a
-  stale registration): `up --force` deprovisions first, then provisions.
-
-A project with no VMs and no registration is provisioned with or without
-it, and a complete project is started, resumed or reconciled, never
-recreated, with or without it. The hooks run as for any `up` and get
-`BOXMAN_UP_FORCE=1`, so a `pre_up` hook can refuse a run it does not
-support. Resources recreated by that partial-state reprovision have new
-UUIDs and are listed as `created` in the record.
+Hooks use boxman's stoppable command runner. Ctrl-C, or SIGTERM/SIGHUP to
+boxman under its CLI signal handlers, stops the hook before releasing the
+lock: SIGINT, up to 10 seconds for cleanup, then SIGTERM, then SIGKILL after
+2 more seconds. Later hooks do not run and boxman ends as an interrupted
+command (130). SIGKILL cannot run boxman cleanup; the lock disappears with the process
+and the command guardian only provides best-effort cleanup. A hook that
+launches detached work must manage that work itself. There is **no execution timeout** for a hook that is not interrupted;
+put a timeout in the task command if needed. Ordinary `boxman run` keeps its
+foreground-program signal behaviour.
 
 ## Environment and working directory
 
-Every hook runs as a `boxman run` task would, with these variables added:
+A hook uses its nonempty task `workdir`, otherwise conf.yml's directory.
+An empty string or `null` counts as unset. `pre_up` uses the process
+environment; `post_up` adds the workspace environment as `boxman run` does.
+Workspace env logging prints names, not values.
 
-| variable | value |
+The following values override inherited and workspace values:
+
+| Variable | Value |
 | --- | --- |
 | `BOXMAN_HOOK` | `pre_up` or `post_up` |
-| `BOXMAN_UP_RUN_ID` | an id unique to this `boxman up`, also in the record |
-| `BOXMAN_UP_FORCE` | `1` with `--force`, else `0` |
-| `BOXMAN_UP_RECORD` | `post_up` only: the path of the up record |
+| `BOXMAN_CONF_DIR` | Absolute directory containing this config |
+| `BOXMAN_CONF_FILE` | Absolute config filename |
+| `BOXMAN_PROJECT` | Rendered project name |
+| `BOXMAN_RUNTIME` | Effective runtime name (`local` or `docker-compose`) |
+| `BOXMAN_UP_RUN_ID` | Unique ID of this invocation |
+| `BOXMAN_UP_FORCE` | `1` for `--force`, otherwise `0` |
+| `BOXMAN_UP_RECORD` | Absolute current record path for post-hooks; empty for pre-hooks |
+| `BOXMAN_UP_PENDING_RECORD` | Prior unconsumed receipt, if any; otherwise empty |
 
-Differences from `boxman run`, because a `pre_up` hook runs before the
-workspace exists:
+Shell `$NAME` and `${NAME}` both work. Task `{name}` placeholders still apply;
+hooks supply no CLI task flags, so an unset placeholder is removed. Boxman
+renders conf.yml from the process environment; it does not source a box's
+private `inputs.env`. Export the inputs before invoking boxman, or use the
+box's documented wrapper.
 
-- hooks run in the task's own `workdir:` if it sets one, else in the
-  directory of conf.yml (not the workspace);
-- `pre_up` hooks get the process environment only, not the workspace env
-  file; `post_up` hooks get the workspace environment as `boxman run` does.
+## The up record and retry receipts
 
-## The up record
-
-Before the `post_up` hooks run, boxman writes
-`<workspace.path>/boxman-up-record.json` (mode 0600, replaced atomically;
-`BOXMAN_UP_RECORD` is its absolute path, a relative `workspace.path` being
-resolved against the directory boxman was run from):
+Before post-hooks, boxman writes `<workspace.path>/boxman-up-record.json`
+atomically, mode 0600. A relative workspace is resolved against boxman's
+starting directory. Without `workspace.path`, the record is beside conf.yml;
+ignore it in version control. The containing directory must exist after up.
 
 ```json
 {
@@ -122,34 +113,46 @@ resolved against the directory boxman was run from):
   "run_id": "4f0c...",
   "status": "succeeded",
   "force": false,
-  "finished_at": "2026-11-03T13:29:32Z",
-  "created": {
-    "domains": {"bprj__myproject__bprj_c1_vm1": "<uuid>"},
-    "networks": {"bprj__myproject__bprj__clstr__c1__clstr__net1": "<uuid>"}
-  },
-  "present": {
-    "domains": {"bprj__myproject__bprj_c1_vm1": "<uuid>"},
-    "networks": {"bprj__myproject__bprj__clstr__c1__clstr__net1": "<uuid>"}
-  }
+  "finished_at": "2026-12-17T13:29:32Z",
+  "created": {"domains": {"<domain>": "<uuid>"}, "networks": {}},
+  "carried": {"domains": {}, "networks": {}},
+  "present": {"domains": {"<domain>": "<uuid>"}, "networks": {}}
 }
 ```
 
-- `created`: what this `up`'s own operations created or recreated: after a
-  provision it ran, every project domain and network present with a UUID
-  it did not have before; on the other paths (start, resume, reconcile),
-  only the networks that `up`'s network reconciliation defined or
-  recreated. Resources that merely appeared while it ran are never listed.
-- `present`: all of the project's domains and networks after this `up`.
-- `status`: `succeeded`, or `failed` for an `up` that raised (then no
-  `post_up` hook runs; the record is for diagnosis).
+- `created` contains resources attributed to this up's provisioning, plus
+  networks its reconciliation created, recreated or partially created, and
+  still-matching UUID receipts from an unfinished earlier post-up phase.
+  Resources that merely appear during a start/resume/reconcile are not owned.
+- `carried` identifies the subset handed over from an earlier unfinished
+  post-up phase. Both the before and after inventories must still match its
+  UUID. A replacement under an old name is never carried forward.
+- `present` contains the declared project resources found after up.
+- `status` describes the up body: `succeeded` or `failed`, not hook success.
 
-The record lets a `post_up` hook take ownership of what boxman created
-instead of trusting whatever it finds under the project's names: check that
-`run_id` equals `BOXMAN_UP_RUN_ID` (a record left by an earlier `up` has
-another id), then take the UUIDs from `created`. Libvirt is read with every
-query's exit status checked; a failed read stops `boxman up` instead of
-producing an incomplete record.
+A private pending receipt is saved in the cache before writing the workspace
+record. It is scoped to the config path, project and libvirt/runtime context,
+contains `post_up_pending: true`, and is removed only after all post-hooks
+succeed. A pre-hook can inspect `BOXMAN_UP_PENDING_RECORD` read-only to allow
+recovery before its own ownership file was saved. It must check the project,
+status, full expected topology and every UUID; names alone are not proof.
+After a successful post-up phase, the next unchanged up has empty `created`.
 
-`boxes/talos-unattended` uses both hooks: its preflight runs as `pre_up`,
-and its install driver as `post_up`, taking ownership of the VMs and the
-network from the record.
+Check the current record's project and `run_id == BOXMAN_UP_RUN_ID` before
+using it. Every inventory query checks its exit status. A failed after-up
+inventory is retried once while the lock is held, so one transient failure
+does not discard the creation receipt. If both observations fail, boxman
+stops: it cannot safely invent UUIDs or later adopt resources by name.
+Persistent inventory/storage failures may still require operator recovery.
+
+## `--force`
+
+Hooks do not change `--force`. With a partial project or a stale cache
+registration, `up --force` deprovisions and reprovisions. A complete project
+is started, resumed or reconciled, never recreated merely because of this
+flag. A fresh project is provisioned either way. Hooks receive the flag and
+may refuse it.
+
+The [Talos box](../boxes/talos-unattended/README.md) rejects force and nonlocal
+runtimes. Its pre-hook checks capacity and ownership; its post-hook saves a
+pending UUID claim before live verification, then configures the cluster.

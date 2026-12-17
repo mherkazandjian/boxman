@@ -175,3 +175,6 @@ containers/docker/data
 
 # superpowers scratch
 .superpowers/
+
+# Hook handoff when workspace.path is unset
+boxman-up-record.json
