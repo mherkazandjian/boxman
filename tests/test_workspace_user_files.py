@@ -1,0 +1,274 @@
+"""
+Workspace files and the user's own files, through ``main()``.
+
+The host is a fake whose domains and networks are kept in a file under a lock
+(the workers boxman forks share it): ``virt-clone`` and ``net-define`` add,
+``undefine`` and ``net-undefine`` remove, ``start`` runs a domain. Its
+``provision`` writes the workspace files and the networks, then stops at the
+VM, which it does not configure (exit 2); ``up`` on the running VM,
+``deprovision --cleanup`` and ``destroy`` run to their ends. Every file is a
+real one under ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import _run_cli
+from fakes.shell import Answer
+
+TEMPLATE = "some-template"
+PROJECT = "ufp"
+DOMAIN = f"bprj__{PROJECT}__bprj_c1_vm01"
+NETWORK = f"bprj__{PROJECT}__bprj__clstr__c1__clstr__mgmt"
+DEFINITION = "<domain type='kvm'><name>t</name><devices></devices></domain>\n"
+IFADDR = (" Name       MAC address          Protocol     Address\n"
+          "-------------------------------------------------------\n"
+          " vnet0      52:54:00:aa:bb:cc    ipv4         10.77.0.10/24\n")
+#: what boxman sets for a conf, once per process: each run below is a
+#: process of its own, so it starts without them
+CONF_VARS = ("BOXMAN_CONF_DIR", "BOXMAN_CONF_FILE",
+             "BOXMAN_OWN_CONF_DIR", "BOXMAN_OWN_CONF_FILE")
+DOMAIN_VERBS = ("domstate", "dominfo", "domuuid", "dumpxml", "domblklist",
+                "domiflist", "snapshot-list", "domifaddr", "start", "destroy",
+                "undefine", "shutdown")
+NETWORK_VERBS = ("net-info", "net-dumpxml", "net-destroy", "net-undefine",
+                 "net-start", "net-autostart")
+MINE = "# mine\nexport MINE=1\n"
+
+
+class Host:
+    """The fake host's domains and networks, in *path*."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = str(path)
+        self.save({"domains": {}, "networks": []})
+
+    def state(self) -> dict:
+        with open(self.path) as f:
+            return json.load(f)
+
+    def save(self, state: dict) -> None:
+        with open(self.path, "w") as f:
+            json.dump(state, f)
+
+    def run_the_vm(self) -> None:
+        """The project's VM defined and running, its network there."""
+        s = self.state()
+        s["domains"][DOMAIN] = "running"
+        if NETWORK not in s["networks"]:
+            s["networks"].append(NETWORK)
+        self.save(s)
+
+    def answer(self, call):
+        with open(self.path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._answer(call.argv, self.state())
+
+    def _answer(self, argv, s):
+        progs = [os.path.basename(a) for a in argv[:2]]
+        if "virt-clone" in progs and "--name" in argv:
+            s["domains"][argv[argv.index("--name") + 1]] = "shut off"
+            self.save(s)
+            return None
+        if progs[0] != "virsh":
+            return None
+        words = [w for w in argv[1:] if not w.startswith("-")
+                 and w != "qemu:///system"]
+        sub = words[0] if words else ""
+        if sub == "list":
+            rows = [(TEMPLATE, "shut off"), *s["domains"].items()]
+            if "--uuid" in argv:
+                return "".join(f"{i:08d}-1111-1111-1111-111111111111 {n}\n"
+                               for i, (n, _) in enumerate(rows))
+            if "--name" in argv:
+                return "".join(f"{n}\n" for n, _ in rows)
+            return (" Id   Name   State\n---------------------\n"
+                    + "".join(f" {i if st == 'running' else '-'}   {n}   {st}\n"
+                              for i, (n, st) in enumerate(rows, 1)))
+        if sub == "net-list":
+            return "".join(f"{n}\n" for n in s["networks"])
+        target = next((w for w in words[1:]
+                       if w.startswith("bprj__") or w == TEMPLATE), None)
+        if target == TEMPLATE:
+            return {"domstate": "shut off\n", "dumpxml": DEFINITION}.get(sub)
+        if sub == "net-define":
+            xml = next((w for w in words[1:] if w.endswith("_net_define.xml")), "")
+            name = os.path.basename(xml)[:-len("_net_define.xml")]
+            if name and name not in s["networks"]:
+                s["networks"].append(name)
+                self.save(s)
+            return None
+        if sub in DOMAIN_VERBS and target:
+            return self._domain(sub, target, s)
+        if sub in NETWORK_VERBS and target:
+            if target not in s["networks"]:
+                return Answer(stderr=f"error: no network '{target}'\n", code=1)
+            if sub == "net-undefine":
+                s["networks"].remove(target)
+                self.save(s)
+            elif sub == "net-dumpxml":
+                return f"<network><name>{target}</name></network>\n"
+        return None
+
+    def _domain(self, sub, target, s):
+        if target not in s["domains"]:
+            return Answer(stderr=f"error: no domain '{target}'\n", code=1)
+        if sub == "undefine":
+            del s["domains"][target]
+        elif sub == "start":
+            s["domains"][target] = "running"
+        elif sub in ("destroy", "shutdown"):
+            s["domains"][target] = "shut off"
+        elif sub == "domstate":
+            return s["domains"][target] + "\n"
+        elif sub == "dumpxml":
+            return DEFINITION
+        elif sub == "domifaddr":
+            return IFADDR if s["domains"][target] == "running" else ""
+        self.save(s)
+        return None
+
+
+CONF = """\
+project: {project}
+workspace:
+  path: {ws}
+{workspace}
+provider:
+  libvirt:
+    use_sudo: false
+clusters:
+  c1:
+    workdir: {ws}/c1
+    base_image: {template}
+    admin_user: admin
+    admin_pass: secret
+    admin_key_name: id_ed25519_boxman
+    ssh_config: ssh_config
+    files:
+      extra.txt: |
+        from conf
+    networks:
+      mgmt:
+        network: 10.77.0.0/24
+    vms:
+      vm01:
+        hostname: vm01
+        network_adapters:
+          - name: adapter_1
+            network_source: mgmt
+tasks:
+  show:
+    description: the task's environment
+    command: "true"
+"""
+
+
+class Project:
+    """A one-VM project under *tmp*: its workspace ``ws/``, a folder of the
+    user's ``user/``, and boxman run on it as a process of its own."""
+
+    def __init__(self, tmp: Path, host: Host, fake_shell) -> None:
+        self.tmp, self.host, self.shell = tmp, host, fake_shell
+        self.ws, self.user = tmp / "ws", tmp / "user"
+        self.user.mkdir()
+        self.conf = tmp / "conf.yml"
+        self.write()
+
+    def write(self, workspace: str = "") -> None:
+        """The conf, with *workspace*'s lines (YAML, two-space indented)
+        added to its ``workspace:``."""
+        self.conf.write_text(CONF.format(project=PROJECT, ws=self.ws,
+                                         workspace=workspace.rstrip("\n"),
+                                         template=TEMPLATE))
+
+    def cli(self, *argv: str) -> int:
+        for name in CONF_VARS:
+            os.environ.pop(name, None)
+        return _run_cli(["--boxman-conf", str(self.tmp / "boxman.yml"),
+                         "--conf", str(self.conf), *argv])
+
+    def provisioned(self) -> None:
+        """Provisioned, as far as the fake host goes, then its VM running."""
+        self.cli("provision")
+        self.host.run_the_vm()
+
+    def task_env(self, *argv: str) -> dict[str, str]:
+        """The environment ``run show`` (with *argv*) gives its command."""
+        self.shell.calls.clear()
+        assert self.cli("run", "show", *argv) == 0
+        [call] = [c for c in self.shell.calls if c.command == "true"]
+        return call.kwargs["env"]
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, fake_shell):
+    for name in CONF_VARS:
+        # recorded as unset, so what boxman sets is undone after the test
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    monkeypatch.setattr("builtins.input", lambda *a, **k: "y")
+    monkeypatch.chdir(tmp_path)
+    host = Host(tmp_path / "host.json")
+    fake_shell.on(when=lambda call: True, does=host.answer)
+    (tmp_path / "boxman.yml").write_text("runtime: local\n")
+    return Project(tmp_path, host, fake_shell)
+
+
+def _warnings(captured_logs) -> list[str]:
+    return [r.getMessage() for r in captured_logs.records
+            if r.levelno == logging.WARNING]
+
+
+# ---------------------------------------------------------------------------
+# the env file and ansible config are kept by key, whatever their names
+# ---------------------------------------------------------------------------
+
+class TestKeptByKey:
+
+    def test_a_custom_named_env_file_and_ansible_config_are_kept(
+            self, project, captured_logs):
+        """``env_file: my.env`` and ``ansible_config: my.cfg`` are kept as
+        ``env.sh`` and ``ansible.cfg`` always were."""
+        env, cfg = project.user / "my.env", project.user / "my.cfg"
+        project.write(f"  env_file: {env}\n  ansible_config: {cfg}\n")
+        env.write_text(MINE)
+        cfg.write_text("[defaults]\nforks = 3\n")
+
+        assert project.cli("provision") == 2      # the fake host's VM
+
+        assert env.read_text() == MINE
+        assert cfg.read_text() == "[defaults]\nforks = 3\n"
+        warnings = _warnings(captured_logs)
+        assert f"my.env already exists, skipping: {env}" in warnings
+        assert f"my.cfg already exists, skipping: {cfg}" in warnings
+
+    def test_a_declared_file_named_env_sh_is_written(self, project):
+        """With ``env_file: my.env``, a ``workspace.files`` entry and a
+        cluster ``files`` entry named ``env.sh`` are files like any other:
+        written from the conf."""
+        env = project.user / "my.env"
+        project.write(f"  env_file: {env}\n  files:\n"
+                      f"    env.sh: |\n      from conf\n")
+        text = project.conf.read_text().replace(
+            "      extra.txt: |\n",
+            "      ansible.cfg: |\n        from conf\n      extra.txt: |\n")
+        project.conf.write_text(text)
+        declared = (project.ws / "env.sh", project.ws / "c1" / "ansible.cfg")
+        for path in declared:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(MINE)
+
+        project.cli("provision")
+
+        for path in declared:
+            assert path.read_text() == "from conf\n"

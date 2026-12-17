@@ -18,9 +18,12 @@ from fakes.shell_doubles import shell_answering
 
 
 class TestWriteFilesEnvShSkip:
+    """What to keep is said by key (the project's env file and ansible
+    config, ``keep=``), not by a file's name."""
 
     def test_creates_env_sh_when_not_exists(self, tmp_path):
-        write_files({"env.sh": "export FOO=bar\n"}, rootdir=str(tmp_path))
+        write_files({"env.sh": "export FOO=bar\n"}, rootdir=str(tmp_path),
+                    keep=("env.sh",))
         env_file = tmp_path / "env.sh"
         assert env_file.exists()
         assert env_file.read_text() == "export FOO=bar\n"
@@ -28,7 +31,8 @@ class TestWriteFilesEnvShSkip:
     def test_skips_env_sh_when_exists(self, tmp_path):
         env_file = tmp_path / "env.sh"
         env_file.write_text("original content\n")
-        write_files({"env.sh": "new content\n"}, rootdir=str(tmp_path))
+        write_files({"env.sh": "new content\n"}, rootdir=str(tmp_path),
+                    keep=("env.sh",))
         assert env_file.read_text() == "original content\n"
 
     def test_skips_env_sh_in_subdirectory(self, tmp_path):
@@ -36,7 +40,7 @@ class TestWriteFilesEnvShSkip:
         subdir.mkdir()
         env_file = subdir / "env.sh"
         env_file.write_text("original\n")
-        write_files({"env.sh": "new\n"}, rootdir=str(subdir))
+        write_files({"env.sh": "new\n"}, rootdir=str(subdir), keep=("env.sh",))
         assert env_file.read_text() == "original\n"
 
     def test_writes_other_files_when_env_sh_skipped(self, tmp_path):
@@ -45,16 +49,35 @@ class TestWriteFilesEnvShSkip:
         write_files({
             "env.sh": "new\n",
             "ansible.cfg": "[defaults]\n",
-        }, rootdir=str(tmp_path))
+        }, rootdir=str(tmp_path), keep=("env.sh", "ansible.cfg"))
         assert env_file.read_text() == "original\n"
         assert (tmp_path / "ansible.cfg").read_text() == "[defaults]\n"
 
+    def test_a_kept_key_is_kept_whatever_its_name(self, tmp_path):
+        """``workspace.env_file: my.env`` is kept as ``env.sh`` always was."""
+        mine = tmp_path / "my.env"
+        mine.write_text("# mine\n")
+        write_files({str(mine): "export FOO=bar\n"}, rootdir=str(tmp_path),
+                    keep=(str(mine),))
+        assert mine.read_text() == "# mine\n"
+
+    def test_a_file_named_env_sh_not_kept_is_overwritten(self, tmp_path):
+        """A declared ``files:`` entry that merely happens to be named
+        ``env.sh`` (or ``ansible.cfg``) is written like any other."""
+        (tmp_path / "sub").mkdir()
+        for name in ("env.sh", "sub/env.sh", "ansible.cfg"):
+            (tmp_path / name).write_text("old\n")
+        write_files({"env.sh": "new\n", "sub/env.sh": "new\n",
+                     "ansible.cfg": "new\n"},
+                    rootdir=str(tmp_path), keep=("my.env",))
+        for name in ("env.sh", "sub/env.sh", "ansible.cfg"):
+            assert (tmp_path / name).read_text() == "new\n"
+
     def test_non_special_files_always_overwritten(self, tmp_path):
         """
-        Files that are NOT in the preserve-on-exists list (env.sh /
-        ansible.cfg — see commit b7fb700) should be overwritten on every
-        write_files call. Use inventory/hosts.yml as a representative
-        "ordinary" file.
+        Files that are not kept (``keep=``: the project's env file and
+        ansible config) are overwritten on every write_files call. Use
+        inventory/hosts.yml as a representative "ordinary" file.
         """
         (tmp_path / "inventory").mkdir()
         hosts = tmp_path / "inventory" / "hosts.yml"
@@ -74,7 +97,8 @@ class TestWriteFilesEnvShSkip:
         """
         cfg = tmp_path / "ansible.cfg"
         cfg.write_text("[defaults]\nhost_key_checking = False\n")
-        write_files({"ansible.cfg": "[defaults]\n"}, rootdir=str(tmp_path))
+        write_files({"ansible.cfg": "[defaults]\n"}, rootdir=str(tmp_path),
+                    keep=("ansible.cfg",))
         # Original content survives — not overwritten.
         assert "host_key_checking = False" in cfg.read_text()
 

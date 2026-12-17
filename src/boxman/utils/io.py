@@ -40,13 +40,16 @@ def mkstemp_in(directory: str, prefix: str = '',
     raise FileExistsError(errno.EEXIST, 'no unused temporary name', directory)
 
 
-def write_files(files: dict[str, str], rootdir: str | None = None) -> None:
+def write_files(files: dict[str, str], rootdir: str | None = None,
+                keep=()) -> None:
     """
     Write files to the filesystem. The files are specified as a dictionary
     where the keys are the file paths and the values are the file contents.
 
     :param files: Dictionary mapping file paths to their contents
     :param rootdir: Optional root directory where files will be created
+    :param keep: keys of *files* never overwritten (the project's env file
+        and ansible config), whatever their names
     :return: None
     """
     for _fpath in files:
@@ -57,10 +60,9 @@ def write_files(files: dict[str, str], rootdir: str | None = None) -> None:
 
         fpath = os.path.normpath(os.path.expanduser(fpath))
 
-        # Do not overwrite existing env.sh or ansible.cfg
-        basename = os.path.basename(fpath)
-        if basename in ('env.sh', 'ansible.cfg') and os.path.exists(fpath):
-            log.warning(f'{basename} already exists, skipping: {fpath}')
+        if _fpath in keep and os.path.exists(fpath):
+            log.warning(f'{os.path.basename(fpath)} already exists, '
+                        f'skipping: {fpath}')
             continue
 
         log.info(f'provision file {fpath}')

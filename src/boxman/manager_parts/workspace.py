@@ -38,30 +38,9 @@ class WorkspaceMixin:
         # workspace-level files (written to workspace.path)
         ws_files = workspace.setdefault('files', {})
 
-        # Determine output keys for generated files based on workspace config
-        # overrides, by workspace_file_path(), where `ssh` and `run` read
-        # env_file too. Its path is absolute, so os.path.join(rootdir, abs)
-        # returns it -- it bypasses rootdir in write_files().
         custom_ansible_config = workspace.get('ansible_config')
-        custom_env_file = workspace.get('env_file')
         custom_inventory = workspace.get('inventory')
-
-        if custom_env_file and workspace_path:
-            env_sh_key = workspace_file_path(custom_env_file, workspace_path)
-        else:
-            env_sh_key = 'env.sh'
-
-        if custom_inventory and workspace_path:
-            inv_dir = workspace_file_path(custom_inventory, workspace_path)
-            inventory_key = os.path.join(inv_dir, '01-hosts.yml')
-        else:
-            inventory_key = 'inventory/01-hosts.yml'
-
-        if custom_ansible_config and workspace_path:
-            ansible_cfg_key = workspace_file_path(custom_ansible_config,
-                                                  workspace_path)
-        else:
-            ansible_cfg_key = 'ansible.cfg'
+        env_sh_key, ansible_cfg_key, inventory_key = self._generated_keys()
 
         for cluster_name, cluster in clusters.items():
             # resolve workdir: explicit > workspace.path/cluster_name (for both
@@ -509,16 +488,38 @@ class WorkspaceMixin:
             if new_abs != wd_abs:
                 tpl['workdir'] = new_abs
 
+    def _generated_keys(self) -> tuple[str, str, str]:
+        """
+        The ``workspace.files`` keys of the env file, ``ansible.cfg`` and the
+        combined inventory boxman generates: where ``env_file``,
+        ``ansible_config`` and ``inventory`` say (:func:`workspace_file_path`,
+        where ``ssh`` and ``run`` read ``env_file`` too; absolute, so
+        ``os.path.join(rootdir, key)`` in write_files() returns the key), else
+        under ``workspace.path``.
+        """
+        workspace = self.config.get('workspace', {})
+        path = workspace.get('path', '')
+
+        def key(name: str, default: str) -> str:
+            custom = workspace.get(name)
+            return workspace_file_path(custom, path) if custom and path else default
+
+        return (key('env_file', 'env.sh'), key('ansible_config', 'ansible.cfg'),
+                os.path.join(key('inventory', 'inventory'), '01-hosts.yml'))
+
     def provision_files(self) -> None:
         """
         Provision files specified in the cluster and workspace configuration.
         """
-        # workspace-level files (e.g. env.sh) → written to workspace.path
+        # workspace-level files (e.g. env.sh) → written to workspace.path;
+        # an env file or ansible config already there is kept, whatever its
+        # name
         workspace = self.config.get('workspace', {})
         workspace_path = workspace.get('path', '')
         if workspace_path:
             if ws_files := workspace.get('files'):
-                write_files(ws_files, rootdir=workspace_path)
+                write_files(ws_files, rootdir=workspace_path,
+                            keep=self._generated_keys()[:2])
             self._write_runtime_sentinel(
                 os.path.abspath(os.path.expanduser(workspace_path)),
                 self._runtime_name,
