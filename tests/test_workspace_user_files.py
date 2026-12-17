@@ -615,3 +615,46 @@ def test_what_counts_as_a_value_in_an_env_file():
         'A=last\n'
         'G="unterminated\n') == {
             "A": "last", "B": "two words", "C": "$NOT_EXPANDED", "E": "5"}
+
+
+# ---------------------------------------------------------------------------
+# ANSIBLE_SSH_ARGS follows a repointed ssh_config while it is boxman's own
+# ---------------------------------------------------------------------------
+
+class TestAnsibleSshArgs:
+
+    @pytest.mark.parametrize("name", ["ssh_config", "other_ssh_config"])
+    def test_follows_the_cluster_ssh_config(self, project, name):
+        """The cluster's ``ssh_config:`` (a ``run`` in a one-cluster project
+        is that cluster's): ansible's ``-F`` names the file ``SSH_CONFIG``
+        does, not the env file's."""
+        project.conf.write_text(project.conf.read_text().replace(
+            "    ssh_config: ssh_config\n", f"    ssh_config: {name}\n"))
+        project.provisioned()
+
+        env = project.task_env()
+
+        assert env["SSH_CONFIG"] == f"{project.ws / name}"
+        assert env["ANSIBLE_SSH_ARGS"] == f"-F {project.ws / name}"
+
+    def test_one_set_in_an_extra_env_file_is_left_alone(self, project):
+        project.write("  extra_env_files: [mine.env]\n")
+        project.provisioned()
+        (project.ws / "mine.env").write_text(
+            'export ANSIBLE_SSH_ARGS="-F ssh_config -o ForwardAgent=yes"\n')
+
+        env = project.task_env()
+
+        assert env["SSH_CONFIG"] == f"{project.ws / 'ssh_config'}"
+        assert env["ANSIBLE_SSH_ARGS"] == "-F ssh_config -o ForwardAgent=yes"
+
+    def test_one_set_by_hand_in_a_kept_env_file_is_left_alone(self, project):
+        project.provisioned()
+        env_sh = project.ws / "env.sh"
+        env_sh.write_text(env_sh.read_text().replace(
+            'ANSIBLE_SSH_ARGS="-F $SSH_CONFIG"',
+            'ANSIBLE_SSH_ARGS="-o ForwardAgent=yes -F $SSH_CONFIG"'))
+
+        env = project.task_env()
+
+        assert env["ANSIBLE_SSH_ARGS"] == "-o ForwardAgent=yes -F ssh_config"

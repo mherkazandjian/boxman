@@ -147,7 +147,9 @@ def load_workspace_env(
        root, because ``write_ssh_config`` writes a single shared ssh_config
        there (``base = workspace.path or cluster.workdir``) rather than one per
        cluster. A repointed ``INVENTORY`` is mirrored to ``ANSIBLE_INVENTORY``
-       (which ansible actually reads).
+       (which ansible actually reads), and a repointed ``SSH_CONFIG`` to
+       ``ANSIBLE_SSH_ARGS`` (``-F <it>``) while that is still the env file's
+       own ``-F $SSH_CONFIG``: one the user set is left as it is.
 
     Args:
         cluster_config: A single cluster's configuration dict (from conf.yml).
@@ -206,6 +208,11 @@ def load_workspace_env(
                 f"workspace defines files.env.sh but {env_sh_path} does not exist "
                 f"(run 'boxman provision' first to generate it)"
             )
+
+    # boxman's own ANSIBLE_SSH_ARGS, as its env file writes it ("-F
+    # $SSH_CONFIG"): the one a conf ssh_config repoints below
+    ssh_config = env_vars.get("SSH_CONFIG", os.environ.get("SSH_CONFIG"))
+    own_ssh_args = {f"-F {ssh_config}"} if ssh_config else set()
 
     # 2b. The user's own files, after boxman's env file and before the
     #     explicit keys below
@@ -274,6 +281,14 @@ def load_workspace_env(
             # takes effect for `run --cluster`.
             if env_key == "INVENTORY":
                 env_vars["ANSIBLE_INVENTORY"] = val
+            # ...and ANSIBLE_SSH_ARGS (env.sh's "-F $SSH_CONFIG") follows a
+            # repointed ssh_config while it is still boxman's own; a value
+            # the user set is theirs
+            args = env_vars.get("ANSIBLE_SSH_ARGS",
+                                os.environ.get("ANSIBLE_SSH_ARGS"))
+            if env_key == "SSH_CONFIG" and args in own_ssh_args:
+                env_vars["ANSIBLE_SSH_ARGS"] = f"-F {shlex.quote(val)}"
+                own_ssh_args.add(env_vars["ANSIBLE_SSH_ARGS"])
 
     _apply(workspace_config, None)
     _apply(cluster_config, workdir, ssh_base=ws_path or workdir)
