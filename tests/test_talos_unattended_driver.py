@@ -207,6 +207,7 @@ def _refused(proc, message, status=1):
 # --------------------------------------------------------------------------- #
 # preflight                                                                   #
 # --------------------------------------------------------------------------- #
+@pytest.mark.slow
 def test_preflight_passes_on_a_free_host_and_changes_nothing(host):
     before = host.world()
     out = _ok(host.run("preflight.sh")).stderr
@@ -229,6 +230,7 @@ def test_preflight_passes_on_a_free_host_and_changes_nothing(host):
     ("ip addr", "cannot list the host's IPv4 addresses"),
     ("ip route", "cannot list the host's IPv4 routes"),
 ])
+@pytest.mark.slow
 def test_a_failed_observation_stops_preflight(host, failing, message):
     """A listing that failed must never read as "no overlap"."""
     host.set_world(fail=[failing])
@@ -248,6 +250,7 @@ def test_a_failed_observation_stops_preflight(host, failing, message):
     ("ip route", "10.0.0.0/33 dev eth0\n", "cannot parse the host route"),
     ("ip route", "garbage-route dev eth0\n", "cannot parse the host route"),
 ])
+@pytest.mark.slow
 def test_an_unreadable_observation_stops_preflight(host, entry, text, message):
     """A partial or unparseable inventory is a refusal too."""
     host.set_world(garbage={entry: text})
@@ -267,48 +270,57 @@ def test_an_unreadable_observation_stops_preflight(host, entry, text, message):
     (lambda w: w["host_routes"].append("unreachable 192.168.53.64/26"),
      "overlaps the host route 192.168.53.64/26"),
 ])
+@pytest.mark.slow
 def test_preflight_finds_every_kind_of_network_conflict(host, change, message):
     host.edit(change)
     _refused(host.run("preflight.sh"), message)
 
 
+@pytest.mark.slow
 def test_a_failed_memory_reading_stops_preflight(host):
     host.root.joinpath("meminfo").write_text("MemTotal: 1 kB\n")
     _refused(host.run("preflight.sh"), "cannot read MemAvailable")
 
 
+@pytest.mark.slow
 def test_a_failed_domain_state_reading_is_not_absence(host):
     host.edit(lambda w: w["domains"].update({CP1: {"uuid": "u1", "state": "running"}}))
     host.set_world(fail=["virsh domstate"])
     _refused(host.run("preflight.sh"), f"cannot read the state of {CP1}")
 
 
+@pytest.mark.slow
 def test_preflight_never_adopts_existing_domains(host):
     host.edit(lambda w: w["domains"].update({CP1: {"uuid": "u1", "state": "shut off"}}))
     _refused(host.run("preflight.sh"), "A run never starts or adopts what it cannot prove it created")
 
 
+@pytest.mark.slow
 def test_preflight_never_adopts_an_existing_network(host):
     host.edit(lambda w: w["networks"].update({NETWORK: {"address": "192.168.53.1"}}))
     _refused(host.run("preflight.sh"), f"these exist: {NETWORK}")
 
 
+@pytest.mark.slow
 def test_a_new_cluster_refuses_a_backup_of_another_identity(host):
     (host.backup / "state").mkdir(parents=True)
     (host.backup / "state" / "secrets.yaml").write_text("x")
     _refused(host.run("preflight.sh"), "already backs up a cluster identity")
 
 
+@pytest.mark.slow
 def test_preflight_refuses_too_little_memory(host):
     host.meminfo(14 << 20)    # 12 GiB of guests + 4 GiB headroom do not fit
     _refused(host.run("preflight.sh"), "memory: 12288 MiB for guests not running + 4096 MiB headroom")
 
 
+@pytest.mark.slow
 def test_preflight_refuses_too_little_disk(host):
     host.set_world(df_avail_kib=100 * (1 << 20))
     _refused(host.run("preflight.sh"), "disk: 240 GiB of virtual disks to create > 100 GiB free")
 
 
+@pytest.mark.slow
 def test_the_full_profile_passes_the_same_checks(host):
     with open(host.inputs_file, "a") as fobj:
         fobj.write("TALOS_PROFILE=full\n")
@@ -319,6 +331,7 @@ def test_the_full_profile_passes_the_same_checks(host):
     assert "memory: 32768 MiB for guests not running" in out
 
 
+@pytest.mark.slow
 def test_an_unknown_profile_is_refused(host):
     with open(host.inputs_file, "a") as fobj:
         fobj.write("TALOS_PROFILE=tiny\n")
@@ -333,12 +346,14 @@ def test_an_unknown_profile_is_refused(host):
     ("TALOS_VIP", "10.0.0.5", "TALOS_VIP 10.0.0.5 is not inside the fabric"),
     ("TALOS_LIBVIRT_USE_SUDO", "maybe", "TALOS_LIBVIRT_USE_SUDO must be true or false"),
 ])
+@pytest.mark.slow
 def test_bad_inputs_are_refused(host, var, value, message):
     with open(host.inputs_file, "a") as fobj:
         fobj.write(f"{var}='{value}'\n")
     _refused(host.run("preflight.sh"), message)
 
 
+@pytest.mark.slow
 def test_a_backup_inside_the_workspace_or_a_checkout_is_refused(host):
     with open(host.inputs_file, "a") as fobj:
         fobj.write(f"TALOS_BACKUP_DIR={host.lab_dir}/backup\n")
@@ -351,16 +366,19 @@ def test_a_backup_inside_the_workspace_or_a_checkout_is_refused(host):
     _refused(host.run("preflight.sh"), "is inside a git checkout")
 
 
+@pytest.mark.slow
 def test_an_operator_key_others_can_read_is_refused(host):
     os.chmod(host.key_path, 0o644)
     _refused(host.run("preflight.sh"), "is readable by others")
 
 
+@pytest.mark.slow
 def test_a_pin_that_breaks_the_tested_set_is_refused(host):
     _refused(host.run("preflight.sh", TALOS_VERSION="v1.14.6"), "TALOS_ISO_URI must be an https URL")
     _refused(host.run("preflight.sh", TALOSCTL_SHA256="abc"), "TALOSCTL_SHA256 must be a sha256")
 
 
+@pytest.mark.slow
 def test_a_non_local_runtime_is_refused(host):
     conf = host.root / "boxman.yml"
     conf.write_text("runtime: docker-compose\n")
@@ -372,11 +390,13 @@ FLUX_INPUTS = {"GITLAB_HOST": "gitlab.example", "GITLAB_OWNER": "lab-group",
                "GITOPS_CLUSTER_PATH": "./clusters/lab", "GITLAB_TOKEN": "glpat-FAKESECRET"}
 
 
+@pytest.mark.slow
 def test_flux_is_off_by_default(host):
     assert "ok: flux: off" in _ok(host.run("preflight.sh")).stderr
 
 
 @pytest.mark.parametrize("missing", sorted(FLUX_INPUTS))
+@pytest.mark.slow
 def test_flux_on_without_its_target_or_credential_fails_before_anything(host, missing):
     env = dict(FLUX_INPUTS, TALOS_FLUX="on")
     env.pop(missing)
@@ -384,6 +404,7 @@ def test_flux_on_without_its_target_or_credential_fails_before_anything(host, mi
     assert not host.calls("boxman") and not host.lab_dir.exists()
 
 
+@pytest.mark.slow
 def test_flux_on_with_everything_passes_and_never_prints_the_token(host):
     proc = _ok(host.run("preflight.sh", TALOS_FLUX="on", **FLUX_INPUTS))
     assert "flux: on, gitlab.example/lab-group/fleet main ./clusters/lab" in proc.stderr
@@ -394,6 +415,7 @@ def test_flux_on_with_everything_passes_and_never_prints_the_token(host):
     ("GITOPS_CLUSTER_PATH", "/abs/path"), ("GITOPS_CLUSTER_PATH", "./clusters/../other"),
     ("GITOPS_BRANCH", "main..evil"), ("GITLAB_HOST", "gitlab.example/x"),
 ])
+@pytest.mark.slow
 def test_flux_targets_are_checked(host, var, value):
     env = dict(FLUX_INPUTS, TALOS_FLUX="on", **{var: value})
     _refused(host.run("preflight.sh", **env), "flux:")
@@ -405,6 +427,7 @@ def _set_inputs(host, **values) -> None:
             fobj.write(f"{var}='{value}'\n")
 
 
+@pytest.mark.slow
 def test_a_backup_reached_through_a_symlink_into_the_workspace_is_refused(host):
     """The comparison is physical, not lexical."""
     host.lab_dir.mkdir()
@@ -415,12 +438,14 @@ def test_a_backup_reached_through_a_symlink_into_the_workspace_is_refused(host):
     _refused(host.run("preflight.sh"), f"is {host.lab_dir}/backup, inside the workspace")
 
 
+@pytest.mark.slow
 def test_a_backup_path_with_dot_components_is_refused(host):
     (host.root / "outside").mkdir()
     _set_inputs(host, TALOS_BACKUP_DIR=f"{host.root}/outside/../lab/backup")
     _refused(host.run("preflight.sh"), "has . or .. components")
 
 
+@pytest.mark.slow
 def test_a_workspace_reached_through_a_symlink_still_contains_its_backup(host):
     real = host.root / "real-lab"
     real.mkdir()
@@ -430,11 +455,13 @@ def test_a_workspace_reached_through_a_symlink_still_contains_its_backup(host):
     _refused(host.run("preflight.sh"), f"is {real}/backup, inside the workspace ({real})")
 
 
+@pytest.mark.slow
 def test_a_workspace_inside_the_backup_is_refused(host):
     _set_inputs(host, TALOS_BACKUP_DIR=str(host.root))
     _refused(host.run("preflight.sh"), "lies inside TALOS_BACKUP_DIR")
 
 
+@pytest.mark.slow
 def test_a_backup_symlinked_to_a_place_outside_the_workspace_passes(host):
     elsewhere = host.root / "vault"
     elsewhere.mkdir()
@@ -557,6 +584,7 @@ def test_install_converges_from_nothing(lab):
     assert "identity=" in record
 
 
+@pytest.mark.slow
 def test_install_prints_no_secret(lab):
     proc = _ok(_install(lab))
     assert "FAKESECRET" not in proc.stdout + proc.stderr
@@ -580,6 +608,7 @@ def test_a_second_run_converges_without_touching_identity_configs_or_etcd(lab):
     assert "cp-01: unchanged" in proc.stdout
 
 
+@pytest.mark.slow
 def test_a_concurrent_install_is_refused_before_it_changes_anything(lab):
     """A second boxman up of the project while one runs (it holds boxman's
     up lock): no hook, no infrastructure change, nothing reaches a VM."""
@@ -596,6 +625,7 @@ def test_a_concurrent_install_is_refused_before_it_changes_anything(lab):
     assert not lab.calls("ssh") and not lab.calls("talosctl")
 
 
+@pytest.mark.slow
 def test_the_driver_lock_refuses_a_second_post_up(lab):
     import fcntl
     lab.driver.mkdir(parents=True)
@@ -606,6 +636,7 @@ def test_the_driver_lock_refuses_a_second_post_up(lab):
 
 
 # ---- preflight and up --------------------------------------------------------
+@pytest.mark.slow
 def test_a_failed_preflight_stops_before_boxman(lab):
     lab.meminfo(1 << 20)
     _refused(_install(lab), "pre_up hook 'talos-preflight' failed")
@@ -613,12 +644,14 @@ def test_a_failed_preflight_stops_before_boxman(lab):
     assert not lab.backup.exists()
 
 
+@pytest.mark.slow
 def test_a_failed_boxman_up_stops_the_run(lab):
     lab.edit(lambda w: w["boxman"].update(rc=1))
     _refused(_install(lab), "fake boxman: up failed")
     assert not lab.calls("ssh")
 
 
+@pytest.mark.slow
 def test_a_recreated_vm_is_drift(lab):
     _ok(_install(lab))
     lab.edit(lambda w: w["domains"][W1].update(uuid="someone-else"))
@@ -627,6 +660,7 @@ def test_a_recreated_vm_is_drift(lab):
 
 
 # ---- control -----------------------------------------------------------------
+@pytest.mark.slow
 def test_ssh_is_refused_when_the_host_key_is_not_the_guests(lab):
     """The pinned key comes from the guest agent; a different server key fails."""
     lab.edit(lambda w: w["control"].update(host_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnImpostor"))
@@ -634,12 +668,14 @@ def test_ssh_is_refused_when_the_host_key_is_not_the_guests(lab):
     assert not (lab.root / STATE).exists()
 
 
+@pytest.mark.slow
 def test_a_control_vm_without_its_agent_is_not_trusted(lab):
     lab.edit(lambda w: w["boxman"]["creates"][CONTROL].pop("agent"))
     _refused(_install(lab, TALOS_CONTROL_TIMEOUT="1"), "guest agent")
     assert not lab.calls("ssh")
 
 
+@pytest.mark.slow
 def test_ssh_uses_only_the_operator_key(lab):
     other = lab.root / "keys" / "other"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
@@ -647,12 +683,14 @@ def test_ssh_uses_only_the_operator_key(lab):
     _refused(_install(lab, TALOS_CONTROL_TIMEOUT="1"), "Permission denied (publickey)")
 
 
+@pytest.mark.slow
 def test_unpinned_control_tools_stop_the_run(lab):
     lab.set_world(flux_version="v2.9.0")
     _refused(_install(lab), f"flux is v2.9.0, the version set pins {PINS['FLUX_VERSION']}")
     assert not _talos_calls(lab, "gen", "secrets")
 
 
+@pytest.mark.slow
 def test_control_exec_quotes_arguments_for_the_remote_shell(lab):
     _ok(_install(lab))
     proc = _ok(lab.run("control-exec.sh", "run", "--", "printf", "%s|", "a b", "$HOME", "'q'"))
@@ -672,6 +710,7 @@ def test_control_exec_quotes_arguments_for_the_remote_shell(lab):
     (lambda w: w["boxman"]["creates"][W1]["disks"][0].update(capacity=100 * GIB),
      "worker-01: its boot disk is 107374182400 bytes"),
 ])
+@pytest.mark.slow
 def test_node_identity_is_checked_before_anything_reaches_a_node(lab, change, message):
     lab.edit(change)
     _refused(_install(lab), message, status=3)
@@ -679,6 +718,7 @@ def test_node_identity_is_checked_before_anything_reaches_a_node(lab, change, me
     assert not (lab.root / STATE).exists()
 
 
+@pytest.mark.slow
 def test_a_node_without_a_lease_times_out(lab):
     lab.edit(lambda w: w["boxman"]["leases"][NETWORK].pop())
     _refused(_install(lab, TALOS_LEASE_TIMEOUT="1"), "worker-01: no DHCP lease for 52:54:00:53:00:21")
@@ -712,6 +752,7 @@ def _edit_node(host, addr, **changes):
     ({"volumes": [{"id": "vda", "dev_path": "/dev/vda", "parent": "", "name": "gpt"}]},
      "/dev/vda is not empty (/dev/vda)"),
 ])
+@pytest.mark.slow
 def test_a_node_whose_link_or_disk_is_not_the_expected_one_gets_nothing(lab, changes, message):
     _edit_node(lab, "192.168.53.21", **changes)
     _refused(_install(lab), message, status=3)
@@ -721,6 +762,7 @@ def test_a_node_whose_link_or_disk_is_not_the_expected_one_gets_nothing(lab, cha
     assert (lab.backup / "state" / "journal").is_dir()
 
 
+@pytest.mark.slow
 def test_without_a_volume_listing_the_hosts_creation_evidence_is_required(lab):
     """No listing and no host evidence means no install."""
     _edit_node(lab, "192.168.53.11", volumes_forbidden=True)
@@ -728,6 +770,7 @@ def test_without_a_volume_listing_the_hosts_creation_evidence_is_required(lab):
     assert "the host saw nothing written to it since boxman created it" in proc.stderr
 
 
+@pytest.mark.slow
 def test_without_a_volume_listing_a_written_disk_gets_nothing(lab):
     _edit_node(lab, "192.168.53.11", volumes_forbidden=True)
     # a first run records the disks after up, then stops (unpinned flux)
@@ -745,12 +788,14 @@ def test_without_a_volume_listing_a_written_disk_gets_nothing(lab):
     ("talosctl get discoveredvolumes", "", "volume listing does not name /dev/vda"),
     ("talosctl get disks", "- not a listing\n", "cannot list or read its disks"),
 ])
+@pytest.mark.slow
 def test_an_unreadable_disk_or_volume_listing_gets_no_install(lab, entry, message, text):
     lab.set_world(garbage={entry: text})
     _refused(_install(lab), message)
     assert not _talos_calls(lab, "apply-config")
 
 
+@pytest.mark.slow
 def test_a_failed_apply_is_retried_only_while_the_node_is_unconfigured(lab):
     lab.edit(lambda w: w["talos"].update(apply_fail={"192.168.53.21": "error"}))
     _refused(_install(lab), "worker-01: apply-config failed")
@@ -761,6 +806,7 @@ def test_a_failed_apply_is_retried_only_while_the_node_is_unconfigured(lab):
     assert lab.world()["talos"]["nodes"]["192.168.53.21"]["applies"] == 2
 
 
+@pytest.mark.slow
 def test_an_apply_whose_answer_was_lost_is_recovered_not_resent(lab):
     lab.edit(lambda w: w["talos"].update(apply_fail={"192.168.53.21": "lost"}))
     _refused(_install(lab), "worker-01: apply-config failed")
@@ -770,6 +816,7 @@ def test_an_apply_whose_answer_was_lost_is_recovered_not_resent(lab):
     assert lab.world()["talos"]["nodes"]["192.168.53.21"]["applies"] == 1
 
 
+@pytest.mark.slow
 def test_an_installed_node_that_stops_authenticating_is_never_retried_insecurely(lab):
     _ok(_install(lab))
     insecure = len([c for c in lab.calls("talosctl") if "--insecure" in c])
@@ -778,6 +825,7 @@ def test_an_installed_node_that_stops_authenticating_is_never_retried_insecurely
     assert len([c for c in lab.calls("talosctl") if "--insecure" in c]) == insecure
 
 
+@pytest.mark.slow
 def test_a_node_reset_to_maintenance_after_install_is_not_reinstalled(lab):
     _ok(_install(lab))
     _edit_node(lab, "192.168.53.21", mode="maintenance")
@@ -785,6 +833,7 @@ def test_a_node_reset_to_maintenance_after_install_is_not_reinstalled(lab):
     assert lab.world()["talos"]["nodes"]["192.168.53.21"]["applies"] == 1
 
 
+@pytest.mark.slow
 def test_a_changed_config_on_an_installed_node_is_drift_not_an_update(lab, tmp_path):
     _ok(_install(lab))
     patches = tmp_path / "patches"
@@ -797,6 +846,7 @@ def test_a_changed_config_on_an_installed_node_is_drift_not_an_update(lab, tmp_p
     assert lab.world()["talos"]["nodes"]["192.168.53.21"]["applies"] == 1
 
 
+@pytest.mark.slow
 def test_an_unconfigured_looking_node_that_authenticates_is_left_alone(lab):
     """No journal, but the node already trusts this CA: state was lost."""
     _ok(_install(lab))
@@ -806,12 +856,14 @@ def test_an_unconfigured_looking_node_that_authenticates_is_left_alone(lab):
     assert lab.world()["talos"]["nodes"]["192.168.53.21"]["applies"] == 1
 
 
+@pytest.mark.slow
 def test_a_node_that_never_answers_times_out(lab):
     _edit_node(lab, "192.168.53.21", mode="off")
     _refused(_install(lab, TALOS_MAINTENANCE_TIMEOUT="1"), "worker-01: no maintenance API at 192.168.53.21")
 
 
 # ---- bootstrap -----------------------------------------------------------------
+@pytest.mark.slow
 def test_a_bootstrap_whose_answer_was_lost_is_recovered_not_repeated(lab):
     lab.edit(lambda w: w["talos"].update(bootstrap_fail="error-after"))
     _refused(_install(lab), "the bootstrap RPC to cp-01 failed")
@@ -822,6 +874,7 @@ def test_a_bootstrap_whose_answer_was_lost_is_recovered_not_repeated(lab):
     assert "recovered" in (lab.backup / "state" / "journal" / "bootstrap.done").read_text()
 
 
+@pytest.mark.slow
 def test_an_unconfirmed_bootstrap_without_etcd_stops_instead_of_bootstrapping_again(lab):
     lab.edit(lambda w: w["talos"].update(bootstrap_fail="error-before"))
     _refused(_install(lab), "the bootstrap RPC to cp-01 failed")
@@ -831,6 +884,7 @@ def test_an_unconfirmed_bootstrap_without_etcd_stops_instead_of_bootstrapping_ag
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_an_existing_etcd_is_never_bootstrapped(lab):
     _ok(_install(lab))
     for name in ("bootstrap.done", "bootstrap.intent"):
@@ -841,6 +895,7 @@ def test_an_existing_etcd_is_never_bootstrapped(lab):
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_bootstrap_waits_for_time_sync_and_records_nothing_before(lab):
     _edit_node(lab, "192.168.53.11", synced=False)
     # one pre-bootstrap observation suffices here, so the 1 s bound is spent
@@ -857,6 +912,7 @@ def test_bootstrap_waits_for_time_sync_and_records_nothing_before(lab):
     ({"not_rolled_out": ["deployment/smoke"]}, "the test Deployment did not become available"),
     ({"smoke_pending": True}, "the test Deployment has no Running, scheduled pod"),
 ])
+@pytest.mark.slow
 def test_an_unhealthy_cluster_fails_the_run_and_a_rerun_resumes(lab, kube, message):
     lab.set_world(kube=kube)
     _refused(_install(lab, TALOS_KUBE_TIMEOUT="1"), message)
@@ -866,6 +922,7 @@ def test_an_unhealthy_cluster_fails_the_run_and_a_rerun_resumes(lab, kube, messa
 
 
 # ---- identity: restore, drift ------------------------------------------------
+@pytest.mark.slow
 def test_a_control_vm_that_lost_its_state_gets_it_back_from_the_backup(lab):
     import shutil
     _ok(_install(lab))
@@ -878,6 +935,7 @@ def test_a_control_vm_that_lost_its_state_gets_it_back_from_the_backup(lab):
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_an_identity_lost_everywhere_stops_the_run(lab):
     import shutil
     _ok(_install(lab))
@@ -887,6 +945,7 @@ def test_an_identity_lost_everywhere_stops_the_run(lab):
     assert len(_talos_calls(lab, "gen", "secrets")) == 1
 
 
+@pytest.mark.slow
 def test_a_changed_identity_on_the_control_vm_is_drift(lab):
     _ok(_install(lab))
     record = lab.driver / "run.env"
@@ -895,6 +954,7 @@ def test_a_changed_identity_on_the_control_vm_is_drift(lab):
 
 
 # ---- status --------------------------------------------------------------------
+@pytest.mark.slow
 def test_status_reports_a_healthy_lab_and_changes_nothing(lab):
     _ok(_install(lab))
     before = lab.world()
@@ -904,6 +964,7 @@ def test_status_reports_a_healthy_lab_and_changes_nothing(lab):
     assert lab.world()["talos"] == before["talos"]
 
 
+@pytest.mark.slow
 def test_status_fails_when_a_node_is_down(lab):
     _ok(_install(lab))
     _edit_node(lab, "192.168.53.21", mode="off")
@@ -921,6 +982,7 @@ def _gitlab(lab, projects=("lab-group/fleet",)):
                         w.setdefault("flux", {}).update(token="glpat-FAKESECRET")))
 
 
+@pytest.mark.slow
 def test_flux_bootstraps_once_to_the_given_target_with_the_token_off_argv(lab):
     _gitlab(lab)
     proc = _ok(_install(lab, **FLUX_ON))
@@ -939,12 +1001,14 @@ def test_flux_bootstraps_once_to_the_given_target_with_the_token_off_argv(lab):
     assert lab.world()["flux"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_flux_never_creates_a_missing_repository(lab):
     _gitlab(lab, projects=())
     _refused(_install(lab, **FLUX_ON), "is not an existing project this credential can read")
     assert "bootstrap_calls" not in lab.world()["flux"]
 
 
+@pytest.mark.slow
 def test_flux_bootstrapped_elsewhere_is_drift(lab):
     _gitlab(lab)
     _ok(_install(lab, **FLUX_ON))
@@ -953,18 +1017,21 @@ def test_flux_bootstrapped_elsewhere_is_drift(lab):
     assert lab.world()["flux"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_a_failed_flux_bootstrap_fails_the_run(lab):
     _gitlab(lab)
     lab.edit(lambda w: w["flux"].update(bootstrap_fail=True))
     _refused(_install(lab, **FLUX_ON), "flux: bootstrap failed")
 
 
+@pytest.mark.slow
 def test_a_flux_that_does_not_become_ready_fails_the_run(lab):
     _gitlab(lab)
     lab.edit(lambda w: w["flux"].update(not_ready=True))
     _refused(_install(lab, **dict(FLUX_ON, TALOS_FLUX_TIMEOUT="1")), "flux: flux check failed")
 
 
+@pytest.mark.slow
 def test_a_wrong_credential_fails_flux_and_is_not_printed(lab):
     _gitlab(lab)
     proc = _refused(_install(lab, **dict(FLUX_ON, GITLAB_TOKEN="glpat-WRONG")), "is not an existing project")
@@ -972,12 +1039,14 @@ def test_a_wrong_credential_fails_flux_and_is_not_printed(lab):
     assert not [c for c in lab.calls() if "glpat" in c]
 
 
+@pytest.mark.slow
 def test_flux_off_runs_no_flux_and_needs_no_credential(lab):
     _ok(_install(lab))
     assert not lab.calls("flux") or all("version" in c for c in lab.calls("flux"))
     assert not lab.calls("curl")
 
 
+@pytest.mark.slow
 def test_flux_sh_refuses_to_run_unless_flux_is_on(lab):
     _ok(_install(lab))
     proc = lab.run("control-exec.sh", "run", "--", "talos-unattended/scripts/flux.sh",
@@ -987,6 +1056,7 @@ def test_flux_sh_refuses_to_run_unless_flux_is_on(lab):
 
 
 # ---- ownership after an incomplete up -------------------------------------------
+@pytest.mark.slow
 def test_a_failed_up_that_created_domains_blocks_every_later_run(lab):
     """Domains from an up that never finished are not provably ours."""
     lab.edit(lambda w: w["boxman"].update(fail_after_create=True))
@@ -1004,6 +1074,7 @@ def test_a_failed_up_that_created_domains_blocks_every_later_run(lab):
     assert lab.world()["boxman"]["calls"] == 1
 
 
+@pytest.mark.slow
 def test_an_incomplete_record_never_adopts_a_replaced_domain(lab):
     lab.edit(lambda w: w["boxman"].update(fail_after_create=True))
     _refused(_install(lab), "up failed after creating the domains")
@@ -1013,6 +1084,7 @@ def test_an_incomplete_record_never_adopts_a_replaced_domain(lab):
     assert lab.world()["boxman"]["calls"] == 1
 
 
+@pytest.mark.slow
 def test_an_up_that_created_nothing_may_be_retried(lab):
     lab.edit(lambda w: w["boxman"].update(rc=1))
     _refused(_install(lab), "fake boxman: up failed")
@@ -1028,12 +1100,14 @@ def test_a_recreated_network_is_never_adopted(lab):
     assert lab.world()["boxman"]["calls"] == 1
 
 
+@pytest.mark.slow
 def test_a_swapped_boot_disk_is_drift(lab):
     _ok(_install(lab))
     lab.edit(lambda w: w["domains"][W1]["disks"][0].update(source=f"{lab.lab_dir}/talos/other.qcow2"))
     _refused(_install(lab), "worker-01: its boot disk is", status=3)
 
 
+@pytest.mark.slow
 def test_an_extra_disk_on_a_node_is_refused_on_the_host(lab):
     lab.edit(lambda w: w["boxman"]["creates"][W1]["disks"].insert(
         1, {"device": "disk", "target": "vdb", "source": "/data/ceph.qcow2", "capacity": 150 * GIB}))
@@ -1041,6 +1115,7 @@ def test_an_extra_disk_on_a_node_is_refused_on_the_host(lab):
     assert not _talos_calls(lab, "apply-config")
 
 
+@pytest.mark.slow
 def test_only_the_boot_disk_may_be_the_install_disk(host):
     with open(host.inputs_file, "a") as fobj:
         fobj.write("TALOS_INSTALL_DISK=/dev/vdb\n")
@@ -1054,6 +1129,7 @@ def _checkout(path):
     return path
 
 
+@pytest.mark.slow
 def test_a_driver_directory_in_a_checkout_is_refused_before_any_write(lab):
     repo = _checkout(lab.root / "repo")
     _refused(_install(lab, TALOS_DRIVER_DIR=str(repo / "driver")), "is inside a git checkout")
@@ -1061,6 +1137,7 @@ def test_a_driver_directory_in_a_checkout_is_refused_before_any_write(lab):
     assert "calls" not in lab.world()["boxman"]
 
 
+@pytest.mark.slow
 def test_a_workspace_reached_through_a_link_into_a_checkout_is_refused(lab):
     repo = _checkout(lab.root / "repo")
     (repo / "labs").mkdir()
@@ -1071,6 +1148,7 @@ def test_a_workspace_reached_through_a_link_into_a_checkout_is_refused(lab):
     assert not list((repo / "labs").iterdir())
 
 
+@pytest.mark.slow
 def test_a_restore_never_writes_into_a_checkout_on_the_control_vm(lab):
     import shutil
     _ok(_install(lab))
@@ -1089,6 +1167,7 @@ def _drop_bootstrap_journal(lab):
             (root / "journal" / name).unlink(missing_ok=True)
 
 
+@pytest.mark.slow
 def test_a_lost_journal_with_unhealthy_etcd_never_bootstraps_again(lab):
     _ok(_install(lab))
     _drop_bootstrap_journal(lab)
@@ -1100,18 +1179,22 @@ def test_a_lost_journal_with_unhealthy_etcd_never_bootstraps_again(lab):
 
 
 @pytest.mark.parametrize("state", ["Running", "Waiting", "Starting", ""])
+@pytest.mark.slow
 def test_bootstrap_needs_etcd_positively_waiting_for_it(lab, state):
     _edit_node(lab, "192.168.53.11", etcd_state=state)
     _refused(_install(lab, TALOS_AUTH_TIMEOUT="1"), "cannot establish that etcd was never bootstrapped", status=3)
     assert "bootstrap_calls" not in lab.world()["talos"]
 
 
+@pytest.mark.slow
 def test_an_unanswered_etcd_query_never_bootstraps(lab):
     lab.edit(lambda w: w.update(fail=["talosctl service etcd"]))
     _refused(_install(lab, TALOS_AUTH_TIMEOUT="1"), "cp-01=unknown", status=3)
     assert "bootstrap_calls" not in lab.world()["talos"]
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any journal entry")
 def test_an_unreadable_journal_entry_stops_the_run(lab):
     _ok(_install(lab))
     entry = lab.root / STATE / "journal" / "bootstrap.done"
@@ -1128,6 +1211,7 @@ def test_an_unreadable_journal_entry_stops_the_run(lab):
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_a_journal_lost_on_the_control_vm_only_is_drift_and_the_backup_is_kept(lab):
     """The backup never rotates away a journal entry the control VM lost."""
     _ok(_install(lab))
@@ -1142,6 +1226,7 @@ def test_a_journal_lost_on_the_control_vm_only_is_drift_and_the_backup_is_kept(l
     assert len(_talos_calls(lab, "apply-config")) == 2
 
 
+@pytest.mark.slow
 def test_existing_etcd_data_is_not_mistaken_for_a_fresh_node(lab):
     """Preparing and no members, but the data directory is not empty."""
     _ok(_install(lab))
@@ -1155,6 +1240,7 @@ def test_existing_etcd_data_is_not_mistaken_for_a_fresh_node(lab):
 
 
 @pytest.mark.parametrize("etcd_dir,seen", [("error", "data-unknown"), ("garbage", "data-unknown")])
+@pytest.mark.slow
 def test_an_unreadable_etcd_data_directory_never_bootstraps(lab, etcd_dir, seen):
     _edit_node(lab, "192.168.53.11", etcd_dir=etcd_dir)
     proc = _refused(_install(lab, TALOS_AUTH_TIMEOUT="1"), "cannot establish that etcd was never bootstrapped",
@@ -1163,6 +1249,7 @@ def test_an_unreadable_etcd_data_directory_never_bootstraps(lab, etcd_dir, seen)
     assert "bootstrap_calls" not in lab.world()["talos"]
 
 
+@pytest.mark.slow
 def test_an_absent_etcd_data_directory_counts_as_empty(lab):
     _edit_node(lab, "192.168.53.11", etcd_dir="missing")
     proc = _ok(_install(lab))
@@ -1183,12 +1270,14 @@ def _stop_before_bootstrap(lab):
     (lambda j: (j / "bootstrap.intent").write_text(""), "is empty"),
     (lambda j: (j / "bootstrap.intent").write_text("not a record at all\n"), "malformed entry"),
 ])
+@pytest.mark.slow
 def test_an_unusable_bootstrap_journal_entry_stops_without_a_bootstrap(lab, arrange, message):
     arrange(_stop_before_bootstrap(lab))
     _refused(_install(lab), message)
     assert "bootstrap_calls" not in lab.world()["talos"]
 
 
+@pytest.mark.slow
 def test_a_failed_intent_write_sends_no_bootstrap(lab):
     journal = _stop_before_bootstrap(lab)
     (journal / ".bootstrap.intent.tmp").mkdir()
@@ -1203,6 +1292,7 @@ def test_a_failed_intent_write_sends_no_bootstrap(lab):
     ({"kube": {"hang": ["--raw=/readyz"]}}, "does not answer within"),
     ({"talos": {"hang": ["get timestatus"]}}, "time is not synchronised"),
 ])
+@pytest.mark.slow
 def test_a_hung_request_cannot_outlive_its_stage(lab, world, message):
     import time
     def hang(w):
@@ -1224,6 +1314,7 @@ def test_a_hung_request_cannot_outlive_its_stage(lab, world, message):
     ("kubectl get crd", "cannot tell whether Flux is installed"),
     ("kubectl get gitrepository", "cannot read the flux-system GitRepository"),
 ])
+@pytest.mark.slow
 def test_a_failed_flux_lookup_is_not_absence(lab, failing, message):
     _gitlab(lab)
     lab.edit(lambda w: w["flux"].update(crd=True))
@@ -1233,6 +1324,7 @@ def test_a_failed_flux_lookup_is_not_absence(lab, failing, message):
     assert not lab.calls("curl")
 
 
+@pytest.mark.slow
 def test_flux_never_bootstraps_into_an_occupied_path(lab):
     _gitlab(lab)
     lab.edit(lambda w: w["gitlab"].update(paths=["clusters/lab"]))
@@ -1240,6 +1332,7 @@ def test_flux_never_bootstraps_into_an_occupied_path(lab):
     assert "bootstrap_calls" not in lab.world()["flux"]
 
 
+@pytest.mark.slow
 def test_flux_resumes_its_own_interrupted_bootstrap(lab):
     _gitlab(lab)
     lab.edit(lambda w: w["flux"].update(bootstrap_fail="after-push"))
@@ -1256,6 +1349,7 @@ def test_flux_resumes_its_own_interrupted_bootstrap(lab):
     ({"tree_status": 500}, "cannot tell whether clusters/lab exists"),
     ({"down": True}, "cannot reach the GitLab API"),
 ])
+@pytest.mark.slow
 def test_an_unclear_flux_destination_stops_before_bootstrap(lab, gitlab, message):
     _gitlab(lab)
     lab.edit(lambda w: w["gitlab"].update(gitlab))
@@ -1265,6 +1359,7 @@ def test_an_unclear_flux_destination_stops_before_bootstrap(lab, gitlab, message
 
 @pytest.mark.parametrize("var", ["TALOS_CALL_TIMEOUT", "TALOS_REQUEST_TIMEOUT", "TALOS_KUBE_TIMEOUT",
                                  "TALOS_PREBOOT_CHECKS"])
+@pytest.mark.slow
 def test_a_zero_bound_is_refused_before_anything_runs(lab, var):
     """timeout(1) and kubectl read 0 as "no bound"."""
     _refused(_install(lab, **{var: "0"}), f"{var} must be a positive whole number")
@@ -1272,6 +1367,7 @@ def test_a_zero_bound_is_refused_before_anything_runs(lab, var):
 
 
 @pytest.mark.parametrize("var", ["TALOS_CALL_TIMEOUT", "TALOS_REQUEST_TIMEOUT"])
+@pytest.mark.slow
 def test_a_zero_bound_in_the_shipped_inputs_is_refused_on_the_control_vm(lab, var):
     _ok(_install(lab))
     with open(lab.root / "control-home" / "talos-unattended" / "control.env", "a") as fobj:
@@ -1284,6 +1380,7 @@ def test_a_zero_bound_in_the_shipped_inputs_is_refused_on_the_control_vm(lab, va
 
 
 @pytest.mark.parametrize("list_format", ["single", "multi"])
+@pytest.mark.slow
 def test_both_talosctl_list_formats_are_read(lab, list_format):
     """Attempt 3: for one node talosctl prints names only, without a header."""
     _edit_node(lab, "192.168.53.11", list_format=list_format)
@@ -1293,6 +1390,7 @@ def test_both_talosctl_list_formats_are_read(lab, list_format):
 
 
 @pytest.mark.parametrize("text", ["NODE NAME\n192.168.53.11 . extra\n", "a b c\n", "\n"])
+@pytest.mark.slow
 def test_an_unexpected_list_output_is_unknown_and_never_bootstraps(lab, text):
     lab.set_world(garbage={"talosctl list /var/lib/etcd": text})
     _refused(_install(lab, TALOS_AUTH_TIMEOUT="1"), "data-unknown", status=3)
@@ -1320,6 +1418,7 @@ def test_a_plain_boxman_up_installs_the_cluster(lab):
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
+@pytest.mark.slow
 def test_make_install_is_a_wrapper_around_boxman_up(lab):
     proc = _ok(_install(lab))
     assert "boxman up; its pre_up and post_up hooks run this script" in proc.stderr
@@ -1327,6 +1426,7 @@ def test_make_install_is_a_wrapper_around_boxman_up(lab):
     assert up == [f"boxman --conf {BOX}/conf.yml up"]
 
 
+@pytest.mark.slow
 def test_a_failing_hook_is_boxman_ups_exit_status_2(lab):
     lab.meminfo(1 << 20)
     proc = lab.run("install.sh")
@@ -1334,11 +1434,13 @@ def test_a_failing_hook_is_boxman_ups_exit_status_2(lab):
     assert "pre_up hook 'talos-preflight' failed (exit 1)" in proc.stderr
 
 
+@pytest.mark.slow
 def test_boxman_up_force_is_refused_by_the_pre_up_hook(lab):
     _refused(_install(lab, BOXMAN="boxman --force"), "boxman up --force is not supported for this box")
     assert "calls" not in lab.world()["boxman"]
 
 
+@pytest.mark.slow
 def test_the_driver_takes_ownership_from_the_record_not_from_libvirt(lab):
     """A record that names another uuid than libvirt's: nothing is recorded."""
     lab.edit(lambda w: w["boxman"].update(record_tamper={W1: "uuid-not-in-libvirt"}))
@@ -1351,6 +1453,7 @@ def test_the_driver_takes_ownership_from_the_record_not_from_libvirt(lab):
     ({"record_run_id": "an-earlier-up"}, "belongs to another boxman up"),
     ({"record_project": "another-project"}, "is for project another-project"),
 ])
+@pytest.mark.slow
 def test_a_record_of_another_up_is_refused(lab, change, message):
     lab.edit(lambda w: w["boxman"].update(change))
     _refused(_install(lab), message)
@@ -1374,6 +1477,7 @@ ALL = {"domains": {CONTROL: "uuid-control", CP1: "uuid-cp-01", W1: "uuid-worker-
        "networks": {NETWORK: "net-uuid-1"}}
 
 
+@pytest.mark.slow
 def test_the_post_up_hook_runs_only_inside_boxman_up(lab):
     _refused(lab.run("install.sh", "--post-up"), "runs as boxman up's post_up hook")
     _refused(lab.run("install.sh", "--pre-up"), "runs as boxman up's pre_up hook")
@@ -1385,17 +1489,20 @@ def test_the_post_up_hook_runs_only_inside_boxman_up(lab):
     (_record(ALL, {"domains": {}, "networks": {}}), "does not list", 1),
     (_record({"domains": {CONTROL: "uuid-control"}, "networks": {}}, ALL), "partly recreated", 3),
 ])
+@pytest.mark.slow
 def test_an_unusable_record_gets_no_ownership(lab, record, message, status):
     _ok(_install(lab))
     _refused(_post_up(lab, record), message, status=status)
 
 
+@pytest.mark.slow
 def test_a_project_created_anew_under_a_held_cluster_is_drift(lab):
     """e.g. a forced recreation: the old identity cannot be reused."""
     _ok(_install(lab))
     _refused(_post_up(lab, _record(ALL, ALL)), "created this project's VMs and network anew", status=3)
 
 
+@pytest.mark.slow
 def test_an_existing_project_must_match_the_driver_record(lab):
     _ok(_install(lab))
     present = json.loads(json.dumps(ALL))

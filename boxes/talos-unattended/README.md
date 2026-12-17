@@ -268,7 +268,11 @@ renders `conf.yml` and runs the scripts against a fake `talosctl` on `PATH`.
 The fake writes the v1.14 document layout and merges the way `talosctl`
 does: lists append, maps merge, and `$patch: delete` removes a document.
 
-`pytest tests/test_talos_unattended_driver.py` runs the install driver
+`pytest tests/test_talos_unattended_driver.py` keeps four driver contract checks
+in the default tier (fresh install, rerun, drift and plain up).
+`pytest -m slow tests/test_talos_unattended_driver.py` runs the remaining
+failure/recovery matrix. CI runs that matrix when the box, driver tests or
+hook implementation changes. Both selections run the install driver
 and every stage script unchanged against fake `virsh`, `ip`, `df`, `boxman`,
 `ssh`, `talosctl`, `kubectl`, `flux` and `curl` (tests/talos_unattended_fakes.py)
 sharing one simulated lab: a fresh install, a converged rerun, and a failure

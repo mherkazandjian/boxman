@@ -28,3 +28,36 @@ jobs:
         # addopts in pyproject.toml already deselects slow/integration tests;
         # do not add Docker/KVM steps — integration tests are excluded by design.
         run: python -m pytest tests
+
+  talos-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BASE" "$HEAD" | grep -E '^(boxes/talos-unattended/|tests/(test_talos_unattended|talos_unattended|fakes/talos_unattended)|src/boxman/(task_runner|manager_parts/(hooks|flows|networks))|.github/workflows/ci.yml)' >/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  talos-driver-slow:
+    needs: talos-changes
+    if: needs.talos-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install . pytest
+      - run: python -m pytest -m slow tests/test_talos_unattended_driver.py

@@ -291,3 +291,11 @@ before `create-templates` and fails a box whose image is gone with a message
 naming the template and URL, rather than a download error deep in the log.
 It still fails rather than skips, so a dead image cannot leave CI green.
 The checker's own unit tests (`tests/test_check_box_images.py`) mock HTTP.
+
+## Talos driver matrix
+
+The Talos box keeps four driver contract checks in the default selection.
+Run `python -m pytest -m slow tests/test_talos_unattended_driver.py` for the
+remaining failure/recovery cases, which spawn many short processes. The CI
+workflow selects this job when the box, its tests or the hook code changes.
+It uses fakes and the host-command guard; it needs no VMs or network.
