@@ -108,10 +108,11 @@ def discover_boxes():
     none of which exists on a single CI host. Its config shape is pinned by
     tests/test_proxmox_nested_box.py instead.
 
-    ``talos-unattended`` is excluded by name: ``boxman up`` alone only starts
-    its VMs, the Talos guests have no ssh by design, and it needs private
-    pins (ISO, tools) that CI does not have. Its shape and its
-    config-generation script are pinned by tests/test_talos_unattended_box.py.
+    ``talos-unattended`` is excluded by name: ``boxman up`` runs its guarded
+    install hooks, which need private site inputs and dedicated capacity.
+    Its Talos guests have no ssh by design. Public pins, config generation
+    and the driver contract have dedicated deterministic box/driver tests;
+    real cluster acceptance needs a separately booked lab.
     """
     pattern = os.path.join(BOXES_DIR, "*/conf.yml")
     excluded_suffixes = ("-docker-runtime", "-iso-boot")

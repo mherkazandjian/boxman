@@ -19,16 +19,16 @@ export BOXMAN
 .PHONY: help preflight install status nodes
 
 help:
-	@grep -E '^[a-z-]+:.*#@' $(MAKEFILE_LIST) | sed -E 's/^([a-z-]+):.*#@ ?/  \1\t/' | expand -t 14
+	@grep -E '^[a-z-]+:.*#@' "$(lastword $(MAKEFILE_LIST))" | sed -E 's/^([a-z-]+):.*#@ ?/  \1\t/' | expand -t 14
 
 preflight:   #@ check inputs, capacity, network and ownership; changes nothing
-	$(BOX_DIR)/scripts/preflight.sh --inputs $(INPUTS)
+	"$(BOX_DIR)/scripts/preflight.sh" --inputs "$(INPUTS)"
 
 install:   #@ boxman up with INPUTS; its hooks check, configure and bootstrap (rerunnable)
-	$(BOX_DIR)/scripts/install.sh --inputs $(INPUTS)
+	"$(BOX_DIR)/scripts/install.sh" --inputs "$(INPUTS)"
 
 status:   #@ VMs, identity, nodes, etcd, Kubernetes and Flux, read-only
-	$(BOX_DIR)/scripts/status.sh --inputs $(INPUTS)
+	"$(BOX_DIR)/scripts/status.sh" --inputs "$(INPUTS)"
 
 nodes:   #@ print the node table conf.yml defines
-	@set -a; . $(INPUTS); set +a; python3 $(BOX_DIR)/scripts/nodes-from-conf.py
+	@set -a; . "$(INPUTS)"; set +a; python3 "$(BOX_DIR)/scripts/nodes-from-conf.py"

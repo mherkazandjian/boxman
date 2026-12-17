@@ -66,9 +66,10 @@ Hooks use boxman's stoppable command runner. Ctrl-C, or SIGTERM/SIGHUP to
 boxman under its CLI signal handlers, stops the hook before releasing the
 lock: SIGINT, up to 10 seconds for cleanup, then SIGTERM, then SIGKILL after
 2 more seconds. Later hooks do not run and boxman ends as an interrupted
-command (130). SIGKILL cannot run boxman cleanup; the lock disappears with the process
-and the command guardian only provides best-effort cleanup. A hook that
-launches detached work must manage that work itself. There is **no execution timeout** for a hook that is not interrupted;
+command (130). SIGKILL cannot run boxman cleanup; the lock disappears with
+the process and the command guardian only provides best-effort cleanup.
+A hook that launches detached work must manage that work itself. There is
+**no execution timeout** for a hook that is not interrupted;
 put a timeout in the task command if needed. Ordinary `boxman run` keeps its
 foreground-program signal behaviour.
 

@@ -102,12 +102,25 @@ make status         # read-only report
 
 `make install` (`scripts/install.sh`) is the same `boxman up`, with an
 inputs file of your choice (`make install INPUTS=...`); `make preflight`
-runs the checks alone and changes nothing.
+runs the checks alone and changes nothing. Plain `boxman up` does not source
+`inputs.env` or `TALOS_INPUTS`: export the inputs first, as above. Hooks use
+those same values and `BOXMAN_CONF_FILE`; a stale inputs file beside the box
+cannot silently redirect the preflight or driver to another lab.
+
+Use the **local** runtime. Hooks run on the host even when boxman selected
+Docker, and this box rejects a non-local `BOXMAN_RUNTIME` before querying
+host libvirt. The CLI may already have prepared its Docker runtime before
+the hook runs; select `--runtime local` explicitly if necessary. Host tools:
+`virsh`, `ssh`, `ssh-keygen`, `tar`, `flock`, `sha256sum`, `awk`, `df`, `ip`,
+and Python with boxman importable. With the default
+`TALOS_LIBVIRT_USE_SUDO=true`, `sudo` and suitable noninteractive permissions
+are also required. Set it to `false` when your user can manage libvirt
+without sudo. Each project uses its own `<project>-control-base` template.
 
 `boxman up` runs `scripts/install.sh --pre-up` first, which is
-`scripts/preflight.sh`: if it fails, boxman changes nothing. After boxman
+`scripts/preflight.sh`: if it fails, project provisioning has not started. After boxman
 created or started the VMs, it writes a record of the domains and network
-it created in this run and runs `scripts/install.sh --post-up`, the serial
+it created (including unconsumed receipts from an interrupted post-hook) and runs `scripts/install.sh --post-up`, the serial
 install driver. The driver stops at the first failed stage with a message
 naming it, and `boxman up` exits non-zero; fix the cause and run `boxman up`
 again. A rerun checks what the earlier run built and changes nothing that
@@ -116,13 +129,14 @@ node's initial config or bootstraps etcd a second time. `boxman up --force`
 is refused by the pre_up hook: on a partly provisioned project it would
 deprovision and provision the VMs again while the cluster identity lives on
 in the backup, and this box never needs it. Two `boxman up` runs of the
-project never overlap: boxman holds the project's up lock from the first
-hook to the last.
+project by the same user never overlap: boxman holds a per-user project
+lock from the first hook until the last hook and child cleanup finish.
+See [the hook contract](../../doc/hooks.md) for signal handling and limits.
 
 | stage | what it does, and what it refuses |
 | --- | --- |
-| preflight | `scripts/preflight.sh`, before any side effect: inputs and pins, libvirt with the local runtime, exactly one control VM and 3+3 nodes (or 1+1 with `TALOS_PROFILE=smoke`), memory and disk for what is not yet running or created, the fabric subnet against every other libvirt network, host address and route, the operator key, the backup location, and Flux's inputs when it is on. Every reading is checked; a failed or partial one stops the run. A domain or network of the project may exist only if this driver recorded creating it: a first run, or one after an `up` that never finished, refuses any that exist (matching names prove nothing); a later run finds exactly the domains and network it recorded, by UUID. `TALOS_INSTALL_DISK` must be `/dev/vda`, the one boot disk boxman creates |
-| up, ownership | boxman's own `up`. The driver then reads boxman's record of that run (`BOXMAN_UP_RECORD`, checked against `BOXMAN_UP_RUN_ID`): on a first run every VM and the network must be ones this `up` created, and their UUIDs are recorded from boxman's record (with each node's boot disk path and allocation), never from whatever has the project's names; on a later run none may have been created, and all must have the recorded UUIDs. A partly recreated project, a record of another run, or a failed `up` stops it |
+| preflight | `scripts/preflight.sh`, before project provisioning: inputs and pins, libvirt with the local runtime, exactly one control VM and 3+3 nodes (or 1+1 with `TALOS_PROFILE=smoke`), memory and disk for what is not yet running or created, the fabric subnet against every other libvirt network, host address and route, the operator key, the backup location, and Flux's inputs when it is on. Every reading is checked; a failed or partial one stops the run. A domain or network of the project may exist only with this driver's UUID record or a complete pending receipt from a successful boxman up: a first run, or one after an `up` that never finished, refuses any that exist (matching names prove nothing); a later run finds exactly the domains and network it recorded, by UUID. `TALOS_INSTALL_DISK` must be `/dev/vda`, the one boot disk boxman creates |
+| up, ownership | boxman's own `up`. The driver then reads boxman's record of that run (`BOXMAN_UP_RECORD`, checked against `BOXMAN_UP_RUN_ID`): on a first run every VM and the network need a creation receipt. All handed UUIDs are persisted as `created=pending` before libvirt verification; successful verification promotes the record to `created=yes`. A query failure can be retried using those UUIDs. On later runs, unchanged unconsumed receipts are accepted, but new or replaced resources are refused. A disk allocation first observed on recovery is never treated as proof the disk stayed empty; the maintenance API must prove it empty. A partly recreated project, a record of another run, or a failed `up` stops it |
 | control | `scripts/control-exec.sh verify`: the control domain's UUID, its one lease on the fabric, and its ssh host key read from inside the guest through the libvirt guest agent. ssh then uses only the operator key, `BatchMode` and that pinned host key, nothing from `~/.ssh/config`. The control VM's `talosctl`, `kubectl` and `flux` must be the pinned versions |
 | nodes | per Talos node, from libvirt: one NIC on this project's fabric with the reserved MAC, exactly one disk (`vda`, the recorded one, in the workspace, of the declared size), and a DHCP lease for the MAC that is the reserved address. A disk with no byte allocated since its creation was recorded counts as evidence it is still empty |
 | ship | the control-side scripts, `versions.env`, the node and disk tables and the control-side inputs (never a credential) to `~/talos-unattended` on the control VM |
@@ -137,17 +151,28 @@ After every stage that changes it, the control VM's state is copied to
 the journal and the kubeconfig. Its fingerprint must never change. The
 backup's physical path must lie outside the workspace and outside any git
 checkout. The driver keeps its own record, the pinned host key and a copy
-of the kubeconfig (0600) in `<workspace>/driver`.
+of the kubeconfig (0600) in `<workspace>/driver`. An interrupted backup
+rename that leaves only `state.old` is repaired before restore or replacement
+of `state.new`, preserving the last complete backup.
 
-Exit status: 0 converged, 1 a stage failed, 3 drift that needs a person
-(a recreated VM, a changed config on an installed node, an unconfirmed etcd
-bootstrap with no etcd, a changed identity).
+Boxman retains unconsumed UUID receipts in its user cache until every
+post-hook succeeds; a failed workspace record write or failure before this
+driver starts can therefore be retried. A persistent inventory failure that
+prevents boxman ever observing a UUID cannot establish ownership: inspect
+and recover that project explicitly. A failed up body is also not a valid
+Talos install handoff. Never adopt resources merely because names match.
+
+`boxman up` and `make install` exit **2** for a failed hook. The message
+includes the hook's underlying status: **1** for a failed stage, **3** for
+drift needing a person (a recreated VM, changed installed config,
+unconfirmed etcd bootstrap, or changed identity). Direct driver stage
+commands retain those statuses. A converged run exits **0**.
 
 Waits are bounded, in seconds: `TALOS_CONTROL_TIMEOUT` (900, control VM
 verified), `TALOS_LEASE_TIMEOUT` (600, node leases), `TALOS_MAINTENANCE_TIMEOUT`
 (600), `TALOS_INSTALL_TIMEOUT` (1200), `TALOS_AUTH_TIMEOUT` (300),
 `TALOS_ETCD_TIMEOUT` (600), `TALOS_KUBE_TIMEOUT` (900), `TALOS_FLUX_TIMEOUT`
-(600). `TALOS_SMOKE_IMAGE` (default `registry.k8s.io/pause:3.10`) and
+(600). `TALOS_SMOKE_IMAGE` (the `pause:3.10` image-index digest in `versions.env`) and
 `TALOS_CNI_DAEMONSET` (default `kube-flannel`) name the test workload's image
 and the CNI to wait for. Every `talosctl` and `kubectl` call is killed after
 `TALOS_CALL_TIMEOUT` (60 s), and `kubectl` requests time out after
@@ -274,7 +299,7 @@ in the default tier (fresh install, rerun, drift and plain up).
 failure/recovery matrix. CI runs that matrix when the box, driver tests or
 hook implementation changes. Both selections run the install driver
 and every stage script unchanged against fake `virsh`, `ip`, `df`, `boxman`,
-`ssh`, `talosctl`, `kubectl`, `flux` and `curl` (tests/talos_unattended_fakes.py)
+`ssh`, `talosctl`, `kubectl`, `flux` and `curl` (tests/fakes/talos_unattended.py)
 sharing one simulated lab: a fresh install, a converged rerun, and a failure
 and a resume for every stage.
 
