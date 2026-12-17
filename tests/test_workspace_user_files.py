@@ -1029,3 +1029,14 @@ class TestEnvPathsResolvedAtLoad:
         env, _cwd = _task(project, "show")
 
         assert env["ANSIBLE_CONFIG"] == "my.cfg"
+
+
+def test_the_env_file_says_where_to_source_it(project):
+    """Its first line, a comment: a kept file without it is not stale
+    (test_a_kept_env_file_is_read_so_untouched)."""
+    project.provisioned()
+
+    first = (project.ws / "env.sh").read_text().splitlines()[0]
+
+    assert first == (f"# boxman: the relative paths below are under "
+                     f"{project.ws}: source this file there")
