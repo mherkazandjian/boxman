@@ -7,7 +7,7 @@ The host is a fake whose domains and networks are kept in a file under a lock
 ``provision`` writes the workspace files and the networks, then stops at the
 VM, which it does not configure (exit 2); ``up`` on the running VM,
 ``deprovision --cleanup`` and ``destroy`` run to their ends. Every file is a
-real one under ``tmp_path``.
+real one under ``tmp_path``, and an env file is really sourced by bash.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import fcntl
 import json
 import logging
 import os
+import shlex
+import subprocess
 import time
 from pathlib import Path
 
@@ -68,6 +70,14 @@ class Host:
         self.save(s)
 
     def answer(self, call):
+        if any(command[:1] == ["source"] for command in call.simple):
+            # source_env_file()'s `bash -c`, really run (a call from here
+            # goes to the real subprocess.run): a file's values are bash's
+            done = subprocess.run(shlex.split(call.command),
+                                  capture_output=True, text=True,
+                                  env=call.kwargs.get("env"))
+            return Answer(stdout=done.stdout, stderr=done.stderr,
+                          code=done.returncode)
         with open(self.path + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return self._answer(call.argv, self.state())
@@ -272,3 +282,151 @@ class TestKeptByKey:
 
         for path in declared:
             assert path.read_text() == "from conf\n"
+
+
+# ---------------------------------------------------------------------------
+# workspace.extra_env_files: the user's own, never written or removed
+# ---------------------------------------------------------------------------
+
+def _errors(captured_logs) -> list[str]:
+    return [r.getMessage() for r in captured_logs.records
+            if r.levelno >= logging.ERROR]
+
+
+#: verb -> (from a provisioned project with its VM running, its exit code
+#: on the fake host)
+VERBS = {
+    "provision": (False, 2),
+    "up": (True, 0),
+    "update -y": (True, 2),           # the fake host's ssh key step
+    "deprovision --cleanup": (True, 0),
+    "destroy -y": (True, 0),
+}
+
+
+class TestExtraEnvFiles:
+
+    @pytest.mark.parametrize("verb", list(VERBS))
+    def test_survives_every_verb(self, project, captured_logs, verb):
+        """One in the workspace (relative), one in a folder of the user's:
+        byte for byte as they were."""
+        outside = project.user / "mine.env"
+        project.write(f"  extra_env_files: [inside.env, {outside}]\n")
+        provisioned, code = VERBS[verb]
+        if provisioned:
+            project.provisioned()
+        inside = project.ws / "inside.env"
+        inside.parent.mkdir(parents=True, exist_ok=True)
+        for path in (inside, outside):
+            path.write_text(MINE)
+        captured_logs.clear()
+
+        assert project.cli(*verb.split()) == code
+
+        assert inside.read_text() == MINE
+        assert outside.read_text() == MINE
+        if verb == "destroy -y":
+            assert _warnings(captured_logs)[-1] == (
+                f"left {inside} in place: workspace.extra_env_files names "
+                f"it; the directories on the way to it stay too")
+            assert sorted(os.listdir(project.ws)) == ["inside.env"]
+
+    def test_values_reach_a_run_task(self, project):
+        """After the env file, in order, each seeing what came before it;
+        a conf key (``gateway_host``) wins over them."""
+        second = project.user / "second.env"
+        project.write(f"  extra_env_files: [first.env, {second}]\n"
+                      f"  gateway_host: from-conf\n")
+        project.provisioned()
+        (project.ws / "first.env").write_text(
+            'export GATEWAYHOST=from-first ANSIBLE_CONFIG=first.cfg ORDER=first\n'
+            'export SEEN_SSH_CONFIG="$SSH_CONFIG"\n')
+        second.write_text('export ORDER=second\n'
+                          'export SEEN_ANSIBLE_CONFIG="$ANSIBLE_CONFIG"\n')
+
+        env = project.task_env()
+
+        assert env["GATEWAYHOST"] == "from-conf"      # the conf key wins
+        assert env["ANSIBLE_CONFIG"] == "first.cfg"   # over the env file's
+        assert env["SEEN_SSH_CONFIG"] == "ssh_config"  # the env file's, seen
+        assert env["ORDER"] == "second"
+        assert env["SEEN_ANSIBLE_CONFIG"] == "first.cfg"
+
+    @pytest.mark.parametrize("argv", [["run", "show"], ["ssh"]], ids=" ".join)
+    def test_a_missing_one_ends_run_and_ssh(self, project, captured_logs,
+                                            argv):
+        project.write("  extra_env_files: [gone.env]\n")
+        project.provisioned()
+        project.shell.calls.clear()
+        captured_logs.clear()
+
+        assert project.cli(*argv) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.extra_env_files: env file not found: "
+            f"{project.ws / 'gone.env'}"]
+        assert not [c for c in project.shell.calls
+                    if c.command == "true" or c.argv[:1] == ["ssh"]]
+
+    @pytest.mark.parametrize("value, shown", [
+        ("mine.env", "'mine.env'"), ("[mine.env, 3]", "['mine.env', 3]"),
+        ("{a: b}", "{'a': 'b'}")])
+    def test_not_a_list_of_paths_is_refused(self, project, captured_logs,
+                                            value, shown):
+        project.write(f"  extra_env_files: {value}\n")
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.extra_env_files: expected a list of file paths, "
+            f"got {shown}"]
+        assert not project.ws.exists()
+        assert project.shell.calls == []
+
+    @pytest.mark.parametrize("listed", ["env.sh", "ansible.cfg",
+                                        "inventory/01-hosts.yml",
+                                        "c1/extra.txt"])
+    def test_a_file_boxman_writes_is_refused(self, project, captured_logs,
+                                             listed):
+        project.write(f"  extra_env_files: [{listed}]\n")
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.extra_env_files: {project.ws / listed} is a file "
+            f"boxman writes (a files: entry, or its env file, ansible.cfg or "
+            f"inventory); list a file of your own"]
+        assert project.shell.calls == []
+
+
+COMPOSE = """\
+version: '2.0'
+project: ufc
+workspace:
+  path: {ws}
+  extra_env_files: [mine.env]
+clusters:
+  web:
+    provider: docker-compose
+    boxes:
+      app:
+        image: alpine:3
+"""
+
+
+def test_a_compose_only_project_keeps_it_on_destroy(project, captured_logs):
+    """No libvirt cluster, so no in-use scan: the workspace is walked for
+    the user's file all the same."""
+    project.conf.write_text(COMPOSE.format(ws=project.ws))
+    assert project.cli("up") == 0
+    mine = project.ws / "mine.env"
+    mine.write_text(MINE)
+    captured_logs.clear()
+
+    assert project.cli("destroy", "-y") == 0
+
+    assert mine.read_text() == MINE
+    assert sorted(os.listdir(project.ws)) == ["mine.env"]
+    assert _warnings(captured_logs)[-1] == (
+        f"left {mine} in place: workspace.extra_env_files names it; the "
+        f"directories on the way to it stay too")

@@ -7,6 +7,7 @@
 import os
 
 from boxman import log
+from boxman.exceptions import ConfigError
 from boxman.utils.env_loader import workspace_file_path
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
@@ -232,6 +233,20 @@ class WorkspaceMixin:
                 "ssh_args = -o ControlMaster=auto -o ControlPersist=60s\n"
                 "control_path = /tmp/ansible-ssh-%%h-%%p-%%r\n"
             )
+
+        # the user's own files are never one boxman writes (write_files()'s
+        # path for a files: key)
+        written = {os.path.abspath(os.path.expanduser(os.path.join(root, key)))
+                   for root, files in [(workspace_path, ws_files)] + [
+                       (c.get('workdir', ''), c.get('files') or {})
+                       for c in clusters.values()]
+                   for key in files}
+        for path in self._extra_env_paths():
+            if path in written:
+                raise ConfigError(
+                    f"workspace.extra_env_files: {path} is a file boxman "
+                    f"writes (a files: entry, or its env file, ansible.cfg "
+                    f"or inventory); list a file of your own")
 
         # the answer ISO of an unattended Windows install lives in its
         # cluster's workdir, resolved above
@@ -506,6 +521,23 @@ class WorkspaceMixin:
 
         return (key('env_file', 'env.sh'), key('ansible_config', 'ansible.cfg'),
                 os.path.join(key('inventory', 'inventory'), '01-hosts.yml'))
+
+    def _extra_env_paths(self) -> list[str]:
+        """Where each of ``workspace.extra_env_files`` is: the user's own
+        files, which ``ssh`` and ``run`` source and boxman never writes or
+        removes.
+
+        Raises:
+            ConfigError: If it is not a list of paths.
+        """
+        workspace = self.config.get('workspace') or {}
+        extra = workspace.get('extra_env_files')
+        if extra is not None and not (isinstance(extra, list) and all(
+                isinstance(path, str) for path in extra)):
+            raise ConfigError(f"workspace.extra_env_files: expected a list of "
+                              f"file paths, got {extra!r}")
+        return [workspace_file_path(path, workspace.get('path'))
+                for path in extra or []]
 
     def provision_files(self) -> None:
         """
