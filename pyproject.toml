@@ -54,7 +54,7 @@ include = [
     { path = "boxes/*/scripts/*.py", format = ["sdist", "wheel"] },
     # the documented example of a box's private inputs (placeholders only);
     # the filled-in copy it is copied to is git-ignored and matches no rule
-    { path = "boxes/*/*.example", format = ["sdist", "wheel"] },
+    { path = "boxes/*/inputs.env.example", format = ["sdist", "wheel"] },
     { path = "boxes/*/versions.env", format = ["sdist", "wheel"] },
     { path = "boxes/*/patches.example/*.yaml", format = ["sdist", "wheel"] },
     { path = "boxes/*/terraform/*.tf", format = ["sdist", "wheel"] },

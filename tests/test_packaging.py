@@ -43,6 +43,8 @@ BOX_FILES_NOT_SHIPPED: dict[str, str] = {}
 #: workdir, terraform init's provider cache, and the proxmox box's keys,
 #: answer file, ISO, rendered config, terraform state and API token.
 LEFT_BEHIND_BY_A_RUN = [
+    "boxes/talos-unattended/patches.example/notes.txt",
+    "boxes/talos-unattended/patches.example/private/site-secret.yaml",
     "boxes/talos-iso-boot/.boxman/runtime/docker/README.md",
     "boxes/talos-iso-boot/.boxman/runtime/docker/Makefile",
     "boxes/talos-iso-boot/.boxman/runtime/docker/entrypoint.sh",
@@ -141,8 +143,12 @@ def _shipped_under_boxes(pyproject, root: Path) -> set[str]:
         # an entry with no format is sdist-only
         formats = entry.get("format", []) if isinstance(entry, dict) else []
         if path.startswith("boxes/") and "wheel" in formats:
-            shipped |= {found.relative_to(root).as_posix()
-                        for found in root.glob(path) if found.is_file()}
+            for found in root.glob(path):
+                # Poetry recurses when an include glob matches a directory.
+                # Filtering only is_file() missed patches.example/* secrets.
+                files = found.rglob("*") if found.is_dir() else [found]
+                shipped |= {file.relative_to(root).as_posix()
+                            for file in files if file.is_file()}
     return shipped
 
 
