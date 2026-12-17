@@ -157,9 +157,12 @@ workspace:
       ...
     inventory/01-hosts.yml: |
       ...
-  env_file: <path>            # where env.sh is written and read; relative: under path
+  env_file: <path>            # where boxman writes its env.sh, and ssh/run read it;
+                              # relative: under path; kept if there, whatever its name
+  extra_env_files: [<path>]   # your own env files: ssh/run source them after env_file;
+                              # boxman never writes or removes them
   inventory: <path>           # override default inventory dir
-  ansible_config: <path>      # override default ansible.cfg path
+  ansible_config: <path>      # override default ansible.cfg path (kept if there)
 
 # Top-level Linux bridges (escape per-cluster namespacing)
 shared_networks:
@@ -360,12 +363,12 @@ template time:
 
 | Command | Purpose |
 |---|---|
-| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call. A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
+| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call, and writes any workspace file that is missing (never one that is there). A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
 | `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is with a line saying so; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
 | `boxman provision [--force] [--rebuild-templates]` | Full provision from scratch. Refuses if state exists unless `--force`. |
 | `boxman update [--dry-run] [-y] [--restart] [--force-restart] [--recreate-networks]` | Non-destructive reconcile: add new VMs, hot-scale CPU/memory, add/grow/detach disks, attach/detach shared folders and cdroms, remove orphaned VMs, plus the network reconcile. Runs the network pass even when no VM changed. A change that cannot reach a running guest is written to the persistent config and the VM reported as needing a restart; `--restart` lets `update` power-cycle it (`-y` does not imply it). |
-| `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
-| `boxman destroy [-y] [--templates]` | Nuke everything for this config; a generated file outside the workspace goes, its folders stay. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
+| `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. A file of `workspace.extra_env_files` is never removed. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
+| `boxman destroy [-y] [--templates]` | Nuke everything for this config; a generated file outside the workspace goes, its folders stay. A file of `workspace.extra_env_files` stays, one in the workspace with the folders on the way to it. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
 | `boxman destroy-runtime [-y]` | Destroy only the docker runtime and `.boxman` — which holds libvirt's own state under that runtime, so every domain, network and snapshot definition goes too. |
 | `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. Before the first `provision` there is no cache file: the list is empty (`{}` with `--json`), and that is not a warning. |
 | `boxman ps [-p] [--json]` | Show VM/container states. `-p` adds provider info. |
@@ -450,13 +453,28 @@ read the generated `ssh_config`.
 ## Workspace vs cluster files
 
 - **`workspace.files`** → written to `workspace.path`. **`env.sh` must live
-  here** for `boxman ssh` / `boxman run` to source it. The env loader checks
-  exactly two places: `workspace.env_file:` and `workspace.files['env.sh']`.
+  here** for `boxman ssh` / `boxman run` to source it. The env loader reads
+  boxman's env file from one of two places, `workspace.env_file:` or
+  `workspace.files['env.sh']`, then each of `workspace.extra_env_files:`.
   A relative `workspace.env_file:` is under `workspace.path`, wherever
   `ssh` / `run` are started: boxman writes its generated `env.sh` there when
   it provisions the project (the first `up`). One that is not there, or a
   file bash cannot source, ends `ssh` / `run` in one line naming the key and
   the path, exit 2; before the first `up` it says that `up` writes it.
+- **`workspace.extra_env_files:`** — your own env files, a list of paths (a
+  relative one under `workspace.path`). `ssh` / `run` source each, in order,
+  after boxman's env file: each sees the values before it and wins over them.
+  The conf keys (`gateway_host`, `ssh_config`, `inventory`, `ansible_config`,
+  the cluster's for `--cluster`) still win over them. boxman never writes,
+  rewrites or removes them: `deprovision --cleanup` leaves them, and so does
+  `destroy` (one inside `workspace.path` stays with the folders on the way to
+  it: `left <path> in place: workspace.extra_env_files names it; …`). One
+  that is not there ends `ssh` / `run` before anything runs:
+  `workspace.extra_env_files: env file not found: <path>`, exit 2. A value
+  that is not a list of paths, or a path boxman writes (a `files:` entry, its
+  env file, `ansible.cfg` or inventory), is refused when the project loads,
+  exit 2. Workspace only: there is no cluster-level key. This, not
+  `workspace.env_file:`, is where a file of yours goes.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
 - **Several projects, one ansible run:** do not point their
@@ -473,10 +491,23 @@ read the generated `ssh_config`.
   `host_vars` go by it). A VM whose `hostname:` differs from its key also gets
   `ansible_host: <cluster>_<hostname>`, its SSH alias, and its `boxman_alias`
   is its `node<N>`. `env.sh`'s `GATEWAYHOST` is the first VM's SSH alias.
-- **`env.sh` and `ansible.cfg` are preserved** if they already exist on disk —
-  boxman will not clobber a customised file. `inventory/01-hosts.yml` and
-  `ssh_config` *are* rewritten on every `provision` / `up` (and `ssh_config` on
-  every `update`).
+- **The env file and the ansible config are kept** if they already exist on
+  disk, whatever their names (`workspace.env_file:`, `ansible_config:`, or
+  `env.sh` / `ansible.cfg`): boxman will not clobber a customised one.
+  `provision` names, once, what a kept env file sets otherwise than boxman
+  would now: `kept the env file <path>, but it differs from what boxman would
+  write now in INVENTORY: delete it and run 'boxman up' to have it written
+  again`. A `files:` entry that merely happens to be named `env.sh` or
+  `ansible.cfg` is written like any other. Both `inventory/01-hosts.yml` and
+  the declared `files:` are rewritten on every `provision`; `ssh_config` on
+  every `provision`, `up` and `update`.
+- **`up` on a project whose VMs exist writes each workspace file that is
+  missing** (the env file, `ansible.cfg`, both inventories, the declared
+  `files:`) and leaves every one that is there as it is; one it cannot write
+  is named (`could not write the missing file <path>: <reason>`) and `up`
+  goes on. Not the key pair, which the VMs trust: a missing one is named,
+  `the ssh key pair <path> is missing; the VMs trust the one it replaced,
+  restore it`.
 - **A VM that is not running keeps its `ssh_config` block** with the address
   from the previous file, marked `# boxman: <vm> was not running (<state>) …
   from an earlier run`. Only a block exactly as boxman wrote it is reused.
@@ -484,10 +515,6 @@ read the generated `ssh_config`.
   a line break or `${`, or an alias holding a blank, quote, backslash, `#`,
   `=`, `*`, `?`, `!` or `,`, fails the verb (`could not write the ssh config
   …`) and leaves the file unchanged.
-- ⚠ The preserve guard matches on **basename**, not the configured path. A
-  `workspace.ansible_config: conf/my.cfg` has basename `my.cfg`, which is not
-  in the preserve list and **will be clobbered**; so is a
-  `workspace.env_file:` not named `env.sh`.
 
 If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
 (one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
@@ -498,9 +525,9 @@ there is no `env.sh` yet, so run `boxman up`. After one, the `env.sh` that
   disk, which boxman does not write over) must export it;
 - without `workspace.path`, boxman writes no `env.sh` at all;
 - an `env.sh` written by `cluster.files` is not sourced: move it to
-  `workspace.files`. Do not point `workspace.env_file:` at it: that is where
-  boxman writes its generated `env.sh`, which lands there first on a fresh
-  `up`, and a file named `env.sh` is then not written over, so yours is lost.
+  `workspace.files`, or keep a file of your own out of every `files:` and
+  list it in `workspace.extra_env_files:`. Do not point `workspace.env_file:`
+  at it: that is where boxman writes its generated `env.sh`.
 
 A name with shell metacharacters, or an id `boxman ps` does not show
 (`VM id 7 out of range (0-0)`; on a project with no VM, `VM id 0: this project
@@ -1515,8 +1542,9 @@ Before the first `up` there is no `env.sh`: name a VM, or run `boxman up`.
 After one, the `env.sh` that is sourced has no `GATEWAYHOST`. A
 docker-compose-only project has none (use `boxman exec`), and an `env.sh` of
 your own must export it. One written by `cluster.files` is not sourced: move
-it to `workspace.files`, not to `workspace.env_file:`, which is where boxman
-writes its own. See *Workspace vs cluster files* above.
+it to `workspace.files`, or list a file of your own in
+`workspace.extra_env_files:`; not in `workspace.env_file:`, which is where
+boxman writes its own. See *Workspace vs cluster files* above.
 
 ### `ssh node01` (bare) → "Could not resolve hostname"
 
@@ -1678,11 +1706,13 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 
 - **Don't** `virsh destroy` / `virsh undefine` boxman-managed VMs by hand — the
   cache will not know and the next provision collides.
-- **Don't** edit auto-generated `inventory/01-hosts.yml` or `ssh_config`; they
-  are rewritten every `provision` / `up`. Edit `conf.yml` instead. (`env.sh`
-  and `ansible.cfg` *are* preserved once they exist — but a hand-edited
-  `env.sh` then silently shadows `conf.yml` changes, so prefer editing
-  `workspace.files['env.sh']` and deleting the on-disk copy to force a regen.)
+- **Don't** edit auto-generated `inventory/01-hosts.yml` or `ssh_config`: every
+  `provision` rewrites both, and `up` and `update` rewrite `ssh_config`. Edit
+  `conf.yml` instead. (The env file and `ansible.cfg` *are* kept once they
+  exist — but a hand-edited env file then shadows `conf.yml` changes, which
+  `provision` names. Put your own variables in a file of
+  `workspace.extra_env_files:`, and delete the on-disk copy, then `boxman up`,
+  to have it written again.)
 - **Don't** delete the storage-pool directory while boxman thinks the VMs
   exist.
 - **Don't** flip `use_sudo: True` ↔ `False` mid-project — resources created by

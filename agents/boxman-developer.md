@@ -771,10 +771,16 @@ python -m pytest tests
   folder only if it is empty and strictly inside the root it was given,
   resolved (`os.path.commonpath`, no symlink followed out). A generated file
   elsewhere goes, its folders stay: nothing records which folders boxman made.
-- **`env.sh` and `ansible.cfg` are preserved once they exist** (matched by
-  basename). That is intentional, and it means a stale hand-edited `env.sh`
-  silently shadows config changes — worth remembering when a bug report says
-  "my change had no effect".
+- **The env file and the ansible config are kept once they exist**, by key:
+  `write_files(keep=)` is given their `workspace.files` keys
+  (`_generated_keys()`), whatever the file names. A stale kept env file
+  shadows config changes; `provision` names the variables in it that differ
+  from what it would write (read as text, never sourced), and `up` on an
+  existing project writes only the files that are missing
+  (`write_missing_files()`). A file of the user's belongs in
+  `workspace.extra_env_files`, which `load_workspace_env()` sources after the
+  env file and nothing writes or removes: `destroy`'s in-use scan keeps one in
+  the workspace. Keep it that way.
 - **The projects cache is runtime-scoped and written atomically**, and it
   tolerates a corrupt file rather than crashing. Keep both properties if you
   touch `config_cache.py`. A missing file is an empty cache, with no warning:
