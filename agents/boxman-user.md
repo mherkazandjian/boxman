@@ -493,7 +493,9 @@ read the generated `ssh_config`.
   is its `node<N>`. `env.sh`'s `GATEWAYHOST` is the first VM's SSH alias.
 - **The env file and the ansible config are kept** if they already exist on
   disk, whatever their names (`workspace.env_file:`, `ansible_config:`, or
-  `env.sh` / `ansible.cfg`): boxman will not clobber a customised one.
+  `env.sh` / `ansible.cfg`): boxman will not clobber a customised one. Kept,
+  they are still boxman's: `deprovision --cleanup` and `destroy` remove them,
+  edits and all. A file of your own belongs in `workspace.extra_env_files:`.
   `provision` names, once, what a kept env file sets otherwise than boxman
   would now: `kept the env file <path>, but it differs from what boxman would
   write now in INVENTORY: delete it and run 'boxman up' to have it written
