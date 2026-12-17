@@ -7,7 +7,8 @@
 import os
 
 from boxman import log
-from boxman.utils.env_loader import workspace_file_path
+from boxman.exceptions import ConfigError, ProvisionError
+from boxman.utils.env_loader import shell_assignments, workspace_file_path
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
 from boxman.utils.retained_tree import identity
@@ -38,30 +39,9 @@ class WorkspaceMixin:
         # workspace-level files (written to workspace.path)
         ws_files = workspace.setdefault('files', {})
 
-        # Determine output keys for generated files based on workspace config
-        # overrides, by workspace_file_path(), where `ssh` and `run` read
-        # env_file too. Its path is absolute, so os.path.join(rootdir, abs)
-        # returns it -- it bypasses rootdir in write_files().
         custom_ansible_config = workspace.get('ansible_config')
-        custom_env_file = workspace.get('env_file')
         custom_inventory = workspace.get('inventory')
-
-        if custom_env_file and workspace_path:
-            env_sh_key = workspace_file_path(custom_env_file, workspace_path)
-        else:
-            env_sh_key = 'env.sh'
-
-        if custom_inventory and workspace_path:
-            inv_dir = workspace_file_path(custom_inventory, workspace_path)
-            inventory_key = os.path.join(inv_dir, '01-hosts.yml')
-        else:
-            inventory_key = 'inventory/01-hosts.yml'
-
-        if custom_ansible_config and workspace_path:
-            ansible_cfg_key = workspace_file_path(custom_ansible_config,
-                                                  workspace_path)
-        else:
-            ansible_cfg_key = 'ansible.cfg'
+        env_sh_key, ansible_cfg_key, inventory_key = self._generated_keys()
 
         for cluster_name, cluster in clusters.items():
             # resolve workdir: explicit > workspace.path/cluster_name (for both
@@ -253,6 +233,20 @@ class WorkspaceMixin:
                 "ssh_args = -o ControlMaster=auto -o ControlPersist=60s\n"
                 "control_path = /tmp/ansible-ssh-%%h-%%p-%%r\n"
             )
+
+        # the user's own files are never one boxman writes (write_files()'s
+        # path for a files: key)
+        written = {os.path.abspath(os.path.expanduser(os.path.join(root, key)))
+                   for root, files in [(workspace_path, ws_files)] + [
+                       (c.get('workdir', ''), c.get('files') or {})
+                       for c in clusters.values()]
+                   for key in files}
+        for path in self._extra_env_paths():
+            if path in written:
+                raise ConfigError(
+                    f"workspace.extra_env_files: {path} is a file boxman "
+                    f"writes (a files: entry, or its env file, ansible.cfg "
+                    f"or inventory); list a file of your own")
 
         # the answer ISO of an unattended Windows install lives in its
         # cluster's workdir, resolved above
@@ -509,32 +503,165 @@ class WorkspaceMixin:
             if new_abs != wd_abs:
                 tpl['workdir'] = new_abs
 
-    def provision_files(self) -> None:
+    def _generated_keys(self) -> tuple[str, str, str]:
         """
-        Provision files specified in the cluster and workspace configuration.
+        The ``workspace.files`` keys of the env file, ``ansible.cfg`` and the
+        combined inventory boxman generates: where ``env_file``,
+        ``ansible_config`` and ``inventory`` say (:func:`workspace_file_path`,
+        where ``ssh`` and ``run`` read ``env_file`` too; absolute, so
+        ``os.path.join(rootdir, key)`` in write_files() returns the key), else
+        under ``workspace.path``.
         """
-        # workspace-level files (e.g. env.sh) → written to workspace.path
+        workspace = self.config.get('workspace', {})
+        path = workspace.get('path', '')
+
+        def key(name: str, default: str) -> str:
+            custom = workspace.get(name)
+            return workspace_file_path(custom, path) if custom and path else default
+
+        return (key('env_file', 'env.sh'), key('ansible_config', 'ansible.cfg'),
+                os.path.join(key('inventory', 'inventory'), '01-hosts.yml'))
+
+    def _extra_env_paths(self) -> list[str]:
+        """Where each of ``workspace.extra_env_files`` is: the user's own
+        files, which ``ssh`` and ``run`` source and boxman never writes or
+        removes.
+
+        Raises:
+            ConfigError: If it is not a list of paths.
+        """
+        workspace = self.config.get('workspace') or {}
+        extra = workspace.get('extra_env_files')
+        if extra is not None and not (isinstance(extra, list) and all(
+                isinstance(path, str) for path in extra)):
+            raise ConfigError(f"workspace.extra_env_files: expected a list of "
+                              f"file paths, got {extra!r}")
+        return [workspace_file_path(path, workspace.get('path'))
+                for path in extra or []]
+
+    def validate_workspace_files(self) -> None:
+        """
+        ``provision``'s check, before anything is made: each workspace and
+        cluster file it writes can be written where its key puts it
+        (:func:`~boxman.utils.io.unwritable`). One that could not used to end
+        ``provision`` in a traceback, the project registered in the cache.
+
+        Raises:
+            ProvisionError: naming the key, the path and why.
+        """
+        from boxman.utils.io import unwritable
+        workspace = self.config.get('workspace', {})
+        names = dict(zip(self._generated_keys(),
+                         ('env_file', 'ansible_config', 'inventory'),
+                         strict=True))
+        places = ([(workspace['path'], workspace.get('files') or {}, None)]
+                  if workspace.get('path') else [])
+        places += [(c['workdir'], c.get('files') or {}, name)
+                   for name, c in self.config['clusters'].items()
+                   if c.get('workdir')]
+        for root, files, cluster in places:
+            for key in files:
+                path = os.path.normpath(os.path.expanduser(
+                    os.path.join(root, key)))
+                if not (why := unwritable(path)):
+                    continue
+                if cluster:
+                    owner = f"clusters.{cluster}.files"
+                elif key not in names:
+                    owner = 'workspace.files'
+                else:
+                    owner = ('workspace.' + names[key]
+                             if workspace.get(names[key]) else 'workspace.path')
+                raise ProvisionError(f"{owner}: cannot write {path}: {why}")
+
+    def provision_files(self, missing_only: bool = False) -> None:
+        """
+        Provision files specified in the cluster and workspace configuration;
+        with *missing_only*, only those that are not there, and no runtime
+        sentinel (up on a project already there).
+        """
+        # workspace-level files (e.g. env.sh) → written to workspace.path;
+        # an env file or ansible config already there is kept, whatever its
+        # name
         workspace = self.config.get('workspace', {})
         workspace_path = workspace.get('path', '')
         if workspace_path:
             if ws_files := workspace.get('files'):
-                write_files(ws_files, rootdir=workspace_path)
-            self._write_runtime_sentinel(
-                os.path.abspath(os.path.expanduser(workspace_path)),
-                self._runtime_name,
-            )
+                env_key, cfg_key = self._generated_keys()[:2]
+                try:
+                    kept = write_files(ws_files, rootdir=workspace_path,
+                                       keep=(env_key, cfg_key),
+                                       missing_only=missing_only)
+                except OSError as exc:
+                    # what validate_workspace_files() could not foresee
+                    raise ProvisionError(
+                        f"workspace.path: cannot write {exc.filename}: "
+                        f"{exc.strerror or exc}") from exc
+                if env_key in kept:
+                    self._warn_if_stale(os.path.normpath(os.path.expanduser(
+                        os.path.join(workspace_path, env_key))),
+                        ws_files[env_key])
+            if not missing_only:
+                self._write_runtime_sentinel(
+                    os.path.abspath(os.path.expanduser(workspace_path)),
+                    self._runtime_name,
+                )
 
         # cluster-level files → written to cluster workdir
         clusters = self.config['clusters']
         for _cluster_name, cluster in clusters.items():
             if files := cluster.get('files'):
-                write_files(files, rootdir=cluster['workdir'])
+                try:
+                    write_files(files, rootdir=cluster['workdir'],
+                                missing_only=missing_only)
+                except OSError as exc:
+                    raise ProvisionError(
+                        f"clusters.{_cluster_name}.files: cannot write "
+                        f"{exc.filename}: {exc.strerror or exc}") from exc
             wd = cluster.get('workdir')
-            if wd:
+            if wd and not missing_only:
                 self._write_runtime_sentinel(
                     os.path.abspath(os.path.expanduser(wd)),
                     self._runtime_name,
                 )
+
+    def _warn_if_stale(self, path: str, content: str) -> None:
+        """
+        ``provision`` kept the env file *path*: name, in one warning, each
+        variable boxman writes in it (*content*) that the file kept sets to
+        another value or not at all, as written, unexpanded.
+        """
+        try:
+            with open(path) as fobj:
+                have = shell_assignments(fobj.read())
+        except OSError:
+            return
+        want = shell_assignments(content)
+        if stale := [name for name in want if have.get(name) != want[name]]:
+            self.logger.warning(
+                f"kept the env file {path}, but it differs from what boxman "
+                f"would write now in {', '.join(stale)}: delete it and run "
+                f"'boxman up' to have it written again")
+
+    def write_missing_files(self) -> None:
+        """
+        ``up`` on a project already there: write each workspace and cluster
+        file (the env file, ``ansible.cfg``, the inventories, the declared
+        ``files:``) that is missing, and leave every one there as it is. Not
+        the key pair, which the VMs trust: one missing is named in a warning,
+        which points at ``update``, the verb that makes a new one and adds it
+        to the VMs.
+        """
+        self.provision_files(missing_only=True)
+        ws_path = self.config.get('workspace', {}).get('path', '')
+        for key in sorted({os.path.join(
+                os.path.expanduser(ws_path or cluster['workdir']),
+                cluster.get('admin_key_name', 'id_ed25519_boxman'))
+                for cluster in self._vm_clusters.values()}):
+            if not os.path.exists(key):
+                self.logger.warning(
+                    f"the ssh key pair {key} is missing; restore it, or run "
+                    f"'boxman update' to make a new one and add it to the VMs")
 
     def deprovision_files(self, scan=None) -> None:
         """

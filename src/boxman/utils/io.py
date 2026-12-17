@@ -40,15 +40,42 @@ def mkstemp_in(directory: str, prefix: str = '',
     raise FileExistsError(errno.EEXIST, 'no unused temporary name', directory)
 
 
-def write_files(files: dict[str, str], rootdir: str | None = None) -> None:
+def unwritable(path: str) -> str | None:
+    """
+    Why :func:`write_files` could not write *path*, its folders made as
+    needed, or None: *path* is a folder, or a file that cannot be written;
+    or the nearest folder on its way that is there is not a folder, or
+    cannot be written into. Asked ahead, before anything is made; what it
+    cannot foresee (a full disk) is the write's own error.
+    """
+    if os.path.isdir(path):
+        return "Is a directory"
+    if os.path.exists(path):
+        return None if os.access(path, os.W_OK) else "Permission denied"
+    parent = os.path.dirname(os.path.abspath(path))
+    while not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    if not os.path.isdir(parent):
+        return "Not a directory"
+    return (None if os.access(parent, os.W_OK | os.X_OK)
+            else "Permission denied")
+
+
+def write_files(files: dict[str, str], rootdir: str | None = None,
+                keep=(), missing_only: bool = False) -> list[str]:
     """
     Write files to the filesystem. The files are specified as a dictionary
     where the keys are the file paths and the values are the file contents.
 
     :param files: Dictionary mapping file paths to their contents
     :param rootdir: Optional root directory where files will be created
-    :return: None
+    :param keep: keys of *files* never overwritten (the project's env file
+        and ansible config), whatever their names
+    :param missing_only: write only the files that are not there, and name
+        in a warning each one that cannot be written instead of raising
+    :return: the keys of *keep* that were there, so kept
     """
+    kept = []
     for _fpath in files:
         if rootdir:
             fpath = os.path.join(rootdir, _fpath)
@@ -57,16 +84,26 @@ def write_files(files: dict[str, str], rootdir: str | None = None) -> None:
 
         fpath = os.path.normpath(os.path.expanduser(fpath))
 
-        # Do not overwrite existing env.sh or ansible.cfg
-        basename = os.path.basename(fpath)
-        if basename in ('env.sh', 'ansible.cfg') and os.path.exists(fpath):
-            log.warning(f'{basename} already exists, skipping: {fpath}')
+        if missing_only and os.path.exists(fpath):
+            continue
+        if _fpath in keep and os.path.exists(fpath):
+            log.warning(f'{os.path.basename(fpath)} already exists, '
+                        f'skipping: {fpath}')
+            kept.append(_fpath)
             continue
 
         log.info(f'provision file {fpath}')
 
         dirpath = os.path.dirname(fpath)
-        if not os.path.exists(dirpath):
-            os.makedirs(dirpath, exist_ok=True)
-        with open(fpath, 'w') as fobj:
-            fobj.write(files[_fpath])
+        try:
+            if not os.path.exists(dirpath):
+                os.makedirs(dirpath, exist_ok=True)
+            with open(fpath, 'w') as fobj:
+                fobj.write(files[_fpath])
+        except OSError as exc:
+            if not missing_only:
+                raise
+            # up restores what it can of what is missing, and goes on
+            log.warning(f'could not write the missing file {fpath}: '
+                        f'{exc.strerror or exc}')
+    return kept

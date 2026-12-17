@@ -30,7 +30,31 @@ def workspace_file_path(path: str, workspace_path: str | None) -> str:
     return os.path.abspath(path)
 
 
-def source_env_file(env_file_path: str) -> dict[str, str]:
+def shell_assignments(text: str) -> dict[str, str]:
+    """
+    The ``NAME=value`` words that start each line of the shell file *text*
+    (after an ``export``), as written: quotes taken off, nothing expanded,
+    a ``;`` or ``&&`` a word of its own. The last one of a name wins.
+    """
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue
+        if words[:1] == ["export"]:
+            words = words[1:]
+        for word in words:
+            name, equals, value = word.partition("=")
+            if not (equals and name.isidentifier() and name.isascii()):
+                break
+            found[name] = value
+    return found
+
+def source_env_file(env_file_path: str,
+                    base: dict[str, str] | None = None) -> dict[str, str]:
     """
     Source a shell environment file and return the exported variables.
 
@@ -41,6 +65,8 @@ def source_env_file(env_file_path: str) -> dict[str, str]:
 
     Args:
         env_file_path: Path to the shell file to source (``~`` is expanded).
+        base: Variables the file sees on top of the process environment:
+            what was sourced before it.
 
     Returns:
         A dict of variable names to values that were set or changed by
@@ -60,7 +86,7 @@ def source_env_file(env_file_path: str) -> dict[str, str]:
         ["bash", "-c", cmd],
         capture_output=True,
         text=True,
-        env=os.environ.copy(),
+        env={**os.environ, **(base or {})},
     )
 
     if result.returncode != 0:
@@ -101,6 +127,10 @@ def load_workspace_env(
        where boxman writes it (:func:`workspace_file_path`).
     2. If the cluster's ``files`` section contains ``env.sh``, write it to
        the workdir (if not already present) and source it.
+    2b. Each file ``workspace.extra_env_files`` lists, in order, where
+       :func:`workspace_file_path` puts it: the user's own, which boxman
+       never writes or removes. Each sees what was sourced before it and
+       wins over it.
     3. Explicit keys in ``workspace_config`` (``gateway_host``, ``ssh_config``,
        ``inventory``, ``salt_master``, ``ansible_config``) override any
        sourced values.
@@ -117,7 +147,9 @@ def load_workspace_env(
        root, because ``write_ssh_config`` writes a single shared ssh_config
        there (``base = workspace.path or cluster.workdir``) rather than one per
        cluster. A repointed ``INVENTORY`` is mirrored to ``ANSIBLE_INVENTORY``
-       (which ansible actually reads).
+       (which ansible actually reads), and a repointed ``SSH_CONFIG`` to
+       ``ANSIBLE_SSH_ARGS`` (``-F <it>``) while that is still the env file's
+       own ``-F $SSH_CONFIG``: one the user set is left as it is.
 
     Args:
         cluster_config: A single cluster's configuration dict (from conf.yml).
@@ -127,8 +159,9 @@ def load_workspace_env(
         A merged dict of environment variables ready for task execution.
 
     Raises:
-        ConfigError: The file ``workspace.env_file`` names is not there, or
-            it, or the workspace's ``env.sh``, cannot be sourced.
+        ConfigError: The file ``workspace.env_file`` names, or one
+            ``workspace.extra_env_files`` lists, is not there, or it, or the
+            workspace's ``env.sh``, cannot be sourced.
     """
     env_vars: dict[str, str] = {}
     workspace_config = workspace_config or {}
@@ -175,6 +208,21 @@ def load_workspace_env(
                 f"workspace defines files.env.sh but {env_sh_path} does not exist "
                 f"(run 'boxman provision' first to generate it)"
             )
+
+    # boxman's own ANSIBLE_SSH_ARGS, as its env file writes it ("-F
+    # $SSH_CONFIG"): the one a conf ssh_config repoints below
+    ssh_config = env_vars.get("SSH_CONFIG", os.environ.get("SSH_CONFIG"))
+    own_ssh_args = {f"-F {ssh_config}"} if ssh_config else set()
+
+    # 2b. The user's own files, after boxman's env file and before the
+    #     explicit keys below
+    for path in workspace_config.get("extra_env_files") or []:
+        path = workspace_file_path(path, workspace_config.get("path"))
+        log.info(f"sourcing workspace extra_env_files: {path}")
+        try:
+            env_vars.update(source_env_file(path, env_vars))
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise ConfigError(f"workspace.extra_env_files: {exc}") from exc
 
     # 3. Explicit overrides. Workspace-level keys apply first; the same keys
     #    declared on the cluster are layered on top (cluster is more specific,
@@ -233,6 +281,14 @@ def load_workspace_env(
             # takes effect for `run --cluster`.
             if env_key == "INVENTORY":
                 env_vars["ANSIBLE_INVENTORY"] = val
+            # ...and ANSIBLE_SSH_ARGS (env.sh's "-F $SSH_CONFIG") follows a
+            # repointed ssh_config while it is still boxman's own; a value
+            # the user set is theirs
+            args = env_vars.get("ANSIBLE_SSH_ARGS",
+                                os.environ.get("ANSIBLE_SSH_ARGS"))
+            if env_key == "SSH_CONFIG" and args in own_ssh_args:
+                env_vars["ANSIBLE_SSH_ARGS"] = f"-F {shlex.quote(val)}"
+                own_ssh_args.add(env_vars["ANSIBLE_SSH_ARGS"])
 
     _apply(workspace_config, None)
     _apply(cluster_config, workdir, ssh_base=ws_path or workdir)

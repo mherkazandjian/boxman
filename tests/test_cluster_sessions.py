@@ -383,7 +383,7 @@ class TestUpdate:
         """update's last step, its ssh access and connection info, is not
         the subject here"""
         monkeypatch.setattr(BoxmanManager, "setup_ssh_access",
-                            lambda self, fresh=(): None)
+                            lambda self, fresh=(), **_: None)
         monkeypatch.setattr(BoxmanManager, "connect_info", lambda self: None)
 
     def test_changes_an_existing_vm(self, tmp_path, monkeypatch, fake_shell,
@@ -463,7 +463,7 @@ class TestNetworks:
         """up's ssh access, connection info and compose clusters are not
         the subject here"""
         monkeypatch.setattr(BoxmanManager, "setup_ssh_access",
-                            lambda self, fresh=(): None)
+                            lambda self, fresh=(), **_: None)
         monkeypatch.setattr(BoxmanManager, "connect_info", lambda self: None)
         monkeypatch.setattr(BoxmanManager, "_reconcile_compose_clusters",
                             lambda self: "")

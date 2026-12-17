@@ -1098,8 +1098,9 @@ boxman update --restart
 ## Tasks
 
 Tasks are named shell commands defined in the `tasks:` section of `conf.yml`.
-They run inside the workspace environment (env vars from `env_file` are loaded
-before execution), with the working directory set to `workspace.path`.
+They run inside the workspace environment (env vars from `env_file`, then from
+each of `workspace.extra_env_files`, your own, are loaded before execution),
+with the working directory set to `workspace.path`.
 
 Placeholders like `{flags}` and `{tags}` are filled from CLI arguments:
 

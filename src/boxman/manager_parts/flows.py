@@ -70,6 +70,7 @@ class FlowsMixin:
         self.validate_guest_os_config()
         self.validate_answer_media()
         self.validate_netlab_config()
+        self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
         # Block on either (a) live VMs from this project, or (b) a stale
@@ -291,6 +292,8 @@ class FlowsMixin:
                 self.cache.read_projects_cache()
                 project_name = config.get('project')
                 if project_name and project_name in (self.cache.projects or {}):
+                    # as on a VM project's Case 3 below
+                    self.write_missing_files()
                     # Shared bridges must exist before macvlan-attached
                     # containers come up: a host reboot drops the
                     # (non-persistent) Linux bridge, so recreate it on this
@@ -348,6 +351,9 @@ class FlowsMixin:
                 return
 
         # --- Case 3: All VMs exist → check states ---
+        # a workspace file deleted since provision comes back; one there,
+        # edited or not, is left as it is
+        self.write_missing_files()
         non_running = {
             name: state for name, state in vm_states.items()
             if state != 'running'
@@ -1127,12 +1133,14 @@ class FlowsMixin:
         What it covers: the workspace (step 5) and the generated files step
         4 removes (``deprovision_files``). Not a docker-compose cluster's
         generated ``docker-compose.yml``, which step 2b removed with the
-        cluster before this scan ran.
+        cluster before this scan ran. A file ``workspace.extra_env_files``
+        lists, the user's own, stays too.
 
         Returns:
             ``(in_use, tree)`` — *tree* ``None`` when there is no workspace
-            to walk — or ``None`` when the project has no libvirt clusters:
-            no domains to ask about, and its workspace is not walked.
+            to walk — or ``None`` when the project has no libvirt clusters
+            and no ``workspace.extra_env_files`` in the workspace: no domains
+            to ask about, nothing to keep, and its workspace is not walked.
 
         Raises:
             ProvisionError: If that cannot be told: the workspace cannot be
@@ -1146,7 +1154,9 @@ class FlowsMixin:
         entry = self._lookup(real)
         # the libvirt session of every libvirt cluster, each scanned once
         sessions = self._libvirt_sessions()
-        if not sessions:
+        mine = {os.path.realpath(path) for path in self._extra_env_paths()}
+        if not sessions and not any(path.startswith(real + os.sep)
+                                    for path in mine):
             return None
         in_use = InUse()
         for session in sessions.values():
@@ -1164,7 +1174,12 @@ class FlowsMixin:
             in_use.add(found)
         if entry is None or not stat.S_ISDIR(entry.st_mode):
             return in_use, None
-        return in_use, scan_tree(real, in_use.why_kept)
+
+        def why_kept(path, target):
+            if os.path.realpath(path) in mine:
+                return "workspace.extra_env_files names it"
+            return in_use.why_kept(path, target)
+        return in_use, scan_tree(real, why_kept)
 
     def _remove_workspace(self, workspace_path: str,
                           scan: tuple[InUse, RetainedTree | None] | None,
