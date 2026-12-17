@@ -461,6 +461,14 @@ read the generated `ssh_config`.
   it provisions the project (the first `up`). One that is not there, or a
   file bash cannot source, ends `ssh` / `run` in one line naming the key and
   the path, exit 2; before the first `up` it says that `up` writes it.
+  `ssh` and `run` read the env file's relative paths (`INVENTORY`,
+  `SSH_CONFIG`, `ANSIBLE_CONFIG`, and the `-F` of `ANSIBLE_SSH_ARGS`) under
+  `workspace.path`, wherever a task runs (its own `workdir:`, or
+  `workspace.workdir`), and so the workspace keys `inventory:`,
+  `ansible_config:` and `ssh_config:`. A shell that sources `env.sh` does
+  not: source it in `workspace.path`, as its first line says. What
+  `extra_env_files` sets is left as written, and so is everything without a
+  `workspace.path` (boxman writes no env file then).
   A workspace or cluster file `provision` could not write (a folder where it
   goes, a file where a folder on its way should be, a folder it may not
   write into) ends `provision` before anything is made, the project not
