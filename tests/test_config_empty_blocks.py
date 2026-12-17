@@ -16,22 +16,19 @@ stays absent — only a present-but-empty one is normalised.
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from boxman.manager import BoxmanManager
-from boxman.scripts.app import main
+from conftest import _run_cli, make_bare_manager
 
 pytestmark = pytest.mark.unit
 
 
 def _manager() -> BoxmanManager:
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.logger = MagicMock()
-    mgr.config_path = None
+    mgr = make_bare_manager()
     mgr.rendered_config_text = None
     return mgr
 
@@ -147,15 +144,6 @@ APP_CONFIG = {
 }
 
 
-def _run_cli(argv: list[str]) -> int:
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 0
-
-
 def _run_ps(conf_path: str, *extra: str) -> int:
     """Run ``boxman ps`` against *conf_path* with libvirt and the cache
     stubbed out; the command must not reach virsh for an empty site."""
@@ -163,7 +151,8 @@ def _run_ps(conf_path: str, *extra: str) -> int:
     with patch("boxman.manager.BoxmanCache"), \
          patch("boxman.scripts.app.load_boxman_config",
                return_value=APP_CONFIG), \
-         patch("boxman.manager.VirshCommand", return_value=virsh):
+         patch("boxman.providers.libvirt.session.VirshCommand",
+               return_value=virsh):
         code = _run_cli(["--conf", conf_path, "ps", *extra])
     assert not virsh.execute.called
     return code

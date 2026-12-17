@@ -1,23 +1,41 @@
 #!/usr/bin/env python
 
+from __future__ import annotations
+
+import contextlib
+import enum
 import logging
 import os
-import shutil
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import jinja2
 import yaml
 
 import boxman
 from boxman import log
-from boxman.exceptions import BoxmanError, ConfigError
-from boxman.loggers.logger import set_quiet, set_verbosity, suppressed
+from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
+from boxman.loggers.logger import (
+    set_quiet,
+    set_verbosity,
+    streams_kept,
+    suppressed,
+    to_stderr,
+)
 from boxman.manager import BoxmanManager
-from boxman.providers import create_session, merge_provider_configs, primary_provider_type
+from boxman.providers import (
+    PROVIDERS,
+    create_session,
+    effective_provider_config,
+    primary_provider_type,
+    provider_spec,
+)
 from boxman.providers.libvirt.import_image import (
     ImageImporter,
     normalise_provider_name,
 )
+from boxman.runtime import DEFAULT_RUNTIME, canonical_runtime_name
 from boxman.scripts.cli_parser import parse_args, resolve_verbosity
 from boxman.utils.config_diagnostics import (
     template_config_error,
@@ -26,34 +44,63 @@ from boxman.utils.config_diagnostics import (
 from boxman.utils.jinja_env import create_jinja_env
 from boxman.utils.shell import interrupt_on_signals
 
-#: Names of the :class:`BoxmanManager` methods the CLI may dispatch to.
-#: The parser declares them via ``set_defaults(handler='<name>')`` and
-#: :func:`_main` resolves the bound method with ``getattr`` at dispatch
-#: time, so decorating or aliasing a handler method can never silently
-#: break dispatch (the old ``args.func is BoxmanManager.x`` identity
-#: comparisons did).
-_CLI_HANDLERS = frozenset({
-    'import_image', 'push_image', 'inspect_image', 'create_templates',
-    'list_projects', 'provision', 'up', 'update', 'down',
-    'destroy_runtime', 'destroy', 'deprovision', 'snapshot_take',
-    'snapshot_list', 'snapshot_log', 'snapshot_restore', 'snapshot_delete',
-    'snapshot_collapse', 'snapshot_prune', 'storage_df', 'storage_trim', 'storage_compact',
-    'storage_optimize', 'storage_compress_snapshots', 'storage_pools',
-    'suspend_vm',
-    'resume_vm', 'save_vm', 'start_vm', 'finish_install', 'run_task', 'ps',
-    'show_conf',
-    'ssh_session', 'exec_container', 'pxe_boot', 'netlab_deploy',
-    'netlab_destroy', 'netlab_inspect', 'netlab_ssh',
-})
+#: What a user is told when a provider is paired with a runtime it does not
+#: run under, by provider. ``{runtime}`` is the runtime's name as it was given.
+#: Which runtimes a provider runs under is not here but in its spec.
+_RUNTIME_REFUSALS = {
+    # The docker-compose PROVIDER shells out to `docker compose` on the
+    # host; the `docker-compose` RUNTIME is libvirt-in-a-container (a
+    # different axis). The message keeps the two from being confused.
+    'docker-compose': (
+        "the docker-compose provider requires runtime 'local' "
+        "(got '{runtime}'). The 'docker-compose' runtime "
+        "is libvirt-in-a-container — a different setting; see "
+        "doc/docker-compose-provider/config-schema.md."),
+    # VirtualBox is a host-local hypervisor: ``VBoxManage`` must run directly
+    # on the host and cannot be driven through a container runtime.
+    'virtualbox': (
+        "the 'virtualbox' provider only supports the 'local' runtime, "
+        "but the resolved runtime is '{runtime}'. Remove the --runtime "
+        "flag / the 'runtime:' setting in boxman.yml, or set it to 'local'."),
+}
+
+
+def ensure_provider_runs_under(provider_type: str, runtime: str) -> None:
+    """
+    Guard: refuse a provider under a runtime it does not run under.
+
+    The runtimes a provider runs under are in its spec
+    (:attr:`boxman.providers.ProviderSpec.runtimes`). A provider the registry
+    does not know is not refused here: building its session is, with the
+    list of the providers there are.
+
+    Args:
+        provider_type: The provider's name.
+        runtime: The resolved runtime name as it was given (``local``,
+            ``docker``, ``docker-compose``, or a name boxman does not know).
+
+    Raises:
+        ConfigError: If the provider does not run under *runtime*.
+    """
+    spec = provider_spec(provider_type)
+    if spec is None or canonical_runtime_name(runtime) in spec.runtimes:
+        return
+    refusal = _RUNTIME_REFUSALS.get(provider_type)
+    if refusal is None:
+        # a provider with no wording of its own
+        raise ConfigError(
+            f"the '{provider_type}' provider does not run under the "
+            f"'{runtime}' runtime (it runs under: "
+            f"{', '.join(sorted(spec.runtimes))}).")
+    raise ConfigError(refusal.format(runtime=runtime))
 
 
 def ensure_virtualbox_runtime_is_local(runtime: str) -> None:
     """
     Guard: the VirtualBox provider only supports the ``local`` runtime.
 
-    VirtualBox is a host-local hypervisor — ``VBoxManage`` must run directly on
-    the host and cannot be driven through a container runtime. Any non-``local``
-    runtime is therefore a configuration error.
+    :func:`ensure_provider_runs_under` for ``virtualbox``, under the name it
+    has always had.
 
     Args:
         runtime: The resolved runtime name (e.g. ``local``, ``docker``).
@@ -61,12 +108,7 @@ def ensure_virtualbox_runtime_is_local(runtime: str) -> None:
     Raises:
         ConfigError: If *runtime* is anything other than ``local``.
     """
-    if runtime != 'local':
-        raise ConfigError(
-            f"the 'virtualbox' provider only supports the 'local' runtime, "
-            f"but the resolved runtime is '{runtime}'. Remove the --runtime "
-            f"flag / the 'runtime:' setting in boxman.yml, or set it to 'local'."
-        )
+    ensure_provider_runs_under('virtualbox', runtime)
 
 
 def _default_boxman_config() -> dict:
@@ -74,11 +116,12 @@ def _default_boxman_config() -> dict:
     Return the default boxman application configuration.
 
     Uses system paths for virt-install, virt-clone, virt-sysprep, and virsh
-    (resolved via ``shutil.which``), with verbose and use_sudo both set to
-    False.
+    (resolved via ``shutil.which`` by libvirt's
+    :attr:`~boxman.providers.ProviderSpec.app_defaults`), with verbose and
+    use_sudo both set to False.
     """
     return {
-        "runtime": "local",
+        "runtime": DEFAULT_RUNTIME,
         "runtime_config": {
             "runtime_container": "boxman-libvirt-default",
         },
@@ -89,17 +132,11 @@ def _default_boxman_config() -> dict:
             "enabled": True,
             "cache_dir": "~/.cache/boxman/images",
         },
+        # each provider's own defaults; today only libvirt has any
         "providers": {
-            "libvirt": {
-                "uri": "qemu:///system",
-                "use_sudo": False,
-                "verbose": False,
-                "virt_install_cmd": shutil.which("virt-install") or "virt-install",
-                "virt_clone_cmd": shutil.which("virt-clone") or "virt-clone",
-                "virt_sysprep_cmd": shutil.which("virt-sysprep") or "virt-sysprep",
-                "virt_sysprep_timeout": 300,
-                "virsh_cmd": shutil.which("virsh") or "virsh",
-            },
+            name: spec.app_defaults()
+            for name, spec in PROVIDERS.items()
+            if spec.app_defaults is not None
         },
     }
 
@@ -174,6 +211,226 @@ def load_boxman_config(path: str) -> dict:
 FORCE_AUTHORISES_RECREATE = ('provision', 'up')
 
 
+class Needs(enum.IntEnum):
+    """
+    How far the setup goes before a handler runs. Each level includes the
+    ones before it; :func:`_run` has the steps of each.
+
+    The level also says how the command ends once the handler has returned:
+    below :attr:`SESSIONS` with ``sys.exit(0)``, at :attr:`SESSIONS` by
+    returning to :func:`main`'s caller.
+    """
+    #: a manager, with no project config
+    NOTHING = 0
+    #: the project's ``conf.yml``, rendered and loaded
+    PROJECT = 1
+    #: boxman.yml as well, and from it the name of the runtime
+    APP = 2
+    #: the runtime bound to the project, for a command that only looks
+    RUNTIME = 3
+    #: the runtime prepared for work: a workdir another runtime used is
+    #: asked about, the runtime is bound, given the workdirs, and started
+    READY = 4
+    #: a session for every provider the project uses
+    SESSIONS = 5
+
+
+def _require_tasks(manager: BoxmanManager, args) -> None:
+    """``run`` has something to run: the project's ``tasks:``, or ``--cmd``.
+    ``--list`` only lists them, and may find none.
+
+    Raises:
+        ConfigError: there is neither, before anything runs.
+    """
+    if not manager.config.get("tasks") and not getattr(args, "cmd", None):
+        if not getattr(args, "list_tasks", False):
+            raise ConfigError(
+                "no 'tasks' section found in conf.yml. "
+                "Define tasks or use --cmd for ad-hoc commands."
+            )
+
+
+def _merged_primary_provider(manager: BoxmanManager, boxman_config: dict) -> dict:
+    """``conf`` shows the primary provider's config as a session is given
+    it. The runtime is made for the keys it adds, and is not bound to the
+    project."""
+    provider_type = primary_provider_type(manager.config)
+    return {'merged_provider': effective_provider_config(
+        provider_type, boxman_config.get('providers', {}),
+        manager.config.get('provider', {}),
+        manager.get_provider_config_with_runtime)}
+
+
+def _providers_of_the_project(manager: BoxmanManager, args,
+                              boxman_config: dict) -> list[str]:
+    """Every provider the project declares, the primary one first."""
+    provider_type = primary_provider_type(manager.config)
+    provider_types = (
+        list(manager.config.get('provider', {}).keys()) or [provider_type]
+    )
+    # Also cover any cluster-level ``provider:`` override so a mixed
+    # config fails fast with the friendly registry error (exit 2)
+    # instead of a mid-provision traceback when a cluster resolves
+    # to a provider no session was built for.
+    for cluster_name in (manager.config.get('clusters') or {}):
+        cluster_type = manager.provider_type_for_cluster(cluster_name)
+        if cluster_type not in provider_types:
+            provider_types.append(cluster_type)
+    return provider_types
+
+
+def _provider_of_the_image(manager: BoxmanManager, args,
+                           boxman_config: dict) -> list[str]:
+    """``import-image`` has no project. Its one provider is the one named on
+    the command line, else the manifest's, and boxman.yml's block for that
+    provider stands in for the project config."""
+    if args.provider:
+        provider_type = args.provider
+    else:
+        # Fetch the manifest (file:// or http(s)://) once to discover
+        # the provider type. The downloaded path is reused below to
+        # avoid re-fetching the manifest in the provider session.
+        try:
+            manifest, manifest_local_path = ImageImporter.load_manifest_from_uri(
+                args.manifest_uri)
+        except ValueError as exc:
+            log.error(str(exc))
+            sys.exit(2)
+        provider_type = manifest['provider']
+        # Stash the resolved local path so the session reuses it.
+        args.manifest_local_path = manifest_local_path
+
+    # The manifest schema accepts the provider name in any case --
+    # validation lowercases before comparing -- so normalise before
+    # it is used as a lookup key. A manifest saying 'LibVirt'
+    # validated and then raised KeyError against boxman.yml and the
+    # provider registry (#164 F1).
+    provider_type = normalise_provider_name(provider_type)
+
+    # fetch the provider configuration from the boxman config. Both
+    # levels are optional: a boxman.yml without a 'providers:'
+    # section, or without a block for this provider, leaves the
+    # session on its documented defaults (qemu:///system for
+    # libvirt) rather than raising a bare KeyError (#164 F1).
+    manager.config = (boxman_config.get('providers') or {}).get(
+        provider_type) or {}
+    return [provider_type]
+
+
+@dataclass(frozen=True)
+class Verb:
+    """
+    What a handler is given before it runs: a row of :data:`VERBS`.
+
+    Attributes:
+        needs: How far the setup goes.
+        project: ``'required'`` for a handler that works on a project;
+            ``'optional'`` for one that uses ``conf.yml`` when it is there
+            and asks this host's libvirt when it is not; ``'none'`` for one
+            that has no project although it needs more than
+            :attr:`Needs.NOTHING`.
+        refuses_empty_project: A project config with nothing in it ends the
+            command, exit 1.
+        skip: The steps of :attr:`Needs.READY` the handler does without:
+            ``'reconcile'``, the question about a workdir another runtime
+            used, and ``'ensure_ready'``, starting the runtime.
+        precheck: Called with the manager and the arguments once the
+            project is loaded. Ends the command when the handler cannot run.
+        extra: Called with the manager and the app config once the runtime
+            is named. Returns keyword arguments for the handler.
+        providers: Called with the manager, the arguments and the app config
+            once the runtime is ready. Returns the providers to build a
+            session for.
+        capability: What the provider of a cluster must have for the handler
+            to work on it, one of :data:`boxman.providers.CAPABILITIES`;
+            None for a handler that needs none. What follows from it is in
+            :func:`_refuse_what_no_cluster_can_do`.
+    """
+    needs: Needs
+    project: str = 'required'
+    refuses_empty_project: bool = False
+    skip: frozenset[str] = frozenset()
+    precheck: Callable | None = None
+    extra: Callable | None = None
+    providers: Callable = _providers_of_the_project
+    capability: str | None = None
+
+
+#: What each handler the CLI dispatches to is given, by the name the parser
+#: sets with ``set_defaults(handler='<name>')``: one row per handler. A
+#: sub-command whose handler has no row here is refused.
+VERBS: dict[str, Verb] = {
+    # a manager is all they use
+    'list_projects': Verb(Needs.NOTHING),
+    'push_image': Verb(Needs.NOTHING),
+    'inspect_image': Verb(Needs.NOTHING),
+
+    # the project, with no runtime and no provider session
+    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True),
+    # (the docker-compose session it uses is created on demand)
+    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True),
+    'run_task': Verb(Needs.PROJECT, refuses_empty_project=True,
+                     precheck=_require_tasks),
+
+    'show_conf': Verb(Needs.APP, refuses_empty_project=True,
+                      extra=_merged_primary_provider),
+
+    # viewers: the same app config and runtime as the working verbs, so
+    # that they look where those work
+    'ps': Verb(Needs.RUNTIME, refuses_empty_project=True),
+    # libvirt's storage pools, with or without a project (#277)
+    'storage_pools': Verb(Needs.RUNTIME, project='optional'),
+
+    # tears the runtime's resources down without starting it first
+    'destroy_runtime': Verb(Needs.READY, skip=frozenset({'ensure_ready'})),
+    'create_templates': Verb(Needs.READY),
+
+    # No question about a workdir it is about to remove: prompting would be
+    # absurd, especially with -y. And it starts the runtime itself, as far
+    # as it can, so that it still works when the runtime is broken or
+    # unreachable.
+    'destroy': Verb(Needs.SESSIONS,
+                    skip=frozenset({'reconcile', 'ensure_ready'})),
+    'import_image': Verb(Needs.SESSIONS, project='none',
+                         providers=_provider_of_the_image),
+    'provision': Verb(Needs.SESSIONS),
+    'up': Verb(Needs.SESSIONS),
+    'update': Verb(Needs.SESSIONS, capability='update'),
+    'down': Verb(Needs.SESSIONS),
+    'deprovision': Verb(Needs.SESSIONS),
+    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+    'storage_df': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_trim': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_compact': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_optimize': Verb(Needs.SESSIONS, capability='storage'),
+    'storage_compress_snapshots': Verb(Needs.SESSIONS,
+                                       capability='storage'),
+    'suspend_vm': Verb(Needs.SESSIONS),
+    'resume_vm': Verb(Needs.SESSIONS),
+    'save_vm': Verb(Needs.SESSIONS),
+    'start_vm': Verb(Needs.SESSIONS),
+    'finish_install': Verb(Needs.SESSIONS, capability='install-media'),
+    'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
+    'netlab_deploy': Verb(Needs.SESSIONS),
+    'netlab_destroy': Verb(Needs.SESSIONS),
+    'netlab_inspect': Verb(Needs.SESSIONS),
+    'netlab_ssh': Verb(Needs.SESSIONS),
+}
+
+#: Names of the :class:`BoxmanManager` methods the CLI may dispatch to: the
+#: handlers with a row in :data:`VERBS`. :func:`_run` resolves the bound
+#: method with ``getattr`` at dispatch time, so decorating or aliasing a
+#: handler method can never silently break dispatch (the old
+#: ``args.func is BoxmanManager.x`` identity comparisons did).
+_CLI_HANDLERS = frozenset(VERBS)
+
+
 def main():
     """
     CLI entry point.
@@ -186,20 +443,23 @@ def main():
     becomes healthy within ``readiness_timeout``
     (:class:`~boxman.exceptions.ProvisionError`) or a missing docker/compose
     plugin (:class:`~boxman.exceptions.RuntimeUnavailable`). All other flow
-    (including the ``sys.exit()`` calls throughout) lives in :func:`_main`.
+    (including the ``sys.exit()`` calls throughout) lives in :func:`_main`
+    and the setup it hands over to, :func:`_run`.
 
-    Also translates the virtualbox provider's ``NotImplementedError`` stubs
-    into a clean exit 2: the provider is registered but Phase 1 (config
-    surface only, non-functional), so without this every operation would die
-    with a raw traceback mid-flow.
+    The virtualbox provider is registered but Phase 1 (config surface only,
+    non-functional): an operation asked of it raises a ``BoxmanError`` of its
+    own (``VirtualBoxNotImplementedError``), and so ends here like the rest.
 
     A SIGTERM, SIGHUP or SIGQUIT stops boxman as a Ctrl-C does: the command
     it is running is stopped first, which a signal to boxman's group no
     longer reaches, as the command runs in a session of its own when there
     is no terminal (#294). Either way the KeyboardInterrupt ends boxman by
     SIGINT: exit 130.
+
+    A ``--json`` mode moves the log to stderr (:func:`_main`); it is put
+    back when the command ends, for a caller that runs another.
     """
-    with interrupt_on_signals():
+    with interrupt_on_signals(), streams_kept():
         _cli()
 
 
@@ -216,18 +476,11 @@ def _cli():
         logging.getLogger('boxman').setLevel(logging.ERROR)
         log.error(str(exc))
         sys.exit(2)
-    except NotImplementedError as exc:
-        if not str(exc).startswith("VirtualBox provider:"):
-            raise
-        # The virtualbox provider is registered but Phase 1 (config surface
-        # only, non-functional): every operation stub raises
-        # NotImplementedError. Translate it into a clear message instead of
-        # a raw traceback mid-flow.
-        logging.getLogger('boxman').setLevel(logging.ERROR)
-        log.error(
-            f"{exc} — the virtualbox provider is Phase 1 "
-            "(config surface only, non-functional)")
-        sys.exit(2)
+    finally:
+        # `import-image` downloads a remote manifest to learn its provider,
+        # into a directory of its own. The import is over, however the
+        # command ended.
+        ImageImporter.remove_downloaded_manifest()
 
 
 def _main():
@@ -278,343 +531,316 @@ def _main():
     if args.handler not in _CLI_HANDLERS:
         arg_parser.error(f"unknown command handler: {args.handler}")
 
-    if args.handler == 'list_projects':
-        manager = BoxmanManager(config=None)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # Handle 'image push' — provider-agnostic; no project config needed.
-    if args.handler == 'push_image':
-        manager = BoxmanManager(config=None)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # Handle 'image inspect' — provider-agnostic; no project config needed.
-    if args.handler == 'inspect_image':
-        manager = BoxmanManager(config=None)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # Handle 'ps' — needs config and virsh but not a full provider session
-    if args.handler == 'ps':
-        import contextlib
-        _ps_json = getattr(args, 'json', False)
-        _cm = suppressed() if _ps_json else contextlib.nullcontext()
-        with _cm:
-            manager = BoxmanManager(config=args.conf)
-            if not manager.config:
-                log.error("no project config found (conf.yml)")
-                sys.exit(1)
-            # same load/merge/inject path as the other verbs so ps honors
-            # boxman.yml (uri, sudo lists) and the resolved runtime
-            boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
-            manager.load_app_config(boxman_config)
-            manager.runtime = args.runtime or boxman_config.get('runtime', 'local')
-            # scope the runtime container to this project (as the full
-            # session path does) so ps targets the right container
-            if manager.runtime_instance.name == 'docker-compose':
-                manager.runtime_instance.project_dir = os.path.abspath(
-                    os.path.dirname(args.conf))
-                if 'project' in manager.config:
-                    manager.runtime_instance.project_name = manager.config['project']
-            getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # 'storage pools' — libvirt's storage pools, with or without a project
-    # (#277). Without a conf.yml it asks boxman.yml's libvirt provider on the
-    # local runtime; under the docker runtime libvirt is a project's
-    # container, so it needs that project's conf.yml.
-    if args.handler == 'storage_pools':
-        conf = args.conf if os.path.isfile(args.conf) else None
-        manager = BoxmanManager(config=conf)
-        boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
-        manager.load_app_config(boxman_config)
-        if conf is None:
-            if args.runtime not in (None, 'local'):
-                log.error(
-                    f"no project config found ({args.conf}): under the "
-                    f"'{args.runtime}' runtime libvirt runs in a project's "
-                    f"container, so run this beside that project's conf.yml")
-                sys.exit(2)
-            manager.runtime = 'local'
-        else:
-            manager.runtime = args.runtime or boxman_config.get('runtime', 'local')
-            if manager.runtime_instance.name == 'docker-compose':
-                manager.runtime_instance.project_dir = os.path.abspath(
-                    os.path.dirname(args.conf))
-                if 'project' in manager.config:
-                    manager.runtime_instance.project_name = manager.config['project']
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
     # 'snapshot log' is a viewer command — suppress INFO logging across the
     # whole run so only the rendered tree (or JSON) reaches the user. virsh
     # execute spam from per-VM snapshot-dumpxml/info/current calls would
-    # otherwise drown the few lines of actual output. The dispatch then
-    # falls through to the regular provider-setup path below.
+    # otherwise drown the few lines of actual output.
     if args.handler == 'snapshot_log':
         logging.getLogger('boxman').setLevel(logging.CRITICAL + 1)
 
-    # Handle 'conf' — show effective merged configuration
-    if args.handler == 'show_conf':
-        manager = BoxmanManager(config=args.conf)
-        if not manager.config:
-            log.error("no project config found (conf.yml)")
-            sys.exit(1)
+    # A --json mode prints one JSON document on stdout for a program to read
+    # (`boxman list --json | jq`), and the logger writes to stdout too: from
+    # here to the end of the command, the error main() reports included, it
+    # writes to stderr instead. 'ps --json' logs nothing at all, from the
+    # first step of its setup to the end of the listing. 'snapshot log'
+    # keeps its flag under another name.
+    as_json = getattr(args, 'json', False) or getattr(args, 'as_json', False)
+    if as_json:
+        to_stderr()
+    quiet = (suppressed() if args.handler == 'ps' and as_json
+             else contextlib.nullcontext())
+    with quiet:
+        _run(args, _verbosity)
+
+
+def _run(args, verbosity: int) -> None:
+    """
+    Give ``args.handler`` what its row of :data:`VERBS` says it needs, one
+    level after another, and call it.
+
+    A step that cannot be taken ends the command: it raises a
+    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports, or
+    logs the reason and exits there and then.
+
+    After a handler that is given no sessions the command ends here, with
+    ``SystemExit(0)``. A handler given sessions returns, and :func:`main`
+    with it.
+
+    Args:
+        args: The parsed command line.
+        verbosity: How many ``-v`` it carries.
+    """
+    verb = VERBS[args.handler]
+
+    # PROJECT. The project config is read before the app config, so a
+    # command that has no project to work on ends before boxman.yml is
+    # looked for, or created.
+    conf = _project_conf(args, verb)
+    manager = BoxmanManager(config=conf)
+    if verb.refuses_empty_project and not manager.config:
+        log.error("no project config found (conf.yml)")
+        sys.exit(1)
+    if verb.precheck is not None:
+        verb.precheck(manager, args)
+
+    # APP: the same load/merge/inject path for every verb, so that a viewer
+    # honors boxman.yml (uri, sudo lists) and the resolved runtime as the
+    # working verbs do.
+    boxman_config = None
+    extra = {}
+    if verb.needs >= Needs.APP:
         boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
-        manager.load_app_config(boxman_config)
-        runtime = args.runtime or boxman_config.get('runtime', 'local')
-        manager.runtime = runtime
-        # Compute merged provider config (same logic as provision path)
-        provider_type = primary_provider_type(manager.config)
-        provider_conf_with_runtime = manager.get_provider_config_with_runtime(
-            boxman_config.get('providers', {}).get(provider_type, {})
-        )
-        project_provider = manager.config.get('provider', {}).get(provider_type, {})
-        merged_provider = merge_provider_configs(
-            provider_conf_with_runtime, project_provider)
-        getattr(manager, args.handler)(args, merged_provider=merged_provider)
-        sys.exit(0)
-
-    # Handle 'run' — needs config but not a provider session or runtime
-    if args.handler == 'run_task':
-        manager = BoxmanManager(config=args.conf)
-        if not manager.config:
-            log.error("no project config found (conf.yml)")
-            sys.exit(1)
-        if not manager.config.get("tasks") and not getattr(args, "cmd", None):
-            if not getattr(args, "list_tasks", False):
-                log.error(
-                    "no 'tasks' section found in conf.yml. "
-                    "Define tasks or use --cmd for ad-hoc commands."
-                )
-                sys.exit(1)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # Handle 'ssh' — needs config but not a provider session or runtime
-    if args.handler == 'ssh_session':
-        manager = BoxmanManager(config=args.conf)
-        if not manager.config:
-            log.error("no project config found (conf.yml)")
-            sys.exit(1)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    # Handle 'exec' — container access; needs config but not the full libvirt
-    # provider setup (the dc session is created on demand via _dc_session).
-    if args.handler == 'exec_container':
-        manager = BoxmanManager(config=args.conf)
-        if not manager.config:
-            log.error("no project config found (conf.yml)")
-            sys.exit(1)
-        getattr(manager, args.handler)(args)
-        sys.exit(0)
-
-    else:
-        # use the config of a deployment specified on the cmd line only if
-        # not importing an image
-        config = None if args.handler == 'import_image' else args.conf
-        manager = BoxmanManager(config=config)
-
-        # load the boxman app configuration
-        boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
-
-        # -vvv: echo the underlying shell commands (provider 'verbose' flag).
-        if _verbosity >= 3:
-            _providers = boxman_config.setdefault('providers', {})
-            for _pname, _pcfg in list(_providers.items()):
-                if isinstance(_pcfg, dict):
-                    _pcfg['verbose'] = True
-
+        if verb.needs >= Needs.READY and verbosity >= 3:
+            _echo_provider_commands(boxman_config)
         # make the app-level (boxman.yml) available to the manager
         manager.load_app_config(boxman_config)
+        manager.runtime = _runtime_name(args, verb, conf, boxman_config)
+        if verb.extra is not None:
+            extra = verb.extra(manager, boxman_config)
 
-        # resolve the runtime: CLI flag overrides boxman.yml default
-        runtime = args.runtime or boxman_config.get('runtime', 'local')
-        manager.runtime = runtime
+    if verb.needs >= Needs.READY:
+        _ready_runtime(manager, args, verb)
+    elif verb.needs >= Needs.RUNTIME and conf is not None:
+        # RUNTIME: scope the runtime to this project, as the working verbs
+        # do, so a viewer targets the right container. Without a project
+        # there is none: the handler asks this host's libvirt.
+        manager.runtime_instance.bind_project(args.conf, manager.config)
 
-        # If any workdir on disk was previously owned by a different
-        # runtime, prompt the user to switch to a runtime-specific path
-        # before we lock it into the bind-mount list. Skip for destroy
-        # (we're about to nuke the workdir anyway — prompting would be
-        # absurd, especially with -y).
-        if args.handler != 'destroy':
-            manager.reconcile_workdirs_with_runtime(
-                manager.runtime_instance.name)
+    if verb.needs >= Needs.SESSIONS:
+        _build_sessions(manager, boxman_config,
+                        verb.providers(manager, args, boxman_config))
 
-        # tell the runtime where the project conf.yml lives so bundled
-        # assets are deployed next to it (in .boxman/runtime/docker/)
-        if manager.runtime_instance.name == 'docker-compose':
-            conf_dir = os.path.abspath(os.path.dirname(args.conf))
-            manager.runtime_instance.project_dir = conf_dir
+    if verb.capability is not None:
+        _refuse_what_no_cluster_can_do(manager, args, verb.capability)
 
-            # Set the project name on the runtime so Docker resources
-            # (container, volumes, network) are scoped per project.
-            if manager.config and 'project' in manager.config:
-                manager.runtime_instance.project_name = manager.config['project']
+    getattr(manager, args.handler)(args, **extra)
 
-            # Collect every workdir from the project config (clusters and
-            # templates) and pass them to the runtime so they can be
-            # bind-mounted into the container. Template workdirs must be
-            # included — otherwise qemu-img/rsync inside the container can
-            # not see files copied to the host-side template directory.
-            workdirs = manager.collect_workdirs()
-            if workdirs:
-                manager.runtime_instance.workdirs = workdirs
-                manager.prepare_runtime_workdirs(workdirs)
+    if verb.needs < Needs.SESSIONS:
+        # As each of these handlers' own branches always ended. A shell sees
+        # status 0 either way; a caller that runs main() in-process sees a
+        # SystemExit here and a plain return from a handler given sessions.
+        sys.exit(0)
 
-            # --force on provision/up already means "deprovision what is
-            # there first", so it is also the authorisation to recreate the
-            # runtime container while guests are running inside it
-            # (#164 FB-2). Verbs without --force refuse instead: the fix
-            # for `boxman ps` hitting a recreate is not to kill a guest.
-            #
-            # Restricted to those two handlers by name. `force` is a dest
-            # several unrelated subcommands share — `snapshot take
-            # --overwrite` and `create-templates --force` set it too — and
-            # neither of those asks to destroy a running guest, so reading
-            # the flag alone would let a snapshot overwrite authorise it
-            # (#164 FB-2 review).
-            manager.runtime_instance.allow_recreate = (
-                args.handler in FORCE_AUTHORISES_RECREATE
-                and bool(getattr(args, 'force', False)))
 
-        # Handle destroy-runtime — tear down Docker resources without
-        # starting the container first
-        if args.handler == 'destroy_runtime':
-            getattr(manager, args.handler)(args)
-            sys.exit(0)
+def _project_conf(args, verb: Verb) -> str | None:
+    """The ``conf.yml`` the handler's manager is built from, or None when it
+    works without a project."""
+    if verb.needs < Needs.PROJECT or verb.project == 'none':
+        return None
+    if verb.project == 'optional' and not os.path.isfile(args.conf):
+        return None
+    return args.conf
 
-        # Commands that manage the runtime themselves (they start it
-        # best-effort rather than hard-requiring it, so they still work
-        # when the runtime is broken or unreachable).
-        manages_own_runtime = args.handler == 'destroy'
 
-        if not manages_own_runtime:
-            # ensure the runtime environment is up and ready before proceeding
-            manager.runtime_instance.ensure_ready()
+def _echo_provider_commands(boxman_config: dict) -> None:
+    """-vvv: echo the underlying shell commands (provider 'verbose' flag)."""
+    _providers = boxman_config.setdefault('providers', {})
+    for _pname, _pcfg in list(_providers.items()):
+        if isinstance(_pcfg, dict):
+            _pcfg['verbose'] = True
 
-        # Handle create-templates — it doesn't need a full provider session
-        if args.handler == 'create_templates':
-            getattr(manager, args.handler)(args)
-            sys.exit(0)
 
-        if args.handler == 'import_image':
+def _runtime_name(args, verb: Verb, conf: str | None, boxman_config: dict) -> str:
+    """The runtime's name as it was given: the CLI flag overrides
+    boxman.yml's default."""
+    if verb.project == 'optional' and conf is None:
+        # Without a conf.yml the handler asks boxman.yml's libvirt provider
+        # on the local runtime; under the docker runtime libvirt is a
+        # project's container, so it needs that project's conf.yml (#277).
+        if args.runtime not in (None, 'local'):
+            log.error(
+                f"no project config found ({args.conf}): under the "
+                f"'{args.runtime}' runtime libvirt runs in a project's "
+                f"container, so run this beside that project's conf.yml")
+            sys.exit(2)
+        return 'local'
+    return args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
 
-            # if the provider is specified in the cmd line, use it
-            if args.provider:
-                provider_type = args.provider
-            else:
-                # Fetch the manifest (file:// or http(s)://) once to discover
-                # the provider type. The downloaded path is reused below to
-                # avoid re-fetching the manifest in the provider session.
-                try:
-                    manifest, manifest_local_path = ImageImporter.load_manifest_from_uri(
-                        args.manifest_uri)
-                except ValueError as exc:
-                    log.error(str(exc))
-                    sys.exit(2)
-                provider_type = manifest['provider']
-                # Stash the resolved local path so the session reuses it.
-                args.manifest_local_path = manifest_local_path
 
-            # The manifest schema accepts the provider name in any case --
-            # validation lowercases before comparing -- so normalise before
-            # it is used as a lookup key. A manifest saying 'LibVirt'
-            # validated and then raised KeyError against boxman.yml and the
-            # provider registry (#164 F1).
-            provider_type = normalise_provider_name(provider_type)
+def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
+    """READY: prepare the runtime for a handler that works in it."""
+    # If any workdir on disk was previously owned by a different
+    # runtime, prompt the user to switch to a runtime-specific path
+    # before we lock it into the bind-mount list.
+    if 'reconcile' not in verb.skip:
+        manager.reconcile_workdirs_with_runtime(
+            manager.runtime_instance.name)
 
-            # fetch the provider configuration from the boxman config. Both
-            # levels are optional: a boxman.yml without a 'providers:'
-            # section, or without a block for this provider, leaves the
-            # session on its documented defaults (qemu:///system for
-            # libvirt) rather than raising a bare KeyError (#164 F1).
-            manager.config = (boxman_config.get('providers') or {}).get(
-                provider_type) or {}
-        else:
-            provider_type = primary_provider_type(manager.config)
+    # Tell the runtime which project it serves. The docker runtime takes
+    # where the project conf.yml lives, so bundled assets are deployed
+    # next to it (in .boxman/runtime/docker/), and the project name, so
+    # Docker resources (container, volumes, network) are scoped per
+    # project. The local runtime has nothing to scope.
+    #
+    # --force on provision/up already means "deprovision what is
+    # there first", so it is also the authorisation to recreate the
+    # runtime container while guests are running inside it
+    # (#164 FB-2). Verbs without --force refuse instead: the fix
+    # for `boxman ps` hitting a recreate is not to kill a guest.
+    #
+    # Restricted to those two handlers by name. `force` is a dest
+    # several unrelated subcommands share — `snapshot take
+    # --overwrite` and `create-templates --force` set it too — and
+    # neither of those asks to destroy a running guest, so reading
+    # the flag alone would let a snapshot overwrite authorise it
+    # (#164 FB-2 review).
+    runtime_instance = manager.runtime_instance
+    runtime_instance.bind_project(
+        args.conf, manager.config,
+        allow_recreate=(args.handler in FORCE_AUTHORISES_RECREATE
+                        and bool(getattr(args, 'force', False))))
 
-        # Build a session for every provider declared in the project config
-        # via the registry (import-image keeps its single-provider flow —
-        # the provider type comes from the manifest / CLI flag above).
-        if args.handler == 'import_image':
-            provider_types = [provider_type]
-        else:
-            provider_types = (
-                list(manager.config.get('provider', {}).keys()) or [provider_type]
-            )
-            # Also cover any cluster-level ``provider:`` override so a mixed
-            # config fails fast with the friendly registry error (exit 2)
-            # instead of a mid-provision traceback when a cluster resolves
-            # to a provider no session was built for.
-            for _cluster_name in (manager.config.get('clusters') or {}):
-                _cluster_type = manager.provider_type_for_cluster(_cluster_name)
-                if _cluster_type not in provider_types:
-                    provider_types.append(_cluster_type)
+    if not runtime_instance.shares_host_filesystem:
+        # Collect every workdir from the project config (clusters and
+        # templates) and pass them to the runtime so they can be
+        # bind-mounted into the container. Template workdirs must be
+        # included — otherwise qemu-img/rsync inside the container can
+        # not see files copied to the host-side template directory.
+        workdirs = manager.collect_workdirs()
+        if workdirs:
+            runtime_instance.workdirs = workdirs
+            manager.prepare_runtime_workdirs(workdirs)
 
-        for _ptype in provider_types:
-            # The docker-compose PROVIDER shells out to `docker compose` on
-            # the host; the `docker-compose` RUNTIME is libvirt-in-a-container
-            # (a different axis). Requiring runtime 'local' keeps them from
-            # being confused. Fail fast with a clean message.
-            if _ptype == 'docker-compose' and manager.runtime != 'local':
-                log.error(
-                    f"the docker-compose provider requires runtime 'local' "
-                    f"(got '{manager.runtime}'). The 'docker-compose' runtime "
-                    f"is libvirt-in-a-container — a different setting; see "
-                    f"doc/docker-compose-provider/config-schema.md."
-                )
-                sys.exit(2)
-            if _ptype == 'virtualbox':
-                # VirtualBox is a host-local hypervisor: fail fast before
-                # building the session if the resolved runtime is not 'local'.
-                try:
-                    ensure_virtualbox_runtime_is_local(manager.runtime)
-                except ConfigError as exc:
-                    log.error(str(exc))
-                    sys.exit(2)
-            # merge runtime metadata into the provider config from boxman.yml
-            provider_conf_with_runtime = manager.get_provider_config_with_runtime(
-                boxman_config.get('providers', {}).get(_ptype, {})
-            )
-            # Enrich the project config with runtime-aware provider
-            # settings — for EVERY provider type, so app-level
-            # (boxman.yml) settings serve as DEFAULTS and project-level
-            # (conf.yml) settings always take precedence. The provider
-            # block is built unconditionally so a project without a
-            # ``provider:`` section (defaulted to libvirt by
-            # primary_provider_type) still inherits the runtime URI/sudo
-            # defaults instead of silently falling back to a local
-            # qemu:///system.
-            enriched_config = manager.config.copy()
-            existing_provider = enriched_config.get('provider') or {}
-            project_provider = (existing_provider.get(_ptype) or {}).copy()
-            # Start from app-level defaults, then overlay project-level on
-            # top via the shared sudo-list-aware merge
-            merged_provider = merge_provider_configs(
-                provider_conf_with_runtime, project_provider)
-            enriched_config['provider'] = {
-                **existing_provider,
-                _ptype: merged_provider,
-            }
-            session_config = enriched_config
+    if 'ensure_ready' not in verb.skip:
+        # ensure the runtime environment is up and ready before proceeding
+        manager.runtime_instance.ensure_ready()
 
-            try:
-                session = create_session(_ptype, session_config)
-            except (NotImplementedError, ValueError) as exc:
-                log.error(str(exc))
-                sys.exit(2)
-            session.manager = manager
-            # before any command runs: a bad guest_clock_wait met after a
-            # revert could only be ignored (#275). A ConfigError here is
-            # main()'s clean exit 2.
-            if hasattr(session, 'validate_guest_clock_wait'):
-                session.validate_guest_clock_wait()
-            manager.register_session(_ptype, session)
 
-        getattr(manager, args.handler)(args)
+def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | None:
+    """
+    The clusters a sub-command's arguments select, for
+    :func:`_refuse_what_no_cluster_can_do`.
+
+    ``--cluster`` selects the one it names; ``--vm``, one domain
+    (``pxe-boot``), selects the cluster the config has it in, or for a
+    domain the config does not have the VM clusters, whose session it is
+    reached with (``session_for_vm``); otherwise every cluster of the
+    project is selected. ``--vms`` does not change which clusters are.
+
+    Returns:
+        Cluster names, or None for a ``--cluster`` the project does not
+        have, which is the handler's to refuse.
+    """
+    clusters = list((manager.config or {}).get('clusters') or {})
+    named = getattr(args, 'cluster', None)
+    if named is not None:
+        return [named] if named in clusters else None
+    domain = getattr(args, 'vm', None)
+    if domain:
+        owner = manager._vm_cluster_map().get(domain)
+        if owner is not None:
+            return [owner]
+        return list(manager._vm_clusters) or clusters
+    return clusters
+
+
+def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
+                                   capability: str) -> None:
+    """
+    End a sub-command that needs *capability* when the provider of no
+    selected cluster has it; otherwise leave out each selected cluster
+    whose provider lacks it, with one warning, and let the handler act on
+    the rest.
+
+    A fact of each cluster's provider decides
+    (:attr:`boxman.providers.ProviderSpec.capabilities`), not the sessions
+    that were built: a project of docker-compose clusters with no
+    ``provider:`` section has a libvirt session as well. Which clusters
+    are selected is :func:`_clusters_the_arguments_select`.
+
+    A cluster left out (``BoxmanManager.leave_out``) is out of the
+    handler's work on VMs: ``_select_vm_targets`` and ``_vm_clusters`` do
+    not hand it on, and ``update`` neither adds nor changes its VMs. A
+    docker-compose cluster is selected for its own verbs through
+    ``_select_dc_clusters``, which a capability it has leaves alone.
+
+    ``--vms`` names VMs to act on: when every VM it names is in a cluster
+    left out, nothing would be acted on, and that ends the sub-command
+    too, naming those clusters.
+
+    Raises:
+        CapabilityError: No selected cluster has it, or none of the VMs
+            ``--vms`` names is in one that has.
+    """
+    selected = _clusters_the_arguments_select(manager, args)
+    if selected is None:
+        return
+    provider = {name: manager.provider_type_for_cluster(name)
+                for name in selected}
+    without = [name for name in selected
+               if not manager.cluster_can(name, capability)]
+    # the sub-command as it was typed: ``storage df``
+    typed = ' '.join(word for word in (
+        args.command, getattr(args, 'subcommand', None)) if word)
+
+    def refuse(names) -> None:
+        raise CapabilityError(
+            f"'{typed}' needs {capability}, which no selected cluster has "
+            f"({', '.join(f'{n}: {provider[n]}' for n in names)})")
+
+    if selected and len(without) == len(selected):
+        refuse(selected)
+    vms = getattr(args, 'vms', None)
+    if without and vms is not None and str(vms).strip().lower() != 'all':
+        named_in = list(dict.fromkeys(
+            cluster for _vm, cluster, *_ in manager._select_vm_targets(args)))
+        if named_in and all(name in without for name in named_in):
+            refuse(named_in)
+    for name in without:
+        log.warning(f"'{typed}' needs {capability}, which {name} "
+                    f"({provider[name]}) does not have: skipped")
+    manager.leave_out(without)
+
+
+def _build_sessions(manager: BoxmanManager, boxman_config: dict,
+                    provider_types: list[str]) -> None:
+    """SESSIONS: build a session for each of *provider_types* via the
+    registry, and register it with the manager."""
+    for _ptype in provider_types:
+        # A provider that does not run under the resolved runtime (the
+        # docker-compose provider and virtualbox need 'local') is refused
+        # before its session is built. Fail fast with a clean message.
+        try:
+            ensure_provider_runs_under(_ptype, manager.runtime)
+        except ConfigError as exc:
+            log.error(str(exc))
+            sys.exit(2)
+        # Enrich the project config with runtime-aware provider
+        # settings — for EVERY provider type, so app-level
+        # (boxman.yml) settings serve as DEFAULTS and project-level
+        # (conf.yml) settings always take precedence. The provider
+        # block is built unconditionally so a project without a
+        # ``provider:`` section (defaulted to libvirt by
+        # primary_provider_type) still inherits the runtime URI/sudo
+        # defaults instead of silently falling back to a local
+        # qemu:///system.
+        enriched_config = manager.config.copy()
+        existing_provider = enriched_config.get('provider') or {}
+        merged_provider = effective_provider_config(
+            _ptype, boxman_config.get('providers', {}),
+            # a block the project leaves empty is taken for an empty one
+            {_ptype: (existing_provider.get(_ptype) or {}).copy()},
+            manager.get_provider_config_with_runtime)
+        enriched_config['provider'] = {
+            **existing_provider,
+            _ptype: merged_provider,
+        }
+        session_config = enriched_config
+
+        try:
+            session = create_session(_ptype, session_config)
+        except ValueError as exc:
+            # a provider the registry does not know, named with the ones
+            # it does
+            log.error(str(exc))
+            sys.exit(2)
+        session.manager = manager
+        # before any command runs: a bad guest_clock_wait met after a
+        # revert could only be ignored (#275). Every session has the
+        # check; one with nothing to check does nothing. A ConfigError
+        # here is main()'s clean exit 2.
+        session.validate_provider_config()
+        manager.register_session(_ptype, session)
 
 
 if __name__ == '__main__':

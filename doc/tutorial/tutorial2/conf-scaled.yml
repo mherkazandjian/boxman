@@ -27,15 +27,6 @@ templates:
       hostname: tutorial-template
       manage_etc_hosts: true
 
-      network:
-        version: 2
-        ethernets:
-          default:
-            match:
-              name: "en*"
-            dhcp4: true
-            dhcp6: false
-
       users:
         - name: ubuntu
           lock_passwd: false
@@ -73,7 +64,7 @@ templates:
         - [ sh, -c, "id admin >/dev/null 2>&1 || useradd -m -d /admin -s /bin/bash -g admin -G sudo admin" ]
         - [ sh, -c, "echo 'admin ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/admin" ]
         - [ sh, -c, "chmod 0440 /etc/sudoers.d/admin" ]
-        - [ sh, -c, "echo 'admin:{{ env(\"BOXMAN_ADMIN_PASS\", default=\"boxman\") }}' | chpasswd" ]
+        - [ sh, -c, "echo 'admin:{{ env('BOXMAN_ADMIN_PASS', default='boxman') }}' | chpasswd" ]
         - [ sh, -c, "mkdir -p /admin/.ssh && chmod 700 /admin/.ssh && chown -R admin:admin /admin /admin/.ssh" ]
         - [ sh, -c, "echo ran at $(date -Is) >> /var/log/cloudinit-done.log" ]
 

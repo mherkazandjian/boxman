@@ -11,6 +11,23 @@ import shlex
 import subprocess
 
 from boxman import log
+from boxman.exceptions import ConfigError
+
+
+def workspace_file_path(path: str, workspace_path: str | None) -> str:
+    """
+    Where a file ``workspace:`` names is -- ``env_file``, ``inventory``,
+    ``ansible_config``: ``~`` expanded, a relative path under
+    ``workspace.path``, made absolute with ``..`` folded as written. boxman
+    writes its generated file there, and ``ssh`` and ``run`` source
+    ``env_file`` there, wherever they are started. A relative
+    ``workspace.path`` is under the current directory, as boxman writes it;
+    without one, so is a relative *path*.
+    """
+    path = os.path.expanduser(path)
+    if workspace_path:
+        path = os.path.join(os.path.expanduser(workspace_path), path)
+    return os.path.abspath(path)
 
 
 def source_env_file(env_file_path: str) -> dict[str, str]:
@@ -80,7 +97,8 @@ def load_workspace_env(
 
     Resolution order:
 
-    1. If ``workspace_config`` has an ``env_file`` key, source that file.
+    1. If ``workspace_config`` has an ``env_file`` key, source that file,
+       where boxman writes it (:func:`workspace_file_path`).
     2. If the cluster's ``files`` section contains ``env.sh``, write it to
        the workdir (if not already present) and source it.
     3. Explicit keys in ``workspace_config`` (``gateway_host``, ``ssh_config``,
@@ -107,6 +125,10 @@ def load_workspace_env(
 
     Returns:
         A merged dict of environment variables ready for task execution.
+
+    Raises:
+        ConfigError: The file ``workspace.env_file`` names is not there, or
+            it, or the workspace's ``env.sh``, cannot be sourced.
     """
     env_vars: dict[str, str] = {}
     workspace_config = workspace_config or {}
@@ -123,9 +145,20 @@ def load_workspace_env(
     # 1. Source explicit env_file from workspace config
     env_file = workspace_config.get("env_file")
     if env_file:
-        env_file = os.path.expanduser(env_file)
+        env_file = workspace_file_path(env_file, workspace_config.get("path"))
         log.info(f"sourcing workspace env_file: {env_file}")
-        env_vars.update(source_env_file(env_file))
+        try:
+            env_vars.update(source_env_file(env_file))
+        except FileNotFoundError as exc:
+            # boxman writes workspace.files when it provisions the project,
+            # its generated env.sh among them, there
+            hint = ("; boxman writes it when it provisions the project "
+                    "(its first 'boxman up')"
+                    if env_file in (workspace_config.get("files") or {})
+                    else "")
+            raise ConfigError(f"workspace.env_file: {exc}{hint}") from exc
+        except RuntimeError as exc:
+            raise ConfigError(f"workspace.env_file: {exc}") from exc
 
     # 2. Fall back to workspace files.env.sh if no explicit env_file
     elif "files" in workspace_config and "env.sh" in workspace_config["files"]:
@@ -133,7 +166,10 @@ def load_workspace_env(
         env_sh_path = os.path.join(ws_path, "env.sh")
         if os.path.isfile(env_sh_path):
             log.info(f"sourcing workspace env.sh: {env_sh_path}")
-            env_vars.update(source_env_file(env_sh_path))
+            try:
+                env_vars.update(source_env_file(env_sh_path))
+            except RuntimeError as exc:
+                raise ConfigError(f"workspace.files.env.sh: {exc}") from exc
         else:
             log.warning(
                 f"workspace defines files.env.sh but {env_sh_path} does not exist "

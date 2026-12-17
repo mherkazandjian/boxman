@@ -20,6 +20,8 @@ import pytest
 
 from boxman.exceptions import ConfigError, SnapshotError
 from boxman.manager import BoxmanManager
+from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -27,15 +29,12 @@ VM = "bprj__demo__bprj_cluster_1_node01"
 
 
 def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = {
+    mgr = make_bare_manager({
         "project": "demo",
         "clusters": {"cluster_1": {"vms": {"node01": {}}, **cluster}},
-    }
-    mgr.provider = MagicMock()
+    }, session=session_double())
     mgr.provider.has_managed_save.return_value = False
     mgr.provider.ensure_pool_on.return_value = "a-pool"
-    mgr.logger = MagicMock()
     mgr.cache = MagicMock()
     mgr.cache.projects = {}
     if runtime is not None:

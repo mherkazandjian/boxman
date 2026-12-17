@@ -28,6 +28,7 @@ import pytest
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.providers import merge_provider_configs
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -288,7 +289,6 @@ class TestCheckTemplatesForClusters:
 
     @staticmethod
     def _mgr_with_template(tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
         with _patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
@@ -308,7 +308,7 @@ class TestCheckTemplatesForClusters:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -395,7 +395,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
                     13, "Permission denied", "nocloud/user-data")
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir"), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -435,7 +435,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
             built.append(template.template_name)
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir",
                            side_effect=ensure_writable_dir), \
@@ -473,7 +473,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
             if path.endswith('/one'):
                 raise PermissionError(13, "Permission denied", path)
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir", side_effect=ensure), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -499,7 +499,7 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
                 raise OSError(5, "Input/output error")
             return True
 
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch.object(m, "_ensure_writable_dir"), \
              _patch("boxman.providers.libvirt.cloudinit.CloudInitTemplate."
@@ -532,6 +532,116 @@ class TestOneTemplatesErrorDoesNotEndTheRun:
         failed, built = self._run(m)
         assert failed == ['one']
         assert built == ['two']
+
+
+class TestATemplateWhoseCloudInitWasNotSeenToFinish:
+    """
+    A template whose ``cloudinit_done_marker`` was not seen fails with a
+    TemplateError saying what was waited for, for how long, and which
+    timeout to raise. That template fails, the others are still built, and
+    the run ends on that reason -- never on "created successfully", and
+    ``up`` does not go on to clone from it.
+    """
+
+    REASON = ("the cloud-init done marker /var/log/done was not seen in "
+              "311s: the guest agent still refused guest-exec, which the "
+              "template's cloud-init has to allow before the marker can be "
+              "read; raise cloudinit_done_timeout (now 120s) if this "
+              "template's cloud-init needs longer")
+
+    @classmethod
+    def _building(cls, failing: str, built: list):
+        """Stand-ins for the steps that touch libvirt or the template
+        directories, with *failing*'s cloud-init not seen to finish."""
+        from contextlib import ExitStack
+        from unittest.mock import MagicMock
+        from unittest.mock import patch as _patch
+
+        from boxman.exceptions import TemplateError
+
+        unseen = TemplateError(cls.REASON)
+
+        def create_template(template, force=False):
+            built.append(template.template_name)
+            if template.template_name == failing:
+                raise unseen
+            return True
+
+        virsh = MagicMock()
+        virsh.execute.return_value = MagicMock(ok=True, stdout="")
+        stack = ExitStack()
+        stack.enter_context(_patch(
+            "boxman.providers.libvirt.session.VirshCommand", return_value=virsh))
+        stack.enter_context(_patch(
+            "boxman.manager_parts.images.ImagesMixin._ensure_writable_dir"))
+        stack.enter_context(_patch(
+            "boxman.providers.libvirt.cloudinit.CloudInitTemplate."
+            "create_template", create_template))
+        return stack, unseen
+
+    def test_create_templates_ends_on_the_reason_and_builds_the_others(
+            self, tmp_path: Path):
+        import types
+
+        from boxman.exceptions import TemplateError
+        m = TestOneTemplatesErrorDoesNotEndTheRun._two_templates(tmp_path)
+        built: list = []
+        stack, unseen = self._building('one', built)
+        with stack, pytest.raises(TemplateError) as failed:
+            m.create_templates(
+                types.SimpleNamespace(template_names=None, force=False))
+        assert str(failed.value) == (
+            f"1 template(s) could not be created: one ({self.REASON})")
+        assert failed.value.__cause__ is unseen
+        assert built == ['one', 'two']
+
+    def test_up_does_not_clone_from_it(self, tmp_path: Path):
+        # up, provision and update clone only once ensure_templates_exist
+        # says every template is there
+        m = TestCheckTemplatesForClusters._mgr_with_template(tmp_path)
+        m._provider.vm_exists.return_value = False
+        m.app_config = {'cache': {'enabled': False}}
+        built: list = []
+        stack, _unseen = self._building('rocky-template', built)
+        with stack:
+            assert m.ensure_templates_exist() is False
+        assert built == ['rocky-template']
+
+    def test_the_command_exits_2_on_that_line(
+            self, tmp_path: Path, captured_logs):
+        import logging
+
+        import yaml
+
+        from conftest import _run_cli
+        conf = tmp_path / "conf.yml"
+        conf.write_text(yaml.safe_dump({
+            'version': '1.0',
+            'project': 'demo',
+            'provider': {'libvirt': {'uri': 'qemu:///system',
+                                     'use_sudo': False}},
+            'templates': {'one': {
+                'name': 'one', 'image': str(tmp_path / 'base.qcow2'),
+                'workdir': str(tmp_path / 'templates')}},
+            'clusters': {'cluster_1': {
+                'base_image': 'one', 'workdir': str(tmp_path / 'ws'),
+                'vms': {'node01': {}}}},
+        }))
+        built: list = []
+        stack, _unseen = self._building('one', built)
+        with stack, patch("boxman.manager.BoxmanCache"), \
+                patch("boxman.scripts.app.load_boxman_config",
+                      return_value={'runtime': 'local',
+                                    'cache': {'enabled': False}}):
+            code = _run_cli(["--conf", str(conf), "create-templates"])
+
+        assert code == 2
+        errors = [r.getMessage() for r in captured_logs.records
+                  if r.levelno == logging.ERROR]
+        assert errors[-1] == (
+            f"1 template(s) could not be created: one ({self.REASON})")
+        assert not any("created successfully" in r.getMessage()
+                       for r in captured_logs.records)
 
 
 class TestPreparingTheTemplateDirKeepsTheOldTemplate:
@@ -567,7 +677,7 @@ class TestPreparingTheTemplateDirKeepsTheOldTemplate:
         virsh = MagicMock()
         virsh.execute.return_value = MagicMock(ok=True, stdout="one\ntwo\n")
         uid = os.getuid() + (1 if foreign else 0)
-        with _patch("boxman.manager_parts.images.VirshCommand",
+        with _patch("boxman.providers.libvirt.session.VirshCommand",
                     return_value=virsh), \
              _patch("boxman.manager_parts.images.os.getuid",
                     return_value=uid), \
@@ -670,8 +780,7 @@ class TestCloneVmsExitCodeGuard:
             },
         }
         # provider must expose provider_config (referenced by storage-pool helper)
-        from unittest.mock import MagicMock
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -698,13 +807,12 @@ class TestCloneVmsExitCodeGuard:
     def test_required_clone_sanitizer_failure_is_not_retried(
         self, tmp_path: Path
     ):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from boxman.exceptions import CloneSanitizerError
         from boxman.manager_parts.vms import _clone_with_retry
 
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = CloneSanitizerError(
             "virt-sysprep is not installed"
         )
@@ -782,13 +890,12 @@ class TestCloneVmsExitCodeGuard:
         assert len(warnings) == 1
 
     def test_failed_unsafe_clone_cleanup_is_not_retried(self, tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
 
         from boxman.exceptions import CloneCleanupError
         from boxman.manager_parts.vms import _clone_with_retry
 
-        provider = MagicMock()
+        provider = session_double()
         provider.clone_vm.side_effect = CloneCleanupError(
             "inspection failed; cleanup also failed; manual cleanup required"
         )
@@ -848,7 +955,6 @@ class TestCloneAndConfigureNewVmsExitCodeGuard:
     """
 
     def _mgr_with_one_vm(self, tmp_path: Path):
-        from unittest.mock import MagicMock
         from unittest.mock import patch as _patch
         with _patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
@@ -862,7 +968,7 @@ class TestCloneAndConfigureNewVmsExitCodeGuard:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 
@@ -901,7 +1007,6 @@ class TestReconcileNetworksValidationFailures:
 
     @staticmethod
     def _mgr_with_two_networks(tmp_path: Path):
-        from unittest.mock import MagicMock
         with patch("boxman.manager.BoxmanCache"):
             m = BoxmanManager()
         m.config = {
@@ -916,7 +1021,7 @@ class TestReconcileNetworksValidationFailures:
                 },
             },
         }
-        m._provider = MagicMock()
+        m._provider = session_double()
         m._provider.provider_config = {}
         return m
 

@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -50,7 +51,7 @@ def _generate(tmp_path: Path, clusters: dict):
     manager = make_bare_manager(config)
     manager.resolve_workspace_defaults()
 
-    session = MagicMock()
+    session = session_double()
     session.get_vm_ip_addresses.side_effect = lambda name: {"eth0": "192.168.10.10"}
     manager.session_for_cluster = lambda cluster_name: session
     manager._docker_ssh_jump_stanza = lambda: None
@@ -208,7 +209,7 @@ class TestEverySiteThatNamesTheVmForSsh:
             "clusters": {"lab": {"vms": {"vm01": {"hostname": "myvm"}},
                                  "admin_pass": "secret", "ssh_config": "ssh_config"}},
         })
-        session = MagicMock()
+        session = session_double()
         session.get_vm_ip_addresses.side_effect = lambda name: {"eth0": "192.168.10.10"}
         manager.session_for_cluster = lambda cluster_name: session
         manager._docker_ssh_jump_stanza = lambda: None
@@ -221,7 +222,7 @@ class TestEverySiteThatNamesTheVmForSsh:
         manager = self._manager(tmp_path)
         manager._try_add_ssh_key = MagicMock(return_value=True)
 
-        assert manager.add_ssh_keys_to_vms() is True
+        assert manager._push_ssh_keys() == []
 
         assert [c.kwargs["hostname"] for c in manager._try_add_ssh_key.call_args_list] == [
             "lab_myvm"]
@@ -260,7 +261,7 @@ def test_node_numbers_follow_the_files_they_are_written_to(workspace_path, tmp_p
     other.mkdir()
     manager = make_bare_manager(config)
     manager.resolve_workspace_defaults()
-    session = MagicMock()
+    session = session_double()
     session.get_vm_ip_addresses.side_effect = lambda name: {"eth0": "192.168.10.10"}
     manager.session_for_cluster = lambda cluster_name: session
     manager._docker_ssh_jump_stanza = lambda: None

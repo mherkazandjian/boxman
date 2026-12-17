@@ -31,7 +31,9 @@ from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
 from conftest import domain_listing, domain_uuid, make_bare_manager
-from fake_libvirt_host import FakeHost
+from fakes.libvirt_host import FakeHost
+from fakes.sessions import session_double
+from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -138,7 +140,7 @@ class _Teardown:
             cluster['disk_snapshot_dir'] = str(disk_snapshot_dir)
         self.mgr = make_bare_manager(
             {'project': 'demo', 'clusters': {'cluster_1': cluster}})
-        session = self.session = MagicMock()
+        session = self.session = session_double()
         session.vm_storage_devices.return_value = rows if rows is not None else (
             [DomblkRow('file', 'disk', f'vd{chr(97 + i)}', str(p))
              for i, p in enumerate(disks)]
@@ -2607,8 +2609,10 @@ class TestASiblingGoneMidScan:
             t.deprovision()
 
         assert boot.exists()
+        # the file kept names what failed the scan (#294, finding 3)
         assert (f'left {boot} in place because could not check whether '
-                f'another domain uses it') in t.warnings
+                f'another domain uses it: domain vm-sibling was renamed '
+                f'vm-renamed while the in-use scan read it') in t.warnings
         assert 'domain vm-sibling was renamed vm-renamed' in captured_logs.text
 
 
@@ -2827,8 +2831,7 @@ class TestTeardownWithoutSudo:
         if scan:
             t.session.disk_paths_in_use.side_effect = (
                 session.disk_paths_in_use)
-        with patch('boxman.providers.libvirt.commands._shell_run',
-                   side_effect=host.run):
+        with shell_answered_by(host.run):
             yield
 
     def _deprovision(self, t, host, scan=False):

@@ -20,6 +20,7 @@ import pytest
 from boxman.exceptions import ConfigError, SnapshotError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.storage import StorageManager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -32,7 +33,7 @@ def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
         "project": "demo",
         "clusters": {"cluster_1": {"vms": {"node01": {}}, **cluster}},
     }
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.has_managed_save.return_value = False
     mgr.logger = MagicMock()
     mgr.cache = MagicMock()
@@ -324,11 +325,13 @@ class TestTake:
         mgr.config["clusters"]["web"] = {
             "provider": "docker-compose", "workdir": str(tmp_path / "web"),
             "boxes": {}}
-        session = MagicMock()
+        session = session_double("docker-compose")
         session.snapshot_take_cluster.return_value = True
-        # it is the VM's session too, and the VM is not saved
-        session.has_managed_save.return_value = False
-        mgr.session_for_cluster = MagicMock(return_value=session)
+        # the VM clusters keep the manager's own session, whose VM is not
+        # saved (``_manager``)
+        vm_session = mgr.provider
+        mgr.session_for_cluster = MagicMock(
+            side_effect=lambda name: session if name == "web" else vm_session)
         return session
 
     def test_a_compose_only_project_is_refused_before_any_snapshot(

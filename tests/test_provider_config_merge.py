@@ -16,14 +16,14 @@ the sudo-list union/eviction semantics end to end:
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import yaml
 
-from boxman.scripts.app import main
+from conftest import _run_cli
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -57,16 +57,6 @@ PROJECT_CONFIG = {
 }
 
 
-def _run_cli(argv: list[str]) -> int:
-    """Invoke ``main()`` with *argv*, returning the exit code."""
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 0
-
-
 @pytest.fixture
 def conf_yml(tmp_path: Path) -> Path:
     path = tmp_path / "conf.yml"
@@ -82,7 +72,8 @@ class TestSessionCreationMerge:
 
         def fake_create_session(provider_type, config):
             captured[provider_type] = config
-            return MagicMock(name=f"session-{provider_type}")
+            return session_double(provider_type,
+                                  config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
              patch("boxman.scripts.app.load_boxman_config",
@@ -171,7 +162,8 @@ class TestNonLibvirtSessionMerge:
 
         def fake_create_session(provider_type, config):
             captured[provider_type] = config
-            return MagicMock(name=f"session-{provider_type}")
+            return session_double(provider_type,
+                                  config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
              patch("boxman.scripts.app.load_boxman_config",

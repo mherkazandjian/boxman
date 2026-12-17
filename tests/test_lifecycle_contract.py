@@ -18,7 +18,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman.exceptions import ProvisionError
+from boxman.providers.libvirt.session import LibVirtSession
 from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 
 @pytest.fixture(autouse=True)
@@ -96,11 +98,13 @@ class _Virsh:
         return [c for c in self.calls if '--with-managed-save' in c]
 
 
-def _manager(virsh):
+def _manager(virsh, monkeypatch):
+    """A manager whose libvirt session's virsh is *virsh*."""
     mgr = make_bare_manager(_config())
-    mgr.provider = MagicMock()
-    mgr.provider.provider_config = {'uri': 'qemu:///system'}
-    mgr._virsh = MagicMock(return_value=virsh)
+    mgr.provider = LibVirtSession(
+        {'provider': {'libvirt': {'uri': 'qemu:///system'}}})
+    monkeypatch.setattr('boxman.providers.libvirt.session.VirshCommand',
+                        lambda provider_config=None, **_kw: virsh)
     return mgr
 
 
@@ -109,7 +113,7 @@ def _manager(virsh):
 # ---------------------------------------------------------------------------
 class TestVmStateClassification:
 
-    def test_query_failure_raises_instead_of_reporting_no_vms(self):
+    def test_query_failure_raises_instead_of_reporting_no_vms(self, monkeypatch):
         """
         A failed ``virsh list`` used to return ``{}``.
 
@@ -118,7 +122,7 @@ class TestVmStateClassification:
         project.
         """
         virsh = _Virsh(list_ok=False)
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         with pytest.raises(ProvisionError) as exc:
             mgr._get_vm_states()
@@ -126,51 +130,51 @@ class TestVmStateClassification:
         assert 'could not query VM states' in str(exc.value)
         assert 'connection refused' in str(exc.value)
 
-    def test_shut_off_domain_with_managed_save_is_reported_as_managedsave(self):
+    def test_shut_off_domain_with_managed_save_is_reported_as_managedsave(self, monkeypatch):
         """The whole point of FB-3: 'shut off' hides a saved guest."""
         virsh = _Virsh(table=_list_table([('-', VM1, 'shut off')]),
                        managed_saved=[VM1])
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         assert mgr._get_vm_states() == {VM1: 'managedsave'}
 
-    def test_shut_off_domain_without_managed_save_stays_shut_off(self):
+    def test_shut_off_domain_without_managed_save_stays_shut_off(self, monkeypatch):
         virsh = _Virsh(table=_list_table([('-', VM1, 'shut off')]),
                        managed_saved=[])
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         assert mgr._get_vm_states() == {VM1: 'shut off'}
 
-    def test_only_the_shut_off_domains_are_relabelled(self):
+    def test_only_the_shut_off_domains_are_relabelled(self, monkeypatch):
         """A running domain is never relabelled, even if virsh names it."""
         virsh = _Virsh(
             table=_list_table([('1', VM1, 'running'), ('-', VM2, 'shut off')]),
             managed_saved=[VM1, VM2])
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         assert mgr._get_vm_states() == {VM1: 'running', VM2: 'managedsave'}
 
-    def test_no_managed_save_query_when_nothing_is_shut_off(self):
+    def test_no_managed_save_query_when_nothing_is_shut_off(self, monkeypatch):
         """A running or paused domain cannot have a managed save waiting."""
         virsh = _Virsh(table=_list_table([('1', VM1, 'running'),
                                           ('2', VM2, 'paused')]))
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         mgr._get_vm_states()
 
         assert virsh.managed_save_queries == []
 
-    def test_one_bulk_managed_save_query_not_one_per_vm(self):
+    def test_one_bulk_managed_save_query_not_one_per_vm(self, monkeypatch):
         virsh = _Virsh(
             table=_list_table([('-', VM1, 'shut off'), ('-', VM2, 'shut off')]),
             managed_saved=[])
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         mgr._get_vm_states()
 
         assert len(virsh.managed_save_queries) == 1
 
-    def test_managed_save_probe_failure_raises_rather_than_cold_booting(self):
+    def test_managed_save_probe_failure_raises_rather_than_cold_booting(self, monkeypatch):
         """
         An empty answer here means "nothing is saved".
 
@@ -180,17 +184,17 @@ class TestVmStateClassification:
         """
         virsh = _Virsh(table=_list_table([('-', VM1, 'shut off')]),
                        managed_ok=False)
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         with pytest.raises(ProvisionError) as exc:
             mgr._get_vm_states()
 
         assert 'managed saved state' in str(exc.value)
 
-    def test_shutoff_spelling_variant_is_classified_too(self):
+    def test_shutoff_spelling_variant_is_classified_too(self, monkeypatch):
         virsh = _Virsh(table=_list_table([('-', VM1, 'shutoff')]),
                        managed_saved=[VM1])
-        mgr = _manager(virsh)
+        mgr = _manager(virsh, monkeypatch)
 
         assert mgr._get_vm_states() == {VM1: 'managedsave'}
 
@@ -549,7 +553,7 @@ class TestSnapshotManagedSaveConflict:
     def _mgr(self, saved, has_memory):
         mgr = make_bare_manager(_config())
         mgr.logger = MagicMock()
-        session = MagicMock()
+        session = session_double()
         session.has_managed_save.return_value = saved
         session.snapshot_has_memory.return_value = has_memory
         mgr.session_for_vm = MagicMock(return_value=session)
@@ -792,7 +796,7 @@ def _iso_manager(tmp_path, isos, cdroms):
     mgr = make_bare_manager(cfg)
     mgr.app_config = {'cache': {'enabled': True,
                                 'cache_dir': str(tmp_path)}}
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     return mgr
 
 
@@ -1469,7 +1473,7 @@ class TestCreationTimeResolutionIsScoped:
         mgr._ensure_libvirt_storage_pool = MagicMock()
         mgr._run_parallel = MagicMock(return_value=({}, {}))
         mgr.wait_for_vm_ips = MagicMock()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr._resolve_iso_config = MagicMock()
 
         mgr._clone_and_configure_new_vms({VM1})

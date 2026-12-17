@@ -7,6 +7,7 @@
 import os
 
 from boxman import log
+from boxman.utils.env_loader import workspace_file_path
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
 from boxman.utils.retained_tree import identity
@@ -37,33 +38,28 @@ class WorkspaceMixin:
         # workspace-level files (written to workspace.path)
         ws_files = workspace.setdefault('files', {})
 
-        def _resolve_output_path(custom_path, workspace_path):
-            """Resolve a custom path: expanduser, make absolute relative to workspace.path, normpath."""
-            p = os.path.expanduser(custom_path)
-            if not os.path.isabs(p):
-                p = os.path.join(os.path.expanduser(workspace_path), p)
-            return os.path.normpath(p)
-
-        # Determine output keys for generated files based on workspace config overrides.
-        # When a custom path is set and resolves to an absolute path, os.path.join(rootdir, abs)
-        # returns the absolute path — so it naturally bypasses rootdir in write_files().
+        # Determine output keys for generated files based on workspace config
+        # overrides, by workspace_file_path(), where `ssh` and `run` read
+        # env_file too. Its path is absolute, so os.path.join(rootdir, abs)
+        # returns it -- it bypasses rootdir in write_files().
         custom_ansible_config = workspace.get('ansible_config')
         custom_env_file = workspace.get('env_file')
         custom_inventory = workspace.get('inventory')
 
         if custom_env_file and workspace_path:
-            env_sh_key = _resolve_output_path(custom_env_file, workspace_path)
+            env_sh_key = workspace_file_path(custom_env_file, workspace_path)
         else:
             env_sh_key = 'env.sh'
 
         if custom_inventory and workspace_path:
-            inv_dir = _resolve_output_path(custom_inventory, workspace_path)
+            inv_dir = workspace_file_path(custom_inventory, workspace_path)
             inventory_key = os.path.join(inv_dir, '01-hosts.yml')
         else:
             inventory_key = 'inventory/01-hosts.yml'
 
         if custom_ansible_config and workspace_path:
-            ansible_cfg_key = _resolve_output_path(custom_ansible_config, workspace_path)
+            ansible_cfg_key = workspace_file_path(custom_ansible_config,
+                                                  workspace_path)
         else:
             ansible_cfg_key = 'ansible.cfg'
 
@@ -631,7 +627,21 @@ class WorkspaceMixin:
     @staticmethod
     def _remove_files(files: dict[str, str], rootdir: str = None,
                       scan=None) -> None:
-        rootdir_abs = os.path.normpath(os.path.expanduser(rootdir)) if rootdir else None
+        """
+        Remove each of *files* (``files:`` keys, under *rootdir*), then
+        each directory they leave empty that is strictly inside *rootdir*.
+        A file elsewhere (an absolute key, one through ``..``) is removed,
+        but its directories are left: boxman does not know it made them.
+        *rootdir* itself is not removed here, and with no *rootdir* no
+        directory is.
+        """
+        # resolved, so that no symlink is followed out of rootdir
+        root = os.path.realpath(os.path.expanduser(rootdir)) if rootdir else None
+
+        def inside(dirpath: str) -> bool:
+            real = os.path.realpath(dirpath)
+            return real != root and os.path.commonpath([real, root]) == root
+
         candidate_dirs: set = set()
         for _fpath in files:
             if rootdir:
@@ -644,12 +654,10 @@ class WorkspaceMixin:
             elif os.path.exists(fpath):
                 os.remove(fpath)
                 log.info(f'removed file {fpath}')
-            # Collect all ancestor directories up to (but excluding) rootdir,
-            # even if the file was already gone — the dirs may still be empty.
+            # Collect the ancestor directories strictly inside rootdir, even
+            # if the file was already gone — the dirs may still be empty.
             dirpath = os.path.dirname(fpath)
-            while dirpath and dirpath != os.path.sep:
-                if rootdir_abs and dirpath == rootdir_abs:
-                    break
+            while root and dirpath and inside(dirpath):
                 candidate_dirs.add(dirpath)
                 dirpath = os.path.dirname(dirpath)
 

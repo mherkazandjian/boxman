@@ -133,6 +133,13 @@ def _compose_up_call(mock_run):
 
 class TestDockerComposeRuntime:
 
+    @pytest.fixture(autouse=True)
+    def _in_a_directory_of_its_own(self, tmp_path, monkeypatch):
+        """A runtime that is given no project directory takes the current
+        one, and keeps libvirt's state under ``.boxman/`` there: it must
+        not be the directory pytest was started from."""
+        monkeypatch.chdir(tmp_path)
+
     def test_default_container_name(self):
         rt = DockerComposeRuntime()
         assert rt.container_name == "boxman-libvirt-default"
@@ -951,11 +958,10 @@ class TestManagerDestroyRuntimeCleanup:
 
     # the path is made up: whether it is there is scripted as the one strict
     # lookup that answers every gate (#221 review R4, R4a)
-    @patch("boxman.manager_parts.flows.subprocess.run")
     @patch("boxman.manager_parts.flows.shutil.rmtree")
     @patch("boxman.manager_parts.flows.FlowsMixin._lookup")
     def test_docker_fallback_when_boxman_dir_survives_rmtree(
-        self, mock_lookup, mock_rmtree, mock_subprocess_run
+        self, mock_lookup, mock_rmtree, fake_shell
     ):
         """When shutil.rmtree leaves root-owned dirs behind, the manager
         should use a throwaway docker container to clean them up."""
@@ -980,23 +986,24 @@ class TestManagerDestroyRuntimeCleanup:
         # 3. _force_rmtree post-shutil.rmtree check → still there
         # 4. _force_rmtree final check → gone (docker cleaned it)
         mock_lookup.side_effect = [_A_DIRECTORY] * 3 + [None]
+        fake_shell.on("docker", "run")
 
         mgr.destroy_runtime(self._make_cli_args())
 
         # shutil.rmtree called twice: initial attempt + after docker cleanup
         assert mock_rmtree.call_count == 2
-        # docker run called with alpine rm -rf
-        mock_subprocess_run.assert_called_once()
-        docker_cmd = mock_subprocess_run.call_args[0][0]
-        assert "docker" == docker_cmd[0]
-        assert "alpine" in docker_cmd
-        assert "/cleanup/*" in docker_cmd[-1]
+        # docker run called with alpine rm -rf: the whole command, since
+        # each word of it decides what is removed, and from where. The line
+        # for sh takes the hidden entries too, and never fails the cleanup.
+        assert fake_shell.ran("docker", "run").argv == [
+            "docker", "run", "--rm",
+            "-v", f"{os.path.realpath('/tmp/proj/.boxman')}:/cleanup",
+            "alpine", "sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* || true"]
 
-    @patch("boxman.manager_parts.flows.subprocess.run")
     @patch("boxman.manager_parts.flows.shutil.rmtree")
     @patch("boxman.manager_parts.flows.FlowsMixin._lookup")
     def test_no_docker_fallback_when_rmtree_succeeds(
-        self, mock_lookup, mock_rmtree, mock_subprocess_run
+        self, mock_lookup, mock_rmtree, fake_shell
     ):
         """When shutil.rmtree fully removes .boxman, no docker fallback."""
         from boxman.manager import BoxmanManager
@@ -1023,7 +1030,7 @@ class TestManagerDestroyRuntimeCleanup:
         mgr.destroy_runtime(self._make_cli_args())
 
         assert mock_rmtree.call_count == 1
-        mock_subprocess_run.assert_not_called()
+        assert fake_shell.calls == []
 
     @patch("builtins.input", return_value="n")
     def test_prompt_aborts_on_no(self, mock_input):
@@ -1364,28 +1371,6 @@ class TestMountDedupKey:
     """#164 FBN-17 — deduping on the source alone would suppress the very
     mount being added."""
 
-    def test_decoy_mount_does_not_suppress_the_needed_one(self):
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/scratch"])
-        assert ("/var/tmp", "/var/tmp") not in pairs
-
-    def test_exact_pair_is_recognised(self):
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/var/tmp"])
-        assert ("/var/tmp", "/var/tmp") in pairs
-
-    def test_read_only_declaration_does_not_satisfy(self):
-        """`:ro` used to hide the mount without providing it.
-
-        Injection skipped the pair as already declared, and the readiness
-        check then rejected the container for the very mapping it had
-        refused to add — a recreate that could not fix itself
-        (#164 FB-2 review).
-        """
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            ["/var/tmp:/var/tmp:ro"])
-        assert ("/var/tmp", "/var/tmp") not in pairs
-
     def test_read_only_declaration_is_refused_up_front(self):
         rt = DockerComposeRuntime(config={"project_dir": "/p"})
         with pytest.raises(ProvisionError, match="read-only"):
@@ -1404,13 +1389,6 @@ class TestMountDedupKey:
         rt = DockerComposeRuntime(config={"project_dir": "/p"})
         assert rt._mounts_to_add(["/var/tmp:/var/tmp:rw"],
                                  [("/var/tmp", "/var/tmp")]) == []
-
-    def test_non_string_entries_are_ignored(self):
-        """A long-form or named volume contributes nothing, so the mount is
-        added rather than silently skipped."""
-        pairs = DockerComposeRuntime._declared_mount_pairs(
-            [{"type": "bind", "source": "/var/tmp", "target": "/var/tmp"}, None])
-        assert pairs == set()
 
 
 class TestTempDirIsMounted:

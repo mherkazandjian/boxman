@@ -1,5 +1,6 @@
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 from multiprocessing import Lock, Process, Queue
+from multiprocessing.sharedctypes import RawArray
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -17,6 +19,7 @@ from boxman import log
 from boxman.exceptions import (
     ConfigError,
     ImageImportError,
+    NetworkError,
     ProvisionError,
 )
 from boxman.utils.shell import interrupt_on_signals, stop_workers
@@ -28,7 +31,13 @@ from .clone_vm import CloneVM
 from .commands import LibVirtCommandBase, VirshCommand
 from .destroy_vm import DestroyVM, shutdown_and_wait
 from .disk import DiskManager
-from .disk_cleanup import FilesInUse, remove_vm_disks
+from .disk_cleanup import (
+    RECORDED_KEPT,
+    FilesInUse,
+    ScanFailure,
+    record_scan_failure,
+    remove_vm_disks,
+)
 from .disk_ownership import detach_disk, forget_disk
 from .guest_clock import DEFAULT_WAIT_S, WAIT_KEY, parse_wait, set_guest_clock
 from .import_image import ImageImporter
@@ -56,12 +65,80 @@ from .virsh_parse import (
     DomblkRow,
     parse_domblklist,
     parse_domblklist_strict,
+    parse_domifaddr,
     parse_domiflist,
 )
 
 #: what :func:`_absence_probe` prints once it has established that a path
 #: has no directory entry at all
 _ABSENT = "boxman-source-absent"
+
+#: what :func:`_absence_probe` prints once it has established that a path
+#: has one
+_PRESENT = "boxman-source-present"
+
+
+class _NamedOnce:
+    """
+    Which in-use scan failures this command has warned of already
+    (:meth:`LibVirtSession._name_blocker`), by a 64-bit hash of the warning.
+
+    Kept in anonymous shared memory made when this module is imported, so
+    the processes the command forks afterwards -- a teardown's per-VM
+    workers (``_run_parallel``) -- share it with it and with each other: a
+    cause is warned of once per command, not once per worker and again by
+    the workspace removal. Under a ``spawn`` or ``forkserver`` start method
+    a worker imports this module anew and shares nothing: once per process,
+    then. When every slot is taken, or the shared memory cannot be had, a
+    warning is given again rather than never.
+    """
+
+    SLOTS = 256
+
+    def __init__(self) -> None:
+        try:
+            self._hashes = RawArray('Q', self.SLOTS)
+            self._lock = Lock()
+        except OSError:
+            self._hashes = None
+            self._lock = threading.Lock()
+            self._local: set[int] = set()
+
+    @staticmethod
+    def _key(message: str) -> int:
+        digest = hashlib.blake2b(message.encode(), digest_size=8).digest()
+        return int.from_bytes(digest, "big") or 1
+
+    def first(self, message: str) -> bool:
+        """Whether *message* is given here for the first time, recording
+        it."""
+        key = self._key(message)
+        with self._lock:
+            if self._hashes is None:
+                seen = key in self._local
+                self._local.add(key)
+                return not seen
+            for slot in range(self.SLOTS):
+                held = self._hashes[slot]
+                if held == key:
+                    return False
+                if held == 0:
+                    self._hashes[slot] = key
+                    return True
+        return True
+
+    def clear(self) -> None:
+        """Forget every message (a test's fresh start)."""
+        with self._lock:
+            if self._hashes is None:
+                self._local.clear()
+            else:
+                for slot in range(self.SLOTS):
+                    self._hashes[slot] = 0
+
+
+#: the in-use scan failures this command has warned of (:class:`_NamedOnce`)
+_NAMED = _NamedOnce()
 
 
 #: a domain's UUID, as ``virsh list --uuid`` prints it
@@ -103,6 +180,17 @@ class _DomainRenamedError(Exception):
     def __init__(self, name: str):
         super().__init__(name)
         self.name = name
+
+
+class _ScanFailedError(Exception):
+    """What a domain uses could not be told during the in-use scan, for
+    the reason :attr:`failure` gives. Raised where the read failed, in
+    whichever thread read it, and said once, by the scan
+    (:meth:`LibVirtSession.disk_paths_in_use`)."""
+
+    def __init__(self, failure: ScanFailure):
+        super().__init__(str(failure))
+        self.failure = failure
 
 
 #: what a domain that went away during a scan holds: nothing
@@ -167,27 +255,97 @@ def _backing_store_files(disk: ET.Element) -> tuple[list[str] | None, str]:
 
 def _absence_probe(path: str) -> str:
     """
-    The shell probe behind :meth:`LibVirtSession._source_absent`, for an
-    absolute, normalised *path*: it prints :data:`_ABSENT` only when *path*
-    has no directory entry (``-e`` follows a symlink, so ``-L`` catches a
-    dangling one) and the nearest ancestor that does exist is a directory
-    the probe can search. That directory shows the same entries to
-    everyone; one it cannot search, or one on the way that is not a
-    directory, proves nothing and prints nothing.
+    The shell probe behind :meth:`LibVirtSession._probe_source`, for an
+    absolute, normalised *path*.
+
+    It prints :data:`_PRESENT` when *path* has a directory entry: it can be
+    looked up (``-e`` follows a symlink, so ``-L`` catches a dangling one),
+    or its name is listed in its directory. It prints :data:`_ABSENT` only
+    when there is none. The nearest ancestor that can be looked up must be
+    a directory the probe can search, and then either it can read it and
+    the next name on the way to *path* is not in its listing, or it cannot
+    and looking that name up fails with ENOENT (:func:`_enoent_probe`).
+    Anything else prints nothing: one on the way that is not a directory,
+    a listing that failed, a lookup that failed otherwise, or a directory
+    on the way whose name is listed but that cannot be looked up.
+
+    A lookup that fails is not, of itself, a missing file. Root is refused
+    a user's FUSE mount that was not mounted with ``allow_root``, and
+    anyone can be refused by an LSM or a network filesystem, though the
+    name is there: EACCES, where a missing name gives ENOENT. The listing
+    is ``find``'s, matching the name literally (``\\``, ``*``, ``?`` and
+    ``[`` escaped, in the C locale). A name it prints is listed, whatever
+    else failed; a listing without it proves absence only when ``find``
+    succeeded, as it does not on an entry it cannot look up (that FUSE
+    mount). A directory it may search and not read is not listed (mode
+    0711, as ``/var/lib/libvirt/images`` often is), and only ENOENT proves
+    absence there.
     """
     def exists(p: str) -> str:
         return f"[ -e {shlex.quote(p)} ] || [ -L {shlex.quote(p)} ]"
 
-    steps = [f"if {exists(path)}; then exit 0; fi"]
-    ancestor = path
-    while (parent := os.path.dirname(ancestor)) != ancestor:
-        ancestor = parent
-        quoted = shlex.quote(ancestor)
+    steps = [f"if {exists(path)}; then echo {_PRESENT}; exit 0; fi"]
+    child = path
+    while (parent := os.path.dirname(child)) != child:
+        quoted = shlex.quote(parent)
+        name = re.sub(r"([\\*?\[])", r"\\\1", os.path.basename(child))
+        # a listed name that cannot be looked up: there, if it is *path*;
+        # a directory on the way, which may or may not hold it, otherwise
+        listed = f"echo {_PRESENT}" if child == path else ":"
         steps.append(
-            f"if {exists(ancestor)}; then "
-            f"if [ -d {quoted} ] && [ -x {quoted} ]; then echo {_ABSENT}; "
+            f"if {exists(parent)}; then "
+            f"if [ -d {quoted} ] && [ -x {quoted} ]; then "
+            f"if [ -r {quoted} ]; then "
+            f"found=$(LC_ALL=C find {shlex.quote(os.path.join(parent, '.'))} "
+            f"-mindepth 1 -maxdepth 1 -name {shlex.quote(name)} -print "
+            f"2>/dev/null); listing=$?; "
+            f"if [ -n \"$found\" ]; then {listed}; "
+            f"elif [ \"$listing\" -eq 0 ]; then echo {_ABSENT}; fi; "
+            f"else {_enoent_probe(child)}; fi; "
             f"fi; exit 0; fi")
+        child = parent
     return "; ".join(steps)
+
+
+#: how ``stat`` ends what it says of a lookup that failed with ENOENT, in
+#: the C locale: strerror's text, last
+_ENOENT = ": No such file or directory"
+
+
+def _enoent_probe(path: str) -> str:
+    """
+    The part of :func:`_absence_probe` that prints :data:`_ABSENT` only
+    when looking *path* up (``stat``, which does not follow a final
+    symlink) fails with ENOENT: ``stat`` fails, and what it says ends with
+    :data:`_ENOENT`. The name comes before strerror's text, quoted, so no
+    name can end it. EACCES (a FUSE mount root is refused), ENOTDIR,
+    ENAMETOOLONG, any other failure, or none, prints nothing.
+    """
+    return (f"why=$(LC_ALL=C stat -- {shlex.quote(path)} 2>&1 >/dev/null); "
+            f"if [ $? -ne 0 ]; then case \"$why\" in "
+            f"*{shlex.quote(_ENOENT)}) echo {_ABSENT};; esac; fi")
+
+
+def _probe_answer(result) -> str:
+    """What an absence probe that ran told: :data:`_ABSENT`,
+    :data:`_PRESENT`, or ``""`` when it could not tell, or did not run."""
+    answer = (result.stdout or "").strip() if result.ok else ""
+    return answer if answer in (_ABSENT, _PRESENT) else ""
+
+
+def _command_error(result) -> str:
+    """
+    Why a command failed, in short: the last line it printed to stderr --
+    without ``qemu-img: `` before it, or the second ``Could not open
+    '<file>': `` qemu-img repeats before its reason -- or its exit status
+    when it printed nothing there.
+    """
+    lines = [line.strip() for line in (result.stderr or "").splitlines()
+             if line.strip()]
+    if not lines:
+        return f"exit status {result.return_code}"
+    line = lines[-1].removeprefix("qemu-img: ")
+    return re.sub(r"(Could not open '[^']*': )\1", r"\1", line)
 
 
 #: what :func:`_unreadable_probe` prints once it has established that a
@@ -266,10 +424,11 @@ class _ChainReads:
     (:meth:`LibVirtSession.disk_paths_in_use`) or of one
     :meth:`LibVirtSession.backing_chains` call: the command wrapper
     ``qemu-img`` runs through, the one the readability probe runs through
-    (the same, never with ``sudo``), ``virsh``, and the pools' target
-    directories (:meth:`pool_on`), read at most once, and only when a file
-    is found in no pool — a map gone stale meanwhile can only make a read
-    fail closed.
+    (the same, never with ``sudo``: it asks whether the user may read a
+    file, and only where ``qemu-img`` ran without it), ``virsh``, and the
+    pools' target directories (:meth:`pool_on`), read at most once, and
+    only when a file is found in no pool — a map gone stale meanwhile can
+    only make a read fail closed.
 
     No pool refresh is shared here: libvirt describes a file as its pool
     last saw it, and a source whose image is rebased after another source's
@@ -295,6 +454,14 @@ class _ChainReads:
         self._pool_targets: Any = self._UNREAD
         #: held while the pools' targets are read, the first time only
         self._pool_targets_read = threading.Lock()
+
+    @property
+    def sudo(self) -> bool:
+        """Whether ``qemu-img`` runs under ``sudo`` here (``use_sudo``, or
+        ``qemu-img`` in ``force_sudo_commands``): where the user cannot tell
+        whether a source whose chain it could not read is there, it is then
+        asked through ``sudo`` (:meth:`LibVirtSession._probe_source`)."""
+        return bool(self.cmd.sudo_prefix("qemu-img"))
 
     def refresh(self, pool: str, refreshed: dict[str, bool]) -> bool:
         """Refresh *pool* unless *refreshed* — one chain's refreshes — holds
@@ -372,6 +539,11 @@ class _ChainReads:
         return targets
 
 
+#: How libvirt spells a domain that is defined but not running. Both
+#: spellings appear across virsh versions and output modes.
+_SHUT_OFF_STATES = frozenset({'shut off', 'shutoff'})
+
+
 class LibVirtSession(SessionConfigMixin):
     """
     Live session against the libvirt (KVM/QEMU) backend.
@@ -415,7 +587,8 @@ class LibVirtSession(SessionConfigMixin):
         :raises: whatever ImageImporter raises on failure — this never
                  returns a status, so callers must not test one.
         """
-        if manifest_local_path is None:
+        fetched_here = manifest_local_path is None
+        if fetched_here:
             # Only the inferred-provider path in app.py translated this; with
             # an explicit --provider the ValueError escaped as a traceback
             # (#164 F1 review).
@@ -425,19 +598,25 @@ class LibVirtSession(SessionConfigMixin):
             except ValueError as exc:
                 raise ImageImportError(str(exc)) from exc
 
-        image_importer = ImageImporter(
-            manifest_path=manifest_local_path,
-            # the defaulting accessor, not manager.config['uri'] --
-            # a boxman.yml without a libvirt 'uri' raised KeyError (#164 F1)
-            uri=self.uri,
-            disk_dir=vm_dir,
-            vm_name=vm_name,
-            keep_uuid=False,
-            # so manifest-relative xml_path / image_path can be resolved
-            # against the manifest's own origin (#164 F1)
-            manifest_uri=manifest_uri)
+        try:
+            image_importer = ImageImporter(
+                manifest_path=manifest_local_path,
+                # the defaulting accessor, not manager.config['uri'] --
+                # a boxman.yml without a libvirt 'uri' raised KeyError (#164 F1)
+                uri=self.uri,
+                disk_dir=vm_dir,
+                vm_name=vm_name,
+                keep_uuid=False,
+                # so manifest-relative xml_path / image_path can be resolved
+                # against the manifest's own origin (#164 F1)
+                manifest_uri=manifest_uri)
 
-        image_importer.import_image()
+            image_importer.import_image()
+        finally:
+            if fetched_here:
+                # a manifest downloaded for this import, which has ended;
+                # one the caller fetched is the caller's to remove
+                ImageImporter.remove_downloaded_manifest(manifest_local_path)
 
     def define_network(self,
                        name: str = None,
@@ -821,6 +1000,118 @@ class LibVirtSession(SessionConfigMixin):
         status = network.destroy_network()
         return status
 
+    def network_attached_domains(self, name: str) -> list[str]:
+        """
+        The domains whose interfaces use the network *name*.
+
+        Asked before removing a network the config no longer declares: the
+        removal deletes the bridge, so a guest still attached to it is
+        left with a dead nic.
+
+        Args:
+            name: the fully qualified network name.
+
+        Returns:
+            list: domain names, empty when nothing is attached.
+
+        Raises:
+            NetworkError: when the domains, or the interfaces of one of
+                them, could not be listed -- which is not "none attached".
+        """
+        network = Network(
+            name=name,
+            info={},
+            provider_config=self.provider_config,
+            assign_new_bridge=False,
+            manager=self.manager,
+        )
+        return network.attached_domains(strict=True)
+
+    def _listed_network_names(self, virsh: VirshCommand) -> list[str]:
+        """
+        Every network libvirt has defined, running or not.
+
+        Raises:
+            NetworkError: when libvirt could not be asked. That is not "no
+                networks", and a removal deciding on it must stop.
+        """
+        result = virsh.execute("net-list", "--all", "--name",
+                               hide=True, warn=True)
+        if not result.ok:
+            raise NetworkError(
+                f"could not list the libvirt networks: "
+                f"{(result.stderr or '').strip() or '(no stderr)'}")
+        return [line.strip() for line in result.stdout.splitlines()
+                if line.strip()]
+
+    @staticmethod
+    def _read_network_state(virsh: VirshCommand, name: str) -> dict[str, Any]:
+        """
+        A defined network's live XML, parsed.
+
+        Raises:
+            NetworkError: when the XML could not be read or parsed.
+        """
+        result = virsh.execute("net-dumpxml", name, hide=True, warn=True)
+        if not result.ok or not (result.stdout or '').strip():
+            raise NetworkError(
+                f"network {name}: is defined but its XML could not be read: "
+                f"{(result.stderr or '').strip() or '(no output)'}")
+        try:
+            return net_reconcile.parse_network_xml(result.stdout)
+        except ET.ParseError as exc:
+            raise NetworkError(
+                f"network {name}: its XML could not be parsed: {exc}") from exc
+
+    def live_network_state(self, name: str) -> dict[str, Any] | None:
+        """
+        The network *name* as libvirt has it defined, from its live XML.
+
+        The cache records a network's address and bridge but not its mode,
+        and the mode decides whether removing it also has to tear down
+        iptables rules. Reading the definition avoids guessing -- and so
+        does refusing to answer: a mode that cannot be read must not come
+        back as "no mode", which ``Network`` would take for ``nat``.
+
+        Args:
+            name: the fully qualified network name.
+
+        Returns:
+            dict: the state :func:`net_reconcile.parse_network_xml` returns
+            (``mode``, ``bridge_name``, ``ip_address``, ...), or None when a
+            successful listing shows the network is not defined.
+
+        Raises:
+            NetworkError: when libvirt could not be asked, or the network is
+                defined but its XML could not be read or parsed.
+        """
+        virsh = VirshCommand(provider_config=self.provider_config)
+        if name not in self._listed_network_names(virsh):
+            return None
+        return self._read_network_state(virsh, name)
+
+    def network_bridges(self) -> dict[str, str | None]:
+        """
+        The bridge of every network libvirt has defined.
+
+        Asked before withdrawing the isolation rules of a network that is
+        no longer defined: those rules are keyed on a bridge name, and one
+        that another network now holds would have that network's rules
+        withdrawn instead.
+
+        Returns:
+            dict: ``{network name: bridge name or None}``.
+
+        Raises:
+            NetworkError: when the listing, or any one definition, could not
+                be read. A partial answer could miss exactly the holder.
+        """
+        virsh = VirshCommand(provider_config=self.provider_config)
+        return {
+            network: self._read_network_state(virsh, network).get('bridge_name')
+            for network in self._listed_network_names(virsh)
+        }
+
     def remove_network(self,
                        name: str = None,
                        info: dict[str, Any] | None = None) -> bool:
@@ -918,6 +1209,106 @@ class LibVirtSession(SessionConfigMixin):
             )
         return True
 
+    def unit_names(self) -> list[str]:
+        """
+        The name of every domain this session's libvirt has, in any state,
+        as ``virsh list --all --name`` lists them: the VMs of its clusters,
+        and any other domain on the connection, which a caller tells apart
+        by its name.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked. No domain is an
+                empty list; a listing that failed is no answer.
+        """
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", "--name", hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not list the domains via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        return [name.strip() for name in (result.stdout or '').splitlines()
+                if name.strip()]
+
+    def unit_states(self, names, managed_save: bool = False,
+                    ) -> dict[str, tuple[str, str]]:
+        """
+        The virsh Id and the state of each domain of *names* that this
+        session's libvirt has, as ``virsh list --all`` prints them: the Id
+        a number, or '-' for one that is not running; the state 'running',
+        'shut off', 'paused', ... A name it does not list is not in the
+        answer.
+
+        With *managed_save*, a domain libvirt calls shut off that also holds
+        managed saved state reads ``'managedsave'``. The State column has no
+        'saved' value to report, so without that every saved guest reads as
+        an ordinary cold one, and ``up`` boots it from scratch, discarding
+        the memory image ``down`` had just written (#164 FB-3). The second
+        query is asked only when one of *names* is shut off: a running or
+        paused domain cannot have a managed save waiting for it.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked, either time. An
+                empty answer reads as "no such VM" or "nothing is saved",
+                and acting on that after a failed query would provision over
+                an unreachable project, or cold-boot a saved guest.
+        """
+        wanted = set(names)
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not query VM states via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        found: dict[str, tuple[str, str]] = {}
+        for line in result.stdout.strip().splitlines():
+            # the header (" Id   Name   State") and the line under it
+            line = line.strip()
+            if not line or line.startswith('---') or line.startswith('Id'):
+                continue
+            # " -    my-vm   shut off", " 3    my-vm   running"
+            parts = line.split(None, 2)
+            if len(parts) >= 3 and parts[1] in wanted:
+                found[parts[1]] = (parts[0], parts[2].strip())
+        if managed_save and any(state in _SHUT_OFF_STATES
+                                for _id, state in found.values()):
+            saved = self._managed_saves(virsh)
+            for name, (dom_id, state) in found.items():
+                if state in _SHUT_OFF_STATES and name in saved:
+                    found[name] = (dom_id, 'managedsave')
+        return found
+
+    @staticmethod
+    def _managed_saves(virsh: VirshCommand) -> set[str]:
+        """
+        The names of the domains that hold managed saved state, in one
+        query, not one per domain.
+
+        ``virsh list --all --managed-save`` would fold this into the first
+        query of :meth:`unit_states`, but its display logic reports a
+        domain whose save-presence probe *failed* as an ordinary shut-off
+        one, which is exactly the fail-open answer this avoids (#164 FB-3).
+
+        Raises:
+            ProvisionError: when it cannot be asked. Treating that as
+                "nothing is saved" would cold-boot guests whose memory image
+                is on disk.
+        """
+        result = virsh.execute(
+            "list", "--all", "--with-managed-save", "--name",
+            hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not determine which domains hold managed saved state "
+                f"(exit {result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}\n"
+                f"Refusing to continue: treating this as 'nothing is saved' "
+                f"would cold-boot guests whose memory image is on disk.")
+        return {
+            line.strip() for line in result.stdout.splitlines() if line.strip()
+        }
+
     def vm_exists(self, vm_name: str) -> bool:
         """Whether a domain named *vm_name* is registered with libvirt."""
         virsh = VirshCommand(provider_config=self.provider_config)
@@ -959,6 +1350,15 @@ class LibVirtSession(SessionConfigMixin):
                     f"template '{vm_name}': disk file missing on host: {path}")
                 return False
         return True
+
+    def template_builder(self, entry: dict[str, Any], **template_kwargs):
+        """
+        The builder of the template *entry* declares, over this session's
+        provider config (:func:`.templates.template_builder`). Its
+        ``create_template(force=...)`` builds it.
+        """
+        from .templates import template_builder
+        return template_builder(self, entry, **template_kwargs)
 
     def destroy_disks(self,
                       workdir : str,
@@ -1211,28 +1611,63 @@ class LibVirtSession(SessionConfigMixin):
         file two domains use is credited to the one listed first, and the
         first domain whose read decides -- it failed, or it was renamed --
         decides the scan, as when they were read one after another.
+
+        A scan that fails says why once, as a warning, whichever thread
+        read what failed it: what could not be read, of which domain, why
+        (the failing command's error), and how to get past it. It is left
+        for the callers that keep files because of it to name, too
+        (:func:`.disk_cleanup.last_scan_failure`). A command that scans
+        again, in the same process or in one it forked (a teardown scans
+        once per VM, in a worker each, and again for the workspace), warns
+        of the same failure once (:meth:`_name_blocker`); the callers still
+        name it with the files they keep.
+        """
+        record_scan_failure(None)
+        try:
+            return self._scan_in_use(media)
+        except _ScanFailedError as failed:
+            self._name_blocker(failed.failure.warning())
+            record_scan_failure(failed.failure)
+            return None
+
+    def _name_blocker(self, message: str) -> None:
+        """
+        Warn *message*, why an in-use scan failed, once per command
+        (:class:`_NamedOnce`); its repeats go to the debug log.
+        """
+        if _NAMED.first(message):
+            self.logger.warning(message)
+        else:
+            self.logger.debug(message)
+
+    def _scan_in_use(self, media: dict[str, str] | None) -> FilesInUse:
+        """
+        :meth:`disk_paths_in_use`'s scan.
+
+        Raises:
+            _ScanFailedError: What other domains use cannot be told.
         """
         virsh = VirshCommand(provider_config=self.provider_config)
         listing = virsh.execute("list", "--all", "--uuid", "--name",
                                 warn=True)
         if not listing.ok:
-            return None
+            raise _ScanFailedError(ScanFailure(
+                f"could not read the domain list (virsh list: "
+                f"{_command_error(listing)})",
+                "retry once libvirt answers"))
         domains = _listed_domains(listing.stdout)
         if domains is None:
-            self.logger.warning(
+            raise _ScanFailedError(ScanFailure(
                 "could not read the domain list: virsh list --all --uuid "
-                "--name printed a line that is not a UUID and a name, so no "
-                "teardown can tell which files other domains use, and each "
-                "keeps them all")
-            return None
+                "--name printed a line that is not a UUID and a name",
+                "retry"))
         running = virsh.execute("list", "--name", warn=True)
         if not running.ok:
-            self.logger.warning(
+            raise _ScanFailedError(ScanFailure(
                 f"could not list the running domains "
-                f"({(running.stderr or '').strip()}), so which files their "
-                f"block jobs hold cannot be told: no teardown can tell which "
-                f"files other domains use, and each keeps them all")
-            return None
+                f"({_command_error(running)}), so which files their block "
+                f"jobs hold cannot be told",
+                "retry once libvirt answers"))
         active = {line.strip() for line in running.stdout.splitlines()}
         reads = _ChainReads(self.provider_config)
         # each domain's media into a map of its own, merged into *media* in
@@ -1240,12 +1675,14 @@ class LibVirtSession(SessionConfigMixin):
         seen: list[dict[str, str] | None] = [
             None if media is None else {} for _ in domains]
 
-        def read(index: int) -> FilesInUse | None:
+        def read(index: int) -> FilesInUse:
             domain, uuid = domains[index]
             return self._files_used_by(virsh, reads, domain, uuid,
                                        domain in active, media=seen[index])
 
         in_use = FilesInUse()
+        # a read that failed raises its _ScanFailedError here, in listing
+        # order, so the first that decides is the one the scan names
         with InOrder(read, range(len(domains)),
                       self._scan_workers()) as outcomes:
             for (domain, _uuid), its_media, outcome in zip(
@@ -1265,14 +1702,10 @@ class LibVirtSession(SessionConfigMixin):
                         f"so it holds nothing")
                     continue
                 if isinstance(used, _DomainRenamedError):
-                    self.logger.warning(
+                    raise _ScanFailedError(ScanFailure(
                         f"domain {domain} was renamed {used.name} while the "
-                        f"in-use scan read it, so what it uses was not read: "
-                        f"no teardown can tell which files other domains use, "
-                        f"and each keeps them all — retry")
-                    return None
-                if used is None:
-                    return None
+                        f"in-use scan read it, so what it uses was not read",
+                        "retry"))
                 _merge_in_use(in_use, used)
         return in_use
 
@@ -1313,7 +1746,7 @@ class LibVirtSession(SessionConfigMixin):
     def _files_used_by(self, virsh, reads: _ChainReads, domain: str,
                        uuid: str, active: bool,
                        media: dict[str, str] | None = None
-                       ) -> FilesInUse | None:
+                       ) -> FilesInUse:
         """
         What *domain*, whose UUID is *uuid*, uses, as
         :meth:`disk_paths_in_use` maps it — every chain read through the
@@ -1321,17 +1754,20 @@ class LibVirtSession(SessionConfigMixin):
         CD-ROM and floppy sources go into *media* as well, when given.
 
         Returns:
-            The map, or ``None`` when it cannot be told.
+            The map.
 
         Raises:
             _DomainGoneError, _DomainRenamedError: What it uses could not be
                 told, and *domain* went away or was renamed since
                 (:meth:`_raise_if_gone`).
+            _ScanFailedError: What it uses cannot be told, and why.
         """
-        rows = self.vm_storage_devices(domain)
+        rows, why = self._storage_devices(domain)
         if rows is None:
             self._raise_if_gone(virsh, domain, uuid)
-            return None
+            raise _ScanFailedError(ScanFailure(
+                f"could not list the disks of domain {domain} ({why})",
+                f"fix or undefine domain {domain}"))
         sources = {row.source for row in rows
                    if row.type not in REMOTE_SOURCE_TYPES
                    and row.source != '-'}
@@ -1348,44 +1784,64 @@ class LibVirtSession(SessionConfigMixin):
         with InOrder(lambda source: self._backing_chain_files(reads, source),
                      ordered, self._scan_workers()) as chains:
             for source, outcome in zip(ordered, chains, strict=True):
-                chain = outcome.result()
+                chain, why = outcome.result()
                 if chain is None:
-                    if not self._source_absent(source):
+                    found, note = self._probe_source(source, sudo=reads.sudo)
+                    if found != _ABSENT:
                         # not proved absent — which a source spelled
                         # otherwise than normalised never is — so possibly
                         # there
                         self._raise_if_gone(virsh, domain, uuid)
-                        return None
+                        raise _ScanFailedError(self._unread_chain(
+                            reads, domain, source, why, found, note))
                     held = self._held_below(virsh, domain, uuid, source,
                                             source in volumes, live)
-                    if held is None:
-                        return None
                     for path in held:
                         try:
                             found = self._identify(path)
                         except OSError as exc:
-                            self.logger.warning(
+                            raise _ScanFailedError(ScanFailure(
                                 f"could not read the identity of {path}, "
-                                f"which domain {domain} holds ({exc}): "
-                                f"whether a file a teardown would remove is "
-                                f"that one cannot be told, so each keeps "
-                                f"everything — make it accessible")
-                            return None
+                                f"which domain {domain} holds ({exc})",
+                                "make it accessible")) from exc
                         if found is None:
                             continue      # deleted too: nothing to protect
                         name, identity = found
                         used.setdefault(name, domain)
                         used.identities.setdefault(identity, domain)
                     continue
-                if not self._record_in_use(used, domain, chain):
-                    return None
+                self._record_in_use(used, domain, chain)
         if active:
             jobs = self._block_job_files(virsh, reads, domain, uuid, live)
-            if jobs is None:
-                return None
-            if not self._record_in_use(used, domain, jobs):
-                return None
+            self._record_in_use(used, domain, jobs)
         return used
+
+    @staticmethod
+    def _unread_chain(reads: _ChainReads, domain: str, source: str, why: str,
+                      found: str, note: str) -> ScanFailure:
+        """
+        Why the in-use scan fails at *source*, a disk of *domain* whose
+        backing chain could not be read (*why*, as the read told it), and
+        which the probe found (*found*, :meth:`_probe_source`) there, or could
+        not tell (*note*, why its run through sudo failed, if it did); and the
+        ways past it. A file that may not be there is not asked to be made
+        readable, and ``use_sudo`` is offered only where ``qemu-img`` runs
+        without it.
+        """
+        problem = (f"could not read the backing chain of {source}, a disk of "
+                   f"domain {domain} ({why})")
+        if found == _PRESENT:
+            ways = [f"make {source} readable",
+                    f"fix or undefine domain {domain}"]
+        else:
+            problem += (", and whether that file is there cannot be told"
+                        + (f" ({note})" if note else ""))
+            ways = [f"fix or undefine domain {domain}",
+                    f"make the directories on the way to {source} readable"]
+        if not reads.sudo:
+            ways.append("set use_sudo: true")
+        return ScanFailure(problem,
+                           ", ".join(ways[:-1]) + ", or " + ways[-1])
 
     def _raise_if_gone(self, virsh, domain: str, uuid: str) -> None:
         """
@@ -1420,31 +1876,30 @@ class LibVirtSession(SessionConfigMixin):
         raise _DomainGoneError(domain)
 
     def _record_in_use(self, in_use: FilesInUse, domain: str,
-                       paths: list[str]) -> bool:
+                       paths: list[str]) -> None:
         """
         Record *paths*, each as it was named, as used by *domain*: by the
         name :meth:`_identify` gives it, and by its identity when it names a
-        file — a file that is not there by its resolved path alone. False,
-        with a warning, when an identity cannot be read other than for
-        naming no file — it could be any file.
+        file — a file that is not there by its resolved path alone.
+
+        Raises:
+            _ScanFailedError: An identity cannot be read other than for
+                naming no file — it could be any file.
         """
         for path in paths:
             try:
                 found = self._identify(path)
             except OSError as exc:
-                self.logger.warning(
+                raise _ScanFailedError(ScanFailure(
                     f"could not read the identity of {path}, which domain "
-                    f"{domain} uses ({exc}): whether a file a teardown would "
-                    f"remove is that one cannot be told, so each keeps "
-                    f"everything — make it accessible")
-                return False
+                    f"{domain} uses ({exc})",
+                    "make it accessible")) from exc
             if found is None:
                 in_use.setdefault(os.path.realpath(path), domain)
                 continue
             name, identity = found
             in_use.setdefault(name, domain)
             in_use.identities.setdefault(identity, domain)
-        return True
 
     def _identify(self, path: str) -> tuple[str, tuple[int, int]] | None:
         """
@@ -1481,27 +1936,40 @@ class LibVirtSession(SessionConfigMixin):
             OSError: The identity cannot be read, other than for naming no
                 file, and no sudo read stands in for it — sudo is not this
                 provider's for ``stat``, or the read through it failed or
-                answered something other than two numbers. Through sudo a
-                file that is not there fails too: a missing file is not told
-                from an unreadable one by ``stat``'s error text.
+                answered something other than two numbers. A missing file
+                is never told from an unreadable one by ``stat``'s error
+                text: where the read through sudo fails, *path* names no
+                file only once the absence probe, run through sudo as well,
+                answers that it is absent (:meth:`_identity_through_sudo`)
+                — a file a snapshot of another user's domain names, deleted
+                from that user's 0700 home.
         """
         try:
             st = os.stat(path)
         except FileNotFoundError:
             return None
         except PermissionError as refused:
-            return path, self._identity_through_sudo(path, refused)
+            identity = self._identity_through_sudo(path, refused)
+            return None if identity is None else (path, identity)
         try:
             name = os.path.realpath(path, strict=True)
         except OSError:
             name = path         # best effort only: the identity decides
         return name, (st.st_dev, st.st_ino)
 
-    def _identity_through_sudo(self, path: str,
-                               refused: PermissionError) -> tuple[int, int]:
+    def _identity_through_sudo(self, path: str, refused: PermissionError
+                               ) -> tuple[int, int] | None:
         """
         :meth:`_identify` for *path*, as it was named, which the boxman
-        process was *refused*: ``sudo -n stat -L``, on this host.
+        process was *refused*: ``sudo -n stat -L``, on this host; ``None``
+        when that read fails and the absence probe, asked through ``sudo``
+        too (:meth:`_probe_source`), answers that *path* is absent.
+
+        Only that probe's positive answer counts: its name is not listed in
+        the nearest directory on its way root may read, or looking it up
+        there fails with ENOENT. A lookup root is refused (a user's FUSE
+        mount without ``allow_root``) tells nothing, and the identity then
+        still cannot be read.
 
         Raises:
             OSError: *refused* itself when sudo may not stand in, or one
@@ -1516,6 +1984,9 @@ class LibVirtSession(SessionConfigMixin):
         answer = (result.stdout or "").strip() if result.ok else ""
         identity = re.fullmatch(r"(\d+) (\d+)", answer)
         if identity is None:
+            if (not result.ok
+                    and self._probe_source(path, sudo=True)[0] == _ABSENT):
+                return None
             why = (f"it answered {answer!r}" if result.ok
                    else (result.stderr or "").strip() or "it failed")
             raise OSError(
@@ -1524,7 +1995,7 @@ class LibVirtSession(SessionConfigMixin):
 
     def _block_job_files(self, virsh, reads: _ChainReads, domain: str,
                          uuid: str,
-                         live: dict[str, ET.Element | None]) -> list[str] | None:
+                         live: dict[str, ET.Element | None]) -> list[str]:
         """
         The files the block jobs of *domain*, an active domain whose UUID
         is *uuid*, hold.
@@ -1537,23 +2008,22 @@ class LibVirtSession(SessionConfigMixin):
         A ``network`` one names nothing on this host.
 
         Returns:
-            Their names as given, or ``None``, with a warning saying why,
-            when they cannot be told: the live definition cannot be read, a
-            mirror names no file, or a destination's chain cannot be read.
+            Their names as given.
 
         Raises:
             _DomainGoneError, _DomainRenamedError: They cannot be told, and
                 *domain* went away or was renamed (:meth:`_raise_if_gone`).
+            _ScanFailedError: They cannot be told, and why: the live
+                definition cannot be read, a mirror names no file, or a
+                destination's chain cannot be read.
         """
         definition = self._live_definition(virsh, domain, live)
         if definition is None:
             self._raise_if_gone(virsh, domain, uuid)
-            self.logger.warning(
+            raise _ScanFailedError(ScanFailure(
                 f"could not read the live definition of domain {domain}, "
-                f"which names the files a block job on it holds: no teardown "
-                f"can tell which files that domain uses, so each keeps them "
-                f"all")
-            return None
+                f"which names the files a block job on it holds",
+                "retry"))
         held: list[str] = []
         for disk in definition.findall("./devices/disk"):
             mirror = disk.find("mirror")
@@ -1566,23 +2036,20 @@ class LibVirtSession(SessionConfigMixin):
                 None if own is None else own.get("file") or own.get("dev"))
             if not destination:
                 self._raise_if_gone(virsh, domain, uuid)
-                self.logger.warning(
+                raise _ScanFailedError(ScanFailure(
                     f"a block job on domain {domain} (disk {dev}) holds a "
-                    f"destination its live definition names no file for: no "
-                    f"teardown can tell which files that job uses, so each "
-                    f"keeps them all — retry once the job has ended (virsh "
-                    f"blockjob {domain} {dev})")
-                return None
-            chain = self._backing_chain_files(reads, destination)
+                    f"destination its live definition names no file for",
+                    f"retry once the job has ended (virsh blockjob {domain} "
+                    f"{dev})"))
+            chain, why = self._backing_chain_files(reads, destination)
             if chain is None:
                 self._raise_if_gone(virsh, domain, uuid)
-                self.logger.warning(
+                raise _ScanFailedError(ScanFailure(
                     f"a block job on domain {domain} holds {destination} "
-                    f"(disk {dev}), whose backing chain could not be read: no "
-                    f"teardown can tell which files that job uses, so each "
-                    f"keeps them all — make {destination} readable, or retry "
-                    f"once the job has ended (virsh blockjob {domain} {dev})")
-                return None
+                    f"(disk {dev}), whose backing chain could not be read "
+                    f"({why})",
+                    f"make {destination} readable, or retry once the job has "
+                    f"ended (virsh blockjob {domain} {dev})"))
             held.extend(path for path in chain if path not in held)
         return held
 
@@ -1622,27 +2089,38 @@ class LibVirtSession(SessionConfigMixin):
             a volume that cannot be resolved, or a source type that is
             neither a local path nor remote — anything unknown fails closed.
         """
+        return self._storage_devices(vm_name)[0]
+
+    def _storage_devices(self, vm_name: str
+                         ) -> tuple[list[DomblkRow] | None, str]:
+        """:meth:`vm_storage_devices`, as ``(rows, "")``, or ``(None,
+        why)`` when it answers ``None``."""
         virsh = VirshCommand(provider_config=self.provider_config)
         rows: list[DomblkRow] = []
         for inactive in ((), ("--inactive",)):
+            command = " ".join(("virsh domblklist", *inactive))
             blklist = virsh.execute(
                 "domblklist", vm_name, "--details", *inactive, warn=True)
             if not blklist.ok:
-                return None
+                return None, f"{command}: {_command_error(blklist)}"
             parsed = parse_domblklist_strict(blklist.stdout)
             if parsed is None:
-                return None
+                return None, f"{command} printed a table it cannot read"
             filled = [row for row in parsed if row.source != '-']
-            if any(row.type not in LOCAL_SOURCE_TYPES | REMOTE_SOURCE_TYPES
-                   for row in filled):
-                return None
+            unknown = sorted({row.type for row in filled}
+                             - LOCAL_SOURCE_TYPES - REMOTE_SOURCE_TYPES)
+            if unknown:
+                return None, (f"{command} lists a disk of type "
+                              f"{', '.join(unknown)}, which boxman cannot "
+                              f"follow")
             if any(row.type == 'volume' for row in filled):
                 parsed = self._resolve_volume_rows(
                     virsh, vm_name, inactive, parsed)
                 if parsed is None:
-                    return None
+                    return None, (f"{command} lists a volume whose file "
+                                  f"could not be told")
             rows.extend(row for row in parsed if row not in rows)
-        return rows
+        return rows, ""
 
     @staticmethod
     def _resolve_volume_rows(virsh, vm_name: str, inactive: tuple,
@@ -1712,9 +2190,9 @@ class LibVirtSession(SessionConfigMixin):
         reads = _ChainReads(self.provider_config)
         chains: dict[str, list[str]] = {}
         for source in sources:
-            images = self._read_backing_chain(reads, source)
+            images, _why = self._read_backing_chain(reads, source)
             if images is None:
-                if self._source_absent(source):
+                if self._source_absent(source, sudo=reads.sudo):
                     continue
                 return None
             chain: list[str] = []
@@ -1729,7 +2207,7 @@ class LibVirtSession(SessionConfigMixin):
 
     def _held_below(self, virsh, domain: str, uuid: str, missing: str,
                     volume: bool,
-                    live: dict[str, ET.Element | None]) -> list[str] | None:
+                    live: dict[str, ET.Element | None]) -> list[str]:
         """
         The files *domain*, whose UUID is *uuid*, holds open below
         *missing*, one of its sources confirmed absent.
@@ -1746,14 +2224,14 @@ class LibVirtSession(SessionConfigMixin):
         stopped before has released its files.
 
         Returns:
-            The held files' paths — some may be gone as well — or ``None``,
-            with a warning saying why, when they cannot be told: the state
-            or the live definition cannot be read, *missing* is a pool
-            volume (*volume*), or its recorded chain cannot be followed.
+            The held files' paths — some may be gone as well.
 
         Raises:
             _DomainGoneError, _DomainRenamedError: They cannot be told, and
                 *domain* went away or was renamed (:meth:`_raise_if_gone`).
+            _ScanFailedError: They cannot be told, and why: the state or the
+                live definition cannot be read, *missing* is a pool volume
+                (*volume*), or its recorded chain cannot be followed.
         """
         result = virsh.execute("domstate", domain, warn=True)
         state = (result.stdout or "").strip() if result.ok else ""
@@ -1777,57 +2255,79 @@ class LibVirtSession(SessionConfigMixin):
                 else:
                     return held
         self._raise_if_gone(virsh, domain, uuid)
-        self.logger.warning(
+        raise _ScanFailedError(ScanFailure(
             f"domain {domain} is {state or 'in an unknown state'} with "
-            f"{missing} attached, which no longer exists, and {why}: QEMU "
-            f"can hold that file open with the images below it, so no "
-            f"teardown can tell which files it uses and each keeps them all "
-            f"— detach {missing} from {domain}, or shut that VM down")
-        return None
+            f"{missing} attached, which no longer exists, and {why}, while "
+            f"QEMU can hold that file open with the images below it",
+            f"detach {missing} from {domain}, or shut that VM down"))
 
-    def _source_absent(self, path: str) -> bool:
+    def _source_absent(self, path: str, sudo: bool = False) -> bool:
+        """Whether *path* positively does not exist where ``qemu-img``
+        reads it (:meth:`_probe_source`)."""
+        return self._probe_source(path, sudo=sudo)[0] == _ABSENT
+
+    def _probe_source(self, path: str, sudo: bool = False) -> tuple[str, str]:
         """
-        Whether *path* positively does not exist where ``qemu-img`` reads it.
+        Whether *path* exists where ``qemu-img`` reads it: ``(answer,
+        note)``, the answer :data:`_ABSENT`, :data:`_PRESENT`, or ``""``
+        when it cannot be told, and a note saying why the probe through
+        ``sudo`` could not run, when it could not.
 
         Asked through the same command wrapper ``qemu-img`` runs through,
         so under the docker-compose runtime it is answered inside the
         runtime container, whose mounts are not this host's — and never
         inferred from ``qemu-img``'s error text. Only a path with no
-        directory entry at all, under a directory the probe can search,
-        is absent (:func:`_absence_probe`); anything else — the path is
-        there, a directory on the way cannot be searched, the probe itself
-        fails — is not. The probe never adds ``sudo``, so it can never
-        prompt for a password: whoever it runs as, a directory it can
-        search holds the same entries for everyone, and one it cannot
-        search proves nothing. Only an absolute, normalised path is
-        probed, so the directories checked are the ones it resolves
+        directory entry at all is absent (:func:`_absence_probe`): its name
+        is not in the listing of the nearest directory on its way the probe
+        can look up and search, or, where it may not read that directory,
+        looking the name up fails with ENOENT. Only an absolute, normalised
+        path is probed, so the directories checked are the ones it resolves
         through.
+
+        Asked as the user first, as before. Only when that cannot tell, and
+        *sudo* — ``qemu-img`` ran under it (:attr:`_ChainReads.sudo`) — it is
+        asked again through ``sudo -n``: a file deleted from a directory only
+        root may read (another user's 0700 home) is then told absent. Root
+        lists what the user lists; it may be refused what the user is not
+        (a FUSE mount), which the listing tells apart from a missing file.
+        ``-n``: sudo never prompts for a password; it fails, and a probe
+        that does not run proves nothing.
         """
         if not os.path.isabs(path) or os.path.normpath(path) != path:
-            return False
+            return "", ""
         probe = LibVirtCommandBase(override_config_use_sudo=False,
                                    provider_config=self.provider_config)
-        result = probe.execute_shell(_absence_probe(path), warn=True)
-        return bool(result.ok) and (result.stdout or "").strip() == _ABSENT
+        command = _absence_probe(path)
+        answer = _probe_answer(probe.execute_shell(command, warn=True))
+        if answer or not sudo:
+            return answer, ""
+        result = probe.execute_shell(f"sudo -n sh -c {shlex.quote(command)}",
+                                     warn=True)
+        if not result.ok:
+            return "", (f"sudo -n would not run the probe: "
+                        f"{_command_error(result)}")
+        return _probe_answer(result), ""
 
     def path_absent(self, path: str) -> bool:
         """
         Whether *path* positively does not exist where this session's
-        libvirt sees it (:meth:`_source_absent`): no directory entry, under a
-        directory the probe can search, asked through the runtime's wrapper
-        and never with ``sudo``. Anything else is not absent, a path not
+        libvirt sees it (:meth:`_source_absent`): its name is not listed in
+        the directory it would be in, or not found there (ENOENT), asked
+        through the runtime's wrapper and without ``sudo``. Anything else is not absent, a path not
         absolute and normalised included. ``destroy`` retires a storage pool
         only once its target is (#277).
         """
         return self._source_absent(path)
 
-    def _read_backing_chain(self, reads: _ChainReads,
-                            source: str) -> list[dict] | None:
+    def _read_backing_chain(self, reads: _ChainReads, source: str
+                            ) -> tuple[list[dict] | None, str]:
         """
         ``qemu-img info --backing-chain`` of *source*, head first, or
         ``None`` when it cannot be read or its answer is not a non-empty
-        list of images that each name their file. ``-U`` reads images a
-        running guest holds locked.
+        list of images that each name their file; with why it is ``None``,
+        in short (``""`` otherwise): ``qemu-img``'s error, and whether
+        libvirt could not read it either, and at which step. ``-U`` reads
+        images a running guest holds locked.
 
         When ``qemu-img`` ran as the user — its wrapper added no ``sudo`` —
         and could not open *source* because the user may not read it
@@ -1843,25 +2343,30 @@ class LibVirtSession(SessionConfigMixin):
                     f"{shlex.quote(source)}")
         result = reads.cmd.execute_shell(qemu_img, warn=True)
         if not result.ok:
+            why = _command_error(result)
             if (not reads.cmd.sudo_prefix(qemu_img)
                     and self._source_unreadable(reads, source)):
-                return self._libvirt_backing_chain(reads, source)
-            return None
+                chain, step = self._libvirt_backing_chain(reads, source)
+                return chain, ("" if chain is not None else
+                               f"{why}, and libvirt could not describe it "
+                               f"either: {step}")
+            return None, why
+        unfollowed = "qemu-img printed no backing chain it can follow"
         try:
             chain = json.loads(result.stdout)
         except json.JSONDecodeError:
-            return None
+            return None, unfollowed
         if isinstance(chain, dict):
             chain = [chain]
         if not isinstance(chain, list) or not chain:
-            return None
+            return None, unfollowed
         for image in chain:
             if not isinstance(image, dict):
-                return None
+                return None, unfollowed
             filename = image.get('filename')
             if not isinstance(filename, str) or not filename:
-                return None
-        return chain
+                return None, unfollowed
+        return chain, ""
 
     def _source_unreadable(self, reads: _ChainReads, path: str) -> bool:
         """
@@ -1877,8 +2382,8 @@ class LibVirtSession(SessionConfigMixin):
         result = reads.probe.execute_shell(_unreadable_probe(path), warn=True)
         return bool(result.ok) and (result.stdout or "").strip() == _UNREADABLE
 
-    def _libvirt_backing_chain(self, reads: _ChainReads,
-                               source: str) -> list[dict] | None:
+    def _libvirt_backing_chain(self, reads: _ChainReads, source: str
+                               ) -> tuple[list[dict] | None, str]:
         """
         The backing chain of *source*, head first, read through libvirt:
         each layer from ``virsh vol-dumpxml``, its pool refreshed first
@@ -1892,8 +2397,9 @@ class LibVirtSession(SessionConfigMixin):
         review R1).
 
         Returns:
-            The chain, or ``None`` when libvirt cannot describe it: a layer
-            is not a storage-pool volume, its pool cannot be refreshed, its
+            ``(chain, "")``, or ``(None, why)`` when libvirt cannot describe
+            it, *why* saying at which layer and step: a layer is not a
+            storage-pool volume, its pool cannot be refreshed, its
             description cannot be read, or the chain loops or runs deeper
             than :data:`_MAX_CHAIN_DEPTH` layers.
         """
@@ -1906,24 +2412,33 @@ class LibVirtSession(SessionConfigMixin):
                 self.logger.debug(
                     f"the backing chain of {source} loops or runs deeper "
                     f"than {_MAX_CHAIN_DEPTH} layers at {path}")
-                return None
-            image = self._libvirt_image(reads, path, refreshed)
+                return None, (f"its chain loops or runs deeper than "
+                              f"{_MAX_CHAIN_DEPTH} layers at {path}")
+            image, step = self._libvirt_layer(reads, path, refreshed)
             if image is None:
-                return None
+                return None, (step if path == source
+                              else f"its backing file {path}: {step}")
             chain.append(image)
             path = image.get("full-backing-filename")
-        return chain
+        return chain, ""
 
     def _libvirt_image(self, reads: _ChainReads, path: str,
                        refreshed: dict[str, bool]) -> dict | None:
+        """:meth:`_libvirt_layer`'s layer alone, ``None`` when it gave
+        none."""
+        return self._libvirt_layer(reads, path, refreshed)[0]
+
+    def _libvirt_layer(self, reads: _ChainReads, path: str,
+                       refreshed: dict[str, bool]
+                       ) -> tuple[dict | None, str]:
         """
         One layer of a chain, *path*, as libvirt describes it: the pool
         that holds it (``virsh vol-pool``), refreshed — once per chain,
         *refreshed* recording which pools this chain's read refreshed —
         because libvirt describes a file as its pool last saw it (an image
         rebased since still shows its old backing file until then), then
-        ``virsh vol-dumpxml`` (:func:`_volume_image`). ``None`` when any
-        step fails.
+        ``virsh vol-dumpxml`` (:func:`_volume_image`): ``(layer, "")``, or
+        ``(None, why)`` saying which step failed.
 
         A file made since its pool was last refreshed — the overlay a
         snapshot adds, which nothing refreshes a pool for — is in no pool
@@ -1940,41 +2455,45 @@ class LibVirtSession(SessionConfigMixin):
         if pool is None:
             self.logger.debug(
                 f"{path} is not a storage-pool volume libvirt lists")
-            return None
+            return None, "libvirt lists it in no storage pool"
         if not reads.refresh(pool, refreshed):
             self.logger.debug(f"could not refresh storage pool {pool}, "
                               f"which holds {path}")
-            return None
+            return None, (f"storage pool {pool}, which holds it, could not "
+                          f"be refreshed")
         dumped = reads.virsh.execute("vol-dumpxml", path, warn=True)
         image = _volume_image(dumped.stdout or "", path) if dumped.ok else None
         if image is None:
             self.logger.debug(f"libvirt gave no description of {path}: "
                               f"{(dumped.stderr or '').strip()}")
-        return image
+            return None, ("virsh vol-dumpxml gave no description of it"
+                          + (f" ({_command_error(dumped)})"
+                             if not dumped.ok else ""))
+        return image, ""
 
-    def _backing_chain_files(self, reads: _ChainReads,
-                             source: str) -> list[str] | None:
+    def _backing_chain_files(self, reads: _ChainReads, source: str
+                             ) -> tuple[list[str] | None, str]:
         """
         *source* and every image below it — the images and the backing
         files they name — each as it was named (by the domain, ``qemu-img``
-        or libvirt), or ``None`` when the chain cannot be read (see
-        :meth:`_read_backing_chain`).
+        or libvirt), or ``None`` when the chain cannot be read; with why it
+        cannot (see :meth:`_read_backing_chain`).
 
         Not resolved here: a resolved path is only as good as the lookups on
         the way, and one the user may not make can turn it into the name of
         another file (:meth:`_identify`), so each name is kept as given and
         resolved where it is recorded.
         """
-        images = self._read_backing_chain(reads, source)
+        images, why = self._read_backing_chain(reads, source)
         if images is None:
-            return None
+            return None, why
         names = {source}
         for image in images:
             names.add(image['filename'])
             backing = image.get('full-backing-filename')
             if isinstance(backing, str) and backing:
                 names.add(backing)
-        return sorted(names)
+        return sorted(names), ""
 
     def start_vm(self, vm_name: str) -> bool:
         """
@@ -2425,9 +2944,43 @@ class LibVirtSession(SessionConfigMixin):
 
         return {'success': success, 'restart_needed': restart_needed}
 
-    def get_vm_ip_addresses(self, vm_name: str) -> dict[str, str]:
+    @staticmethod
+    def _ssh_usable_address(raw_address: str) -> str | None:
         """
-        Get all IP addresses for a VM.
+        The address of a ``domifaddr`` row, when ssh can be pointed at it.
+
+        Only routable IPv4 addresses: loopback (127.x), link-local IPv6
+        (fe80::) and any other IPv6 address are not useful SSH targets.
+        """
+        if raw_address.startswith('N/A') or raw_address == '-':
+            return None
+        ip_address = raw_address.split('/')[0]
+        if (not ip_address
+                or ':' in ip_address                 # skip IPv6
+                or ip_address.startswith('127.')):   # skip loopback
+            return None
+        return ip_address
+
+    def _nic_mac_on_network(self, virsh, vm_name: str, network: str) -> str | None:
+        """
+        The MAC of *vm_name*'s first NIC on the libvirt network *network*,
+        lower case, as ``domiflist`` has it. None when it has no NIC there,
+        or the list cannot be read.
+        """
+        iflist = virsh.execute("domiflist", vm_name, hide=True, warn=True)
+        if not iflist.ok:
+            self.logger.debug(
+                f"domiflist failed for {vm_name}: {iflist.stderr.strip()}")
+            return None
+        for row in parse_domiflist(iflist.stdout):
+            if row.source == network and row.mac != '-':
+                return row.mac.lower()
+        return None
+
+    def get_vm_ip_addresses(self, vm_name: str,
+                            network: str | None = None) -> dict[str, str]:
+        """
+        Get the IP addresses of a VM.
 
         Tries domifaddr sources in order: lease → arp → agent.
         The default 'lease' source reads dnsmasq DHCP files and can return
@@ -2435,8 +2988,22 @@ class LibVirtSession(SessionConfigMixin):
         address before the lease was recorded).  Falling back to 'arp' and
         'agent' ensures we find the address regardless of how it was assigned.
 
+        The first source that reports any address answers for the VM, with
+        every address it reports. That is not always the address the VM is
+        reached at: a NIC with a fixed address is up at boot, before the
+        DHCP lease of another NIC exists, and for that moment 'lease' is
+        empty and the guest agent reports the fixed address alone.
+
+        So with *network*, only the VM's first NIC on that libvirt network
+        counts. Its MAC is read from ``domiflist``, and each source in turn
+        is asked for the addresses of that MAC: an address another NIC has
+        does not answer for it, and one only the guest agent reports for it
+        (a static address on that network) is found. A VM with no NIC on
+        *network* is answered as with no *network*.
+
         Args:
             vm_name: Name of the VM
+            network: The libvirt network whose NIC to answer for.
 
         Returns:
             Dictionary mapping interface names to IP addresses
@@ -2456,31 +3023,13 @@ class LibVirtSession(SessionConfigMixin):
                 self.logger.debug(f"the vm {vm_name} is not running, cannot get the ip addresses")
                 return {}
 
-            def _parse_domifaddr(output: str) -> dict[str, str]:
-                """Parse domifaddr stdout into {iface: ip} dict.
-
-                Only returns routable IPv4 addresses — loopback (127.x),
-                link-local IPv6 (fe80::), and any other IPv6 addresses are
-                excluded because they are not useful SSH targets.
-                """
-                addrs = {}
-                lines = output.strip().split('\n')
-                if len(lines) > 2:
-                    for line in lines[2:]:
-                        parts = line.split()
-                        if len(parts) >= 4:
-                            iface_name = parts[0]
-                            raw_address = parts[3]
-                            if raw_address.startswith('N/A') or raw_address == '-':
-                                continue
-                            ip_address = raw_address.split('/')[0]
-                            if (iface_name
-                                    and iface_name != '-'
-                                    and ip_address
-                                    and ':' not in ip_address        # skip IPv6
-                                    and not ip_address.startswith('127.')):  # skip loopback
-                                addrs[iface_name] = ip_address
-                return addrs
+            mac = None
+            if network is not None:
+                mac = self._nic_mac_on_network(virsh, vm_name, network)
+                if mac is None:
+                    self.logger.debug(
+                        f"{vm_name} has no NIC on {network} that domiflist "
+                        f"shows; taking the first address any source reports")
 
             # Try each source in order; return the first non-empty result.
             for source in ('lease', 'arp', 'agent'):
@@ -2489,7 +3038,18 @@ class LibVirtSession(SessionConfigMixin):
                     self.logger.debug(
                         f"domifaddr --source={source} failed for {vm_name}: {result.stderr.strip()}")
                     continue
-                addrs = _parse_domifaddr(result.stdout)
+                addrs: dict[str, str] = {}
+                for row in parse_domifaddr(result.stdout):
+                    ip_address = self._ssh_usable_address(row.address)
+                    if ip_address is None:
+                        continue
+                    if mac is None:
+                        # every interface's address, as it always was; a
+                        # further address of an interface is not taken
+                        if not row.continued and row.name:
+                            addrs[row.name] = ip_address
+                    elif row.mac == mac:
+                        addrs.setdefault(row.name, ip_address)
                 if addrs:
                     self.logger.debug(
                         f"got ip addresses for {vm_name} via source '{source}': {addrs}")
@@ -2737,8 +3297,7 @@ class LibVirtSession(SessionConfigMixin):
                 paths += [*its_overlays, *(layer for chain in chains.values()
                                            for layer in chain)]
             found = FilesInUse()
-            if not self._record_in_use(found, domain, paths):
-                return None
+            self._record_in_use(found, domain, paths)
             return found
 
         recorded = FilesInUse()
@@ -2749,6 +3308,12 @@ class LibVirtSession(SessionConfigMixin):
                 except _DomainGoneError:
                     continue
                 except _DomainRenamedError:
+                    return None
+                except _ScanFailedError as failed:
+                    # said once, here, as the first domain listed decides,
+                    # and once per command (_name_blocker)
+                    self._name_blocker(failed.failure.warning(
+                        RECORDED_KEPT))
                     return None
                 if found is None:
                     return None
@@ -2792,19 +3357,23 @@ class LibVirtSession(SessionConfigMixin):
             files_in_use=self.files_in_use)
 
     def remove_pending_iso_overlays(self, vm_name: str, scan=None,
-                                    gone: bool = False) -> None:
+                                    gone: bool = False, only=None):
         """
         Remove the overlays of its CDROM images that restores of *vm_name*
         left for later, once nothing uses them
         (:meth:`SnapshotManager.remove_pending_iso_overlays`), asking
         :meth:`files_in_use` once for all of them; with *gone*, its domain
         is confirmed undefined. *scan* is the in-use scan to ask, a
-        teardown's shared with its storage removal; by default a scan of
-        its own (:meth:`disk_paths_in_use`).
+        teardown's shared with its storage removal, or ``snapshot prune``'s
+        shared by its VMs; by default a scan of its own
+        (:meth:`disk_paths_in_use`). *only* limits it to the chains topped
+        by those overlays. Returns what was removed and what was kept
+        (``IsoOverlayRemoval``).
         """
-        SnapshotManager(self.provider_config).remove_pending_iso_overlays(
-            vm_name, lambda paths: self.files_in_use(paths, scan=scan),
-            gone=gone)
+        return SnapshotManager(
+            self.provider_config).remove_pending_iso_overlays(
+                vm_name, lambda paths: self.files_in_use(paths, scan=scan),
+                gone=gone, only=only)
 
     def _set_clock_after_revert(self, snapshot_mgr: SnapshotManager,
                                 vm_name: str, snapshot_name: str) -> None:
@@ -2876,6 +3445,16 @@ class LibVirtSession(SessionConfigMixin):
         except ConfigError as exc:
             self.logger.warning(f"{exc}; waiting {DEFAULT_WAIT_S:g} s")
             return DEFAULT_WAIT_S
+
+    def validate_provider_config(self) -> None:
+        """
+        What the CLI asks of every session before any command runs: here,
+        each ``guest_clock_wait`` (:meth:`validate_guest_clock_wait`).
+
+        Raises:
+            ConfigError: naming every bad one.
+        """
+        self.validate_guest_clock_wait()
 
     def validate_guest_clock_wait(self) -> None:
         """
@@ -3109,13 +3688,14 @@ class LibVirtSession(SessionConfigMixin):
             for name, (_record, files) in snapshots.items():
                 paths = list(files)
                 for path in files:
-                    chain = chains.get(
-                        path, lambda path=path: self._chain_or_none(reads, path))
+                    chain, why = chains.get(
+                        path, lambda path=path: self._chain_or_why(reads, path))
                     if chain is None:
                         self.logger.warning(
                             f"the backing chain of {path}, which snapshot "
                             f"'{name}' of domain {domain} names, could not be "
-                            f"read, so what is built under it cannot be told")
+                            f"read ({why}), so what is built under it cannot "
+                            f"be told")
                         return None
                     paths += chain
                 if not self._record_named(
@@ -3254,8 +3834,14 @@ class LibVirtSession(SessionConfigMixin):
         them; none for a file confirmed absent, a ``.raw.zst`` that is not
         there, or one that is no image; ``None`` when they cannot be
         read."""
-        if path.endswith(".zst") or self._source_absent(path):
-            return []
+        return self._chain_or_why(reads, path)[0]
+
+    def _chain_or_why(self, reads: _ChainReads, path: str
+                      ) -> tuple[list[str] | None, str]:
+        """:meth:`_chain_or_none`, with why the chain could not be read
+        (:meth:`_backing_chain_files`), for the warning that names it."""
+        if path.endswith(".zst") or self._source_absent(path, sudo=reads.sudo):
+            return [], ""
         return self._backing_chain_files(reads, path)
 
     def _record_named(self, scan: FilesInUse, who: str,
@@ -3318,11 +3904,12 @@ class LibVirtSession(SessionConfigMixin):
         read."""
         named = list(paths)
         for path in paths:
-            chain = self._chain_or_none(reads, path)
+            chain, why = self._chain_or_why(reads, path)
             if chain is None:
                 self.logger.warning(
                     f"the backing chain of {path}, which {who} holds, could "
-                    f"not be read, so which files it holds cannot be told")
+                    f"not be read ({why}), so which files it holds cannot be "
+                    f"told")
                 return False
             named += chain
         return self._record_named(held, who, named)
@@ -4061,6 +4648,25 @@ class LibVirtSession(SessionConfigMixin):
         return shutdown_and_wait(virsh, vm_name, timeout=timeout,
                                  force_after=force_after,
                                  logger=self.logger)
+
+    def update_vm(self, vm_name: str, full_vm_name: str,
+                  vm_info: dict[str, Any], workdir: str,
+                  finish_install: str, result_queue,
+                  dry_run: bool = False, allow_restart: bool = False,
+                  force_restart: bool = False,
+                  install_done: bool = False) -> None:
+        """
+        Diff the domain *full_vm_name* against *vm_info*, its declaration,
+        and apply what changed (:func:`.vm_update.update_vm`): its result
+        goes on *result_queue* as ``(vm_name, {'status': ..., 'details':
+        ...})``. *finish_install* is the command that declares its install
+        done, for the message that names it.
+        """
+        from .vm_update import update_vm
+        update_vm(self, vm_name, full_vm_name, vm_info, workdir,
+                  finish_install, result_queue, dry_run=dry_run,
+                  allow_restart=allow_restart, force_restart=force_restart,
+                  install_done=install_done)
 
     def update_vm_cpu_memory(self,
                              vm_name: str,

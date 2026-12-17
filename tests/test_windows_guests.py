@@ -26,6 +26,7 @@ import pytest
 import yaml
 
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.images.iso_image import build_iso
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import guest_os
 from boxman.manager_parts.guest_os import (
@@ -39,9 +40,11 @@ from boxman.manager_parts.guest_os import (
 )
 from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.install_media import InstallMediaOutcome
-from boxman.providers.libvirt.iso_image import build_iso
 from conftest import make_bare_manager
-from test_ssh_access import Lab, full
+from fakes.sessions import session_double
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answered_by, shell_answering
+from fakes.ssh_lab import Lab, full
 
 pytestmark = pytest.mark.unit
 
@@ -611,7 +614,7 @@ class TestTheAnswerIso:
 
     def _write(self, tmp_path, tool):
         iso = tmp_path / 'wd' / 'vm-unattend.iso'
-        with patch.object(guest_os, 'run', tool):
+        with shell_answered_by(tool):
             write_answer_iso(str(iso), {'autounattend.xml': '<a/>',
                                         'authorized_keys': 'ssh-ed25519 K\n'},
                              default_answer_files())
@@ -665,6 +668,9 @@ class TestBuildingTheAnswerMedia:
         mgr.get_global_authorized_keys = MagicMock(
             return_value=['ssh-ed25519 GLOBAL'])
         tool = FakeIsoTool()
+        # under guest_os's own name, not through the fake shell, which would
+        # answer the `git` that build_answer_media() asks about the workdir
+        # as well: the work-tree warning below is tested against the real one
         with patch.object(guest_os, 'run', tool):
             mgr.build_answer_media()
         return mgr, tool
@@ -705,8 +711,23 @@ class TestBuildingTheAnswerMedia:
         subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
         mgr, _tool = self._built(tmp_path)
         warning = mgr.logger.warning.call_args.args[0]
-        assert "is inside the git work tree" in warning
-        assert str(tmp_path) in warning
+        # the top of the work tree, as git names it
+        assert (f"is inside the git work tree "
+                f"{os.path.realpath(tmp_path)};") in warning
+
+    @pytest.mark.skipif(shutil.which('git') is None, reason='needs git')
+    def test_a_git_dir_in_the_environment_names_no_work_tree(
+            self, tmp_path, monkeypatch):
+        """boxman run from a git hook, or with GIT_DIR exported: git would
+        answer for that repository whatever the path it is asked about."""
+        repo = tmp_path / 'repo'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        elsewhere = tmp_path / 'elsewhere'
+        elsewhere.mkdir()
+        monkeypatch.setenv('GIT_DIR', str(repo / '.git'))
+        monkeypatch.setenv('GIT_WORK_TREE', str(repo))
+
+        assert guest_os._git_work_tree(str(elsewhere)) is None
 
     def test_an_empty_dot_git_directory_is_no_work_tree(self, tmp_path):
         # review of #271: /tmp/.git, an empty directory on the test host,
@@ -717,9 +738,16 @@ class TestBuildingTheAnswerMedia:
         mgr.logger.warning.assert_not_called()
 
     def test_no_git_is_no_warning(self, tmp_path):
-        with patch.object(guest_os.subprocess, 'run',
-                          side_effect=FileNotFoundError('git')):
+        with shell_answering('git', raises=FileNotFoundError('git')):
             assert guest_os._git_work_tree(str(tmp_path)) is None
+
+    def test_a_git_that_does_not_answer_in_time_is_no_warning(self, tmp_path):
+        """git is given a time limit, so one that hangs (a dead network
+        mount) does not hang the build; running out of it warns of nothing."""
+        with shell_answering(
+                'git', raises=subprocess.TimeoutExpired('git', 30)) as shell:
+            assert guest_os._git_work_tree(str(tmp_path)) is None
+        assert shell.ran('git').kwargs['timeout'] > 0
 
     def test_update_checks_a_new_vms_password_before_anything_else(
             self, tmp_path):
@@ -773,7 +801,7 @@ class TestBuildingTheAnswerMedia:
     def test_provision_checks_the_password_before_anything_is_built(
             self, tmp_path):
         mgr = _manager(tmp_path, vms={'win01': _win_vm(admin_pass='weak')})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         for name in ('_update_sessions_with_runtime',
                      'validate_direct_boot_config',
                      'validate_clone_identity_config', 'validate_iso_runtime'):
@@ -802,7 +830,7 @@ class TestRemovingIt:
     def test_it_goes_with_the_vm(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         mgr._destroy_vm_and_disks('c1', cluster, 'win01',
                                   cluster['vms']['win01'])
@@ -811,7 +839,7 @@ class TestRemovingIt:
     def test_not_if_the_domain_could_not_be_confirmed_gone(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock(side_effect=ProvisionError('still there'))
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         with pytest.raises(ProvisionError):
             mgr._destroy_vm_and_disks('c1', cluster, 'win01',
@@ -821,7 +849,7 @@ class TestRemovingIt:
     def test_a_vm_removed_from_the_config_loses_it_too(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr._destroy_removed_vm('bprj__demo__bprj_c1_win01')
         assert not iso.exists()
 
@@ -841,7 +869,7 @@ class TestRemovingIt:
         # left the ISO behind at destroy
         mgr, iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         mgr._destroy_vm_and_disks('c1', cluster, 'win01',
                                   {'boot_order': ['hd'], 'base_image': 'x'})
@@ -851,7 +879,7 @@ class TestRemovingIt:
             self, tmp_path):
         mgr, _iso = self._with_iso(tmp_path)
         mgr._teardown_vm = MagicMock()
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         cluster = mgr.config['clusters']['c1']
         with patch('os.lstat',
                    side_effect=PermissionError(13, 'Permission denied')):
@@ -872,7 +900,7 @@ class TestRemovingIt:
         mgr.build_answer_media = MagicMock(side_effect=build)
         mgr._resolve_iso_config = MagicMock()
         mgr._ensure_libvirt_storage_pool = MagicMock()
-        session = MagicMock()
+        session = session_double()
         session.vm_exists.return_value = domain_exists
         mgr.session_for_cluster = MagicMock(return_value=session)
         mgr.provider = session
@@ -919,7 +947,7 @@ class TestRemovingIt:
                                     [str(tmp_path / 'ws')])
 
     def _eject(self, mgr, outcome, dry_run=False):
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = outcome
         session.virsh_invocation.side_effect = (
             lambda *args: 'virsh ' + ' '.join(args))
@@ -939,7 +967,7 @@ class TestRemovingIt:
 
     def test_finish_install_deletes_it_as_the_agent_path_does(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = InstallMediaOutcome(
             held=[('sdc', str(iso))], ejected=[('sdc', str(iso))])
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -953,7 +981,7 @@ class TestRemovingIt:
 
     def test_a_finish_install_dry_run_keeps_it(self, tmp_path):
         mgr, iso = self._with_iso(tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = InstallMediaOutcome(
             held=[('sdc', str(iso))], would_eject=[('sdc', str(iso))])
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -1100,11 +1128,11 @@ class TestTheClock:
         vm = IsoBootVM('win01', {'memory': 4096, 'vcpus': 2, **info},
                        {'use_sudo': False, 'uri': 'qemu:///system'},
                        str(tmp_path), str(iso))
-        with patch('boxman.providers.libvirt.direct_vm._shell_run') as run:
-            run.return_value = types.SimpleNamespace(ok=True, stdout='',
-                                                     stderr='')
+        with FakeShell() as shell:
+            shell.on('qemu-img', 'create')
+            shell.on('virt-install')
             vm.create()
-        return run.call_args_list[-1].args[0]
+        return shell.ran('virt-install').command
 
     def test_a_windows_domain_gets_a_utc_rtc(self, tmp_path):
         assert '--clock=offset=utc' in self._virt_install(tmp_path,

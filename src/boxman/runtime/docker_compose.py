@@ -141,6 +141,13 @@ def docker_exec_wrap(command: str, container: str,
 
 class DockerComposeRuntime(RuntimeBase):
 
+    #: libvirt runs in a container: it sees a host directory only if that is
+    #: bind-mounted into it
+    shares_host_filesystem = False
+
+    #: every command is ``docker exec --user root`` (:func:`docker_exec_wrap`)
+    runs_as_root = True
+
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
         self.logger = log
@@ -189,6 +196,24 @@ class DockerComposeRuntime(RuntimeBase):
     def project_name(self, value: str | None) -> None:
         """Set the project name used to scope Docker resources."""
         self._project_name = value
+
+    def bind_project(self, conf_path: str,
+                     config: dict[str, Any] | None,
+                     allow_recreate: bool | None = None) -> None:
+        """
+        Scope the runtime to one project: the directory its ``conf.yml`` is
+        in, where the bundled assets are deployed (under
+        ``.boxman/runtime/docker/``), and its name, which the container, the
+        volumes and the network are named after.
+
+        See :meth:`RuntimeBase.bind_project`. A config without a ``project``
+        leaves the name as it is.
+        """
+        self.project_dir = os.path.abspath(os.path.dirname(conf_path))
+        if config and 'project' in config:
+            self.project_name = config['project']
+        if allow_recreate is not None:
+            self.allow_recreate = allow_recreate
 
     @staticmethod
     def _sanitize_project_name(name: str) -> str:
@@ -323,19 +348,6 @@ class DockerComposeRuntime(RuntimeBase):
             source, destination, options = parts
             out.append((source, destination, "ro" not in options))
         return out
-
-    @classmethod
-    def _declared_mount_pairs(cls, volumes) -> set[tuple[str, str]]:
-        """The ``(source, destination)`` pairs that are declared *writable*.
-
-        Read-only entries are excluded because every mount boxman injects
-        needs to be writable, and a ``ro`` declaration of the same pair does
-        not satisfy that — it merely used to hide it, so injection skipped
-        the mount and the readiness check then rejected the container for
-        the very mapping it had refused to add (#164 FB-2 review).
-        """
-        return {(src, dst) for src, dst, writable
-                in cls._declared_mounts(volumes) if writable}
 
     def _mounts_to_add(self, volumes,
                        wanted: list[tuple[str, str]]) -> list[str]:
@@ -832,18 +844,6 @@ class DockerComposeRuntime(RuntimeBase):
                 # (#164 FB-2 review).
                 require_writable=False)
         ]
-
-    def _state_is_persisted(self) -> bool:
-        """
-        Whether libvirt's state already lives outside the writable layer.
-
-        A live container answers from its own mount table; only when that
-        cannot be read does the marker decide.
-        """
-        pending = self._unpersisted_trees()
-        if pending is not None:
-            return not pending
-        return os.path.isfile(self._state_marker_path())
 
     def _destination_is_complete(self) -> bool:
         """Whether every state tree is present at the destination."""

@@ -8,9 +8,13 @@ behind that nothing records or uses, and why each other one is kept.
   holds (G1), one header level (G3), a memory image's save header, the
   pools of earlier ``disk_snapshot_dir``\\ s -- against :class:`FakeHost`;
 - the leftovers of real snapshot sequences, driven through
-  ``SnapshotManager`` on :class:`_RevertingLibvirt` (sources 1, 2, 3a, 3b).
-
-This version lists only: nothing here removes a file.
+  ``SnapshotManager`` on :class:`_RevertingLibvirt` (sources 1, 2, 3a, 3b),
+  removed by :func:`prune`, after which every snapshot left validates and
+  restores;
+- :func:`prune` (G7): newest layer first, a file replaced since it was
+  listed, and what a file that stays is built on;
+- the removal a take runs of the overlays restores left beside an ISO, as
+  prune drives it, and the warnings that point at prune.
 """
 
 from __future__ import annotations
@@ -26,6 +30,8 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from boxman.exceptions import SnapshotError
+from boxman.providers.libvirt.disk_cleanup import FilesInUse, ScanFailure
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.snapshot_prune import (
@@ -40,6 +46,7 @@ from boxman.providers.libvirt.snapshot_prune import (
     SKIPPED,
     TAKE_OVERLAY,
     UNKNOWN,
+    Entry,
     Held,
     References,
     Scans,
@@ -48,16 +55,26 @@ from boxman.providers.libvirt.snapshot_prune import (
     VmFacts,
     decide,
     find_candidates,
-    format_duration,
+    keep_unnamed,
     owner_of,
-    parse_duration,
     parse_kinds,
+    prune,
+    removal_order,
     save_image_owner,
     save_image_xml,
 )
+from boxman.utils.durations import format_duration, parse_duration
 from conftest import domain_listing, domain_uuid
-from fake_libvirt_host import FakeHost, Result
-from test_libvirt_snapshot import _restore, _restoring, _RevertingLibvirt
+from fakes.libvirt_host import FakeHost, Result
+from fakes.shell_doubles import shell_answered_by
+from test_libvirt_snapshot import (
+    _files_in_use,
+    _restore,
+    _restoring,
+    _result,
+    _RevertingLibvirt,
+    _waiting,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -97,6 +114,8 @@ class _Box:
         self.locked: set[str] = set()
         self.mounts: set[str] | None = set()
         self.failures: list[str] = []
+        self.pending = FilesInUse()
+        self.held_failure: ScanFailure | None = None
 
     def _make(self, name: str, data: bytes = b"data") -> str:
         path = self.wd / name
@@ -127,10 +146,11 @@ class _Box:
         scans = Scans(held=self.held, references=self.references,
                       headers=headers, owners=self.owners,
                       locked=self.locked, domains=self.domains,
-                      mounts=self.mounts, failures=list(self.failures))
+                      mounts=self.mounts, failures=list(self.failures),
+                      pending=self.pending, held_failure=self.held_failure)
         entries = decide(listing, self.vms, self.known, scans,
                          time.time() + later, min_age, kinds)
-        self.listing = listing
+        self.listing, self.scans = listing, scans
         return {os.path.basename(entry.path): entry for entry in entries}
 
 
@@ -542,6 +562,21 @@ class TestFailsClosed:
         assert entry.status == UNKNOWN
         assert why in entry.reason
 
+    def test_an_in_use_scan_that_failed_is_named(self, box):
+        """G1 failed because the in-use scan did, which said why: the
+        domain and the file are named, not just "see the warnings" (#294,
+        finding 3)."""
+        box.overlay(f"{VM}.s1")
+        box.held = None
+        box.held_failure = ScanFailure(
+            "could not read the backing chain of /u/other/d.qcow2, a disk "
+            "of domain vm-foreign (Permission denied)", "set use_sudo: true")
+        entry = box.decide()[f"{VM}.s1"]
+        assert entry.status == UNKNOWN
+        assert ("what the domains use could not be told: could not read the "
+                "backing chain of /u/other/d.qcow2, a disk of domain "
+                "vm-foreign (Permission denied)") in entry.reason
+
     def test_a_header_that_cannot_be_read_makes_everything_unknown(
             self, box):
         box.overlay(f"{VM}.s1")
@@ -685,6 +720,9 @@ class _Host(FakeHost):
         #: domain -> how many more ``domjobinfo`` calls fail, as one busy
         #: with another job can (libvirt 10.10)
         self.busy: dict[str, int] = {}
+        #: how many listings of the managed saves are answered before one
+        #: fails; None: every one is
+        self.saves_listed: int | None = None
 
     def _named(self, ident: str) -> str | None:
         return next((name for name in self.domains
@@ -692,7 +730,7 @@ class _Host(FakeHost):
 
     def run(self, command: str, **kwargs) -> Result:
         bare = command[len("sudo "):] if command.startswith("sudo ") else command
-        if bare.startswith(("zstd ", "qemu-img info")):
+        if bare.startswith(("zstd ", "qemu-img ")):
             self.commands.append(command)
         if bare.startswith("zstd "):
             path = bare.split(" -- ", 1)[1].split(" | ", 1)[0].strip("'")
@@ -701,7 +739,9 @@ class _Host(FakeHost):
                 return Result(stderr="zstd: not a zstd frame\n", code=1)
             data = _save_image(self.saves[path])
             return Result(stdout=base64.b64encode(data).decode())
-        if bare.startswith("qemu-img info") and "--backing-chain" not in bare:
+        if bare.startswith("qemu-img ") and "--backing-chain" not in bare:
+            if bare.split()[1] != "info":
+                raise AssertionError(f"the fake host cannot run: {command}")
             path = bare.split()[-1].strip("'")
             self.log.append(("user", "qemu-img-header", (path,)))
             image = self.files.get(path)
@@ -713,6 +753,13 @@ class _Host(FakeHost):
                     "sudo ")):
                 return Result(stderr=f"qemu-img: Could not open '{path}'\n",
                               code=1)
+            if "--output=json" not in bare.split():
+                # as qemu-img words it for a reader
+                return Result(stdout=(
+                    f"image: {path}\nfile format: {image.format}\n"
+                    f"virtual size: 16 MiB (16777216 bytes)\n" + (
+                        f"backing file: {image.backing}\n" if image.backing
+                        else "")))
             info = {"filename": path, "format": image.format}
             if image.backing:
                 info["full-backing-filename"] = image.backing
@@ -721,7 +768,12 @@ class _Host(FakeHost):
 
     def _list(self, args):
         if "--with-managed-save" in args:
-            names = sorted(self.managed)
+            if self.saves_listed == 0:
+                return Result(stderr="error: failed to list domains\n", code=1)
+            if self.saves_listed is not None:
+                self.saves_listed -= 1
+            # a domain with a managed save is shut off: listed with --all
+            names = sorted(self.managed) if "--all" in args else []
             return Result(stdout=domain_listing(args, *names) + "\n")
         return super()._list(args)
 
@@ -753,7 +805,20 @@ class _Host(FakeHost):
             self.busy[domain] -= 1
             return Result(stderr="error: internal error: invalid job "
                                  "statistics type\n", code=1)
-        return Result(stdout=self.jobs.get(domain, "Job type: 0\n\n"))
+        raw = self.jobs.get(domain, "Job type: 0\n\n")
+        if "--rawstats" not in args:
+            # for a reader virsh names the job and its operation, where
+            # --rawstats prints the typed parameters the scan reads
+            stats = dict(line.strip().split(": ") for line in
+                         raw.partition("\n\n")[2].splitlines() if line.strip())
+            if not stats:
+                return Result(stdout="Job type:         None        \n\n")
+            return Result(stdout=(
+                "Job type:         Unbounded   \n"
+                f"Operation:        "
+                f"{'Backup' if stats.get('operation') == '9' else 'Other'}\n"
+                "Time elapsed:     1200         ms\n\n"))
+        return Result(stdout=raw)
 
     def _backup_dumpxml(self, args):
         domain = self._named(args[0])
@@ -808,8 +873,7 @@ def _snapshot(name: str, *, disks=(), revert=(), domain=(), inactive=(),
 
 
 def _scan(host: _Host, method: str, *args, provider=None):
-    with patch("boxman.providers.libvirt.commands._shell_run",
-               side_effect=host.run):
+    with shell_answered_by(host.run):
         session = LibVirtSession(config={"provider": {
             "libvirt": provider or {}}})
         return getattr(session, method)(*args)
@@ -864,8 +928,10 @@ class TestWhatEverySnapshotNames:
 
     def test_each_domain_is_read_by_its_uuid(self, host):
         _scan(host, "snapshot_references")
-        assert host.asked("snapshot-list") == [
-            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")]
+        # sorted: the scan reads the domains from a pool of threads
+        # (scan_pool), which do not start their reads in a fixed order
+        assert sorted(host.asked("snapshot-list")) == sorted([
+            (domain_uuid(VM), "--name"), (domain_uuid("other01"), "--name")])
 
     def test_a_volume_is_named_by_its_path(self, host):
         host.volumes[("default", "x.qcow2")] = "/pool/x.qcow2"
@@ -896,6 +962,10 @@ class TestWhatEverySnapshotNames:
                 "volume='x'/></disk></disks></domainsnapshot>")
         else:
             host.add("/o/o.x1", corrupt=True)
+        assert _scan(host, "snapshot_references") is None
+
+    def test_domains_that_cannot_be_listed_fail_the_scan(self, host):
+        host.fail.add("list")
         assert _scan(host, "snapshot_references") is None
 
     def test_a_domain_gone_meanwhile_names_nothing(self, host):
@@ -950,6 +1020,19 @@ class TestWhatEveryDomainHolds:
         host.managed["other01"] = "not xml"
         assert _scan(host, "files_held") is None
 
+    def test_managed_saves_that_cannot_be_listed_fail_the_scan(self, host):
+        host.saves_listed = 0
+        assert _scan(host, "files_held") is None
+
+    def test_a_relisting_that_fails_does_not_say_the_save_is_gone(self, host):
+        host.managed["other01"] = "not xml"
+        host.saves_listed = 1
+        assert _scan(host, "files_held") is None
+
+    def test_running_domains_that_cannot_be_listed_fail_the_scan(self, host):
+        host.before[("list", "--uuid")] = lambda: host.fail.add("list")
+        assert _scan(host, "files_held") is None
+
     def test_a_backup_jobs_scratch_file_is_held(self, host):
         host.add("/scratch/vda.qcow2", backing="/o/o.qcow2", readable=True)
         host.jobs["other01"] = ("Job type: 2\n\n  operation: 9\n"
@@ -992,6 +1075,23 @@ class TestWhatEveryDomainHolds:
             lambda: host.running.discard("other01"))
         assert _scan(host, "files_held") is not None
 
+    def test_one_that_stopped_is_told_from_those_still_running(self, host):
+        """The relisting gives each running domain's UUID and name: other02
+        is among them, other01 is not."""
+        host.add("/o/o2.qcow2", readable=True)
+        host.define_domain("other02", ("file", "disk", "vda", "/o/o2.qcow2"),
+                           running=True)
+        host.before[("domjobinfo", domain_uuid("other01"))] = (
+            lambda: host.running.discard("other01"))
+        assert _scan(host, "files_held") is not None
+
+    def test_a_relisting_that_fails_does_not_say_the_domain_stopped(
+            self, host):
+        host.busy["other01"] = 3
+        host.before[("domjobinfo", domain_uuid("other01"))] = (
+            lambda: host.fail.add("list"))
+        assert _scan(host, "files_held") is None
+
     def test_the_in_use_scan_failing_fails_it(self, host):
         host.fail.add("domblklist")
         assert _scan(host, "files_held") is None
@@ -1006,6 +1106,15 @@ class TestOneHeaderLevel:
         assert _scan(host, "image_headers", [f"{OV}/{VM}.s2"]) == {
             f"{OV}/{VM}.s2": _qcow2(f"{OV}/{VM}.s1")}
         assert host.asked("qemu-img") == []      # no --backing-chain
+
+    def test_one_a_running_vm_holds_is_read_all_the_same(self):
+        """``-U``: the lock QEMU holds on an image does not keep its header
+        from being read."""
+        host = _Host()
+        host.add(f"{OV}/{VM}.s2", backing=f"{OV}/{VM}.s1", readable=True)
+        host.locked.add(f"{OV}/{VM}.s2")
+        assert _scan(host, "image_headers", [f"{OV}/{VM}.s2"]) == {
+            f"{OV}/{VM}.s2": _qcow2(f"{OV}/{VM}.s1")}
 
     def test_a_file_this_process_reads_that_is_no_qcow2_is_not_handed_on(
             self, tmp_path):
@@ -1076,6 +1185,14 @@ class TestEarlierDiskSnapshotDirs:
         assert sorted(_scan(host, "disk_snapshot_pool_dirs", "demo", "c1")) == [
             (name, "/fast/old"), (f"{name}_2", "/fast/new")]
 
+    def test_one_that_is_not_started_names_where_it_was_too(self):
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.inactive.add(name)
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") == [
+            (name, "/fast/old")]
+
     def test_pools_it_cannot_read_are_not_known(self):
         host = _Host()
         host.fail.add("pool-list")
@@ -1095,6 +1212,25 @@ class TestEarlierDiskSnapshotDirs:
         host.define_pool(name, "/fast/old")
         host.before[("pool-dumpxml", name)] = lambda: host.pools.pop(name)
         assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") == []
+
+    def test_one_still_defined_that_cannot_be_described_is_not_passed_over(
+            self):
+        """Not started, it is still among the pools listed with ``--all``,
+        each by its name: it was not undefined meanwhile."""
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.inactive.add(name)
+        host.pool_xml_override[name] = "not xml"
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") is None
+
+    def test_a_relisting_that_fails_does_not_say_the_pool_is_gone(self):
+        host = _Host()
+        name = "bprj__demo__bprj_c1_disk_snapshots"
+        host.define_pool(name, "/fast/old")
+        host.pool_xml_override[name] = "not xml"
+        host.before[("pool-dumpxml", name)] = lambda: host.fail.add("pool-list")
+        assert _scan(host, "disk_snapshot_pool_dirs", "demo", "c1") is None
 
 
 # --------------------------------------------------------------------------
@@ -1116,11 +1252,11 @@ def _unaccounted(vm: _RevertingLibvirt) -> list[str]:
                   if "_snapshot_" not in p.name and str(p) not in accounted)
 
 
-def _prune(vm: _RevertingLibvirt) -> dict[str, list[str]]:
-    """``{status: [path, ...]}`` of a prune of *vm*'s directories, every
-    scan read from *vm* as libvirt would answer it: what it uses, what its
-    snapshots name (parsed as :meth:`LibVirtSession.snapshot_references`
-    parses them), one header level of each file."""
+def _entries(vm: _RevertingLibvirt) -> list:
+    """The entries of a prune of *vm*'s directories, every scan read from
+    *vm* as libvirt would answer it: what it uses, what its snapshots name
+    (parsed as :meth:`LibVirtSession.snapshot_references` parses them), one
+    header level of each file."""
     uuid = domain_uuid(vm.VM)
     facts = VmFacts(name=vm.VM, cluster="c", uuid=uuid,
                     disks=(str(vm.workdir / "vm01.qcow2"),
@@ -1151,11 +1287,35 @@ def _prune(vm: _RevertingLibvirt) -> dict[str, list[str]]:
               if entry.kind == MEMORY_IMAGE}
     scans = Scans(held=held, references=references, headers=headers,
                   owners=owners, domains=[(vm.VM, uuid)], mounts=set())
+    return decide(listing, {vm.VM: facts}, {vm.VM}, scans,
+                  time.time() + 7200, 3600)
+
+
+def _prune(vm: _RevertingLibvirt) -> dict[str, list[str]]:
+    """``{status: [path, ...]}`` of a prune of *vm*'s directories
+    (:func:`_entries`)."""
     found: dict[str, list[str]] = {}
-    for entry in decide(listing, {vm.VM: facts}, {vm.VM}, scans,
-                        time.time() + 7200, 3600):
+    for entry in _entries(vm):
         found.setdefault(entry.status, []).append(entry.path)
     return {status: sorted(paths) for status, paths in found.items()}
+
+
+def _prune_and_restore_each(sm, vm: _RevertingLibvirt) -> list[str]:
+    """Remove what a prune of *vm* lists as removable (:func:`prune`), then
+    validate and restore every snapshot left, newest name first, the first
+    again last; what was removed. Each must validate and restore."""
+    removable = [e for e in _entries(vm) if e.status == REMOVABLE]
+    result = prune(removable)
+    assert (result.failed, result.kept, result.gone) == ([], [], [])
+    removed = sorted(entry.path for entry in result.removed)
+    assert REMOVABLE not in _prune(vm)      # a second prune finds nothing
+    names = sorted(vm.snapshots, reverse=True)
+    for name in [*names, names[0]]:
+        execute, shell = _restoring(sm, vm)
+        with execute, shell:
+            assert sm.validate_snapshot(vm.VM, name) == (True, []), name
+        assert _restore(sm, vm, name) is True, name
+    return removed
 
 
 @pytest.fixture
@@ -1278,3 +1438,451 @@ class TestWhatSnapshotsLeaveBehind:
             [*(p for s in vm.snapshots.values() for p in s["disks"].values()
                if p),
              *(s["memory"] for s in vm.snapshots.values())])
+
+
+class TestWhatPruneRemovesLeavesEverySnapshotWhole:
+    """Design §8: drive each source, remove what prune lists, then every
+    snapshot left validates and restores."""
+
+    def test_after_the_restores_of_a_leaf(self, sm, tmp_path):
+        """Sources 2 (#266) and 1 (#288)."""
+        vm = _RevertingLibvirt(tmp_path, data_disk=True,
+                               disk_dir=tmp_path / "fast")
+        vm.take("s1")
+        assert _restore(sm, vm, "s1") is True
+        assert _restore(sm, vm, "s1") is True
+        vm.take("s2")
+        assert _restore(sm, vm, "s1") is True
+        assert _restore(sm, vm, "s2") is True
+        left = _unaccounted(vm)
+        assert left
+
+        removed = _prune_and_restore_each(sm, vm)
+
+        assert removed == left
+        assert not any(os.path.exists(path) for path in removed)
+
+    def test_after_a_deleted_leaf_and_a_collapse(self, sm, tmp_path):
+        """Source 3b (#290), after #298's collapse."""
+        vm = _RevertingLibvirt(tmp_path, data_disk=True)
+        vm.take("t1")
+        vm.take("t2")
+        assert _restore(sm, vm, "t1") is True
+        vm.take("t3")
+        t2 = vm.snapshots["t2"]["disks"]["vda"]
+        assert _delete(sm, vm, "t2") is True
+        assert _collapse(sm, vm, "t1") is True
+
+        removed = _prune_and_restore_each(sm, vm)
+
+        assert t2 in removed
+
+
+class TestWhatAnInterruptedRestoreKeeps:
+    """A restore stopped during its revert keeps every backup (#302): prune
+    agrees, at any age. One whose overlay the revert deleted is the only
+    copy, kept with the move that puts it back; one whose overlay is still
+    there is a second name of it (a hard link, #305), kept too."""
+
+    def test_no_backup_it_keeps_is_removable(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        vm.take("s2")
+        real = vm._revert
+
+        def finished_then_interrupted(name):
+            real(name)
+            raise KeyboardInterrupt
+        vm._revert = finished_then_interrupted
+        with pytest.raises(KeyboardInterrupt):
+            _restore(sm, vm, "s1")
+        backups = sorted(str(p) for p in tmp_path.rglob("*.preserve"))
+        missing = [b for b in backups
+                   if not os.path.exists(b[:-len(".preserve")])]
+        assert backups and missing
+
+        found = {entry.path: entry for entry in _entries(vm)}
+
+        for backup in backups:
+            entry = found[backup]
+            assert entry.status == KEPT, (backup, entry.reason)
+            if backup in missing:
+                overlay = backup[:-len(".preserve")]
+                assert entry.reason == (
+                    f"the only copy of {overlay}, which is missing: "
+                    f"mv -fT {backup} {overlay}")
+            else:
+                assert entry.reason == ("it has 2 names (hard links): "
+                                        "removing one frees nothing")
+
+
+def _entry(path: str, backing: str | None = None):
+    """An entry for :func:`prune` of the file *path*, as listed now."""
+    return Entry(path=path, vm=VM, kind=TAKE_OVERLAY, named="s",
+                 lstat=os.lstat(path), backing=backing)
+
+
+class TestTheRemoval:
+    """G7 (:func:`prune`)."""
+
+    def test_each_goes_and_what_it_took_is_reclaimed(self, box):
+        a, b = box.overlay(f"{VM}.s1"), box.memory(f"{VM}_snapshot_s0.raw")
+        entries = [_entry(a), _entry(b)]
+        result = prune(entries)
+        assert [e.path for e in result.removed] == [a, b]
+        assert result.reclaimed == sum(e.size for e in entries) > 0
+        assert not os.path.exists(a) and not os.path.exists(b)
+
+    def test_the_newest_layer_comes_first(self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        s2 = box.overlay(f"{VM}.s2", backing=s1)
+        s3 = box.overlay(f"{VM}.s3", backing=s2)
+        loose = box.overlay(f"{VM}.s0")
+        entries = [_entry(s1), _entry(s2, s1), _entry(loose), _entry(s3, s2)]
+        assert [e.path for e in removal_order(entries)] == [loose, s3, s2, s1]
+
+    def test_built_on_is_told_by_resolved_path_and_by_identity(self, box,
+                                                               tmp_path):
+        s1 = box.overlay(f"{VM}.s1")
+        (tmp_path / "link").symlink_to(box.wd)
+        s2 = box.overlay(f"{VM}.s2")
+        named_otherwise = str(tmp_path / "link" / f"{VM}.s1")
+        entries = [_entry(s1), _entry(s2, named_otherwise)]
+        assert [e.path for e in removal_order(entries)] == [s2, s1]
+
+    def test_a_loop_of_backing_files_comes_last(self, box):
+        a, b = box.overlay(f"{VM}.a"), box.overlay(f"{VM}.b")
+        c = box.overlay(f"{VM}.c")
+        order = removal_order([_entry(a, b), _entry(b, a), _entry(c)])
+        assert [e.path for e in order] == [c, a, b]
+
+    def test_a_failed_removal_keeps_everything_below_it(self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        s2 = box.overlay(f"{VM}.s2", backing=s1)
+        s3 = box.overlay(f"{VM}.s3", backing=s2)
+        tried = []
+
+        def remove(path, identity):
+            tried.append(path)
+            raise PermissionError(13, "Permission denied")
+
+        result = prune([_entry(s1), _entry(s2, s1), _entry(s3, s2)],
+                       remove=remove)
+        assert tried == [s3]
+        assert [(e.path, why) for e, why in result.failed] == [
+            (s3, "it could not be removed (Permission denied)")]
+        assert [(e.path, why) for e, why in result.kept] == [
+            (s2, f"{s3}, which stays, is built on it"),
+            (s1, f"{s2}, which stays, is built on it")]
+        assert all(os.path.exists(p) for p in (s1, s2, s3))
+
+    def test_a_file_replaced_since_it_was_listed_stays_with_what_is_below(
+            self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        s2 = box.overlay(f"{VM}.s2", backing=s1)
+        entries = [_entry(s1), _entry(s2, s1)]
+        replacement = box.wd / "replacement"
+        replacement.write_bytes(b"another file")
+        os.replace(replacement, s2)
+
+        result = prune(entries)
+
+        assert [(e.path, why) for e, why in result.failed] == [
+            (s2, "it was replaced after it was listed, and stays")]
+        assert [e.path for e, _why in result.kept] == [s1]
+        assert Path(s2).read_bytes() == b"another file"
+        assert os.path.exists(s1)
+
+    def test_one_gone_meanwhile_holds_nothing_up(self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        s2 = box.overlay(f"{VM}.s2", backing=s1)
+        entries = [_entry(s1), _entry(s2, s1)]
+        os.unlink(s2)
+        result = prune(entries)
+        assert [e.path for e in result.gone] == [s2]
+        assert [e.path for e in result.removed] == [s1]
+
+    def test_decide_says_what_each_entry_is_built_on(self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        box.overlay(f"{VM}.s2", backing=s1)
+        box.memory(f"{VM}_snapshot_s0.raw")
+        found = box.decide()
+        assert found[f"{VM}.s2"].backing == s1
+        assert found[f"{VM}.s1"].backing == box.base
+        assert found[f"{VM}_snapshot_s0.raw"].backing is None
+
+
+class TestAPruneOfNamedPaths:
+    """:func:`keep_unnamed`: a removable file not named stays, and keeps
+    what it is built on."""
+
+    def test_one_an_unnamed_file_is_built_on_is_kept(self, box):
+        s1 = box.overlay(f"{VM}.s1")
+        s2 = box.overlay(f"{VM}.s2", backing=s1)
+        box.overlay(f"{VM}.s0")
+        found = box.decide()
+        keep_unnamed(list(found.values()), box.listing, box.scans,
+                     {s1, str(box.wd / f"{VM}.s0")})
+        assert (found[f"{VM}.s1"].status, found[f"{VM}.s1"].reason) == (
+            KEPT, f"{s2} (not named) is built on it")
+        assert found[f"{VM}.s2"].status == KEPT
+        assert found[f"{VM}.s0"].status == REMOVABLE
+
+
+class TestTheOverlaysRestoresLeftForLater:
+    """#305's records: what a restore left beside an ISO for later removal
+    is never prune's own to remove, whatever its name; prune has the
+    removal a take runs remove it."""
+
+    def test_a_file_one_records_is_kept_by_its_path(self, box):
+        overlay = box.overlay(f"{VM}.1793626528")
+        box.pending[overlay] = "a restore of vm01 left it for later removal"
+        found = box.decide()[f"{VM}.1793626528"]
+        assert (found.status, found.reason) == (
+            KEPT, "a restore of vm01 left it for later removal")
+
+    def test_and_by_its_identity(self, box):
+        overlay = box.overlay(f"{VM}.1793626528")
+        st = os.stat(overlay)
+        box.pending.identities[(st.st_dev, st.st_ino)] = "recorded"
+        assert box.decide()[f"{VM}.1793626528"].status == KEPT
+
+    def test_only_the_chains_prune_listed_go(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        assert _restore(sm, vm, "s1") is True
+        listed = _waiting(vm)
+        assert _restore(sm, vm, "s1") is True
+        later = sorted(set(_waiting(vm)) - set(listed))
+        assert listed and later
+        execute, shell = _restoring(sm, vm)
+        with execute, shell:
+            outcome = sm.remove_pending_iso_overlays(
+                vm.VM, files_in_use=_files_in_use(vm), only=set(listed))
+        assert (outcome.removed, outcome.failed, outcome.decided) == (
+            listed, [], True)
+        assert not any(os.path.exists(p) for p in listed)
+        assert all(os.path.exists(p) for p in later)
+        assert _waiting(vm) == later
+
+    def test_what_a_domain_uses_is_kept_and_said_to_be(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        assert _restore(sm, vm, "s1") is True
+        [overlay] = _waiting(vm)
+        execute, shell = _restoring(sm, vm)
+        with execute, shell:
+            outcome = sm.remove_pending_iso_overlays(
+                vm.VM, files_in_use=_files_in_use(vm, others=[overlay]))
+        assert outcome.removed == [] and overlay in outcome.kept
+        assert os.path.exists(overlay) and _waiting(vm) == [overlay]
+
+    def test_a_scan_that_fails_decides_nothing(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        assert _restore(sm, vm, "s1") is True
+        [overlay] = _waiting(vm)
+        execute, shell = _restoring(sm, vm)
+        with execute, shell:
+            outcome = sm.remove_pending_iso_overlays(
+                vm.VM, files_in_use=lambda paths: None)
+        assert outcome.decided is False and list(outcome.kept) == [overlay]
+
+    def test_a_removal_that_fails_is_named(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        assert _restore(sm, vm, "s1") is True
+        [overlay] = _waiting(vm)
+        execute, shell = _restoring(sm, vm)
+        with execute, shell, patch.object(sm, "_remove_file",
+                                          return_value=False):
+            outcome = sm.remove_pending_iso_overlays(
+                vm.VM, files_in_use=_files_in_use(vm))
+        assert outcome.failed == [overlay]
+        assert outcome.kept == {overlay: "it could not be removed"}
+
+    def test_the_session_hands_only_and_its_scan_on(self):
+        session = LibVirtSession.__new__(LibVirtSession)
+        session.provider_config = {}
+        in_use = FilesInUse({"/cache/nixos.1": "other01"})
+        with patch.object(SnapshotManager, "remove_pending_iso_overlays",
+                          autospec=True, return_value="outcome") as remove:
+            assert session.remove_pending_iso_overlays(
+                "vm01", scan=lambda: in_use, only={"/cache/nixos.1"}) == (
+                "outcome")
+        _sm, vm_name, asking = remove.call_args.args
+        assert remove.call_args.kwargs == {"gone": False,
+                                           "only": {"/cache/nixos.1"}}
+        assert asking(["/cache/nixos.1"]) == {"/cache/nixos.1": (
+            "domain other01 uses it")}
+
+
+def _warnings(logger) -> str:
+    return "\n".join(str(call.args[0])
+                     for call in logger.warning.call_args_list)
+
+
+class TestTheWarningsPointAtPrune:
+    """Design §5: what snapshots leave behind is named, with the command
+    that removes it; a ``.preserve`` that may be the only copy never gets
+    "remove it"."""
+
+    def test_a_leftover_backup_path_sends_to_a_dry_run_never_to_rm(
+            self, sm, tmp_path):
+        """#302's rule stays -- an overlay that is missing goes back from
+        its backup -- and where the overlay is there, prune tells: another
+        file may have taken its name, and the backup be the only copy."""
+        left = tmp_path / "vm01.s1.preserve"
+        left.write_bytes(b"QFI\xfbmaybe the only copy")
+        overlay = tmp_path / "vm01.s1"
+        with pytest.raises(SnapshotError) as refused:
+            sm._claim_backup_paths([(str(overlay), str(left))], {})
+        said = str(refused.value)
+        assert said.endswith(
+            f"It is most likely left over from an interrupted restore — "
+            f"check it: if {overlay} is missing, it is the only copy of it, "
+            f"and goes back there (mv -fT {left} {overlay}); if {overlay} is "
+            f"there, run `boxman snapshot prune --dry-run --min-age 0` (it "
+            f"changes nothing): it says whether this is a redundant copy or "
+            f"the only one.")
+        assert "remove" not in said
+
+    def test_the_overlays_a_revert_put_back_are_prunes(self, sm, tmp_path):
+        """Sources 1 and 2."""
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        with patch.object(sm, "logger") as logger:
+            assert _restore(sm, vm, "s1") is True
+        warned = _warnings(logger)
+        assert "no snapshot of it records them any more. `boxman snapshot " \
+               "prune` removes them once nothing uses them, an hour from " \
+               "now (or sooner with --min-age)." in warned
+        assert "by hand" not in warned
+
+    def test_backups_a_cleanup_left_say_who_removes_which(self, sm,
+                                                          tmp_path):
+        overlay = tmp_path / "vm01.s1"
+        overlay.write_bytes(b"QFI\xfb")
+        copy, link = tmp_path / "vm01.s2.preserve", tmp_path / "vm01.s1.preserve"
+        copy.write_bytes(b"QFI\xfb")
+        os.link(overlay, link)
+        with patch.object(sm.virsh, "execute_shell",
+                          return_value=_result(ok=False, stderr="busy")), \
+                patch.object(sm, "logger") as logger:
+            sm._reap_preserve_files([str(copy), str(link),
+                                     str(tmp_path / "gone.preserve")])
+        assert _warnings(logger) == (
+            f"could not remove the overlay backups (busy); `boxman snapshot "
+            f"prune` removes each of these that is a spare copy or an "
+            f"unfilled reservation: {copy}; these are second names of their "
+            f"overlays (hard links), which prune keeps: remove them by hand: "
+            f"{link}")
+
+    def test_a_memory_image_a_delete_kept_is_prunes(self, sm, tmp_path):
+        image = tmp_path / "vm01_snapshot_s1.raw"
+        image.write_bytes(b"memory")
+        with patch.object(sm, "logger") as logger:
+            sm._remove_memory_images("vm01", {"s1": str(image)},
+                                     recorded_in_use=lambda: None)
+        assert ("whether another snapshot records it could not be checked. "
+                "`boxman snapshot prune` removes it once no snapshot records "
+                "it.") in _warnings(logger)
+        assert image.exists()
+
+    def test_a_deleted_leafs_own_overlays_are_named(self, sm, tmp_path):
+        """Source 3b, new: libvirt's delete of a leaf that is not current
+        leaves the overlays it recorded."""
+        vm = _RevertingLibvirt(tmp_path, data_disk=True)
+        vm.take("t1")
+        vm.take("t2")
+        assert _restore(sm, vm, "t1") is True
+        vm.take("t3")
+        t2 = vm.snapshots["t2"]["disks"]
+        with patch.object(sm, "logger") as logger:
+            assert _delete(sm, vm, "t2") is True
+        assert (f"{vm.VM}: libvirt's delete of snapshot 't2' left "
+                f"{t2['vda']}, {t2['vdb']}, which it recorded: no snapshot "
+                f"of the VM records them now, and it runs on none of them. "
+                f"`boxman snapshot prune` removes them once nothing uses "
+                f"them.") in _warnings(logger)
+
+    @pytest.mark.parametrize("target, named", [("vda", True),
+                                               ("sda", False)])
+    def test_only_a_left_overlay_of_a_disk_is_named_not_a_cdroms(
+            self, sm, tmp_path, target, named):
+        """A CDROM's overlay sits beside its image, where prune removes
+        nothing itself: a delete that left one does not point at prune."""
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        left = tmp_path / "image-cache" / "nixos-minimal.1793626528"
+        left.write_bytes(b"QFI\xfb")
+        xml = (f"<domainsnapshot><name>gone</name><disks><disk "
+               f"name='{target}' snapshot='external' type='file'><source "
+               f"file='{left}'/></disk></disks></domainsnapshot>")
+        execute, shell = _restoring(sm, vm)
+        with execute, shell, patch.object(sm, "logger") as logger:
+            sm._name_overlays_the_delete_left(vm.VM, "gone", xml)
+        assert (f"left {left}, which it recorded" in _warnings(logger)) is (
+            named)
+
+    def test_a_delete_that_leaves_nothing_of_its_own_says_nothing(
+            self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("s1")
+        vm.take("s2")
+        with patch.object(sm, "logger") as logger:
+            assert _delete(sm, vm, "s2") is True
+        assert "libvirt's delete of snapshot" not in _warnings(logger)
+
+    def test_a_collapse_that_cannot_read_the_heads_chain_says_so(
+            self, sm, tmp_path):
+        """Source 3a, where it still applies after #298: what the rebase
+        merges into the head cannot be told, so it is not removed."""
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("t1")
+        vm.take("t2")
+        assert _restore(sm, vm, "t1") is True
+        vm.take("t3")
+        assert _delete(sm, vm, "t2") is True
+        with patch.object(sm, "_merged_layers", return_value=None), \
+                patch.object(sm, "logger") as logger:
+            assert _collapse(sm, vm, "t1") is True
+        warned = _warnings(logger)
+        assert "could not be read down to" in warned
+        assert "`boxman snapshot prune` lists those nothing records or " \
+               "uses." in warned
+
+    def test_a_dropped_overlay_a_collapse_could_not_remove_is_named(
+            self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("t1")
+        vm.take("t2")
+        vm.take("t3")
+        dropped = vm.snapshots["t2"]["disks"]["vda"]
+        run = vm.qemu_img
+
+        def refusing_rm(command, *args, **kwargs):
+            if command == f"rm -f '{dropped}'":
+                return _result(ok=False, stderr="Operation not permitted")
+            return run(command, *args, **kwargs)
+
+        vm.qemu_img = refusing_rm
+        with patch.object(sm, "logger") as logger:
+            assert _collapse(sm, vm, "t1") is True
+        assert (f"could not remove {dropped} of dropped snapshot 't2' on "
+                f"{vm.VM}: Operation not permitted. `boxman snapshot prune` "
+                f"removes it once nothing uses it.") in _warnings(logger)
+
+    def test_what_a_collapse_could_not_check_is_prunes(self, sm, tmp_path):
+        vm = _RevertingLibvirt(tmp_path)
+        vm.take("t1")
+        vm.take("t2")
+        vm.take("t3")
+        with patch.object(sm, "_collapse_keeps", return_value=None), \
+                patch.object(sm, "logger") as logger:
+            assert _collapse(sm, vm, "t1") is True
+        warned = _warnings(logger)
+        assert "of dropped snapshot 't2'" in warned
+        assert "`boxman snapshot prune` removes it once nothing uses it." \
+               in warned
+        assert "by hand" not in warned

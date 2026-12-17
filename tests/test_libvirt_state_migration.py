@@ -1387,7 +1387,6 @@ class TestAtRiskFailsClosed:
             return MagicMock(ok=True, stdout="")
 
         with patch("invoke.run", side_effect=_run):
-            assert rt._state_is_persisted() is False
             assert rt._state_is_at_risk() is True
 
 

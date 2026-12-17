@@ -34,25 +34,28 @@ edit.
 ```
 src/boxman/
   scripts/
-    app.py             # CLI entry point: dispatch, exit codes, per-verb setup
+    app.py             # CLI entry point: the verb table (VERBS), the setup pipeline, exit codes
     cli_parser.py      # all argparse wiring: parse_args(), resolve_verbosity()
   manager.py           # BoxmanManager: composes the mixins, owns sessions + runtime
   manager_parts/       # the manager, split by concern (see below)
-  abstract/providers.py# ProviderSession protocol
+  abstract/providers.py# ProviderSession: what every session has (its config)
   providers/
-    __init__.py        # PROVIDERS registry + create_session() + config merge
+    __init__.py        # PROVIDERS registry (a ProviderSpec each) + create_session() + config merge
     libvirt/           # the primary provider
     docker_compose/    # container clusters (schema v2.0)
     virtualbox/        # registered but Phase 1: config surface only, stubs raise
     session_base.py    # SessionConfigMixin shared by provider sessions
   runtime/
-    __init__.py        # create_runtime() factory
-    base.py            # RuntimeBase, the abstract runtime
+    __init__.py        # RUNTIMES registry + create_runtime() + canonical_runtime_name()
+    base.py            # RuntimeBase, the abstract runtime, and what a runtime may say of itself
     local.py           # commands run on the host (no-op wrapping)
     docker_compose.py  # commands wrapped with docker exec into a libvirt container
   netlab/              # containerlab integration + host shared bridges
+  images/              # image code any VM provider can use: OCI pull/push, the ISO
+                       # builder, cloud-init presets, cdroms: entry helpers (media.py)
+  guest_identity.py    # clone identity: policies, hand-off keys, rename script, plan records
   utils/               # jinja env, references, io, shell, hostnames, HTTP download,
-                       # descriptor-based tree removal (retained_tree.py)
+                       # durations, descriptor-based tree removal (retained_tree.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
   image_cache.py       # base-image / ISO download cache
   exceptions.py        # the error hierarchy
@@ -70,18 +73,58 @@ containers/docker/     # the libvirt container image for the docker runtime
 - **Runtime — *where* a provider command executes.** `LocalRuntime` runs it on
   the host; `DockerComposeRuntime` wraps it with `docker exec` into a libvirt
   container. Chosen by `--runtime` or `runtime:` in the app config, and built
-  by `create_runtime(name, **kwargs)`. Valid names: `local`, `docker`,
-  `docker-compose` (alias for `docker`).
+  by `create_runtime(name, **kwargs)` from the `RUNTIMES` registry. The
+  runtimes are `local` and `docker-compose`; `docker` is an alias of the
+  second, and `canonical_runtime_name()` turns an alias into the runtime's
+  own name.
 - **Provider — *what* a cluster is made of.** `libvirt` (VMs), `docker-compose`
   (containers), `virtualbox` (registered but non-functional). Built by
-  `create_session(provider_type, config)` from the `PROVIDERS` registry. Under
-  schema v2.0 a cluster may declare its own `provider:`; `primary_provider_type()`
-  returns the project-wide default, which is `libvirt` when unset.
+  `create_session(provider_type, config)` from the `PROVIDERS` registry, where
+  each provider has a `ProviderSpec`: its factory, and the facts the rest of
+  the code asks for (`scope`, `unit_key`, `runtimes`, `config_versions`,
+  `app_defaults`, `capabilities`). Under schema v2.0 a cluster may declare
+  its own `provider:`; `primary_provider_type()` returns the project-wide
+  default, which is `libvirt` when unset.
 
 These are **independent axes** that unfortunately share the name
 `docker-compose`. The docker-compose *provider* requires the `local` *runtime*
 and says so with an explicit error. Keep the two apart in code, in messages,
 and in docs.
+
+**Ask, do not compare names.** Outside `providers/` and `runtime/`, do not
+write `== 'docker-compose'`, `!= 'local'` or `isinstance(...,
+DockerComposeRuntime)`. Ask the provider's spec (`provider_spec(name)`), the
+runtime (`shares_host_filesystem`, `runs_as_root`, `bind_project()`), or, where
+there is only a runtime's name, the registry (`shares_host_filesystem(name)`,
+`canonical_runtime_name(name)`). Some older checks remain in files that open
+work still edits; do not add to them. A runtime's name as the user typed it
+(`docker` or `docker-compose`) is what is stored in the cache and in a
+workdir's `.boxman-runtime`, so it is not to be made canonical on the way in.
+
+**A cluster's work goes through its own session.** A project has a session
+for each provider it uses, and `self.provider` is only the default one: the
+first provider its `provider:` section names. On a project that names
+`docker-compose` first, beside a libvirt cluster, that is docker-compose's
+session, which has none of libvirt's methods. So anything that acts on a
+cluster or one of its VMs asks for that cluster's session:
+`session_for_cluster(name)`, or `session_for_vm(full_name)` for a VM by its
+domain name (a name the config does not have, such as a VM removed from it
+or a `pxe-boot --vm` domain, gets the session the VM clusters share). What
+concerns the project's networks as a whole (removing one dropped from the
+config, and whether there is anything to reconcile at all) asks
+`_networks_session()`, the session the clusters with networks share.
+Which of a cluster's VMs exist, and in what state, is its session's to say
+as well: `unit_names()` and `unit_states(names)` on libvirt's, asked once
+per session through `_unit_sessions()` (the states `up` and `down` decide
+from, the VMs `provision` refuses to clone over) and
+`_sessions_for_every_unit()` (every VM of the project, for the teardown's
+confirmation). The manager has no `virsh` of its own for these. `ps`, a
+verb that is given no session, has `_viewer_session(cluster)` make one from
+the config the CLI would give it.
+`self.provider` is right only where nothing is per-cluster, such as
+`import-image`, which has no project. `tests/test_cluster_sessions.py` runs
+these verbs on a mixed project with its `provider:` section in both orders,
+and each must come out the same.
 
 ### `BoxmanManager` and its mixins
 
@@ -94,9 +137,9 @@ live in `manager_parts/`:
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
-| `images.py` | templates, base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
-| `networks.py` | network reconcile orchestration, isolation self-healing |
-| `vms.py` | clone/configure/start, the `update` diff and its application, clone-identity validation and the closing degradation summary |
+| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
+| `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
+| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
 | `compose.py` | docker-compose-provider cluster lifecycle |
@@ -119,11 +162,89 @@ to `manager_parts/vms.py` and the function name instead.
 
 1. Add the subparser in `cli_parser.py`. Reuse the shared parents (`common`,
    `vms_parent`, `cluster_parent`, `cluster_env_parent`, `force_parent`,
-   `rebuild_templates_parent`, `recreate_networks_parent`) rather than
-   re-declaring identical arguments — drift between copies has caused real bugs.
-2. `set_defaults(handler='<name>')`. Dispatch is **name-based**, resolved
-   against an allowlist in `app.py`; a handler name not in that allowlist is a
-   parser error, so add it there too.
+   `rebuild_templates_parent`, `recreate_networks_parent`,
+   `prune_networks_parent`, `auto_accept_parent`) rather than re-declaring
+   identical arguments — drift between copies has caused real bugs. Leave out
+   keyword arguments that only restate argparse's default (`default=None` on an
+   option that stores a value, `default=False` on `store_true`,
+   `required=False`, a `dest=` argparse would derive anyway).
+2. `set_defaults(handler='<name>')`, and give the handler a row in `VERBS` in
+   `app.py`. Dispatch is **name-based**: a handler without a row is a parser
+   error, and the row says how far the setup goes before the handler runs.
+   Pick the lowest level that is enough; each includes the ones before it:
+
+   | `Needs` | What the handler is given |
+   |---|---|
+   | `NOTHING` | a manager with no project config |
+   | `PROJECT` | the project's `conf.yml`, rendered and loaded |
+   | `APP` | `boxman.yml` as well, and the name of the runtime |
+   | `RUNTIME` | the runtime bound to the project, for a command that only looks |
+   | `READY` | the runtime prepared for work: bound, given its workdirs, started |
+   | `SESSIONS` | a session for every provider the project uses |
+
+   The level also decides how the command ends: once a handler below
+   `SESSIONS` returns, `main()` raises `SystemExit(0)`; after one at `SESSIONS`
+   it returns. A shell sees status 0 either way, and `_run_cli` in
+   `tests/conftest.py` hides the difference from a test.
+
+   A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
+   of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
+   `providers`, `capability`) are for a handler that differs from its level,
+   and `Verb`'s docstring says what each does: a new difference between verbs
+   belongs in the row, not in a branch on the handler's name. Then add the
+   handler to `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup
+   every sub-command gets and does not collect without it.
+   `tests/test_verb_table.py` fails when the parser and the table disagree.
+
+   **A verb only some providers can do names what it needs**:
+   `Verb(Needs.SESSIONS, capability='storage')`. The names are `CAPABILITIES`
+   in `providers/__init__.py`, and each provider's spec says which it has
+   (`ProviderSpec.capabilities`). One check, `_refuse_what_no_cluster_can_do`
+   in `app.py`, runs after the sessions are built and before the handler:
+
+   - when no selected cluster's provider has the capability it raises
+     `CapabilityError`: one line naming the sub-command, the capability and
+     each selected cluster with its provider; exit 2, nothing run;
+   - when `--vms` names VMs and every one of them is in a cluster without
+     it, nothing would be acted on: the same line, naming those clusters;
+   - otherwise each selected cluster without it gets one warning (`… does
+     not have: skipped`) and is left out (`BoxmanManager.leave_out`), and
+     the handler acts on the rest.
+
+   A cluster left out is out of the handler's work on VMs:
+   `_select_vm_targets(args)` and `_vm_clusters` do not hand it on (pass
+   `with_left_out=True` to ask which VMs the flags *name*), and `update`
+   neither adds nor changes its VMs, which stay expected, so none is taken
+   for a VM removed from the config. A handler that walks the clusters some
+   other way must skip `manager._clusters_left_out` too.
+
+   It asks the specs, never the sessions: a docker-compose project with no
+   `provider:` section has a libvirt session too. `--cluster` selects one
+   cluster, `pxe-boot --vm` the one its domain is in (the VM clusters for a
+   domain the config does not have), otherwise all are selected; `--vms`
+   does not change which clusters are. The message names the sub-command by
+   the words it was typed in, which the parser keeps as `args.command` and
+   `args.subcommand`: give a new group of sub-commands `dest='subcommand'`.
+   Do not gate a verb that does real work for a provider that lacks the
+   name: split the capability instead, as `snapshot-chains` is split from
+   `snapshots`. `tests/test_capabilities.py` pins the names, what each
+   provider has, and which verbs need what; `tests/test_left_out_clusters.py`
+   what a cluster left out is spared.
+
+   **Capabilities, not probes.** A capability is also what code asks before
+   it hands a cluster to a session method only some providers have:
+   `manager.cluster_can(cluster, capability)` (`_vm_can` for a full VM
+   name), which reads the spec. `reconcile_networks` walks only the
+   clusters whose provider has `networks` (`_has_networks`), and
+   `_networks_session()` is None when no session keeps the project's
+   networks; the template check asks only clusters with `images`; the
+   managed-save refusals skip a VM without `snapshots`; install-only media
+   are ejected only where the provider has `install-media`; which VMs exist
+   and their states are read only from clusters with `units` (VirtualBox's,
+   which has none yet, read as not there). Never ask a
+   session with `hasattr`/`getattr` whether it has a method: there is no
+   such probe left in `src/` outside `providers/`, and a `MagicMock`
+   session answers yes to every one.
 3. Implement `<name>(self, cli_args)` on the right mixin.
 4. If the verb touches VMs, select them with `_select_vm_targets(cli_args)` so
    `--vms` / `--cluster` behave consistently. Do not re-implement the filter.
@@ -136,27 +257,61 @@ to `manager_parts/vms.py` and the function name instead.
 
 ### A provider
 
-Implement the `ProviderSession` protocol (`abstract/providers.py`), reuse
-`SessionConfigMixin` for the config surface, and register a lazy factory in
-`PROVIDERS`. Factories import their session class **inside** the function so
+Build the session on `SessionConfigMixin`, which gives it the config surface:
+that is all the `ProviderSession` protocol (`abstract/providers.py`) asks of a
+session, so none needs a method that only raises to satisfy it. The surface
+includes two hooks the manager calls on every session without asking:
+`update_provider_config_with_runtime()` and `validate_provider_config()`,
+no-ops unless the provider overrides them (libvirt checks its
+`guest_clock_wait` values in the second, before any command runs). The rest
+follows from how the provider manages a cluster: one VM at a time, like
+libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
+`destroy_vm` and the rest); as a whole, like docker-compose, means the cluster
+verbs (`up_cluster`, `down_cluster` and the rest). Then register a
+`ProviderSpec` in `PROVIDERS`: a lazy factory, and what is true of the
+provider today (the runtimes it runs under, the key its units are under, the
+config versions it is wired for, and the capabilities it has: a name goes into
+`capabilities` when the provider can do every verb that asks for it, not
+before). What a second VM provider would share with libvirt does not live in
+`providers/libvirt/`: image code is in `images/`, clone identity in
+`guest_identity.py`, and neither imports a provider package
+(`tests/test_neutral_packages.py`). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
-stay in sync automatically.
+stay in sync automatically, and the CLI refuses a provider under a runtime its
+spec does not name (add its wording to `_RUNTIME_REFUSALS` in `scripts/app.py`).
+
+`tests/test_provider_contract.py` runs every `PROVIDERS` entry through what a
+session owes: the protocol's members, a real config surface, and, for each
+capability the spec declares, the session members `src/` calls behind that
+capability. Its `IMPLIES` map says which members those are, for a per-VM
+provider and for a cluster-scope one; a capability with no entry for a scope
+is one no provider of that scope may declare. A new provider gets a wrong call
+in its `WRONG_CALL` table and a refusal test in `test_capabilities.py`, which
+`REFUSED` names. A new session member that `src/` calls only behind a
+capability goes into `IMPLIES`.
 
 ### A runtime
 
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
-the `name` property, register it in the `create_runtime` map. Provider
-commands (`virsh`, `qemu-img`, …) must go through the runtime's wrapping, or
-they will silently run on the wrong side of the container boundary. The
-commands that manage the runtime itself (`docker inspect`, `docker cp`,
-`docker compose …` on the libvirt container) run on the host on purpose and
-are not wrapped.
+the `name` property, and register it in `RUNTIMES` under that name, with any
+aliases. Override what differs from a runtime that runs commands on this
+host: the facts `shares_host_filesystem` and `runs_as_root`, and the hook
+`bind_project()`.
+
+Provider commands (`virsh`, `qemu-img`, …) must go through the runtime's
+wrapping, or they will silently run on the wrong side of the container
+boundary. The commands that manage the runtime itself (`docker inspect`,
+`docker cp`, `docker compose …` on the libvirt container) run on the host on
+purpose and are not wrapped.
 
 Either way, a subprocess goes through `boxman.utils.shell.run`, never
 `invoke.run` directly: the wrapper defaults `in_stream=False` so nothing reads
 the test runner's or CI's stdin, and `tests/test_utils_shell.py` fails on any
-`invoke.run(` outside `utils/shell.py`.
+`invoke.run(` outside `utils/shell.py`. The wrapper builds its invoke config
+with `lazy=True`, so neither `/etc/invoke.yaml` nor the user's
+`~/.invoke.yaml` is read: a `run.warn: true` there would otherwise turn every
+failing command into a success.
 
 A Ctrl-C stops whatever command `run` is running, and `run` raises
 `KeyboardInterrupt` once the command has ended and been reaped, whatever
@@ -176,8 +331,8 @@ passes on none from boxman's. So never catch a `KeyboardInterrupt` without
 raising it again, and no bare `except:`, `except BaseException` or
 `contextlib.suppress(BaseException)` that does not either:
 `tests/test_utils_shell.py` checks src for them. `run_stoppable` is `run`
-with the command `exec`ed (the downloaders in `utils/http_download.py` use
-it), so pass it a single program and its arguments.
+with the command `exec`ed (`utils/http_download.py` runs curl with it), so
+pass it a single program and its arguments.
 
 `main()` runs inside `interrupt_on_signals()`, which takes a SIGTERM, SIGHUP
 or SIGQUIT as a Ctrl-C (a further one moves the stop on); a signal ignored on
@@ -192,17 +347,43 @@ a process-wide flag, and a runner on any other thread (a scan's reads on the
 `scan_pool` threads) stops its command when it sees it, and starts no more;
 code that leaves on a KeyboardInterrupt while threads of its own run
 commands calls `stop_commands()`, as `InOrder` does. The main thread clears
-the flag when it starts a command again. A program that takes over the
+the flag when it starts a command again. The flag takes no lock, because the
+signal handlers set it: a handler that runs while its own thread is inside
+`threading.Event.set()` waits for that Event's lock for good. Keep whatever
+a handler changes to plain values. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
+
+A main thread that waits on threads of its own does it as `InOrder` does
+(`providers/libvirt/scan_pool.py`). It waits a slice at a time (`POLL_S`,
+50 ms), never without a timeout: the kernel may hand a signal to any thread,
+and Python handles it only when the main thread next runs. And it waits
+inside `CtrlCsHeldBack`: a Ctrl-C there begins the stop and is counted
+(`taken`), not raised, as a KeyboardInterrupt raised inside
+`concurrent.futures.wait` can leave a lock held that a thread needs to end.
+The code raises it itself once it holds nothing; read `taken` before the
+hold begins, not inside it, or a Ctrl-C in between is counted and never
+raised. The first Ctrl-C of a scan is raised from the outcome waited for,
+and the way out cancels the items not started and waits for the reads under
+way. A second has the commands of the reads still running killed
+(`hurry_commands()`: their runners send the SIGTERM and the SIGKILL with no
+grace) and waits for that, at most `LEAVE_S` (2 s); a read stuck in Python,
+on a daemon thread, is left to end with boxman. On a scan's thread, each
+signal of a stop also goes to the processes of the command that appear
+after it, looked for every 100 ms, and a read whose command died of SIGINT
+waits up to 0.2 s for the stop to begin, and then starts no other.
 
 What the stop cannot reach: a command run through `docker exec` (the docker
 runtime) goes on inside the container, as docker passes no signal on; a
 command sudo runs as root gets the SIGINT and the SIGTERM, which sudo passes
 on to the program it started, but not to that program's own children, and
 not the SIGKILL, which only kills sudo. A job libvirtd has begun for virsh
-finishes there.
+finishes there. With a terminal, where a command shares boxman's group, a
+process it starts while it is being stopped and leaves behind as it ends is
+not found; without one, that process is still in the command's group, which
+the stop's signals go to. And a scan's second Ctrl-C kills sudo straight
+after its SIGTERM, which may be before sudo has passed that on.
 
 `pass_env` names environment variables the wrapped command needs: the local
 runtime inherits them, the docker runtime forwards each *name* with `-e`. That
@@ -221,12 +402,15 @@ one on an argv, where `ps` and `/proc` show it.
   one error rather than dying halfway through a parallel clone.
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
+  One VM's plan and its application are in `providers/libvirt/vm_update.py`.
 
 ### A clone identity property
 
 Every libvirt clone gets one offline `virt-sysprep` pass, run on the shut-off
 clone right after `virt-clone`, that gives it its own machine ID, SSH host keys
-and hostname. It lives in `providers/libvirt/clone_vm.py`. Each property has a
+and hostname. The pass runs in `providers/libvirt/clone_vm.py`; its policies,
+the rename script and the plan's records (`IdentityProperty`, `IdentityPlan`,
+`CloneDegradation`) are in `guest_identity.py`. Each property has a
 per-VM `clone_*` policy key (`auto | required | off`, default `auto`), and
 `CloneVM.build_identity_plan()` folds the enabled ones into one
 `IdentityPlan`. To add a property:
@@ -247,6 +431,13 @@ Invariants to keep:
   exits 0 having done nothing; `assert_customize_invariant()` raises instead.
   `customize` always writes a fresh machine ID, so any customizing property
   overrides `clone_machine_id: off` (with a warning).
+- **An exit 0 is not proof a customization applied.** `--hostname` writes
+  `/etc/hostname` only on the distros libguestfs has a rule for (Fedora, the
+  RHEL family from 7, Debian, Ubuntu); on Arch Linux it warns and does
+  nothing. So the guest-side rename script writes `/etc/hostname` itself.
+- **The guest-side Python runs on cloud-init's own interpreter**, as old as
+  the guest: EL7's is Python 2.7 with PyYAML 3.10. Keep it to what both
+  Pythons parse and to PyYAML's API before 5.1.
 - **A failure resolves against the strictest enabled policy.** One `required`
   property discards the clone (`discard_unsafe_clone()`) and raises; if all are
   `auto`, a `CloneDegradation` naming every property is recorded and cloning
@@ -280,14 +471,16 @@ BoxmanError
 │   └── TemplateError
 ├── SnapshotError
 │   └── SnapshotRecoveryError  # revert done, overlays not restored — never retry
-└── RuntimeUnavailable     # docker daemon down, libvirtd unreachable — often retriable
+├── RuntimeUnavailable     # docker daemon down, libvirtd unreachable — often retriable
+└── CapabilityError        # a sub-command needs what no selected cluster's provider has
 ```
 
 Always chain: `raise ProvisionError(...) from exc`. `main()` turns any
 `BoxmanError` into a one-line `log.error` + `sys.exit(2)` with no traceback, so
-the message *is* the user interface — make it say what to change. A
-`NotImplementedError` from the virtualbox stubs is likewise translated to exit
-2 with a "Phase 1" note.
+the message *is* the user interface — make it say what to change. An
+operation the virtualbox provider does not have yet raises its own
+`BoxmanError`, `VirtualBoxNotImplementedError` (in `providers/virtualbox/`),
+and so ends the same way, with a "Phase 1" note.
 
 Do not exit 0 on a failure path. Aborts on config/restore/update were
 deliberately converted from `exit 0` to raises; do not reintroduce the pattern.
@@ -303,8 +496,13 @@ The rules live on the libvirt command base (`providers/libvirt/commands.py`).
 `force_sudo_commands` → `rm` (never, because unlinking needs write permission
 on the boxman-owned parent dir and a prompting sudo makes cleanup fail
 silently) → `sudo_skip_commands` → global `use_sudo`. Matching is on the
-basename of the first token. If you add a command that may need root, think
-about which bucket it belongs in rather than blanket-wrapping it.
+basename of the first token. `_build()` decides the `sudo` of a tool's own
+command (`virsh`, `virt-install`, `virt-clone`, `virt-sysprep`) by the same
+order through `_tool_needs_sudo()`, where the tool also goes by its own name
+(`_binary`). A caller that writes a tool's command itself asks
+`tool_needs_sudo()`; never test `use_sudo` for it. If you add a command that
+may need root, think about which bucket it belongs in rather than
+blanket-wrapping it.
 
 - `use_sudo` describes whether **virsh** needs sudo (and is the fallback for
   ordinary commands); it says nothing about whether a command needs root. A
@@ -325,6 +523,17 @@ helper (`manager.py`), not raw `multiprocessing.Process` calls. It returns
 failure must not strand the others. Carry failures to the end of the verb:
 finish reconciling what did succeed, then raise one error naming what failed
 (`up` is the reference).
+
+### A VM's address
+
+Anything that needs "the VM's address" asks `vm_ssh_address()`
+(`manager_parts/networks.py`): the wait for addresses, the ssh config, the key
+copy and the connection summary all do. It is the address of the VM's first
+NIC on a network boxman runs DHCP on, found by MAC through
+`get_vm_ip_addresses(vm, network=...)`, and for a VM with no such NIC the
+first address the session reports. Do not take the first value of
+`get_vm_ip_addresses(vm)` yourself: a NIC with a fixed address is up before
+the management NIC's lease exists, and that address is then the only one.
 
 ### Destructive operations
 
@@ -357,7 +566,14 @@ also echoes shell commands. `-q` is warnings and errors. `-v` is accepted
 before or after the subcommand and the two are reconciled by
 `resolve_verbosity()`, with a `BOXMAN_VERBOSITY` env fallback; `-q` only after
 it. A message that a user must act on is a warning or error; progress
-narration is info or lower.
+narration is info or lower; a normal state, such as a machine that has not
+provisioned anything yet, is neither.
+
+Everything the logger prints goes to stdout, through one handler
+(`loggers/logger.py`). A `--json` mode keeps stdout for its document:
+`_main()` moves that handler to stderr (`to_stderr()`) for the rest of the
+command, and `main()` puts it back (`streams_kept()`); `ps --json` also
+silences the log. Print the document with `print()`; never log it.
 
 ### Docs
 
@@ -412,7 +628,9 @@ downloads. Run every tier inside the **disposable test-runner VM** rather than
 on your workstation:
 
 ```bash
-make test-vm-up                      # provision the VM (one-time; slow, downloads a template)
+make test-vm-up                      # provision the VM (one-time; slow, downloads a template), then check it
+make test-vm-up rebuild=1            # the same, rebuilding the VM's base template first
+make test-vm-check                   # does the VM have what the integration tier needs?
 make test-vm-sync                    # rsync the repo in and (re)install the venv
 make test-vm-test                    # default selection (all but slow/integration)
 make test-vm-test tier=integration   # the Docker + nested-KVM tier
@@ -421,7 +639,18 @@ make test-vm-destroy                 # tear it down
 ```
 
 `data/dev/test-runner/README.md` lists what the VM carries (docker,
-containerlab for the hybrid lab boxes) and the nested-KVM requirement.
+containerlab for the hybrid lab boxes, oras for the `oci://` box) and the
+nested-KVM requirement.
+
+The VM is cloned from a base template that `make test-vm-up` reuses however
+old it is, and `make test-vm-destroy` keeps. `make test-vm-up` ends with
+`make test-vm-check`, which fails when the VM lacks a tool the integration
+tier needs (containerlab or oras at the pinned version, `virt-sysprep`,
+`docker`), when its disk is smaller than the config gives it, or when it has
+no `/dev/kvm`. A missing tool or a small disk means the template predates
+`data/dev/test-runner/conf.yml`: run `make test-vm-destroy`, then
+`make test-vm-up rebuild=1`. Do the same after changing a version that
+config pins, or its `disk_size`.
 
 Host-side targets exist for quick local iteration but are not CI-grade:
 
@@ -445,17 +674,50 @@ Never fire one off silently; ask, or run it in the background and say so.
 
 ### Writing tests
 
-- Give every test a marker. An unmarked test still runs by default, but the
-  tiering only works if the marker is right.
+- Give a `smoke`, `integration` or `slow` test its marker. A test that names
+  none of those tiers is marked `unit` when it is collected
+  (`tests/conftest.py`), so the tiering only works if a test that is not a
+  unit test says so. `regression` goes with any tier.
 - Mock the shell boundary, not the logic. The libvirt provider is tested by
   asserting on the composed `virsh` / `virt-install` command strings and on
   parsed output fixtures; go through the same helpers rather than inventing a
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and an autouse fixture points boxman's per-user cache dir at a
-  per-test temp dir. No test may reach the real `~/.config/boxman/cache`;
-  patch `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific dir.
+  methods, and every test outside the integration tier gets an empty `HOME`
+  of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
+  fixtures is set up, and a per-user cache dir of its own. No such test may
+  read or write the real `~/.config/boxman`, neither `boxman.yml` nor the
+  cache, nor anything else under the developer's home: a test that needs a
+  file there writes it into its own `HOME` first, and a class- or
+  module-scoped fixture keeps its files under `tmp_path_factory`. An
+  `integration` test keeps the `HOME` it was started with. Patch
+  `boxman.config_cache.DEFAULT_CACHE_DIR` if one needs a specific cache dir.
+- A test double more than one file uses lives in `tests/fakes/`, imported by
+  bare name (`from fakes.libvirt_host import FakeHost`); `tests/README.md`
+  lists them.
+- A session double is `session_double(provider_type)` from
+  `tests/fakes/sessions.py`, never a bare `MagicMock()`. It is made from the
+  provider's session class: a member the class does not have, or a call its
+  method would not take, fails the test as it would fail boxman, where a bare
+  mock answers it. Its config surface (`provider_config`, `uri`, `use_sudo`)
+  is real. A test whose manager holds two providers' sessions takes a double
+  of each; assert that a session was asked nothing with
+  `double.mock_calls == []`, not with `assert_not_called()` on a member its
+  class may not have. A member whose body only asks the session itself
+  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`) runs on the double: answer the
+  members it asks, and read back what it asked.
+- A test that runs a command asks for the `fake_shell` fixture. It gives each
+  command its answer by the words of its argv
+  (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
+  what ran (`fake_shell.ran("virt-install").command`). A command the test gave
+  no answer for fails it, and so does one its answer refuses with an
+  `AssertionError`, even where the code under test catches the exception;
+  any other exception an answer raises is what running the command raised.
+  Do not patch a module's own name for the shell
+  function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
+  the name is renamed or merged. Many older files still do; move one over when
+  you change it. `tests/README.md` has the details.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a
@@ -504,13 +766,20 @@ python -m pytest tests
   `docker-compose.yml`, `ssh_config` and `inventory/01-hosts.yml` are rewritten
   from config; fix the generator, never the output. `conf.rendered.yml` holds
   every `env()` value resolved, so it is created 0600 — keep it that way.
+- **Teardown removes only folders boxman owns.** `_remove_files()` (what
+  `deprovision --cleanup` and `destroy` remove generated files with) removes a
+  folder only if it is empty and strictly inside the root it was given,
+  resolved (`os.path.commonpath`, no symlink followed out). A generated file
+  elsewhere goes, its folders stay: nothing records which folders boxman made.
 - **`env.sh` and `ansible.cfg` are preserved once they exist** (matched by
   basename). That is intentional, and it means a stale hand-edited `env.sh`
   silently shadows config changes — worth remembering when a bug report says
   "my change had no effect".
 - **The projects cache is runtime-scoped and written atomically**, and it
   tolerates a corrupt file rather than crashing. Keep both properties if you
-  touch `config_cache.py`.
+  touch `config_cache.py`. A missing file is an empty cache, with no warning:
+  every machine starts without one. After `read_projects_cache()`,
+  `cache.projects` is a dict, the missing file's case included.
 - **`make loc` (runs cloc in docker) / `make loc-detailed` (plain Python)**
   report lines of code by category if you need to size a change.
 
@@ -523,6 +792,8 @@ python -m pytest tests
   any secret passed via `pass_env` rather than on the argv?
 - Does a command that needs root use `privileged=True`, not `use_sudo`?
 - Does it use `_select_vm_targets()` for `--vms` / `--cluster`?
+- Does it take a VM's address from `vm_ssh_address()`, not from the first
+  value of `get_vm_ip_addresses()`?
 - Does it raise a typed `BoxmanError` with an actionable message, chained from
   the original — never `return False` from a verb or drop a provider bool?
 - Does every delete or overwrite go through the fail-closed gates under

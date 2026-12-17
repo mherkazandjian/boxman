@@ -1,0 +1,780 @@
+"""
+A command that cannot do what it was asked ends in one line and exit 2,
+having done nothing: ``main()`` reports a
+:class:`~boxman.exceptions.BoxmanError` so. It does not end in a traceback
+and exit 1, and it does not log an error and exit 0.
+
+* ``boxman ssh`` with no VM named and no ``GATEWAYHOST``, as on any machine
+  before the first ``up``, ended in a ``RuntimeError`` traceback; a name that
+  could not be a host's, or an id ``boxman ps`` does not show, in a
+  ``ValueError`` one.
+* ``boxman netlab deploy|destroy|inspect|ssh`` on a project with no lab (no
+  ``containerlab:`` block, or ``enabled: false``) logged an error and exited
+  0, and so did ``netlab destroy`` without containerlab on ``PATH``, which
+  destroyed nothing. ``netlab deploy`` and ``inspect`` without it, and
+  ``netlab ssh`` of a node the lab does not have, ended in a traceback.
+* ``boxman snapshot log --json`` with no snapshot printed nothing, which is
+  not JSON: it prints ``[]``, the list of rows with no row in it. What it
+  logs goes to stderr, as every ``--json`` mode's does.
+* A network adapter without ``network_source`` passed every check, and
+  ``up``, ``provision`` and ``update`` failed each VM it was on with a
+  ``KeyError`` once the VM had been cloned. It is refused before anything is
+  made. One without ``link_state`` failed the same way: its link is up, as
+  libvirt's is when the interface has no ``<link>``.
+* ``workspace.env_file`` naming a file that is not there ended ``ssh`` and
+  ``run`` in a ``FileNotFoundError`` traceback, and one that bash cannot
+  source in a ``RuntimeError`` one. Both are refused, naming the key.
+* A ``containerlab:`` block without ``lab_name`` ended every ``netlab``
+  verb, and ``deprovision``, in a ``ValueError`` traceback, and a
+  ``startup-config: *.j2`` that is not there ended ``netlab deploy`` in a
+  ``FileNotFoundError`` one, ``up`` and ``provision`` once the VMs were
+  made. Both are refused before anything runs; ``deprovision`` skips the
+  lab, as it does without containerlab.
+* ``netlab inspect`` printed ``{}`` and exited 0 when ``containerlab
+  inspect`` failed, and ``netlab destroy`` exited 0 when ``containerlab
+  destroy`` did: each ends in one line with what containerlab said, but
+  for a lab that is already gone, which is nothing to destroy.
+* ``--vms`` naming no VM of the project selected nothing, and the command
+  did nothing and exited 0 (``snapshot log --json --vms nope`` printed
+  ``[]``); an unknown ``--cluster`` ended ``control`` in a ``ValueError``
+  traceback. Both are refused.
+* ``run <task>`` on a project with no ``tasks:`` logged its error and exited
+  1: it is a ``ConfigError``, exit 2.
+* A relative ``workspace.env_file`` was sourced from the directory ``ssh``
+  and ``run`` were started in, but boxman writes its generated ``env.sh``
+  to it under ``workspace.path``: from anywhere else, it was not found,
+  even after ``up``. It is read where it is written, and a file boxman
+  writes that is not there yet says when it is written.
+
+Each runs through ``main()``. Every command boxman runs succeeds and prints
+nothing, unless a test says otherwise.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+
+from boxman.manager import BoxmanManager
+from boxman.providers.libvirt.session import LibVirtSession
+from conftest import _run_cli
+from test_no_projects_cache import printed  # noqa: F401 - a fixture
+
+PROJECT = """\
+project: pairs
+workspace:
+  path: {ws}
+provider:
+  libvirt:
+    use_sudo: false
+clusters:
+  c1:
+    workdir: {ws}/c1
+    base_image: some-template
+    admin_user: admin
+    admin_pass: secret
+    admin_key_name: id_ed25519_boxman
+    ssh_config: ssh_config
+    networks:
+      mgmt:
+        network: 10.77.0.0/24
+    vms:
+      vm01:
+        hostname: vm01
+        network_adapters:
+{adapters}
+"""
+#: the adapter the docs show
+ADAPTER = """\
+          - name: adapter_1
+            link_state: up
+            network_source: mgmt"""
+NETWORK = "bprj__pairs__bprj__clstr__c1__clstr__mgmt"
+LAB = """\
+containerlab:
+  enabled: {enabled}
+  lab_name: lab1
+  topology:
+    nodes:
+      sw1:
+        kind: linux
+        image: alpine
+"""
+NO_LAB = "no 'containerlab:' block in conf.yml (or enabled: false)"
+#: a project with a docker-compose cluster only: boxes, no VM
+COMPOSE_ONLY = """\
+version: '2.0'
+project: pairs
+workspace:
+  path: {ws}
+clusters:
+  c1:
+    provider: docker-compose
+    workdir: {ws}/c1
+    boxes:
+      web:
+        image: debian:12
+"""
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, fake_shell):
+    """Write the project's ``conf.yml`` -- with *adapters* as vm01's, and
+    *extra* after the rest -- and return its path."""
+    fake_shell.on(when=lambda call: True)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    monkeypatch.delenv("GATEWAYHOST", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    def write(adapters: str = ADAPTER, extra: str = "") -> Path:
+        path = tmp_path / "conf.yml"
+        path.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=adapters)
+                        + extra)
+        return path
+    return write
+
+
+def _errors(captured_logs) -> list[str]:
+    return [record.getMessage() for record in captured_logs.records
+            if record.levelno >= logging.ERROR]
+
+
+class TestSsh:
+
+    def test_no_vm_and_no_gatewayhost(self, project, fake_shell, captured_logs):
+        """Before the first ``up`` the workspace has no env.sh to give a
+        GATEWAYHOST: a bare ``boxman ssh`` says what to do instead."""
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "ssh"]) == 2
+
+        assert _errors(captured_logs) == [
+            "no VM name given and GATEWAYHOST is not set in the workspace "
+            "environment: name a VM (`boxman ssh <vm>`), or run `boxman up` "
+            "first, which writes the workspace's env.sh"]
+        assert not fake_shell.runs("ssh")
+
+    def test_a_bare_ssh_goes_to_gatewayhost(self, project, fake_shell,
+                                            monkeypatch):
+        monkeypatch.setenv("GATEWAYHOST", "c1_vm01")
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "ssh"]) == 0
+
+        assert fake_shell.ran("ssh").argv[-1] == "c1_vm01"
+
+    def test_a_name_no_host_has(self, project, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01;id"]) == 2
+
+        assert _errors(captured_logs) == [
+            "unsafe vm/host name 'vm01;id': must match ^[A-Za-z0-9_.-]+$"]
+        assert not fake_shell.runs("ssh")
+
+    def test_an_id_ps_does_not_show(self, project, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "ssh", "7"]) == 2
+
+        assert _errors(captured_logs) == ["VM id 7 out of range (0-0)"]
+        assert not fake_shell.runs("ssh")
+
+    def test_an_id_on_a_project_with_no_vm(self, project, fake_shell,
+                                           captured_logs, tmp_path):
+        """A docker-compose-only project has boxes, no VM: an id is none of
+        them (its range used to read ``(0--1)``)."""
+        project()
+        conf = tmp_path / "conf.yml"
+        conf.write_text(COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "0"]) == 2
+
+        assert _errors(captured_logs) == ["VM id 0: this project has no VMs"]
+        assert not fake_shell.runs("ssh")
+
+
+class TestNetlab:
+
+    VERBS = [["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"]]
+
+    @pytest.mark.parametrize("verb", VERBS, ids=" ".join)
+    @pytest.mark.parametrize("lab", ["", LAB.format(enabled="false")],
+                             ids=["no block", "enabled false"])
+    def test_a_project_with_no_lab(self, project, fake_shell, captured_logs,
+                                   verb, lab):
+        conf = project(extra=lab)
+
+        assert _run_cli(["--conf", str(conf), "netlab", *verb]) == 2
+
+        assert _errors(captured_logs) == [NO_LAB]
+        assert fake_shell.calls == []
+
+    def test_ssh_prints_the_nodes_ssh_command(self, project, capsys):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "ssh", "sw1"]) == 0
+
+        assert capsys.readouterr().out == "ssh admin@clab-lab1-sw1\n"
+
+    @pytest.mark.parametrize("node,error", [
+        ("nope", "node 'nope' not declared in lab 'lab1'"),
+        ("", "missing required argument: node name"),
+    ], ids=["a node the lab does not have", "no node"])
+    def test_ssh_of_no_node_of_the_lab(self, project, captured_logs, capsys,
+                                       node, error):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "ssh", node]) == 2
+
+        assert _errors(captured_logs) == [error]
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("verb", ["deploy", "destroy", "inspect"])
+    def test_without_containerlab(self, project, fake_shell, captured_logs,
+                                  monkeypatch, verb):
+        """``destroy`` goes on with its own teardown when containerlab is
+        gone; ``netlab destroy`` has nothing else to do, and did nothing."""
+        which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: (
+            None if name == "containerlab" else which(name, *args, **kwargs)))
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert error.startswith(
+            "missing required tool(s) on PATH: containerlab.")
+        assert fake_shell.calls == []
+
+
+class TestSnapshotLogJson:
+
+    def test_no_snapshot_is_an_empty_list(self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        out = printed.readouterr().out
+        assert json.loads(out) == []
+
+    def test_a_snapshot_is_a_row_of_that_list(self, project, printed,  # noqa: F811
+                                              monkeypatch):
+        """What an empty log is the empty one of."""
+        monkeypatch.setattr(LibVirtSession, "snapshot_log_data", lambda _s, vm: {
+            "chain": [{"name": "s1", "description": "d", "parent": None,
+                       "depth": 0, "creation_time": "2026-12-12 10:00:00"}],
+            "current": "s1"})
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        rows = json.loads(printed.readouterr().out)
+        assert [row["name"] for row in rows] == ["s1"]
+
+    def test_its_error_is_on_stderr(self, project, printed):  # noqa: F811
+        conf = project(extra="version: '9'\n")
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 2
+
+        out, err = printed.readouterr()
+        assert out == ""
+        assert "unsupported config version: '9'" in err
+
+
+class TestSnapshotLogText:
+    """``snapshot log`` silences the logger for the whole verb and prints
+    its rows: with no snapshot it says so, printed too."""
+
+    def test_no_snapshot_is_said_once(self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == "no snapshots found\n"
+
+    def test_the_json_of_no_snapshot_is_only_the_list(
+            self, project, printed):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json"]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_snapshot_is_its_row_alone(self, project, printed,  # noqa: F811
+                                         monkeypatch):
+        monkeypatch.setattr(LibVirtSession, "snapshot_log_data", lambda _s, vm: {
+            "chain": [{"name": "s1", "description": "d", "parent": None,
+                       "depth": 0, "creation_time": "2026-12-12 10:00:00"}],
+            "current": "s1"})
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
+
+        assert printed.readouterr().out == (
+            '* s1  2026-12-12 10:00:00  "d"  [c1_vm01]  ← current\n')
+
+
+class TestNetworkAdapters:
+
+    @pytest.fixture
+    def made(self, fake_shell, tmp_path):
+        """Each command that makes something records it in a file: the clone
+        and the VM's configuration run in worker processes, whose commands
+        the fake answers there but does not record here. Return the list of
+        what was made."""
+        log = tmp_path / "made.log"
+
+        def record(call):
+            with open(log, "a") as fobj:
+                fobj.write(" ".join(call.argv) + "\n")
+        for words in (("virsh", "net-define"), ("virsh", "pool-define-as"),
+                      ("virt-clone",), ("virsh", "attach-device")):
+            fake_shell.on(*words, does=record)
+        return lambda: log.read_text().splitlines() if log.exists() else []
+
+    @pytest.mark.parametrize("verb", ["provision", "up", "update"])
+    def test_one_without_network_source_is_refused_before_anything_is_made(
+            self, project, captured_logs, made, verb):
+        conf = project(adapters="          - name: adapter_1\n"
+                                "            link_state: up")
+
+        assert _run_cli(["--conf", str(conf), verb]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] ('adapter_1') has no "
+            "network_source, the network it attaches to"]
+        assert made() == []
+
+    @pytest.mark.parametrize("adapters,problem", [
+        ("          - network: mgmt",
+         "c1.vms.vm01.network_adapters[0] has no network_source, the network "
+         "it attaches to (the key is network_source, not network)"),
+        ("          - network_source:",
+         "c1.vms.vm01.network_adapters[0] has no network_source, the network "
+         "it attaches to"),
+        ("          - network_source: [mgmt]",
+         "c1.vms.vm01.network_adapters[0] has network_source ['mgmt'], which "
+         "is not a network's name"),
+        ("          - mgmt",
+         "c1.vms.vm01.network_adapters[0] must be a mapping with a "
+         "network_source, got 'mgmt'"),
+        ("          network_source: mgmt",
+         "c1.vms.vm01.network_adapters must be a list of adapters, got dict"),
+    ], ids=["network instead", "empty", "not a name", "not a mapping",
+            "not a list"])
+    def test_what_names_no_network(self, project, captured_logs, made,
+                                   adapters, problem):
+        conf = project(adapters=adapters)
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"invalid network adapter configuration: {problem}"]
+        assert made() == []
+
+    @pytest.mark.parametrize("verb", ["provision", "up", "update"])
+    def test_a_link_state_libvirt_has_not_is_refused_before_anything_is_made(
+            self, project, captured_logs, made, verb):
+        conf = project(adapters="          - name: adapter_1\n"
+                                "            link_state: upp\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), verb]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] ('adapter_1') has link_state "
+            "'upp'; it must be 'up' or 'down'"]
+        assert made() == []
+
+    @pytest.mark.parametrize("written,read", [
+        ("UP", "'UP'"), ("on", "True"), ("active", "'active'"), ("", "None")],
+        ids=["upper case", "yaml on", "active", "empty"])
+    def test_what_is_no_link_state(self, project, captured_logs, made,
+                                   written, read):
+        conf = project(adapters="          - link_state: " + written + "\n"
+                                "            network_source: mgmt")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            f"c1.vms.vm01.network_adapters[0] has link_state {read}; it must "
+            "be 'up' or 'down'"]
+        assert made() == []
+
+    def test_both_problems_of_one_adapter_are_named(self, project,
+                                                     captured_logs, made):
+        conf = project(adapters="          - link_state: upp")
+
+        assert _run_cli(["--conf", str(conf), "provision"]) == 2
+
+        assert _errors(captured_logs) == [
+            "invalid network adapter configuration: "
+            "c1.vms.vm01.network_adapters[0] has link_state 'upp'; it must "
+            "be 'up' or 'down'; c1.vms.vm01.network_adapters[0] has no "
+            "network_source, the network it attaches to"]
+        assert made() == []
+
+    @pytest.mark.parametrize("link_state,state", [
+        ("", "up"), ("            link_state: down\n", "down")],
+        ids=["left out", "down"])
+    def test_one_without_link_state_is_up(self, project, fake_shell, tmp_path,
+                                          link_state, state):
+        """The interface boxman attaches: its link is up unless the adapter
+        says otherwise. (The fake host brings no VM up, so ``provision``
+        still ends in exit 2, after the configuration.)"""
+        attached = tmp_path / "attached.xml"
+        fake_shell.on("virsh", "attach-device", does=lambda call: (
+            attached.write_text(Path(call.argv[-2]).read_text())))
+        conf = project(adapters=("          - name: adapter_1\n"
+                                 + link_state
+                                 + "            network_source: mgmt"))
+
+        _run_cli(["--conf", str(conf), "provision"])
+
+        xml = attached.read_text()
+        assert f"<source network='{NETWORK}'/>" in xml
+        assert f"<link state='{state}'/>" in xml
+
+
+#: a task for ``run hello``
+TASKS = "tasks:\n  hello:\n    command: echo hi\n"
+
+
+#: what the message adds for a ``workspace.env_file`` boxman writes
+NOT_YET = ("; boxman writes it when it provisions the project "
+           "(its first 'boxman up')")
+#: ``workspace.env_file`` as written, and where the file is: ``project``'s
+#: workspace is ``<tmp>/ws``, and the tests run in ``<tmp>``
+SPELLINGS = [
+    ("relative", "myenv.sh", "{ws}/myenv.sh"),
+    ("relative-up", "../shared/myenv.sh", "{tmp}/shared/myenv.sh"),
+    ("absolute", "{tmp}/elsewhere/myenv.sh", "{tmp}/elsewhere/myenv.sh"),
+    ("home", "~/envs/myenv.sh", "{home}/envs/myenv.sh"),
+]
+
+
+def _spelled(template: str, tmp_path: Path) -> str:
+    return template.format(tmp=tmp_path, ws=tmp_path / "ws", home=Path.home())
+
+
+def _with_env_file(conf: Path, env_file) -> Path:
+    """*conf* with ``workspace.env_file: <env_file>``."""
+    conf.write_text(conf.read_text().replace(
+        "workspace:\n", f"workspace:\n  env_file: {env_file}\n", 1))
+    return conf
+
+
+class TestAWorkspaceEnvFile:
+
+    @pytest.mark.parametrize("argv", [
+        ["ssh", "vm01"], ["run", "hello"], ["run", "--cmd", "true"]],
+        ids=" ".join)
+    def test_that_is_not_there(self, project, fake_shell, captured_logs,
+                               tmp_path, argv):
+        missing = tmp_path / "nowhere" / "env.sh"
+        conf = _with_env_file(project(extra=TASKS), missing)
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: {missing}{NOT_YET}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("argv", [["ssh"], ["run", "--cmd", "true"]],
+                             ids=" ".join)
+    @pytest.mark.parametrize("written, where", [s[1:] for s in SPELLINGS],
+                             ids=[s[0] for s in SPELLINGS])
+    def test_read_where_boxman_writes_it(self, project, fake_shell, tmp_path,
+                                         written, where, argv):
+        """``ssh`` and ``run``, started in another directory than
+        ``workspace.path``, source the file where ``up`` writes boxman's
+        generated env.sh: a relative path is under ``workspace.path``."""
+        where = Path(_spelled(where, tmp_path))
+        conf = _with_env_file(project(), _spelled(written, tmp_path))
+        files = BoxmanManager(config=str(conf)).config["workspace"]["files"]
+        assert str(where) in files
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.write_text("export GATEWAYHOST=c1_vm01\n")
+        fake_shell.on("source", stdout="GATEWAYHOST=c1_vm01\0")
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 0
+
+        assert fake_shell.ran("source").argv[-1] == str(where)
+        # run --cmd hands the command to ansible, on every host
+        command = fake_shell.ran("ssh" if argv == ["ssh"] else "ansible")
+        assert command.kwargs["env"]["GATEWAYHOST"] == "c1_vm01"
+
+    def test_under_a_relative_workspace_path(self, project, fake_shell,
+                                             tmp_path):
+        """A relative ``workspace.path`` is under the directory boxman runs
+        in, for the file written and the file read alike."""
+        where = tmp_path / "ws" / "myenv.sh"
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            f"  path: {tmp_path / 'ws'}\n", "  path: ws\n", 1))
+        _with_env_file(conf, "myenv.sh")
+        files = BoxmanManager(config=str(conf)).config["workspace"]["files"]
+        assert str(where) in files
+        where.parent.mkdir(parents=True)
+        where.write_text("export GATEWAYHOST=c1_vm01\n")
+        fake_shell.on("source", stdout="GATEWAYHOST=c1_vm01\0")
+
+        assert _run_cli(["--conf", str(conf), "ssh"]) == 0
+
+        assert fake_shell.ran("source").argv[-1] == str(where)
+        assert fake_shell.ran("ssh").argv[-1] == "c1_vm01"
+
+    @pytest.mark.parametrize("argv", [["ssh", "vm01"], ["run", "--cmd", "true"]],
+                             ids=" ".join)
+    @pytest.mark.parametrize("written, where", [s[1:] for s in SPELLINGS],
+                             ids=[s[0] for s in SPELLINGS])
+    def test_that_boxman_has_not_written_yet(self, project, fake_shell,
+                                             captured_logs, tmp_path,
+                                             written, where, argv):
+        """Before the first ``up`` the file boxman writes is not there: the
+        message names it where it will be, and says when it is written."""
+        conf = _with_env_file(project(), _spelled(written, tmp_path))
+
+        assert _run_cli(["--conf", str(conf), *argv]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: "
+            f"{_spelled(where, tmp_path)}{NOT_YET}"]
+        assert fake_shell.calls == []
+
+    def test_that_boxman_does_not_write(self, project, fake_shell,
+                                        captured_logs, tmp_path):
+        """Without ``workspace.path`` boxman writes no workspace file: a
+        relative ``env_file`` is under the directory boxman runs in, and the
+        message does not send anyone to ``up`` for it."""
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            f"  path: {tmp_path / 'ws'}\n", "", 1))
+        _with_env_file(conf, "myenv.sh")
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: env file not found: {tmp_path / 'myenv.sh'}"]
+        assert fake_shell.calls == []
+
+    def test_that_bash_cannot_source(self, project, fake_shell, captured_logs,
+                                     tmp_path):
+        env_file = tmp_path / "env.sh"
+        env_file.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = _with_env_file(project(), env_file)
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: failed to source env file {env_file}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
+
+
+    def test_the_workspace_env_sh_that_bash_cannot_source(
+            self, project, fake_shell, captured_logs, tmp_path):
+        """Without ``env_file``, the ``env.sh`` the workspace's ``files:``
+        declare is sourced, once it is there."""
+        env_sh = tmp_path / "ws" / "env.sh"
+        env_sh.parent.mkdir(parents=True)
+        env_sh.write_text("export A=(\n")
+        fake_shell.on("source", stderr="env.sh: line 1: syntax error\n",
+                      code=2)
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            "workspace:\n", "workspace:\n  files:\n    env.sh: ''\n", 1))
+
+        assert _run_cli(["--conf", str(conf), "ssh", "vm01"]) == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.files.env.sh: failed to source env file {env_sh}: "
+            f"env.sh: line 1: syntax error"]
+        assert not fake_shell.runs("ssh")
+
+
+#: a lab whose block names no lab
+NAMELESS = LAB.format(enabled="true").replace("  lab_name: lab1\n", "")
+#: a lab whose sw1 has a startup-config template that is not there
+TEMPLATED = LAB.format(enabled="true").replace(
+    "        image: alpine\n",
+    "        image: alpine\n        startup-config: configs/sw1.cfg.j2\n")
+
+
+@pytest.fixture
+def containerlab(monkeypatch):
+    """containerlab and docker are on PATH: the commands are the fake
+    shell's to answer."""
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: (
+        f"/usr/bin/{name}" if name in ("containerlab", "docker")
+        else which(name, *args, **kwargs)))
+
+
+class TestAContainerlabBlock:
+
+    @pytest.mark.parametrize("verb", [
+        *(["netlab", *verb] for verb in TestNetlab.VERBS), ["up"],
+        ["provision"]], ids=" ".join)
+    def test_without_lab_name(self, project, fake_shell, captured_logs,
+                              containerlab, verb):
+        conf = project(extra=NAMELESS)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == ["containerlab.lab_name is required"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["netlab", "deploy"], ["up"],
+                                      ["provision"]], ids=" ".join)
+    def test_with_a_template_that_is_not_there(
+            self, project, fake_shell, captured_logs, containerlab,
+            tmp_path, verb):
+        conf = project(extra=TEMPLATED)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab.topology.nodes.sw1.startup-config: template not "
+            f"found: {tmp_path / 'configs' / 'sw1.cfg.j2'}"]
+        assert fake_shell.calls == []
+
+    def test_deprovision_skips_a_lab_without_lab_name(
+            self, project, fake_shell, captured_logs, containerlab):
+        """As it skips the lab when containerlab is gone: the VMs are
+        still torn down."""
+        conf = project(extra=NAMELESS)
+
+        _run_cli(["--conf", str(conf), "deprovision"])
+
+        assert ("skipping containerlab destroy: containerlab.lab_name is "
+                "required") in [r.getMessage() for r in captured_logs.records]
+        assert not fake_shell.runs("containerlab")
+        # and it went on to the VMs
+        assert fake_shell.runs("virsh")
+
+
+class TestAContainerlabCommand:
+
+    @pytest.mark.parametrize("verb", ["inspect", "destroy"])
+    def test_that_fails(self, project, fake_shell, captured_logs, capsys,
+                        containerlab, verb):
+        fake_shell.on("containerlab", verb, code=1,
+                      stderr="INFO reading lab\nError: permission denied\n")
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"containerlab {verb} failed for lab 'lab1' "
+            f"(Error: permission denied)"]
+        assert capsys.readouterr().out == ""
+        assert len(fake_shell.runs("containerlab")) == 1
+
+    @pytest.mark.parametrize("said", [
+        {"stderr": "Error: no containers found\n"},
+        {"stdout": "INFO No containers found\n"}], ids=["stderr", "stdout"])
+    def test_destroy_of_a_lab_that_is_gone(self, project, fake_shell,
+                                           captured_logs, containerlab, said):
+        """Nothing to destroy is not a failure to destroy it."""
+        fake_shell.on("containerlab", "destroy", code=1, **said)
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert ("containerlab lab 'lab1' was not running: nothing to "
+                "destroy") in [r.getMessage() for r in captured_logs.records]
+
+    def test_inspect_that_works_prints_the_lab(self, project, fake_shell,
+                                               capsys, containerlab):
+        fake_shell.on("containerlab", "inspect",
+                      stdout='{"containers": []}\n')
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "inspect"]) == 0
+
+        assert capsys.readouterr().out == '{\n  "containers": []\n}\n'
+
+    def test_destroy_that_works(self, project, fake_shell, captured_logs,
+                                containerlab):
+        conf = project(extra=LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "netlab", "destroy"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert fake_shell.ran("containerlab").argv[:3] == [
+            "containerlab", "destroy", "--name"]
+
+
+class TestVmsNamingNoVm:
+
+    @pytest.mark.parametrize("verb", [
+        ["snapshot", "log", "--json"], ["snapshot", "take"],
+        ["storage", "df"], ["control", "start"]], ids=" ".join)
+    def test_is_refused(self, project, fake_shell, captured_logs, capsys,
+                        verb):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), *verb,
+                         "--vms", "vm01,nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "--vms: this project has no VM named 'nope'"]
+        assert capsys.readouterr().out == ""
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("vms", ["vm01", "c1_vm01"])
+    def test_a_name_the_project_has(self, project, printed, vms):  # noqa: F811
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "snapshot", "log", "--json",
+                         "--vms", vms]) == 0
+
+        assert printed.readouterr().out == "[]\n"
+
+    def test_a_cluster_the_project_has_not(self, project, fake_shell,
+                                           captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "start",
+                         "--cluster", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "cluster 'nope' not found in config (available: c1)"]
+        assert fake_shell.calls == []
+
+    def test_finish_install_says_it_in_its_own_words(
+            self, project, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "control", "finish-install",
+                         "--vms", "nope"]) == 2
+
+        assert _errors(captured_logs) == [
+            "control finish-install: there is no VM 'nope' -- nothing was "
+            "ejected"]
+        assert fake_shell.calls == []
+
+
+def test_run_without_tasks(project, fake_shell, captured_logs):
+    conf = project()
+
+    assert _run_cli(["--conf", str(conf), "run", "hello"]) == 2
+
+    assert _errors(captured_logs) == [
+        "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
+        "for ad-hoc commands."]
+    assert fake_shell.calls == []
+
