@@ -461,6 +461,12 @@ read the generated `ssh_config`.
   it provisions the project (the first `up`). One that is not there, or a
   file bash cannot source, ends `ssh` / `run` in one line naming the key and
   the path, exit 2; before the first `up` it says that `up` writes it.
+  A workspace or cluster file `provision` could not write (a folder where it
+  goes, a file where a folder on its way should be, a folder it may not
+  write into) ends `provision` before anything is made, the project not
+  registered: `<key>: cannot write <path>: <reason>`, exit 2, the key being
+  `workspace.env_file`, `workspace.ansible_config`, `workspace.inventory`,
+  `workspace.path`, `workspace.files` or `clusters.<name>.files`.
 - **`workspace.extra_env_files:`** — your own env files, a list of paths (a
   relative one under `workspace.path`). `ssh` / `run` source each, in order,
   after boxman's env file: each sees the values before it and wins over them.

@@ -7,7 +7,7 @@
 import os
 
 from boxman import log
-from boxman.exceptions import ConfigError
+from boxman.exceptions import ConfigError, ProvisionError
 from boxman.utils.env_loader import shell_assignments, workspace_file_path
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
@@ -539,6 +539,41 @@ class WorkspaceMixin:
         return [workspace_file_path(path, workspace.get('path'))
                 for path in extra or []]
 
+    def validate_workspace_files(self) -> None:
+        """
+        ``provision``'s check, before anything is made: each workspace and
+        cluster file it writes can be written where its key puts it
+        (:func:`~boxman.utils.io.unwritable`). One that could not used to end
+        ``provision`` in a traceback, the project registered in the cache.
+
+        Raises:
+            ProvisionError: naming the key, the path and why.
+        """
+        from boxman.utils.io import unwritable
+        workspace = self.config.get('workspace', {})
+        names = dict(zip(self._generated_keys(),
+                         ('env_file', 'ansible_config', 'inventory'),
+                         strict=True))
+        places = ([(workspace['path'], workspace.get('files') or {}, None)]
+                  if workspace.get('path') else [])
+        places += [(c['workdir'], c.get('files') or {}, name)
+                   for name, c in self.config['clusters'].items()
+                   if c.get('workdir')]
+        for root, files, cluster in places:
+            for key in files:
+                path = os.path.normpath(os.path.expanduser(
+                    os.path.join(root, key)))
+                if not (why := unwritable(path)):
+                    continue
+                if cluster:
+                    owner = f"clusters.{cluster}.files"
+                elif key not in names:
+                    owner = 'workspace.files'
+                else:
+                    owner = ('workspace.' + names[key]
+                             if workspace.get(names[key]) else 'workspace.path')
+                raise ProvisionError(f"{owner}: cannot write {path}: {why}")
+
     def provision_files(self, missing_only: bool = False) -> None:
         """
         Provision files specified in the cluster and workspace configuration;
@@ -553,9 +588,15 @@ class WorkspaceMixin:
         if workspace_path:
             if ws_files := workspace.get('files'):
                 env_key, cfg_key = self._generated_keys()[:2]
-                kept = write_files(ws_files, rootdir=workspace_path,
-                                   keep=(env_key, cfg_key),
-                                   missing_only=missing_only)
+                try:
+                    kept = write_files(ws_files, rootdir=workspace_path,
+                                       keep=(env_key, cfg_key),
+                                       missing_only=missing_only)
+                except OSError as exc:
+                    # what validate_workspace_files() could not foresee
+                    raise ProvisionError(
+                        f"workspace.path: cannot write {exc.filename}: "
+                        f"{exc.strerror or exc}") from exc
                 if env_key in kept:
                     self._warn_if_stale(os.path.normpath(os.path.expanduser(
                         os.path.join(workspace_path, env_key))),
@@ -570,8 +611,13 @@ class WorkspaceMixin:
         clusters = self.config['clusters']
         for _cluster_name, cluster in clusters.items():
             if files := cluster.get('files'):
-                write_files(files, rootdir=cluster['workdir'],
-                            missing_only=missing_only)
+                try:
+                    write_files(files, rootdir=cluster['workdir'],
+                                missing_only=missing_only)
+                except OSError as exc:
+                    raise ProvisionError(
+                        f"clusters.{_cluster_name}.files: cannot write "
+                        f"{exc.filename}: {exc.strerror or exc}") from exc
             wd = cluster.get('workdir')
             if wd and not missing_only:
                 self._write_runtime_sentinel(

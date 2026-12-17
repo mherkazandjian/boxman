@@ -70,6 +70,7 @@ class FlowsMixin:
         self.validate_guest_os_config()
         self.validate_answer_media()
         self.validate_netlab_config()
+        self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
         # Block on either (a) live VMs from this project, or (b) a stale

@@ -40,6 +40,27 @@ def mkstemp_in(directory: str, prefix: str = '',
     raise FileExistsError(errno.EEXIST, 'no unused temporary name', directory)
 
 
+def unwritable(path: str) -> str | None:
+    """
+    Why :func:`write_files` could not write *path*, its folders made as
+    needed, or None: *path* is a folder, or a file that cannot be written;
+    or the nearest folder on its way that is there is not a folder, or
+    cannot be written into. Asked ahead, before anything is made; what it
+    cannot foresee (a full disk) is the write's own error.
+    """
+    if os.path.isdir(path):
+        return "Is a directory"
+    if os.path.exists(path):
+        return None if os.access(path, os.W_OK) else "Permission denied"
+    parent = os.path.dirname(os.path.abspath(path))
+    while not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    if not os.path.isdir(parent):
+        return "Not a directory"
+    return (None if os.access(parent, os.W_OK | os.X_OK)
+            else "Permission denied")
+
+
 def write_files(files: dict[str, str], rootdir: str | None = None,
                 keep=(), missing_only: bool = False) -> list[str]:
     """

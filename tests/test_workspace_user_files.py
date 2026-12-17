@@ -775,3 +775,89 @@ def test_none_for_a_windows_vm(tmp_path):
         f"the ssh key pair {tmp_path / 'id_ed25519_boxman'} is missing, and "
         f"boxman makes no new one: c1/win (Windows: its key came from its "
         f"answer ISO) could never be given it; restore it")
+
+
+# ---------------------------------------------------------------------------
+# provision with a workspace file it cannot write: one line, nothing made
+# ---------------------------------------------------------------------------
+
+def _registered(project_name: str) -> bool:
+    import boxman.config_cache as config_cache
+    cache = Path(os.path.expanduser(config_cache.DEFAULT_CACHE_DIR)) / "projects.json"
+    return cache.is_file() and project_name in json.loads(cache.read_text())
+
+
+class TestAFileProvisionCannotWrite:
+    """Checked with the other validators: exit 2, one line naming the key
+    and the path, no command run, the project not registered."""
+
+    CASES = {
+        "env_file": ("  env_file: {afile}/env.sh\n", "workspace.env_file",
+                     "{afile}/env.sh", "Not a directory"),
+        "ansible_config": ("  ansible_config: {afile}/my.cfg\n",
+                           "workspace.ansible_config", "{afile}/my.cfg",
+                           "Not a directory"),
+        "workspace.files": ("  files:\n    notes.txt: x\n", "workspace.files",
+                            "{ws}/notes.txt", "Is a directory"),
+        "cluster files": ("", "clusters.c1.files", "{ws}/c1/extra.txt",
+                          "Is a directory"),
+    }
+
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_is_refused_before_anything(self, project, captured_logs, case):
+        lines, owner, path, why = self.CASES[case]
+        afile = project.user / "afile"
+        afile.write_text("a file, not a folder\n")
+        for folder in ("notes.txt", "c1/extra.txt"):     # where a file goes
+            (project.ws / folder).mkdir(parents=True)
+        project.write(lines.format(afile=afile))
+        path = path.format(afile=afile, ws=project.ws)
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs) == [f"{owner}: cannot write {path}: {why}"]
+        assert not [c for c in project.shell.calls if "virsh" in c.command]
+        assert not _registered(PROJECT)
+
+    def test_a_workspace_path_under_a_file(self, project, captured_logs):
+        afile = project.user / "afile"
+        afile.write_text("a file, not a folder\n")
+        project.conf.write_text(project.conf.read_text().replace(
+            str(project.ws), str(afile / "ws")))
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs) == [
+            f"workspace.path: cannot write {afile}/ws/env.sh: Not a directory"]
+        assert not _registered(PROJECT)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root writes anywhere")
+    def test_a_folder_it_may_not_write_into(self, project, captured_logs):
+        folder = project.user / "ro"
+        folder.mkdir(mode=0o500)
+        project.write(f"  env_file: {folder}/env.sh\n")
+        try:
+            assert project.cli("provision") == 2
+        finally:
+            folder.chmod(0o700)
+
+        assert _errors(captured_logs) == [
+            f"workspace.env_file: cannot write {folder}/env.sh: Permission denied"]
+
+    def test_a_write_it_could_not_foresee(self, project, captured_logs,
+                                          monkeypatch):
+        """A full disk: the write's own error, one line too."""
+        import errno
+        real = os.makedirs
+        full = str(project.ws / "inventory")
+
+        def makedirs(name, *args, **kwargs):
+            if str(name) == full:
+                raise OSError(errno.ENOSPC, "No space left on device", full)
+            return real(name, *args, **kwargs)
+        monkeypatch.setattr(os, "makedirs", makedirs)
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs)[-1] == (
+            f"workspace.path: cannot write {full}: No space left on device")
