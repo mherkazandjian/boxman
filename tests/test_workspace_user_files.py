@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from conftest import _run_cli
 from fakes.shell import Answer
@@ -1040,3 +1041,122 @@ def test_the_env_file_says_where_to_source_it(project):
 
     assert first == (f"# boxman: the relative paths below are under "
                      f"{project.ws}: source this file there")
+
+
+# ---------------------------------------------------------------------------
+# a plain run covers the whole project
+# ---------------------------------------------------------------------------
+
+def _two_clusters(project, c2_ssh_config="ssh_config"):
+    """A second cluster, c2, a copy of c1 on a network of its own, writing
+    its VMs into *c2_ssh_config*."""
+    text = project.conf.read_text()
+    c2 = text[text.index("  c1:\n"):text.index("tasks:\n")]
+    c2 = (c2.replace("  c1:\n", "  c2:\n").replace("/c1\n", "/c2\n")
+          .replace("    ssh_config: ssh_config\n",
+                   f"    ssh_config: {c2_ssh_config}\n")
+          .replace("        network: 10.77.0.0/24\n",
+                   "        ip:\n          address: '10.78.0.1'\n"
+                   "          netmask: '255.255.255.0'\n")
+          .replace("      mgmt:\n", "      mgmt2:\n")
+          .replace("network_source: mgmt\n", "network_source: mgmt2\n"))
+    project.conf.write_text(text.replace("tasks:\n", c2 + "tasks:\n"))
+
+
+def _hosts(inventory: str) -> list[str]:
+    path = os.path.join(inventory, "01-hosts.yml")
+    return sorted(yaml.safe_load(Path(path).read_text())["all"]["hosts"])
+
+
+class TestAPlainRunCoversTheProject:
+    """With no --cluster: the only cluster's tree in a project of one, the
+    whole project in a project of several, or a one-line refusal when the
+    whole project cannot be served."""
+
+    def test_several_clusters_both_reached(self, project):
+        _two_clusters(project)
+        project.provisioned()
+
+        env = project.task_env()
+        c2 = project.task_env("--cluster", "c2")
+
+        assert env["INVENTORY"] == f"{project.ws}/inventory"
+        assert _hosts(env["INVENTORY"]) == ["c1_vm01", "c2_vm01"]
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert _hosts(c2["INVENTORY"]) == ["c2_vm01"]
+
+    @pytest.mark.skipif(not shutil.which("ansible-inventory"),
+                        reason="no ansible")
+    def test_ansible_lists_both(self, project):
+        _two_clusters(project)
+        project.provisioned()
+        env = project.task_env()
+
+        graph = subprocess.run(["ansible-inventory", "--graph"], env=env,
+                               capture_output=True, text=True).stdout
+
+        assert "c1_vm01" in graph and "c2_vm01" in graph
+
+    @pytest.mark.parametrize("argv", [["run", "show"], ["run", "--cmd", "true"],
+                                      ["ssh"]], ids=" ".join)
+    def test_refused_when_the_clusters_write_two_files(self, project,
+                                                       captured_logs, argv):
+        _two_clusters(project, "ssh_config_c2")
+        project.provisioned()
+        project.shell.calls.clear()
+        captured_logs.clear()
+
+        assert project.cli(*argv) == 2
+
+        assert _errors(captured_logs) == [
+            f"the project's clusters write 2 ssh_config files (c1: "
+            f"{project.ws}/ssh_config; c2: {project.ws}/ssh_config_c2), so a "
+            f"run over the whole project cannot reach every host: name one "
+            f"with --cluster"]
+        assert not [c for c in project.shell.calls
+                    if c.command == "true" or c.argv[:1] == ["ssh"]]
+
+    def test_refused_without_a_workspace_path(self, project, captured_logs):
+        _two_clusters(project)
+        project.conf.write_text(project.conf.read_text().replace(
+            f"workspace:\n  path: {project.ws}\n", ""))
+        project.provisioned()
+        project.shell.calls.clear()
+        captured_logs.clear()
+
+        assert project.cli("run", "show") == 2
+
+        assert _errors(captured_logs) == [
+            "the project has no workspace.path, so there is no inventory of "
+            "the whole project: name a cluster with --cluster"]
+        assert not [c for c in project.shell.calls if c.command == "true"]
+
+    @pytest.mark.parametrize("workspace_path", [True, False],
+                             ids=["workspace.path", "no workspace.path"])
+    def test_one_cluster_is_its_own_tree(self, project, workspace_path):
+        if not workspace_path:
+            project.conf.write_text(project.conf.read_text().replace(
+                f"workspace:\n  path: {project.ws}\n", ""))
+        project.provisioned()
+
+        project.shell.calls.clear()
+        assert project.cli("run", "show") == 0
+        [call] = [c for c in project.shell.calls if c.command == "true"]
+
+        assert call.kwargs["env"]["INVENTORY"] == f"{project.ws}/c1/inventory"
+        assert call.kwargs["cwd"] == str(project.ws if workspace_path
+                                         else project.ws / "c1")
+
+    def test_ssh_to_a_vm_through_its_own_clusters_file(self, project):
+        """Named, its cluster is known: never refused for the project's
+        shape, and its own ssh_config, not the first cluster's."""
+        _two_clusters(project, "ssh_config_c2")
+        project.provisioned()
+
+        for vm, ssh_config in (("c1_vm01", "ssh_config"),
+                               ("c2_vm01", "ssh_config_c2")):
+            project.shell.calls.clear()
+            assert project.cli("ssh", vm) == 0
+            [call] = [c for c in project.shell.calls if c.argv[:1] == ["ssh"]]
+            assert call.argv == ["ssh", "-F", f"{project.ws}/{ssh_config}",
+                                 "-t", vm]

@@ -140,6 +140,43 @@ class MiscMixin:
 
     ### end control vm functions ####
     ### task runner functions ####
+    def _refuse_a_whole_project_run(self, cluster: str | None) -> None:
+        """
+        A ``run`` or ``ssh`` with no cluster covers the whole project (the
+        combined inventory, the workspace's ssh_config); with several
+        clusters it is refused when that cannot reach every host: there is
+        no ``workspace.path`` (so no inventory of the whole project), or the
+        VM clusters write more than one ssh_config file.
+
+        Raises:
+            ConfigError: naming why, and ``--cluster``.
+        """
+        if cluster or len(self.config.get('clusters') or {}) < 2:
+            return
+        if not (self.config.get('workspace') or {}).get('path'):
+            raise ConfigError(
+                "the project has no workspace.path, so there is no inventory "
+                "of the whole project: name a cluster with --cluster")
+        groups = self._ssh_config_groups()
+        if len(groups) > 1:
+            files = "; ".join(f"{', '.join(c for c, _, _ in group)}: {path}"
+                              for path, group in groups.items())
+            raise ConfigError(
+                f"the project's clusters write {len(groups)} ssh_config files "
+                f"({files}), so a run over the whole project cannot reach "
+                f"every host: name one with --cluster")
+
+    def _cluster_of_ssh_name(self, name: str) -> str | None:
+        """The cluster of the VM ``ssh`` reaches as *name*, its alias or its
+        ``node<N>``, or None."""
+        nodes = self._node_aliases()
+        for cluster_name, cluster in self._vm_clusters.items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                if name in (ssh_alias(cluster_name, vm_name, vm_info or {}),
+                            nodes.get((cluster_name, vm_name))):
+                    return cluster_name
+        return None
+
     def run_task(self, cli_args):
         """
         Run a named task or ad-hoc command with the workspace environment.
@@ -160,6 +197,7 @@ class MiscMixin:
                 print(f"  {task['name']:<{max_name}}  {desc}")
             return
 
+        self._refuse_a_whole_project_run(runner.cluster_name)
         extra_args = getattr(cli_args, "extra_args", None) or []
 
         if getattr(cli_args, "cmd", None):
@@ -445,15 +483,16 @@ class MiscMixin:
         Open an interactive SSH session to a VM.
         """
         vm_name = getattr(cli_args, "vm_name", None)
+        cluster = getattr(cli_args, "cluster", None)
 
-        # Resolve numeric id to VM name
+        # Resolve numeric id to VM name; a VM named is reached through its
+        # own cluster's ssh_config, whatever the project's shape
         if vm_name:
             vm_name = self.resolve_vm_name(vm_name)
+            cluster = cluster or self._cluster_of_ssh_name(vm_name)
 
-        runner = TaskRunner(
-            config=self.config,
-            cluster_name=getattr(cli_args, "cluster", None),
-        )
+        runner = TaskRunner(config=self.config, cluster_name=cluster)
+        self._refuse_a_whole_project_run(runner.cluster_name)
 
         exit_code = runner.ssh_to_host(vm_name)
 
