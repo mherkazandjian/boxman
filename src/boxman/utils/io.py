@@ -41,7 +41,7 @@ def mkstemp_in(directory: str, prefix: str = '',
 
 
 def write_files(files: dict[str, str], rootdir: str | None = None,
-                keep=(), missing_only: bool = False) -> None:
+                keep=(), missing_only: bool = False) -> list[str]:
     """
     Write files to the filesystem. The files are specified as a dictionary
     where the keys are the file paths and the values are the file contents.
@@ -52,8 +52,9 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
         and ansible config), whatever their names
     :param missing_only: write only the files that are not there, and name
         in a warning each one that cannot be written instead of raising
-    :return: None
+    :return: the keys of *keep* that were there, so kept
     """
+    kept = []
     for _fpath in files:
         if rootdir:
             fpath = os.path.join(rootdir, _fpath)
@@ -67,6 +68,7 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
         if _fpath in keep and os.path.exists(fpath):
             log.warning(f'{os.path.basename(fpath)} already exists, '
                         f'skipping: {fpath}')
+            kept.append(_fpath)
             continue
 
         log.info(f'provision file {fpath}')
@@ -83,3 +85,4 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
             # up restores what it can of what is missing, and goes on
             log.warning(f'could not write the missing file {fpath}: '
                         f'{exc.strerror or exc}')
+    return kept

@@ -538,3 +538,80 @@ class TestUpWritesWhatIsMissing:
         assert project.cli("up") == 0
 
         assert env.read_text() == written
+
+
+# ---------------------------------------------------------------------------
+# provision names what a kept env file holds that boxman would write otherwise
+# ---------------------------------------------------------------------------
+
+def _stale(captured_logs) -> list[str]:
+    return [w for w in _warnings(captured_logs)
+            if w.startswith("kept the env file")]
+
+
+class TestAStaleKeptEnvFile:
+
+    def test_a_config_change_since_it_was_written(self, project,
+                                                  captured_logs):
+        """A plain ``deprovision`` keeps the files; the conf changes; the
+        next ``provision`` keeps the env file and says which values in it
+        are old."""
+        project.provisioned()
+        assert project.cli("deprovision") == 0
+        env = project.ws / "env.sh"
+        written = env.read_text()
+        project.write("  inventory: inv2\n")
+        captured_logs.clear()
+
+        project.cli("provision")
+
+        assert env.read_text() == written
+        assert _stale(captured_logs) == [
+            f"kept the env file {env}, but it differs from what boxman would "
+            f"write now in INVENTORY: delete it and run 'boxman up' to have "
+            f"it written again"]
+
+    def test_a_hand_written_one(self, project, captured_logs):
+        env = project.ws / "env.sh"
+        env.parent.mkdir(parents=True)
+        env.write_text("export INVENTORY=inventory\nGATEWAYHOST=elsewhere\n")
+
+        project.cli("provision")
+
+        assert _stale(captured_logs) == [
+            f"kept the env file {env}, but it differs from what boxman would "
+            f"write now in SSH_CONFIG, GATEWAYHOST, ANSIBLE_CONFIG, "
+            f"ANSIBLE_INVENTORY, ANSIBLE_SSH_ARGS: delete it and run 'boxman "
+            f"up' to have it written again"]
+
+    def test_none_for_one_as_boxman_wrote_it(self, project, captured_logs):
+        project.provisioned()
+        assert project.cli("deprovision") == 0
+        captured_logs.clear()
+
+        project.cli("provision")
+
+        assert f"env.sh already exists, skipping: {project.ws / 'env.sh'}" \
+            in _warnings(captured_logs)
+        assert _stale(captured_logs) == []
+
+    def test_none_from_up_on_existing_vms(self, project, captured_logs):
+        project.provisioned()
+        (project.ws / "env.sh").write_text("export GATEWAYHOST=elsewhere\n")
+        captured_logs.clear()
+
+        assert project.cli("up") == 0
+
+        assert _stale(captured_logs) == []
+
+
+def test_what_counts_as_a_value_in_an_env_file():
+    from boxman.utils.env_loader import shell_assignments
+    assert shell_assignments(
+        'export A=1 B="two words"\n'
+        'C=\'$NOT_EXPANDED\'  # a comment\n'
+        'echo D=4\n'
+        'export E=5; echo F=6\n'
+        'A=last\n'
+        'G="unterminated\n') == {
+            "A": "last", "B": "two words", "C": "$NOT_EXPANDED", "E": "5"}

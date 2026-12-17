@@ -8,7 +8,7 @@ import os
 
 from boxman import log
 from boxman.exceptions import ConfigError
-from boxman.utils.env_loader import workspace_file_path
+from boxman.utils.env_loader import shell_assignments, workspace_file_path
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
 from boxman.utils.retained_tree import identity
@@ -552,9 +552,14 @@ class WorkspaceMixin:
         workspace_path = workspace.get('path', '')
         if workspace_path:
             if ws_files := workspace.get('files'):
-                write_files(ws_files, rootdir=workspace_path,
-                            keep=self._generated_keys()[:2],
-                            missing_only=missing_only)
+                env_key, cfg_key = self._generated_keys()[:2]
+                kept = write_files(ws_files, rootdir=workspace_path,
+                                   keep=(env_key, cfg_key),
+                                   missing_only=missing_only)
+                if env_key in kept:
+                    self._warn_if_stale(os.path.normpath(os.path.expanduser(
+                        os.path.join(workspace_path, env_key))),
+                        ws_files[env_key])
             if not missing_only:
                 self._write_runtime_sentinel(
                     os.path.abspath(os.path.expanduser(workspace_path)),
@@ -573,6 +578,24 @@ class WorkspaceMixin:
                     os.path.abspath(os.path.expanduser(wd)),
                     self._runtime_name,
                 )
+
+    def _warn_if_stale(self, path: str, content: str) -> None:
+        """
+        ``provision`` kept the env file *path*: name, in one warning, each
+        variable boxman writes in it (*content*) that the file kept sets to
+        another value or not at all, as written, unexpanded.
+        """
+        try:
+            with open(path) as fobj:
+                have = shell_assignments(fobj.read())
+        except OSError:
+            return
+        want = shell_assignments(content)
+        if stale := [name for name in want if have.get(name) != want[name]]:
+            self.logger.warning(
+                f"kept the env file {path}, but it differs from what boxman "
+                f"would write now in {', '.join(stale)}: delete it and run "
+                f"'boxman up' to have it written again")
 
     def write_missing_files(self) -> None:
         """

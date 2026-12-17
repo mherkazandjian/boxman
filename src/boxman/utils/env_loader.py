@@ -30,6 +30,29 @@ def workspace_file_path(path: str, workspace_path: str | None) -> str:
     return os.path.abspath(path)
 
 
+def shell_assignments(text: str) -> dict[str, str]:
+    """
+    The ``NAME=value`` words that start each line of the shell file *text*
+    (after an ``export``), as written: quotes taken off, nothing expanded,
+    a ``;`` or ``&&`` a word of its own. The last one of a name wins.
+    """
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            continue
+        if words[:1] == ["export"]:
+            words = words[1:]
+        for word in words:
+            name, equals, value = word.partition("=")
+            if not (equals and name.isidentifier() and name.isascii()):
+                break
+            found[name] = value
+    return found
+
 def source_env_file(env_file_path: str,
                     base: dict[str, str] | None = None) -> dict[str, str]:
     """
