@@ -41,7 +41,7 @@ def mkstemp_in(directory: str, prefix: str = '',
 
 
 def write_files(files: dict[str, str], rootdir: str | None = None,
-                keep=()) -> None:
+                keep=(), missing_only: bool = False) -> None:
     """
     Write files to the filesystem. The files are specified as a dictionary
     where the keys are the file paths and the values are the file contents.
@@ -50,6 +50,8 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
     :param rootdir: Optional root directory where files will be created
     :param keep: keys of *files* never overwritten (the project's env file
         and ansible config), whatever their names
+    :param missing_only: write only the files that are not there, and name
+        in a warning each one that cannot be written instead of raising
     :return: None
     """
     for _fpath in files:
@@ -60,6 +62,8 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
 
         fpath = os.path.normpath(os.path.expanduser(fpath))
 
+        if missing_only and os.path.exists(fpath):
+            continue
         if _fpath in keep and os.path.exists(fpath):
             log.warning(f'{os.path.basename(fpath)} already exists, '
                         f'skipping: {fpath}')
@@ -68,7 +72,14 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
         log.info(f'provision file {fpath}')
 
         dirpath = os.path.dirname(fpath)
-        if not os.path.exists(dirpath):
-            os.makedirs(dirpath, exist_ok=True)
-        with open(fpath, 'w') as fobj:
-            fobj.write(files[_fpath])
+        try:
+            if not os.path.exists(dirpath):
+                os.makedirs(dirpath, exist_ok=True)
+            with open(fpath, 'w') as fobj:
+                fobj.write(files[_fpath])
+        except OSError as exc:
+            if not missing_only:
+                raise
+            # up restores what it can of what is missing, and goes on
+            log.warning(f'could not write the missing file {fpath}: '
+                        f'{exc.strerror or exc}')

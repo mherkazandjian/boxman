@@ -539,9 +539,11 @@ class WorkspaceMixin:
         return [workspace_file_path(path, workspace.get('path'))
                 for path in extra or []]
 
-    def provision_files(self) -> None:
+    def provision_files(self, missing_only: bool = False) -> None:
         """
-        Provision files specified in the cluster and workspace configuration.
+        Provision files specified in the cluster and workspace configuration;
+        with *missing_only*, only those that are not there, and no runtime
+        sentinel (up on a project already there).
         """
         # workspace-level files (e.g. env.sh) → written to workspace.path;
         # an env file or ansible config already there is kept, whatever its
@@ -551,23 +553,44 @@ class WorkspaceMixin:
         if workspace_path:
             if ws_files := workspace.get('files'):
                 write_files(ws_files, rootdir=workspace_path,
-                            keep=self._generated_keys()[:2])
-            self._write_runtime_sentinel(
-                os.path.abspath(os.path.expanduser(workspace_path)),
-                self._runtime_name,
-            )
+                            keep=self._generated_keys()[:2],
+                            missing_only=missing_only)
+            if not missing_only:
+                self._write_runtime_sentinel(
+                    os.path.abspath(os.path.expanduser(workspace_path)),
+                    self._runtime_name,
+                )
 
         # cluster-level files → written to cluster workdir
         clusters = self.config['clusters']
         for _cluster_name, cluster in clusters.items():
             if files := cluster.get('files'):
-                write_files(files, rootdir=cluster['workdir'])
+                write_files(files, rootdir=cluster['workdir'],
+                            missing_only=missing_only)
             wd = cluster.get('workdir')
-            if wd:
+            if wd and not missing_only:
                 self._write_runtime_sentinel(
                     os.path.abspath(os.path.expanduser(wd)),
                     self._runtime_name,
                 )
+
+    def write_missing_files(self) -> None:
+        """
+        ``up`` on a project already there: write each workspace and cluster
+        file (the env file, ``ansible.cfg``, the inventories, the declared
+        ``files:``) that is missing, and leave every one there as it is. Not
+        the key pair, which the VMs trust: one missing is named in a warning.
+        """
+        self.provision_files(missing_only=True)
+        ws_path = self.config.get('workspace', {}).get('path', '')
+        for key in sorted({os.path.join(
+                os.path.expanduser(ws_path or cluster['workdir']),
+                cluster.get('admin_key_name', 'id_ed25519_boxman'))
+                for cluster in self._vm_clusters.values()}):
+            if not os.path.exists(key):
+                self.logger.warning(
+                    f"the ssh key pair {key} is missing; the VMs trust the "
+                    f"one it replaced, restore it")
 
     def deprovision_files(self, scan=None) -> None:
         """

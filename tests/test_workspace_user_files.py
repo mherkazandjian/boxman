@@ -3,11 +3,12 @@ Workspace files and the user's own files, through ``main()``.
 
 The host is a fake whose domains and networks are kept in a file under a lock
 (the workers boxman forks share it): ``virt-clone`` and ``net-define`` add,
-``undefine`` and ``net-undefine`` remove, ``start`` runs a domain. Its
-``provision`` writes the workspace files and the networks, then stops at the
-VM, which it does not configure (exit 2); ``up`` on the running VM,
-``deprovision --cleanup`` and ``destroy`` run to their ends. Every file is a
-real one under ``tmp_path``, and an env file is really sourced by bash.
+``undefine`` and ``net-undefine`` remove, ``start`` runs a domain, and
+``ssh-keygen`` writes a key pair. ``provision`` and ``update`` run to their
+ends but for the ssh key copy into the VM, which the fake host does not answer
+(exit 2: "ssh key not added"); ``up``, ``deprovision --cleanup`` and
+``destroy`` run to their ends (exit 0). Every file is a real one under
+``tmp_path``, and an env file is really sourced by bash.
 """
 
 from __future__ import annotations
@@ -84,8 +85,17 @@ class Host:
 
     def _answer(self, argv, s):
         progs = [os.path.basename(a) for a in argv[:2]]
-        if "virt-clone" in progs and "--name" in argv:
-            s["domains"][argv[argv.index("--name") + 1]] = "shut off"
+        if progs[0] == "ssh-keygen" and "-f" in argv:
+            key = Path(argv[argv.index("-f") + 1])
+            key.write_text("a private key\n")
+            key.with_name(key.name + ".pub").write_text(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake boxman\n")
+            return None
+        if "virt-clone" in progs:
+            # its flags come as --name=<name>
+            name = next(a.split("=", 1)[1] for a in argv
+                        if a.startswith("--name="))
+            s["domains"][name] = "shut off"
             self.save(s)
             return None
         if progs[0] != "virsh":
@@ -254,7 +264,7 @@ class TestKeptByKey:
         env.write_text(MINE)
         cfg.write_text("[defaults]\nforks = 3\n")
 
-        assert project.cli("provision") == 2      # the fake host's VM
+        assert project.cli("provision") == 2      # the fake host's key copy
 
         assert env.read_text() == MINE
         assert cfg.read_text() == "[defaults]\nforks = 3\n"
@@ -294,11 +304,11 @@ def _errors(captured_logs) -> list[str]:
 
 
 #: verb -> (from a provisioned project with its VM running, its exit code
-#: on the fake host)
+#: on the fake host: 2 for the ssh key copy it does not answer)
 VERBS = {
     "provision": (False, 2),
     "up": (True, 0),
-    "update -y": (True, 2),           # the fake host's ssh key step
+    "update -y": (True, 2),
     "deprovision --cleanup": (True, 0),
     "destroy -y": (True, 0),
 }
@@ -430,3 +440,101 @@ def test_a_compose_only_project_keeps_it_on_destroy(project, captured_logs):
     assert _warnings(captured_logs)[-1] == (
         f"left {mine} in place: workspace.extra_env_files names it; the "
         f"directories on the way to it stay too")
+
+
+# ---------------------------------------------------------------------------
+# up on existing VMs writes the workspace files that are missing
+# ---------------------------------------------------------------------------
+
+class TestUpWritesWhatIsMissing:
+
+    def _files(self, project):
+        ws = project.ws
+        return {"env file": ws / "env.sh", "ansible.cfg": ws / "ansible.cfg",
+                "combined inventory": ws / "inventory" / "01-hosts.yml",
+                "cluster inventory": ws / "c1" / "inventory" / "01-hosts.yml",
+                "workspace files:": ws / "notes.txt",
+                "cluster files:": ws / "c1" / "extra.txt"}
+
+    @pytest.mark.parametrize("gone", [
+        ("env file", "combined inventory", "cluster files:"),
+        ("ansible.cfg", "cluster inventory", "workspace files:")],
+        ids=lambda gone: "+".join(gone))
+    def test_missing_ones_come_back_the_rest_untouched(
+            self, project, captured_logs, gone):
+        project.write("  files:\n    notes.txt: |\n      from conf\n")
+        project.provisioned()
+        files = self._files(project)
+        written = {name: path.read_text() for name, path in files.items()}
+        for name, path in files.items():
+            if name in gone:
+                path.unlink()
+            else:
+                path.write_text(MINE)
+        sentinel = project.ws / ".boxman-runtime"     # provision's, not up's
+        sentinel.unlink()
+        captured_logs.clear()
+
+        assert project.cli("up") == 0
+
+        for name, path in files.items():
+            assert path.read_text() == (written[name] if name in gone else MINE)
+        assert not [w for w in _warnings(captured_logs) if "exists" in w]
+        assert not sentinel.exists()
+
+    def test_a_missing_key_pair_is_named_not_made(self, project,
+                                                  captured_logs):
+        project.provisioned()
+        key = project.ws / "id_ed25519_boxman"
+        key.unlink()
+        captured_logs.clear()
+
+        assert project.cli("up") == 0
+
+        assert not key.exists()
+        assert [w for w in _warnings(captured_logs) if "key pair" in w] == [
+            f"the ssh key pair {key} is missing; the VMs trust the one it "
+            f"replaced, restore it"]
+
+    def test_one_it_cannot_write_is_named(self, project, captured_logs):
+        """A missing file that cannot be written (its folder is now a file)
+        is named; the other missing ones are written, and up goes on."""
+        folder = project.user / "envs"
+        env = folder / "my.env"
+        project.write(f"  env_file: {env}\n")
+        project.provisioned()
+        env.unlink()
+        folder.rmdir()
+        folder.write_text("not a folder\n")
+        inventory = project.ws / "inventory" / "01-hosts.yml"
+        inventory.unlink()
+        captured_logs.clear()
+
+        assert project.cli("up") == 0
+
+        assert inventory.is_file()
+        assert f"could not write the missing file {env}: Not a directory" \
+            in _warnings(captured_logs)
+
+    def test_a_stopped_vm_brought_up_too(self, project):
+        """Case 3's other branch: a VM that is not running."""
+        project.provisioned()
+        state = project.host.state()
+        state["domains"][DOMAIN] = "shut off"
+        project.host.save(state)
+        (project.ws / "env.sh").unlink()
+
+        assert project.cli("up") == 0
+
+        assert (project.ws / "env.sh").is_file()
+
+    def test_a_compose_only_project(self, project):
+        project.conf.write_text(COMPOSE.format(ws=project.ws))
+        assert project.cli("up") == 0
+        env = project.ws / "env.sh"
+        written = env.read_text()
+        env.unlink()
+
+        assert project.cli("up") == 0
+
+        assert env.read_text() == written

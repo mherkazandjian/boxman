@@ -291,6 +291,8 @@ class FlowsMixin:
                 self.cache.read_projects_cache()
                 project_name = config.get('project')
                 if project_name and project_name in (self.cache.projects or {}):
+                    # as on a VM project's Case 3 below
+                    self.write_missing_files()
                     # Shared bridges must exist before macvlan-attached
                     # containers come up: a host reboot drops the
                     # (non-persistent) Linux bridge, so recreate it on this
@@ -348,6 +350,9 @@ class FlowsMixin:
                 return
 
         # --- Case 3: All VMs exist → check states ---
+        # a workspace file deleted since provision comes back; one there,
+        # edited or not, is left as it is
+        self.write_missing_files()
         non_running = {
             name: state for name, state in vm_states.items()
             if state != 'running'
