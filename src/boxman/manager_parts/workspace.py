@@ -132,7 +132,13 @@ class WorkspaceMixin:
                  if not ev.get('ansible_connection')), '')
             inv_val = custom_inventory if custom_inventory else 'inventory'
             cfg_val = custom_ansible_config if custom_ansible_config else 'ansible.cfg'
+            # who sources it in their own shell: from where (run and ssh
+            # make the paths absolute themselves); a comment, so a kept file
+            # without it is not stale
+            ws_abs = os.path.abspath(os.path.expanduser(workspace_path or '.'))
             ws_files[env_sh_key] = (
+                f"# boxman: the relative paths below are under {ws_abs}: "
+                f"source this file there\n"
                 f"export INVENTORY={inv_val}\n"
                 f"export SSH_CONFIG=ssh_config\n"
                 f"export GATEWAYHOST={first_vm}\n"
@@ -225,8 +231,6 @@ class WorkspaceMixin:
                 "fact_caching = jsonfile\n"
                 f"fact_caching_connection = {workspace_path}/.ansible_facts\n"
                 "fact_caching_timeout = 86400\n"
-                "ansible_managed = Ansible managed: {file} modified on "
-                "%Y-%m-%d %H:%M:%S by {uid} on {host}\n"
                 "\n"
                 "[ssh_connection]\n"
                 "pipelining = True\n"

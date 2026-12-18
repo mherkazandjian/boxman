@@ -227,7 +227,13 @@ class ConfigMixin:
         verb) instead of "nothing defined". Only a *present* empty block is
         normalised; an absent key stays absent, so "no such block" keeps its
         meaning for the readers that test for it.
+
+        An empty ``workspace:`` is no workspace: it is taken out, so every
+        reader sees what it sees with the key absent (``workspace.get(...)``
+        on ``None`` was an ``AttributeError`` traceback at load).
         """
+        if 'workspace' in conf and conf['workspace'] is None:
+            del conf['workspace']
         if 'clusters' in conf and conf['clusters'] is None:
             conf['clusters'] = {}
         for cluster in (conf.get('clusters') or {}).values():

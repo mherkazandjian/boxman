@@ -93,6 +93,8 @@ class TestLoadWorkspaceEnv:
         assert result["INVENTORY"] == "my_inventory"
 
     def test_falls_back_to_workspace_files_env_sh(self, tmp_path):
+        """The workspace's env.sh is sourced, its relative path under
+        workspace.path, where boxman writes what it names."""
         env_file = tmp_path / "env.sh"
         env_file.write_text("export SSH_CONFIG=my_ssh_config\n")
         cluster = {"workdir": str(tmp_path)}
@@ -101,7 +103,7 @@ class TestLoadWorkspaceEnv:
             "files": {"env.sh": "export SSH_CONFIG=my_ssh_config\n"},
         }
         result = load_workspace_env(cluster, workspace_config=workspace)
-        assert result["SSH_CONFIG"] == "my_ssh_config"
+        assert result["SSH_CONFIG"] == str(tmp_path / "my_ssh_config")
 
     def test_explicit_overrides_take_precedence(self, tmp_path):
         env_file = tmp_path / "env.sh"
@@ -213,16 +215,15 @@ class TestLoadWorkspaceEnv:
         result = load_workspace_env(cluster, workspace)
         assert result["SSH_CONFIG"] == abs_cfg
 
-    def test_workspace_level_relative_ssh_config_stays_unresolved(self):
-        """A workspace-level (non-cluster) relative ssh_config is applied with
-        base=None and left as-is. The ssh_base workspace-root resolution only
-        kicks in for a *cluster* override; write_ssh_config never consumes a
-        workspace-level ssh_config, so there is nothing to anchor it to here."""
+    def test_workspace_level_relative_ssh_config_is_under_workspace_path(self):
+        """A workspace-level (non-cluster) relative ssh_config, the user's
+        override, is under workspace.path as every workspace key is
+        (workspace_file_path()), so a task run elsewhere finds it."""
         result = load_workspace_env(
             cluster_config={"workdir": "/some/workdir"},
             workspace_config={"path": "/ws", "ssh_config": "ssh_config"},
         )
-        assert result["SSH_CONFIG"] == "ssh_config"
+        assert result["SSH_CONFIG"] == "/ws/ssh_config"
 
 
 # ---------------------------------------------------------------------------

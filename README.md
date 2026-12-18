@@ -1100,7 +1100,10 @@ boxman update --restart
 Tasks are named shell commands defined in the `tasks:` section of `conf.yml`.
 They run inside the workspace environment (env vars from `env_file`, then from
 each of `workspace.extra_env_files`, your own, are loaded before execution),
-with the working directory set to `workspace.path`.
+with the working directory set to the task's `workdir:`, else
+`workspace.workdir`, else `workspace.path`. The env file's relative paths
+(`INVENTORY`, `SSH_CONFIG`, `ANSIBLE_CONFIG`) are handed to the task absolute,
+under `workspace.path`, so they hold from any of those.
 
 Placeholders like `{flags}` and `{tags}` are filled from CLI arguments:
 

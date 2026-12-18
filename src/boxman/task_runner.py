@@ -116,7 +116,9 @@ class TaskRunner:
     Args:
         config: The full project configuration (parsed conf.yml).
         cluster_name: Optional cluster name to scope the workspace env to.
-            If not given, uses the first cluster.
+            If not given, the whole project: a project of one cluster is
+            that cluster, and with several none is layered (the manager
+            refuses a run it cannot serve, ``_refuse_a_whole_project_run``).
     """
 
     def __init__(
@@ -135,11 +137,15 @@ class TaskRunner:
                 raise ConfigError(f"cluster '{cluster_name}' not found in config")
             self.cluster_name = cluster_name
         else:
-            self.cluster_name = next(iter(clusters)) if clusters else None
+            self.cluster_name = next(iter(clusters)) if len(clusters) == 1 else None
 
         self.cluster_config = (
             clusters.get(self.cluster_name, {}) if self.cluster_name else {}
         )
+
+        #: the ssh_config a run over the whole project falls back to when its
+        #: env file names none (the manager's _refuse_a_whole_project_run)
+        self.ssh_config_fallback: str | None = None
 
         # Lazily loaded
         self._env: dict[str, str] | None = None
@@ -154,7 +160,8 @@ class TaskRunner:
         """
         if self._env is None:
             self._workspace_vars = load_workspace_env(
-                self.cluster_config, self.workspace_config
+                self.cluster_config, self.workspace_config,
+                ssh_config_fallback=self.ssh_config_fallback,
             )
             self._env = os.environ.copy()
             self._env.update(self._workspace_vars)
