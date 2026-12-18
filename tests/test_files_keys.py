@@ -180,3 +180,22 @@ def test_no_workspace_path_and_only_boxmans_own_files(project,  # noqa: F811
 
     assert not any("workspace.files" in e for e in _errors(captured_logs))
     assert list(project.host.state()["domains"]) != []
+
+
+@pytest.mark.parametrize("files", [True, False])
+@pytest.mark.parametrize("verb", [["provision"], ["up"], ["update", "-y"]])
+def test_a_cluster_with_no_workdir(project, captured_logs, verb,  # noqa: F811
+                                   files):
+    """No workdir and no workspace.path: one line naming the cluster, not
+    a KeyError from wherever the workdir was first asked for."""
+    text = project.conf.read_text().replace(f"  path: {project.ws}\n", "")
+    text = text.replace(f"    workdir: {project.ws}/c1\n", "")
+    project.conf.write_text(text if files else text.replace(
+        "    files:\n" + EXTRA, ""))
+
+    assert project.cli(*verb) == 2
+
+    assert _errors(captured_logs) == [
+        "clusters.c1 has no workdir: set its workdir, or workspace.path for "
+        "one under it"]
+    assert project.shell.calls == []

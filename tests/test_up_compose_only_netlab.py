@@ -31,6 +31,8 @@ def _compose_only_manager(registered: bool = True) -> BoxmanManager:
         'clusters': {
             'containers': {
                 'provider': 'docker-compose',
+                # a cluster with no workdir is refused before up does anything
+                'workdir': '/nonexistent/lab-project/containers',
                 'boxes': {'node1': {'image': 'debian:12'}},
             },
         },

@@ -698,7 +698,8 @@ class TestConfigIsRefusedBeforeAnythingIsBuilt:
     reconciled by the time the old call site was reached.
     """
 
-    _BAD = {"project": "p", "clusters": {"c": {"vms": {
+    # each cluster has a workdir: one without is refused before these checks
+    _BAD = {"project": "p", "clusters": {"c": {"workdir": "/nonexistent/c", "vms": {
         "v": {"boot_order": ["cdrom", "hd"],
               "cdroms": [{"source": "/x.iso"}],
               "networks": [{"name": "n", "mac": "not-a-mac"}]}}}}}
@@ -745,7 +746,7 @@ class TestConfigIsRefusedBeforeAnythingIsBuilt:
 
     _ISO_VM = {"project": "p",
                "isos": {"live": {"uri": "https://example.com/live.iso"}},
-               "clusters": {"c": {"vms": {
+               "clusters": {"c": {"workdir": "/nonexistent/c", "vms": {
                    "v": {"boot_order": ["cdrom", "hd"], "cdroms": ["live"]}}}}}
 
     def test_provision_refuses_iso_boot_under_docker_before_anything(self):
@@ -802,7 +803,8 @@ class TestConfigIsRefusedBeforeAnythingIsBuilt:
     @staticmethod
     def _shaped(top: dict, cdroms, boot_order=("cdrom", "hd")) -> dict:
         vm = {"boot_order": list(boot_order), "cdroms": cdroms, "base_image": "t"}
-        return {"project": "p", **top, "clusters": {"c": {"vms": {"v": vm}}}}
+        return {"project": "p", **top,
+                "clusters": {"c": {"workdir": "/nonexistent/c", "vms": {"v": vm}}}}
 
     @pytest.mark.parametrize("shape", list(_BAD_SHAPES))
     @pytest.mark.parametrize("boot_order", [("cdrom", "hd"), ("hd",)])

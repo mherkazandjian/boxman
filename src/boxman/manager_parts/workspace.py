@@ -546,6 +546,21 @@ class WorkspaceMixin:
         return [workspace_file_path(path, workspace.get('path'))
                 for path in extra or []]
 
+    def validate_cluster_workdirs(self) -> None:
+        """
+        ``provision``'s, ``up``'s and ``update``'s first check, before
+        anything is made: every cluster has a ``workdir``, its own or one
+        under ``workspace.path``. One without ended in a ``KeyError``.
+
+        Raises:
+            ConfigError: naming the cluster.
+        """
+        for name, cluster in (self.config.get('clusters') or {}).items():
+            if not cluster.get('workdir'):
+                raise ConfigError(
+                    f"clusters.{name} has no workdir: set its workdir, or "
+                    f"workspace.path for one under it")
+
     def validate_files_keys(self) -> None:
         """
         ``provision``'s and ``up``'s check, before anything is made: each

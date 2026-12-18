@@ -2075,6 +2075,7 @@ class VMsMixin:
         # and its network reconciliation runs before the old validation point,
         # so a bad mac was reported only after the networks had changed
         # (#171 A3).
+        self.validate_cluster_workdirs()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
         self.validate_snapshot_dirs()
