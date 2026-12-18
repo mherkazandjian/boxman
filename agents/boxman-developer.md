@@ -771,6 +771,17 @@ python -m pytest tests
   folder only if it is empty and strictly inside the root it was given,
   resolved (`os.path.commonpath`, no symlink followed out). A generated file
   elsewhere goes, its folders stay: nothing records which folders boxman made.
+- **A `files:` key's path is `files_key_path()`'s** (`utils/env_loader.py`): the key
+  joined to its root as written, then `~` expanded. `write_files()`,
+  `_remove_files()` and every check ask it; do not join a key to its root
+  again. `validate_files_keys()`, in `provision`'s checks and at the start of
+  `up`, refuses a key the user wrote that starts with `~` or `$` or leads out
+  of its root. Boxman's own keys, absolute when `workspace:` says so, are
+  exempt by the key itself, and `_holds()` gives an override spelled
+  otherwise the generated key's spelling. A named key (`env_file`,
+  `inventory`, `ansible_config`, a cluster's `ssh_config`) goes by
+  `workspace_file_path()` instead, `~` expanded first, wherever it is
+  written, read or removed.
 - **The env file and the ansible config are kept once they exist**, by key:
   `write_files(keep=)` is given their `workspace.files` keys
   (`_generated_keys()`), whatever the file names. A stale kept env file

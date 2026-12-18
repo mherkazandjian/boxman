@@ -152,7 +152,8 @@ workspace:
   path: <dir>                 # written here; auto-defaults if absent. Cluster workdirs
                               # auto-derive as <workspace.path>/<cluster_name> unless
                               # cluster.workdir is set explicitly.
-  files:                      # env.sh MUST live here to be picked up
+  files:                      # env.sh MUST live here to be picked up. A key is a path
+                              # under path: no ~, $, or absolute path or .. out of it
     env.sh: |
       ...
     inventory/01-hosts.yml: |
@@ -213,7 +214,7 @@ clusters:
     admin_user: ...
     admin_pass: file://...           # also: ${env:VAR}, or a plain literal
     admin_key_name: id_ed25519
-    ssh_config: ssh_config
+    ssh_config: ssh_config           # under workspace.path (else workdir); ~ expanded
 
     networks:
       <network_name>:
@@ -491,6 +492,22 @@ read the generated `ssh_config`.
   `workspace.env_file:`, is where a file of yours goes.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
+- **A `files:` key is a path under its root**, `workspace.path` or the
+  cluster's `workdir`: `x`, `sub/x`, `a/../b`, or an absolute path inside
+  it. `provision` and `up` refuse, before anything is made (one line, exit
+  2), a key that starts with `~` or `$` (neither is expanded in a key), an
+  absolute path outside the root, or one with `..` out of it; and any
+  `workspace.files` key in a project with no `workspace.path`, which would be
+  written nowhere. A file that has to be elsewhere is one boxman names, by
+  its own key, where `~` is expanded: `workspace.env_file:`, `inventory:`,
+  `ansible_config:`, a cluster's `inventory:` or `ssh_config:`.
+  `deprovision` and `destroy` do not check: a project provisioned with such a
+  key by an earlier boxman is still torn down, and the file goes.
+- **A cluster needs a `workdir`**, its own or `<workspace.path>/<cluster>`.
+  With neither, `provision`, `up` and `update` refuse it by name.
+- **To replace a file boxman generates** (`env.sh`, `ansible.cfg`, an
+  inventory), give its key in `files:`, spelled any way that reaches the same
+  file (`./inventory/01-hosts.yml` too): yours is the one written.
 - **Several projects, one ansible run:** do not point their
   `workspace.env_file:` / `inventory:` / `ansible_config:` at one shared path.
   boxman writes those files, so the last project provisioned wins, and a
@@ -1574,6 +1591,27 @@ A `run`, `run --cmd` or bare `ssh` with no `--cluster` covers the whole
 project, and its clusters name different `ssh_config:` files, so no one
 file reaches every host. Name a cluster (`--cluster c2`), `ssh` to a VM by
 name, or give the clusters one `ssh_config:`.
+
+### `<owner>.files: '<key>' is not a path under <root> (<path>): a files: key is relative to it, with no ~, $ or .. out of it`
+
+`provision` or `up` stopped before doing anything: a `files:` key starts
+with `~` or `$`, which boxman does not expand in a key, or leads out of its
+root (`workspace.path`, or the cluster's `workdir`). Write the key as a path
+under that folder. A file that must live elsewhere is one boxman names
+itself (`workspace.env_file:`, `inventory:`, `ansible_config:`), where `~` is
+expanded; anything else, a task can copy into place.
+
+### `workspace.files: '<key>' needs workspace.path, the folder it is written under: set one`
+
+The project has `workspace.files` but no `workspace.path`, so the file would
+be written nowhere (and used to be, silently). Set `workspace.path`, or move
+the file to a cluster's `files:`.
+
+### `clusters.<name> has no workdir: set its workdir, or workspace.path for one under it`
+
+A cluster's disks, files and generated files go in its `workdir`, which
+defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
+and `update` stop here, before doing anything.
 
 ### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
 
