@@ -1204,3 +1204,40 @@ class TestAWholeProjectRunWithNoEnvFile:
 
         assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
         assert "ANSIBLE_SSH_ARGS" not in env
+
+
+def _with_an_empty_workspace_key(project) -> str:
+    """The conf, ``workspace:`` with nothing under it; returns the same
+    conf without the key."""
+    without = project.conf.read_text().replace(
+        f"workspace:\n  path: {project.ws}\n", "")
+    project.conf.write_text(without.replace("project:", "workspace:\nproject:", 1))
+    return without
+
+
+@pytest.mark.parametrize("argv", [["conf"], ["ps"], ["run", "--cmd", "true"]],
+                         ids=" ".join)
+def test_an_empty_workspace_key_is_no_workspace(project, captured_logs, argv):
+    """No traceback, and what the verb does with no ``workspace:`` at all."""
+    without = _with_an_empty_workspace_key(project)
+    results = []
+    for text in (None, without):
+        if text:
+            project.conf.write_text(text)
+        captured_logs.clear()
+        code = project.cli(*argv)
+        results.append((code, [r.getMessage() for r in captured_logs.records
+                               if r.levelno >= logging.WARNING]))
+
+    assert results[0] == results[1]
+
+
+def test_provision_with_an_empty_workspace_key(project, captured_logs):
+    _with_an_empty_workspace_key(project)
+
+    code = project.cli("provision")
+
+    assert code != 1                    # what a traceback ends in
+    assert not [r for r in captured_logs.records
+                if "AttributeError" in r.getMessage()]
+    assert project.host.state()["domains"]     # it got as far as the VMs
