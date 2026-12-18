@@ -556,7 +556,8 @@ class WorkspaceMixin:
         of the root, is refused. Boxman's own keys (:meth:`_generated_keys`,
         a cluster's inventory), absolute when they say so, are exempt, and
         so is the user's override of one: added by now, they are matched by
-        the key itself.
+        the key itself. A key with no root to go under (``workspace.files``
+        with no ``workspace.path``) was never written, and is refused too.
 
         Raises:
             ConfigError: naming the key, its root and the rule.
@@ -571,8 +572,12 @@ class WorkspaceMixin:
         for owner, where, root, files, own in places:
             top = os.path.abspath(os.path.expanduser(root or '.'))
             for key in files:
-                if key in own or not root:
+                if key in own:
                     continue
+                if not root:
+                    raise ConfigError(
+                        f"{owner}: {key!r} needs {where}, the folder it is "
+                        f"written under: set one")
                 path = os.path.abspath(files_key_path(str(key), root))
                 if (str(key).startswith(('~', '$')) or path == top
                         or os.path.commonpath([path, top]) != top):

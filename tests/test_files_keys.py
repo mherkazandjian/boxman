@@ -141,3 +141,42 @@ def test_teardown_with_a_refused_key(project, verb):  # noqa: F811
     assert not outside.exists()
     assert outside.parent.is_dir()
     assert project.host.state()["domains"] == {}
+
+
+def _no_workspace_path(proj):
+    proj.conf.write_text(proj.conf.read_text().replace(
+        f"  path: {proj.ws}\n", ""))
+
+
+@pytest.mark.parametrize("verb", ["provision", "up"])
+def test_workspace_files_with_no_workspace_path(project, captured_logs,  # noqa: F811
+                                                verb):
+    """Written nowhere, and said nowhere: refused."""
+    project.write("  files:\n    mine.txt: |\n      mine\n")
+    _no_workspace_path(project)
+    if verb == "up":
+        project.provisioned()
+        project.shell.calls.clear()
+        captured_logs.clear()
+
+    assert project.cli(verb) == 2
+
+    assert _errors(captured_logs) == [
+        "workspace.files: 'mine.txt' needs workspace.path, the folder it is "
+        "written under: set one"]
+    assert project.shell.calls == []
+
+
+def test_no_workspace_path_and_only_boxmans_own_files(project,  # noqa: F811
+                                                      captured_logs):
+    """The env file, ansible.cfg and inventory boxman adds are not the
+    user's: a project with no workspace.path goes on as before. Its
+    workspace: block has a key of its own, so it stays, and boxman's keys
+    are added to its files:."""
+    project.write("  extra_env_files: []\n")
+    _no_workspace_path(project)
+
+    project.cli("provision")
+
+    assert not any("workspace.files" in e for e in _errors(captured_logs))
+    assert list(project.host.state()["domains"]) != []
