@@ -231,8 +231,6 @@ class WorkspaceMixin:
                 "fact_caching = jsonfile\n"
                 f"fact_caching_connection = {workspace_path}/.ansible_facts\n"
                 "fact_caching_timeout = 86400\n"
-                "ansible_managed = Ansible managed: {file} modified on "
-                "%Y-%m-%d %H:%M:%S by {uid} on {host}\n"
                 "\n"
                 "[ssh_connection]\n"
                 "pipelining = True\n"

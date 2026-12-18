@@ -1241,3 +1241,17 @@ def test_provision_with_an_empty_workspace_key(project, captured_logs):
     assert not [r for r in captured_logs.records
                 if "AttributeError" in r.getMessage()]
     assert project.host.state()["domains"]     # it got as far as the VMs
+
+
+def test_the_ansible_cfg_sets_no_ansible_managed(project):
+    """``ansible_managed`` is deprecated in ansible-core 2.21
+    (DEFAULT_MANAGED_STR), and nothing boxman ships reads it; the rest of
+    the file is as it was."""
+    project.provisioned()
+
+    cfg = (project.ws / "ansible.cfg").read_text()
+
+    assert "ansible_managed" not in cfg
+    for line in ("forks = 10", "fact_caching = jsonfile",
+                 "pipelining = True", "[ssh_connection]"):
+        assert line in cfg.splitlines()
