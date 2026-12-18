@@ -70,6 +70,7 @@ class FlowsMixin:
         self.validate_guest_os_config()
         self.validate_answer_media()
         self.validate_netlab_config()
+        self.validate_files_keys()
         self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
@@ -276,6 +277,7 @@ class FlowsMixin:
         # never reaches them
         self.validate_snapshot_dirs()
         self.validate_netlab_config()
+        self.validate_files_keys()
         config = self.config
         expected_vms = self._get_project_vm_names()
 

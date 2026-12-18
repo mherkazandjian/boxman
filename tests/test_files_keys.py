@@ -1,0 +1,143 @@
+"""
+A ``files:`` key is a path under its root, ``workspace.path`` or the
+cluster's ``workdir``. ``provision`` and ``up`` refuse one that is not, in one
+line and before anything is made; boxman's own keys, and an override of one,
+are exempt; ``deprovision`` and ``destroy`` are unchanged. Through ``main()``,
+on the fake host of ``test_workspace_user_files.py``.
+"""
+import os
+
+import pytest
+
+from test_workspace_user_files import _errors, project  # noqa: F401 - a fixture
+
+RULE = "a files: key is relative to it, with no ~, $ or .. out of it"
+EXTRA = "      extra.txt: |\n        from conf\n"
+
+#: keys refused, as written (``{tmp}``: the test's directory)
+REFUSED = ["~/x", "~root/x", "~nosuchuser/x", "$HOME/x", "${env:HOME}/x",
+           "{tmp}/out/x", "../x", "a/../../x", '{{ env("HOME") }}/x']
+#: keys allowed, as written, and where each is (``{root}``: its root)
+ALLOWED = {"x": "{root}/x", "sub/x": "{root}/sub/x", "a/../b": "{root}/b",
+           "{root}/inside/x": "{root}/inside/x"}
+
+
+def _root(proj, where):
+    return proj.ws if where == "workspace" else proj.ws / "c1"
+
+
+def _with_key(proj, where, key, body="mine"):
+    """The conf, with *key* (``{tmp}``, ``{root}`` filled in) in *where*'s
+    ``files:``; the key as boxman reads it, rendered."""
+    key = (key.replace("{tmp}", str(proj.tmp))
+           .replace("{root}", str(_root(proj, where))))
+    if where == "workspace":
+        proj.write(f"  files:\n    '{key}': |\n      {body}\n")
+    else:
+        text = proj.conf.read_text()
+        proj.conf.write_text(
+            text.replace(EXTRA, f"      '{key}': |\n        {body}\n"))
+    return key.replace('{{ env("HOME") }}', os.environ["HOME"])
+
+
+def _refusal(proj, where, key):
+    owner = ("workspace.files", "workspace.path") if where == "workspace" else (
+        "clusters.c1.files", "the cluster's workdir")
+    return (f"{owner[0]}: {key!r} is not a path under {owner[1]} "
+            f"({_root(proj, where)}): {RULE}")
+
+
+def _target(proj, where, key):
+    """Where boxman before this check wrote *key*."""
+    return os.path.normpath(os.path.expanduser(
+        os.path.join(_root(proj, where), key)))
+
+
+@pytest.mark.parametrize("where", ["workspace", "cluster"])
+@pytest.mark.parametrize("key", REFUSED)
+class TestRefused:
+
+    def test_at_provision(self, project, captured_logs, where, key):  # noqa: F811
+        key = _with_key(project, where, key)
+
+        assert project.cli("provision") == 2
+
+        assert _errors(captured_logs) == [_refusal(project, where, key)]
+        assert project.shell.calls == []
+        assert not project.ws.exists()
+        assert not os.path.exists(_target(project, where, key))
+        assert project.host.state()["domains"] == {}
+
+    def test_at_up_on_a_project_there(
+            self, project, captured_logs, where, key):  # noqa: F811
+        project.provisioned()
+        os.remove(project.ws / "env.sh")
+        key = _with_key(project, where, key)
+        project.shell.calls.clear()
+        captured_logs.clear()
+
+        assert project.cli("up") == 2
+
+        assert _errors(captured_logs) == [_refusal(project, where, key)]
+        assert project.shell.calls == []
+        assert not (project.ws / "env.sh").exists()
+        assert not os.path.exists(_target(project, where, key))
+
+
+@pytest.mark.parametrize("where", ["workspace", "cluster"])
+@pytest.mark.parametrize("key", ALLOWED)
+def test_allowed_keys_are_written(project, where, key):  # noqa: F811
+    _with_key(project, where, key)
+
+    assert project.cli("provision") == 0
+
+    path = ALLOWED[key].replace("{root}", str(_root(project, where)))
+    with open(path) as f:
+        assert f.read() == "mine\n"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_an_absolute_workspace_inventory_and_its_override(project, override):  # noqa: F811
+    project.write(f"  inventory: {project.tmp}/inv\n" + (
+        f"  files:\n    '{project.tmp}/inv/01-hosts.yml': |\n      mine\n"
+        if override else ""))
+
+    assert project.cli("provision") == 0
+
+    text = (project.tmp / "inv" / "01-hosts.yml").read_text()
+    assert (text == "mine\n") if override else ("vm01" in text)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_a_cluster_inventory_out_of_its_workdir_and_its_override(
+        project, override):  # noqa: F811
+    text = project.conf.read_text().replace(
+        "    ssh_config: ssh_config\n",
+        "    ssh_config: ssh_config\n    inventory: ../shared\n")
+    if override:
+        text = text.replace(
+            EXTRA, "      '../shared/01-hosts.yml': |\n        mine\n")
+    project.conf.write_text(text)
+
+    assert project.cli("provision") == 0
+
+    text = (project.ws / "shared" / "01-hosts.yml").read_text()
+    assert (text == "mine\n") if override else ("vm01" in text)
+
+
+@pytest.mark.parametrize("verb", [["deprovision", "--cleanup"],
+                                  ["destroy", "-y"]])
+def test_teardown_with_a_refused_key(project, verb):  # noqa: F811
+    """A project an earlier boxman provisioned with a key outside its
+    workdir: the file it wrote there goes, as before."""
+    project.provisioned()
+    outside = project.tmp / "out" / "x"
+    _with_key(project, "cluster", str(outside))
+    outside.parent.mkdir()
+    outside.write_text("mine\n")
+
+    assert project.cli(*verb) == 0
+
+    assert not outside.exists()
+    assert outside.parent.is_dir()
+    assert project.host.state()["domains"] == {}

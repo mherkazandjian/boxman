@@ -546,6 +546,41 @@ class WorkspaceMixin:
         return [workspace_file_path(path, workspace.get('path'))
                 for path in extra or []]
 
+    def validate_files_keys(self) -> None:
+        """
+        ``provision``'s and ``up``'s check, before anything is made: each
+        ``files:`` key is a path under its root, ``workspace.path`` or the
+        cluster's ``workdir``
+        (:func:`~boxman.utils.env_loader.files_key_path`). A key starting
+        with ``~`` or ``$`` (expanded nowhere in a key), or out
+        of the root, is refused. Boxman's own keys (:meth:`_generated_keys`,
+        a cluster's inventory), absolute when they say so, are exempt, and
+        so is the user's override of one: added by now, they are matched by
+        the key itself.
+
+        Raises:
+            ConfigError: naming the key, its root and the rule.
+        """
+        workspace = self.config.get('workspace') or {}
+        places = [('workspace.files', 'workspace.path', workspace.get('path'),
+                   workspace.get('files') or {}, set(self._generated_keys()))]
+        places += [(f"clusters.{name}.files", "the cluster's workdir",
+                    c.get('workdir'), c.get('files') or {},
+                    {self._cluster_inventory_key(c)})
+                   for name, c in (self.config.get('clusters') or {}).items()]
+        for owner, where, root, files, own in places:
+            top = os.path.abspath(os.path.expanduser(root or '.'))
+            for key in files:
+                if key in own or not root:
+                    continue
+                path = os.path.abspath(files_key_path(str(key), root))
+                if (str(key).startswith(('~', '$')) or path == top
+                        or os.path.commonpath([path, top]) != top):
+                    raise ConfigError(
+                        f"{owner}: {key!r} is not a path under {where} "
+                        f"({top}): a files: key is relative to it, with no "
+                        f"~, $ or .. out of it")
+
     def validate_workspace_files(self) -> None:
         """
         ``provision``'s check, before anything is made: each workspace and
