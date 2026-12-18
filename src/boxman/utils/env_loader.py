@@ -150,6 +150,7 @@ def source_env_file(env_file_path: str,
 def load_workspace_env(
     cluster_config: dict,
     workspace_config: dict | None = None,
+    ssh_config_fallback: str | None = None,
 ) -> dict[str, str]:
     """
     Load environment variables for a workspace from the cluster and
@@ -194,6 +195,9 @@ def load_workspace_env(
     Args:
         cluster_config: A single cluster's configuration dict (from conf.yml).
         workspace_config: Optional ``workspace`` section from conf.yml.
+        ssh_config_fallback: The ssh_config of a run over the whole project,
+            used when nothing above names one (no env file): ``SSH_CONFIG``,
+            and ``ANSIBLE_SSH_ARGS``'s ``-F`` unless that is set.
 
     Returns:
         A merged dict of environment variables ready for task execution.
@@ -342,5 +346,12 @@ def load_workspace_env(
     _apply(workspace_config, os.path.expanduser(workspace_config["path"])
            if workspace_config.get("path") else None)
     _apply(cluster_config, workdir, ssh_base=ws_path or workdir)
+
+    # 4. The whole project's one ssh_config, when nothing above named one
+    seen = {**os.environ, **env_vars}
+    if ssh_config_fallback and not seen.get("SSH_CONFIG"):
+        env_vars["SSH_CONFIG"] = ssh_config_fallback
+        if not seen.get("ANSIBLE_SSH_ARGS"):
+            env_vars["ANSIBLE_SSH_ARGS"] = f"-F {shlex.quote(ssh_config_fallback)}"
 
     return env_vars

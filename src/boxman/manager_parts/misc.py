@@ -1,6 +1,7 @@
 """Inspection and ad-hoc execution handlers (ps, show-conf, run-task, ...) for BoxmanManager."""
 
 import json
+import os
 from typing import Any
 
 import yaml
@@ -140,7 +141,7 @@ class MiscMixin:
 
     ### end control vm functions ####
     ### task runner functions ####
-    def _refuse_a_whole_project_run(self, cluster: str | None) -> None:
+    def _refuse_a_whole_project_run(self, cluster: str | None) -> str | None:
         """
         A ``run`` or ``ssh`` with no cluster covers the whole project (the
         combined inventory, the workspace's ssh_config); with several
@@ -148,11 +149,16 @@ class MiscMixin:
         no ``workspace.path`` (so no inventory of the whole project), or the
         VM clusters write more than one ssh_config file.
 
+        Returns:
+            The whole project's one ssh_config file, absolute, for a run of
+            several clusters to fall back to when its env file names none;
+            None for one cluster, a cluster named, or no VM cluster.
+
         Raises:
             ConfigError: naming why, and ``--cluster``.
         """
         if cluster or len(self.config.get('clusters') or {}) < 2:
-            return
+            return None
         if not (self.config.get('workspace') or {}).get('path'):
             raise ConfigError(
                 "the project has no workspace.path, so there is no inventory "
@@ -165,6 +171,7 @@ class MiscMixin:
                 f"the project's clusters write {len(groups)} ssh_config files "
                 f"({files}), so a run over the whole project cannot reach "
                 f"every host: name one with --cluster")
+        return os.path.abspath(next(iter(groups))) if groups else None
 
     def _cluster_of_ssh_name(self, name: str) -> str | None:
         """The cluster of the VM ``ssh`` reaches as *name*, its alias or its
@@ -197,7 +204,8 @@ class MiscMixin:
                 print(f"  {task['name']:<{max_name}}  {desc}")
             return
 
-        self._refuse_a_whole_project_run(runner.cluster_name)
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
         extra_args = getattr(cli_args, "extra_args", None) or []
 
         if getattr(cli_args, "cmd", None):
@@ -492,7 +500,8 @@ class MiscMixin:
             cluster = cluster or self._cluster_of_ssh_name(vm_name)
 
         runner = TaskRunner(config=self.config, cluster_name=cluster)
-        self._refuse_a_whole_project_run(runner.cluster_name)
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
 
         exit_code = runner.ssh_to_host(vm_name)
 

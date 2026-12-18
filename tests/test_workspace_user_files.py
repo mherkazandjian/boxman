@@ -1160,3 +1160,47 @@ class TestAPlainRunCoversTheProject:
             [call] = [c for c in project.shell.calls if c.argv[:1] == ["ssh"]]
             assert call.argv == ["ssh", "-F", f"{project.ws}/{ssh_config}",
                                  "-t", vm]
+
+
+class TestAWholeProjectRunWithNoEnvFile:
+    """Its env.sh gone: the project's one ssh_config is the run's, as the
+    first cluster's ssh_config: key gave it before a run covered the whole
+    project; a value the user set wins; one cluster keeps its own tree."""
+
+    def test_falls_back_to_the_projects_ssh_config(self, project):
+        _two_clusters(project)
+        project.provisioned()
+        (project.ws / "env.sh").unlink()
+
+        env = project.task_env()
+        project.shell.calls.clear()
+        # a name no VM has as its alias: the whole project's ssh (no
+        # GATEWAYHOST without the env file, so a bare ssh names none)
+        assert project.cli("ssh", "vm01") == 0
+        [ssh] = [c for c in project.shell.calls if c.argv[:1] == ["ssh"]]
+
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert env["ANSIBLE_SSH_ARGS"] == f"-F {project.ws}/ssh_config"
+        assert ssh.argv[:3] == ["ssh", "-F", f"{project.ws}/ssh_config"]
+
+    def test_a_value_the_user_set_wins(self, project):
+        project.write("  extra_env_files: [mine.env]\n")
+        _two_clusters(project)
+        project.provisioned()
+        (project.ws / "env.sh").unlink()
+        (project.ws / "mine.env").write_text("export SSH_CONFIG=my_ssh\n")
+
+        env = project.task_env()
+
+        assert env["SSH_CONFIG"] == "my_ssh"
+        assert "ANSIBLE_SSH_ARGS" not in env
+
+    def test_one_cluster_unchanged(self, project):
+        """Its cluster's ssh_config: key, as before."""
+        project.provisioned()
+        (project.ws / "env.sh").unlink()
+
+        env = project.task_env()
+
+        assert env["SSH_CONFIG"] == f"{project.ws}/ssh_config"
+        assert "ANSIBLE_SSH_ARGS" not in env
