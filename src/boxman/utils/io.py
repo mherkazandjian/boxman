@@ -4,6 +4,7 @@ import secrets
 import tempfile
 
 from boxman import log
+from boxman.utils.env_loader import files_key_path
 
 
 def mkstemp_in(directory: str, prefix: str = '',
@@ -77,12 +78,7 @@ def write_files(files: dict[str, str], rootdir: str | None = None,
     """
     kept = []
     for _fpath in files:
-        if rootdir:
-            fpath = os.path.join(rootdir, _fpath)
-        else:
-            fpath = _fpath
-
-        fpath = os.path.normpath(os.path.expanduser(fpath))
+        fpath = files_key_path(_fpath, rootdir)
 
         if missing_only and os.path.exists(fpath):
             continue

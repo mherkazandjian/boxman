@@ -8,7 +8,11 @@ import os
 
 from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.utils.env_loader import shell_assignments, workspace_file_path
+from boxman.utils.env_loader import (
+    files_key_path,
+    shell_assignments,
+    workspace_file_path,
+)
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
 from boxman.utils.retained_tree import identity
@@ -238,9 +242,8 @@ class WorkspaceMixin:
                 "control_path = /tmp/ansible-ssh-%%h-%%p-%%r\n"
             )
 
-        # the user's own files are never one boxman writes (write_files()'s
-        # path for a files: key)
-        written = {os.path.abspath(os.path.expanduser(os.path.join(root, key)))
+        # the user's own files are never one boxman writes
+        written = {os.path.abspath(files_key_path(key, root))
                    for root, files in [(workspace_path, ws_files)] + [
                        (c.get('workdir', ''), c.get('files') or {})
                        for c in clusters.values()]
@@ -513,7 +516,7 @@ class WorkspaceMixin:
         combined inventory boxman generates: where ``env_file``,
         ``ansible_config`` and ``inventory`` say (:func:`workspace_file_path`,
         where ``ssh`` and ``run`` read ``env_file`` too; absolute, so
-        ``os.path.join(rootdir, key)`` in write_files() returns the key), else
+        :func:`~boxman.utils.env_loader.files_key_path` returns the key), else
         under ``workspace.path``.
         """
         workspace = self.config.get('workspace', {})
@@ -565,8 +568,7 @@ class WorkspaceMixin:
                    if c.get('workdir')]
         for root, files, cluster in places:
             for key in files:
-                path = os.path.normpath(os.path.expanduser(
-                    os.path.join(root, key)))
+                path = files_key_path(key, root)
                 if not (why := unwritable(path)):
                     continue
                 if cluster:
@@ -602,8 +604,8 @@ class WorkspaceMixin:
                         f"workspace.path: cannot write {exc.filename}: "
                         f"{exc.strerror or exc}") from exc
                 if env_key in kept:
-                    self._warn_if_stale(os.path.normpath(os.path.expanduser(
-                        os.path.join(workspace_path, env_key))),
+                    self._warn_if_stale(
+                        files_key_path(env_key, workspace_path),
                         ws_files[env_key])
             if not missing_only:
                 self._write_runtime_sentinel(
@@ -775,11 +777,7 @@ class WorkspaceMixin:
 
         candidate_dirs: set = set()
         for _fpath in files:
-            if rootdir:
-                fpath = os.path.join(rootdir, _fpath)
-            else:
-                fpath = _fpath
-            fpath = os.path.normpath(os.path.expanduser(fpath))
+            fpath = files_key_path(_fpath, rootdir)
             if scan is not None and WorkspaceMixin._spared(fpath, scan):
                 pass
             elif os.path.exists(fpath):
