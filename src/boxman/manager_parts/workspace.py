@@ -125,7 +125,7 @@ class WorkspaceMixin:
         # --- env.sh (workspace-level) --- GATEWAYHOST is the first libvirt VM
         # (the `boxman ssh` default target); a dc-only project leaves it empty
         # since containers are reached with `boxman exec`, not ssh.
-        if all_hosts and env_sh_key not in ws_files:
+        if all_hosts and not self._holds(ws_files, env_sh_key, workspace_path):
             # a libvirt VM is one Ansible reaches over ssh -- an empty extra-vars
             # dict used to be the tell, until VM rows started carrying their own
             # host-key options, so the connection plugin is asked instead.
@@ -156,7 +156,8 @@ class WorkspaceMixin:
         # it merges all clusters under all.hosts, an Ansible consumer that
         # iterates groups['all'] would see every cluster — which is why each
         # cluster also gets its own scoped inventory below.
-        if all_hosts and inventory_key not in ws_files:
+        if all_hosts and not self._holds(ws_files, inventory_key,
+                                         workspace_path):
             host_aliases = [(hk, alias_of[(c, n)]) for (c, n, hk, _ev) in all_hosts]
             cluster_groups: dict[str, list[str]] = {}
             host_extra: dict[str, dict] = {}
@@ -208,7 +209,7 @@ class WorkspaceMixin:
             cluster.setdefault('inventory', 'inventory')
 
             cluster_files = cluster.setdefault('files', {})
-            if cluster_inv_key in cluster_files:
+            if self._holds(cluster_files, cluster_inv_key, cluster['workdir']):
                 continue
             host_aliases = [
                 (hk, alias_of[(cluster_name, n)])
@@ -222,7 +223,7 @@ class WorkspaceMixin:
             )
 
         # --- ansible.cfg (workspace-level) ---
-        if ansible_cfg_key not in ws_files:
+        if not self._holds(ws_files, ansible_cfg_key, workspace_path):
             ws_files[ansible_cfg_key] = (
                 "[defaults]\n"
                 "poll_interval = 5\n"
@@ -509,6 +510,25 @@ class WorkspaceMixin:
             new_abs = os.path.abspath(os.path.expanduser(new_path))
             if new_abs != wd_abs:
                 tpl['workdir'] = new_abs
+
+    @staticmethod
+    def _holds(files: dict, key: str, root: str | None) -> bool:
+        """
+        Whether *files* has an entry for boxman's generated *key* already:
+        the key, or the user's override of it spelled otherwise
+        (``./inventory/01-hosts.yml``), matched by the path it resolves to
+        (:func:`~boxman.utils.env_loader.files_key_path`). That one takes
+        *key*'s spelling, so one file is written, the user's, and it is kept
+        and exempt as boxman's own key is.
+        """
+        if key in files:
+            return True
+        path = files_key_path(key, root)
+        for other in list(files):
+            if files_key_path(str(other), root) == path:
+                files[key] = files.pop(other)
+                return True
+        return False
 
     def _generated_keys(self) -> tuple[str, str, str]:
         """

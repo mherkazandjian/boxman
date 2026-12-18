@@ -217,3 +217,15 @@ def test_a_cluster_ssh_config_with_a_tilde(project):  # noqa: F811
     assert project.cli("deprovision", "--cleanup") == 0
     assert not os.path.exists(home_sc)
     assert os.path.isdir(os.environ["HOME"])
+
+
+@pytest.mark.parametrize("where", ["workspace", "cluster"])
+def test_an_override_spelled_otherwise(project, where):  # noqa: F811
+    """./inventory/01-hosts.yml is the file boxman generates: the user's
+    wins, as with the plain spelling, and boxman's is not written over it."""
+    _with_key(project, where, "./inventory/01-hosts.yml")
+
+    assert project.cli("provision") == 0
+
+    inventory = _root(project, where) / "inventory" / "01-hosts.yml"
+    assert inventory.read_text() == "mine\n"
