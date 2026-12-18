@@ -774,9 +774,9 @@ class WorkspaceMixin:
             self._remove_files(ssh_key_files, rootdir=base_path, scan=scan)
 
             # Remove generated ssh_config
-            ssh_config_name = cluster.get('ssh_config', 'ssh_config')
-            self._remove_files({ssh_config_name: ""}, rootdir=base_path,
-                               scan=scan)
+            ssh_config = workspace_file_path(
+                cluster.get('ssh_config', 'ssh_config'), base_path)
+            self._remove_files({ssh_config: ""}, rootdir=base_path, scan=scan)
 
             # Remove cluster workdir if empty
             cluster_workdir = os.path.expanduser(cluster.get('workdir', ''))

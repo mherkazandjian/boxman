@@ -199,3 +199,21 @@ def test_a_cluster_with_no_workdir(project, captured_logs, verb,  # noqa: F811
         "clusters.c1 has no workdir: set its workdir, or workspace.path for "
         "one under it"]
     assert project.shell.calls == []
+
+
+def test_a_cluster_ssh_config_with_a_tilde(project):  # noqa: F811
+    """A named key, written and removed where the env loader reads it:
+    ~ expanded, not a folder named ~ in the workspace."""
+    project.conf.write_text(project.conf.read_text().replace(
+        "    ssh_config: ssh_config\n", "    ssh_config: ~/sc\n"))
+    home_sc = os.path.join(os.environ["HOME"], "sc")
+
+    assert project.cli("provision") == 0
+
+    assert os.path.isfile(home_sc)
+    assert not (project.ws / "~").exists()
+    project.host.run_the_vm()
+    assert project.task_env()["SSH_CONFIG"] == home_sc
+    assert project.cli("deprovision", "--cleanup") == 0
+    assert not os.path.exists(home_sc)
+    assert os.path.isdir(os.environ["HOME"])
