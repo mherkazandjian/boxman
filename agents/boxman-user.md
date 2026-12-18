@@ -494,8 +494,8 @@ read the generated `ssh_config`.
   cluster-specific files but **not** picked up by the env loader.
 - **A `files:` key is a path under its root**, `workspace.path` or the
   cluster's `workdir`: `x`, `sub/x`, `a/../b`, or an absolute path inside
-  it. `provision` and `up` refuse, before anything is made (one line, exit
-  2), a key that starts with `~` or `$` (neither is expanded in a key), an
+  it. `provision`, `up` and `update` refuse, before anything is made (one
+  line, exit 2), a key that starts with `~` or `$` (neither is expanded in a key), an
   absolute path outside the root, or one with `..` out of it; and any
   `workspace.files` key in a project with no `workspace.path`, which would be
   written nowhere. A file that has to be elsewhere is one boxman names, by
@@ -1594,7 +1594,7 @@ name, or give the clusters one `ssh_config:`.
 
 ### `<owner>.files: '<key>' is not a path under <root> (<path>): a files: key is relative to it, with no ~, $ or .. out of it`
 
-`provision` or `up` stopped before doing anything: a `files:` key starts
+`provision`, `up` or `update` stopped before doing anything: a `files:` key starts
 with `~` or `$`, which boxman does not expand in a key, or leads out of its
 root (`workspace.path`, or the cluster's `workdir`). Write the key as a path
 under that folder. A file that must live elsewhere is one boxman names

@@ -583,9 +583,9 @@ class WorkspaceMixin:
 
     def validate_files_keys(self) -> None:
         """
-        ``provision``'s and ``up``'s check, before anything is made: each
-        ``files:`` key is a path under its root, ``workspace.path`` or the
-        cluster's ``workdir``
+        ``provision``'s, ``up``'s and ``update``'s check, before anything is
+        made: each ``files:`` key is a path under its root, ``workspace.path``
+        or the cluster's ``workdir``
         (:func:`~boxman.utils.env_loader.files_key_path`). A key starting
         with ``~`` or ``$`` (expanded nowhere in a key), or out
         of the root, is refused. Boxman's own keys (:meth:`_generated_keys`,

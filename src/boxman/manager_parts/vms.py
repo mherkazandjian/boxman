@@ -2076,6 +2076,9 @@ class VMsMixin:
         # so a bad mac was reported only after the networks had changed
         # (#171 A3).
         self.validate_cluster_workdirs()
+        # update writes no files:, but it makes the VMs a refused key's
+        # provision and up would not have
+        self.validate_files_keys()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
         self.validate_snapshot_dirs()

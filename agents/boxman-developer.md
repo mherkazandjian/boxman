@@ -774,8 +774,8 @@ python -m pytest tests
 - **A `files:` key's path is `files_key_path()`'s** (`utils/env_loader.py`): the key
   joined to its root as written, then `~` expanded. `write_files()`,
   `_remove_files()` and every check ask it; do not join a key to its root
-  again. `validate_files_keys()`, in `provision`'s checks and at the start of
-  `up`, refuses a key the user wrote that starts with `~` or `$` or leads out
+  again. `validate_files_keys()`, in `provision`'s and `update`'s checks and
+  at the start of `up`, refuses a key the user wrote that starts with `~` or `$` or leads out
   of its root. Boxman's own keys, absolute when `workspace:` says so, are
   exempt by the key itself, and `_holds()` gives an override spelled
   otherwise the generated key's spelling. A named key (`env_file`,

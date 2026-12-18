@@ -85,6 +85,32 @@ class TestRefused:
 
 
 @pytest.mark.parametrize("where", ["workspace", "cluster"])
+@pytest.mark.parametrize("key", REFUSED)
+def test_update_refuses_a_key_not_under_its_root(
+        project, captured_logs, where, key):  # noqa: F811
+    """update writes no files:, but it makes the VMs provision and up
+    would refuse to: no VM made, no command run."""
+    key = _with_key(project, where, key)
+
+    assert project.cli("update", "-y") == 2
+
+    assert _errors(captured_logs) == [_refusal(project, where, key)]
+    assert project.shell.calls == []
+    assert project.host.state()["domains"] == {}
+
+
+@pytest.mark.parametrize("where", ["workspace", "cluster"])
+@pytest.mark.parametrize("key", ALLOWED)
+def test_update_with_allowed_keys(project, where, key):  # noqa: F811
+    """Not refused: update makes the VM, as it did."""
+    _with_key(project, where, key)
+
+    assert project.cli("update", "-y") == 0
+
+    assert list(project.host.state()["domains"]) != []
+
+
+@pytest.mark.parametrize("where", ["workspace", "cluster"])
 @pytest.mark.parametrize("key", ALLOWED)
 def test_allowed_keys_are_written(project, where, key):  # noqa: F811
     _with_key(project, where, key)
@@ -148,7 +174,7 @@ def _no_workspace_path(proj):
         f"  path: {proj.ws}\n", ""))
 
 
-@pytest.mark.parametrize("verb", ["provision", "up"])
+@pytest.mark.parametrize("verb", ["provision", "up", "update"])
 def test_workspace_files_with_no_workspace_path(project, captured_logs,  # noqa: F811
                                                 verb):
     """Written nowhere, and said nowhere: refused."""
@@ -159,7 +185,7 @@ def test_workspace_files_with_no_workspace_path(project, captured_logs,  # noqa:
         project.shell.calls.clear()
         captured_logs.clear()
 
-    assert project.cli(verb) == 2
+    assert project.cli(*([verb, "-y"] if verb == "update" else [verb])) == 2
 
     assert _errors(captured_logs) == [
         "workspace.files: 'mine.txt' needs workspace.path, the folder it is "
