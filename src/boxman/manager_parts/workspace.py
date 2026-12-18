@@ -8,7 +8,11 @@ import os
 
 from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.utils.env_loader import shell_assignments, workspace_file_path
+from boxman.utils.env_loader import (
+    files_key_path,
+    shell_assignments,
+    workspace_file_path,
+)
 from boxman.utils.hostnames import ssh_alias
 from boxman.utils.io import write_files
 from boxman.utils.retained_tree import identity
@@ -121,7 +125,7 @@ class WorkspaceMixin:
         # --- env.sh (workspace-level) --- GATEWAYHOST is the first libvirt VM
         # (the `boxman ssh` default target); a dc-only project leaves it empty
         # since containers are reached with `boxman exec`, not ssh.
-        if all_hosts and env_sh_key not in ws_files:
+        if all_hosts and not self._holds(ws_files, env_sh_key, workspace_path):
             # a libvirt VM is one Ansible reaches over ssh -- an empty extra-vars
             # dict used to be the tell, until VM rows started carrying their own
             # host-key options, so the connection plugin is asked instead.
@@ -152,7 +156,8 @@ class WorkspaceMixin:
         # it merges all clusters under all.hosts, an Ansible consumer that
         # iterates groups['all'] would see every cluster — which is why each
         # cluster also gets its own scoped inventory below.
-        if all_hosts and inventory_key not in ws_files:
+        if all_hosts and not self._holds(ws_files, inventory_key,
+                                         workspace_path):
             host_aliases = [(hk, alias_of[(c, n)]) for (c, n, hk, _ev) in all_hosts]
             cluster_groups: dict[str, list[str]] = {}
             host_extra: dict[str, dict] = {}
@@ -204,7 +209,7 @@ class WorkspaceMixin:
             cluster.setdefault('inventory', 'inventory')
 
             cluster_files = cluster.setdefault('files', {})
-            if cluster_inv_key in cluster_files:
+            if self._holds(cluster_files, cluster_inv_key, cluster['workdir']):
                 continue
             host_aliases = [
                 (hk, alias_of[(cluster_name, n)])
@@ -218,7 +223,7 @@ class WorkspaceMixin:
             )
 
         # --- ansible.cfg (workspace-level) ---
-        if ansible_cfg_key not in ws_files:
+        if not self._holds(ws_files, ansible_cfg_key, workspace_path):
             ws_files[ansible_cfg_key] = (
                 "[defaults]\n"
                 "poll_interval = 5\n"
@@ -238,9 +243,8 @@ class WorkspaceMixin:
                 "control_path = /tmp/ansible-ssh-%%h-%%p-%%r\n"
             )
 
-        # the user's own files are never one boxman writes (write_files()'s
-        # path for a files: key)
-        written = {os.path.abspath(os.path.expanduser(os.path.join(root, key)))
+        # the user's own files are never one boxman writes
+        written = {os.path.abspath(files_key_path(key, root))
                    for root, files in [(workspace_path, ws_files)] + [
                        (c.get('workdir', ''), c.get('files') or {})
                        for c in clusters.values()]
@@ -507,13 +511,32 @@ class WorkspaceMixin:
             if new_abs != wd_abs:
                 tpl['workdir'] = new_abs
 
+    @staticmethod
+    def _holds(files: dict, key: str, root: str | None) -> bool:
+        """
+        Whether *files* has an entry for boxman's generated *key* already:
+        the key, or the user's override of it spelled otherwise
+        (``./inventory/01-hosts.yml``), matched by the path it resolves to
+        (:func:`~boxman.utils.env_loader.files_key_path`). That one takes
+        *key*'s spelling, so one file is written, the user's, and it is kept
+        and exempt as boxman's own key is.
+        """
+        if key in files:
+            return True
+        path = files_key_path(key, root)
+        for other in list(files):
+            if files_key_path(str(other), root) == path:
+                files[key] = files.pop(other)
+                return True
+        return False
+
     def _generated_keys(self) -> tuple[str, str, str]:
         """
         The ``workspace.files`` keys of the env file, ``ansible.cfg`` and the
         combined inventory boxman generates: where ``env_file``,
         ``ansible_config`` and ``inventory`` say (:func:`workspace_file_path`,
         where ``ssh`` and ``run`` read ``env_file`` too; absolute, so
-        ``os.path.join(rootdir, key)`` in write_files() returns the key), else
+        :func:`~boxman.utils.env_loader.files_key_path` returns the key), else
         under ``workspace.path``.
         """
         workspace = self.config.get('workspace', {})
@@ -543,6 +566,61 @@ class WorkspaceMixin:
         return [workspace_file_path(path, workspace.get('path'))
                 for path in extra or []]
 
+    def validate_cluster_workdirs(self) -> None:
+        """
+        ``provision``'s, ``up``'s and ``update``'s first check, before
+        anything is made: every cluster has a ``workdir``, its own or one
+        under ``workspace.path``. One without ended in a ``KeyError``.
+
+        Raises:
+            ConfigError: naming the cluster.
+        """
+        for name, cluster in (self.config.get('clusters') or {}).items():
+            if not cluster.get('workdir'):
+                raise ConfigError(
+                    f"clusters.{name} has no workdir: set its workdir, or "
+                    f"workspace.path for one under it")
+
+    def validate_files_keys(self) -> None:
+        """
+        ``provision``'s, ``up``'s and ``update``'s check, before anything is
+        made: each ``files:`` key is a path under its root, ``workspace.path``
+        or the cluster's ``workdir``
+        (:func:`~boxman.utils.env_loader.files_key_path`). A key starting
+        with ``~`` or ``$`` (expanded nowhere in a key), or out
+        of the root, is refused. Boxman's own keys (:meth:`_generated_keys`,
+        a cluster's inventory), absolute when they say so, are exempt, and
+        so is the user's override of one: added by now, they are matched by
+        the key itself. A key with no root to go under (``workspace.files``
+        with no ``workspace.path``) was never written, and is refused too.
+
+        Raises:
+            ConfigError: naming the key, its root and the rule.
+        """
+        workspace = self.config.get('workspace') or {}
+        places = [('workspace.files', 'workspace.path', workspace.get('path'),
+                   workspace.get('files') or {}, set(self._generated_keys()))]
+        places += [(f"clusters.{name}.files", "the cluster's workdir",
+                    c.get('workdir'), c.get('files') or {},
+                    {self._cluster_inventory_key(c)})
+                   for name, c in (self.config.get('clusters') or {}).items()]
+        for owner, where, root, files, own in places:
+            top = os.path.abspath(os.path.expanduser(root or '.'))
+            for key in files:
+                if key in own:
+                    continue
+                if not root:
+                    raise ConfigError(
+                        f"{owner}: {key!r} needs {where}, the folder it is "
+                        f"written under: set one")
+                path = os.path.abspath(files_key_path(str(key), root))
+                if (str(key).startswith(('~', '$')) or path == top
+                        or os.path.commonpath([path, top]) != top):
+                    raise ConfigError(
+                        f"{owner}: {key!r} is not a path under {where} "
+                        f"({top}): a files: key is relative to it, with no "
+                        f"~, $ or .. out of it")
+
     def validate_workspace_files(self) -> None:
         """
         ``provision``'s check, before anything is made: each workspace and
@@ -565,8 +643,7 @@ class WorkspaceMixin:
                    if c.get('workdir')]
         for root, files, cluster in places:
             for key in files:
-                path = os.path.normpath(os.path.expanduser(
-                    os.path.join(root, key)))
+                path = files_key_path(key, root)
                 if not (why := unwritable(path)):
                     continue
                 if cluster:
@@ -602,8 +679,8 @@ class WorkspaceMixin:
                         f"workspace.path: cannot write {exc.filename}: "
                         f"{exc.strerror or exc}") from exc
                 if env_key in kept:
-                    self._warn_if_stale(os.path.normpath(os.path.expanduser(
-                        os.path.join(workspace_path, env_key))),
+                    self._warn_if_stale(
+                        files_key_path(env_key, workspace_path),
                         ws_files[env_key])
             if not missing_only:
                 self._write_runtime_sentinel(
@@ -717,9 +794,9 @@ class WorkspaceMixin:
             self._remove_files(ssh_key_files, rootdir=base_path, scan=scan)
 
             # Remove generated ssh_config
-            ssh_config_name = cluster.get('ssh_config', 'ssh_config')
-            self._remove_files({ssh_config_name: ""}, rootdir=base_path,
-                               scan=scan)
+            ssh_config = workspace_file_path(
+                cluster.get('ssh_config', 'ssh_config'), base_path)
+            self._remove_files({ssh_config: ""}, rootdir=base_path, scan=scan)
 
             # Remove cluster workdir if empty
             cluster_workdir = os.path.expanduser(cluster.get('workdir', ''))
@@ -775,11 +852,7 @@ class WorkspaceMixin:
 
         candidate_dirs: set = set()
         for _fpath in files:
-            if rootdir:
-                fpath = os.path.join(rootdir, _fpath)
-            else:
-                fpath = _fpath
-            fpath = os.path.normpath(os.path.expanduser(fpath))
+            fpath = files_key_path(_fpath, rootdir)
             if scan is not None and WorkspaceMixin._spared(fpath, scan):
                 pass
             elif os.path.exists(fpath):

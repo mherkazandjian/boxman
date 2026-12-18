@@ -60,6 +60,7 @@ class FlowsMixin:
         # Config-only checks first: they need nothing built, and running them
         # here means a typo'd mac or an unresolvable network costs nothing --
         # no forced deprovision, no template build, no virt-install (#171 A3).
+        self.validate_cluster_workdirs()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
         self.validate_iso_runtime()
@@ -70,6 +71,7 @@ class FlowsMixin:
         self.validate_guest_os_config()
         self.validate_answer_media()
         self.validate_netlab_config()
+        self.validate_files_keys()
         self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
@@ -274,8 +276,10 @@ class FlowsMixin:
         """
         # provision makes these checks itself, but a project already there
         # never reaches them
+        self.validate_cluster_workdirs()
         self.validate_snapshot_dirs()
         self.validate_netlab_config()
+        self.validate_files_keys()
         config = self.config
         expected_vms = self._get_project_vm_names()
 

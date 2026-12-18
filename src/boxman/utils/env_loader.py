@@ -30,6 +30,18 @@ def workspace_file_path(path: str, workspace_path: str | None) -> str:
     return os.path.abspath(path)
 
 
+def files_key_path(key: str, rootdir: str | None = None) -> str:
+    """
+    Where a ``files:`` key is: joined to *rootdir* (``workspace.path`` or a
+    cluster's ``workdir``) as written, then ``~`` expanded, so only a ``~``
+    that starts *rootdir* is; with no *rootdir*, the key itself. Every reader
+    and writer of a key asks this, so all of them mean one file. A path
+    ``workspace:`` names is :func:`workspace_file_path`'s instead.
+    """
+    path = os.path.join(rootdir, key) if rootdir else key
+    return os.path.normpath(os.path.expanduser(path))
+
+
 def shell_assignments(text: str) -> dict[str, str]:
     """
     The ``NAME=value`` words that start each line of the shell file *text*

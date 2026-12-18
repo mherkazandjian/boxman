@@ -12,6 +12,7 @@ import time
 from collections import Counter
 
 from boxman.exceptions import SSHAccessError
+from boxman.utils.env_loader import workspace_file_path
 from boxman.utils.hostnames import hostname_or_key, ssh_alias
 from boxman.utils.references import resolve_reference
 from boxman.utils.shell import run
@@ -327,10 +328,8 @@ class SSHMixin:
 
                 # show connection using ssh_config if available
                 if 'ssh_config' in cluster:
-                    ssh_config = os.path.expanduser(os.path.join(
-                        base_path,
-                        cluster.get('ssh_config', 'ssh_config')
-                    ))
+                    ssh_config = workspace_file_path(
+                        cluster.get('ssh_config', 'ssh_config'), base_path)
                     self.logger.status(
                         f"    via config: ssh -F {shlex.quote(ssh_config)} "
                         f"{ssh_alias(cluster_name, vm_name, vm_info)}")
@@ -412,10 +411,9 @@ class SSHMixin:
         groups: dict[str, list[tuple[str, dict, str]]] = {}
         for cluster_name, cluster in self._vm_clusters.items():
             base_path = ws_path or cluster.get('workdir', '~')
-            ssh_config = os.path.expanduser(os.path.join(
-                base_path,
-                cluster.get('ssh_config', 'ssh_config')
-            ))
+            # a named key: ~ expanded, as the env loader reads it
+            ssh_config = workspace_file_path(
+                cluster.get('ssh_config', 'ssh_config'), base_path)
             groups.setdefault(ssh_config, []).append(
                 (cluster_name, cluster, base_path)
             )
@@ -1032,8 +1030,8 @@ class SSHMixin:
                     admin_user=admin_user,
                     admin_pass=admin_pass,
                     pub_key_path=admin_pub_key,
-                    ssh_conf_path=os.path.join(
-                        base_path, cluster.get('ssh_config', 'ssh_config'))
+                    ssh_conf_path=workspace_file_path(
+                        cluster.get('ssh_config', 'ssh_config'), base_path)
                 )
 
                 if success:
