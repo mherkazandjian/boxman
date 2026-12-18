@@ -843,7 +843,8 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   cluster. The `storage` verbs do not take it.
 - With no `--cluster`, `run`, `run --cmd` and `ssh` cover the whole project:
   the combined inventory and the workspace's `ssh_config` / `ansible.cfg`
-  (in a project of one cluster, that cluster's tree). They are refused, one
+  (in a project of one cluster, that cluster's tree; with no `env.sh`, the
+  project's one `ssh_config`). They are refused, one
   line, exit 2, nothing run, when that cannot reach every host: the project
   has no `workspace.path` (so no inventory of the whole project), or its VM
   clusters write more than one `ssh_config` file (clusters naming different
