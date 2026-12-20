@@ -148,6 +148,31 @@ def test_storage_df_prints_its_report(cli, tmp_path, monkeypatch, empty):
              "(no qcow2 disks found on host)" if empty else f"{VM}.qcow2")
 
 
+def test_storage_trim_dry_run_prints_what_it_would_do(cli, monkeypatch):
+    run, quiet = cli
+    monkeypatch.setattr(StorageManager, "is_running", lambda *a: True)
+    monkeypatch.setattr(StorageManager, "has_discard_unmap", lambda *a: True)
+    monkeypatch.setattr(StorageManager, "fstrim_guest", lambda *a: pytest.fail("trimmed"))
+    out = run("storage", "trim", "--dry-run")
+    _visible(out, quiet, f"[dry-run] would fstrim: {VM}")
+
+
+def test_storage_compact_dry_run_prints_what_it_would_do(cli, tmp_path, monkeypatch):
+    run, quiet = cli
+    (tmp_path / f"{VM}.qcow2").write_bytes(b"disk")
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
+    monkeypatch.setattr(StorageManager, "is_running", lambda *a: True)
+    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a: 0)
+    monkeypatch.setattr(StorageManager, "disk_info", lambda *a: {"actual-size": 1024})
+    monkeypatch.setattr(StorageManager, "disk_measure", lambda *a: {"required": 512})
+    for verb in ("shutdown_and_wait", "compact_disk", "start"):
+        monkeypatch.setattr(StorageManager, verb, lambda *a, _v=verb, **k: pytest.fail(_v))
+    out = run("storage", "compact", "--dry-run")
+    _visible(out, quiet, f"[dry-run] would shutdown {VM}",
+             f"[dry-run] {VM}: would compact {VM}.qcow2 method=auto allocated=1024 "
+             "estimated_after=512")
+
+
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])
 def test_snapshot_list_prints_vm_and_snapshots(cli, monkeypatch, empty):
     run, quiet = cli

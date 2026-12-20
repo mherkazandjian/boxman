@@ -1404,7 +1404,7 @@ class SnapshotsMixin:
                     f"(`virsh edit {full_vm_name}`) or recreate via "
                     f"`boxman destroy && boxman up`.")
             if getattr(cli_args, 'dry_run', False):
-                self.logger.info(f"[dry-run] would fstrim: {full_vm_name}")
+                self.logger.status(f"[dry-run] would fstrim: {full_vm_name}")
                 continue
             if not storage.fstrim_guest(full_vm_name):
                 trim_failed.append(full_vm_name)
@@ -1454,7 +1454,7 @@ class SnapshotsMixin:
                     f"was passed; skipping")
                 return
             if dry_run:
-                log.info(f"[dry-run] would shutdown {full_vm_name}")
+                log.status(f"[dry-run] would shutdown {full_vm_name}")
             else:
                 if not storage.shutdown_and_wait(full_vm_name):
                     raise SnapshotError(
@@ -1471,7 +1471,7 @@ class SnapshotsMixin:
                 if dry_run:
                     measure = storage.disk_measure(disk_path)
                     est = measure.get('required')
-                    log.info(
+                    log.status(
                         f"[dry-run] {full_vm_name}: would compact "
                         f"{os.path.basename(disk_path)} "
                         f"method={method} allocated={before} estimated_after={est}")
