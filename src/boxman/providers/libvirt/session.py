@@ -3175,7 +3175,7 @@ class LibVirtSession(SessionConfigMixin):
             list: The VM's snapshots, or ``None`` when they could not be
             read (an error says why; nothing claims it has none).
         """
-        self.logger.status(f"list the snapshots for the vm: {vm_name}")
+        self.logger.info(f"list the snapshots for the vm: {vm_name}")
         snapshot_mgr = SnapshotManager(self.provider_config)
         snapshots = snapshot_mgr.list_snapshots(vm_name, strict=True)
         if snapshots is None:

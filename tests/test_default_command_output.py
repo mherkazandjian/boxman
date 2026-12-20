@@ -179,8 +179,21 @@ def test_snapshot_list_prints_vm_and_snapshots(cli, monkeypatch, empty):
     monkeypatch.setattr(SnapshotManager, "list_snapshots", lambda *a, **k: [] if empty else [
         {"name": "s1", "description": "before update", "disk_only": True}])
     out = run("snapshot", "list")
-    _visible(out, quiet, VM,
+    _visible(out, quiet, "vm: node01 (cluster c1)",
              "(no snapshots)" if empty else "Snapshot: s1 - Description: before update (disk only)")
+
+
+def test_snapshot_list_names_each_vm_as_the_conf_does(cli, request, monkeypatch):
+    """A VM's block opens with its name in conf.yml and its cluster, as a
+    docker-compose cluster's does; the libvirt domain's name is for -v."""
+    run, quiet = cli
+    verbose = bool(set(request.node.callspec.params["cli"]) & {"-v", "-vv"})
+    monkeypatch.setattr(SnapshotManager, "list_snapshots", lambda *a, **k: [])
+    out = run("snapshot", "list")
+    _visible(out, quiet, "vm: node01 (cluster c1)\n", "  (no snapshots)\n")
+    if not quiet:
+        assert out.index("vm: node01 (cluster c1)") < out.index("(no snapshots)")
+    assert out.count(f"list the snapshots for the vm: {VM}") == (1 if verbose else 0)
 
 
 def test_snapshot_list_never_reports_an_unread_list_as_empty(cli, monkeypatch):

@@ -397,8 +397,11 @@ class SnapshotsMixin:
         self._update_sessions_with_runtime()
 
         unread = []
-        for full_vm_name, cluster_name, _vm_name, _workdir in (
+        for full_vm_name, cluster_name, vm_name, _workdir in (
                 self._select_vm_targets(cli_args)):
+            # the VM as conf.yml names it, as a docker-compose cluster's
+            # block below opens; the domain's name is in the session's -v line
+            self.logger.status(f"vm: {vm_name} (cluster {cluster_name})")
             listed = self.session_for_cluster(cluster_name).snapshot_list(
                 full_vm_name)
             if listed is None:
