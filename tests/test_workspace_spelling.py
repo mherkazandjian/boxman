@@ -941,3 +941,50 @@ def test_snapshot_prune_scans_the_old_workdir_too(tmp_path, monkeypatch,
                      str(tmp_path / "boxman.yml"), "snapshot", "prune",
                      "-y", "--min-age", "0"]) == 0
     assert not orphan.exists()
+
+
+def test_a_dotdot_in_a_name_under_the_workspace_is_folded_as_written(
+        tmp_path, monkeypatch, fake_shell):
+    """The 12-12 review's split one level down: ``workspace.path:
+    <r>/ws/vms``, a symlink to ``<r>/data/deep``, and a cluster whose
+    ``admin_key_name: ../shared_key`` and ``ssh_config:
+    ../shared_ssh_config``. The key pair was written by the name joined
+    raw, which the kernel resolves to ``<r>/data``, and the teardown folded
+    it to ``<r>/ws`` and found nothing: the pair stayed, unnamed.
+    ``ssh_config`` goes through workspace_file_path() since #356; the key
+    pair now does too, everywhere it is read."""
+    for name in CONF_VARS:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    monkeypatch.chdir(tmp_path)
+    root = Path(os.path.realpath(tmp_path))
+    (root / "data" / "deep").mkdir(parents=True)
+    (root / "ws").mkdir()
+    (root / "ws" / "vms").symlink_to(root / "data" / "deep",
+                                     target_is_directory=True)
+    host = Host(tmp_path / "host.json", root / "ws" / "shared_key")
+    fake_shell.on(when=lambda call: True, does=host.answer)
+    (tmp_path / "boxman.yml").write_text("runtime: local\n")
+    project = Project(tmp_path, host, fake_shell)
+    project.ws = root / "ws" / "vms"
+    project.write()
+    text = project.conf.read_text()
+    project.conf.write_text(
+        text.replace("admin_key_name: id_ed25519_boxman",
+                     "admin_key_name: ../shared_key")
+        .replace("ssh_config: ssh_config", "ssh_config: ../shared_ssh_config"))
+    folded = [root / "ws" / name for name in
+              ("shared_key", "shared_key.pub", "shared_ssh_config")]
+
+    project.cli("provision")
+
+    keygen = fake_shell.ran("ssh-keygen")
+    assert keygen.argv[keygen.argv.index("-f") + 1] == str(folded[0])
+    assert all(path.is_file() for path in folded)
+    assert sorted(os.listdir(root / "data")) == ["deep"]
+
+    assert project.cli("deprovision", "--cleanup") == 0
+
+    assert not any(path.exists() for path in folded)
+    assert sorted(os.listdir(root / "data")) == ["deep"]

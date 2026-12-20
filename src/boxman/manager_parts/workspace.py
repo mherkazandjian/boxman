@@ -176,7 +176,10 @@ class WorkspaceMixin:
                 os.path.join(path, self.RUNTIME_SENTINEL_FILENAME))
 
         for directory, name, old_dir, copied in self._split_files():
-            new, old = os.path.join(directory, name), os.path.join(old_dir, name)
+            # the old one as the kernel opened it; the new one where boxman
+            # now writes it
+            new = workspace_file_path(name, directory)
+            old = os.path.join(old_dir, name)
             if not copied or not (made_here(directory) or made_here(ws_path)):
                 continue
             try:
@@ -981,9 +984,9 @@ class WorkspaceMixin:
         """
         self.provision_files(missing_only=True)
         ws_path = self.config.get('workspace', {}).get('path', '')
-        for key in sorted({os.path.join(
-                os.path.expanduser(ws_path or cluster['workdir']),
-                cluster.get('admin_key_name', 'id_ed25519_boxman'))
+        for key in sorted({workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                ws_path or cluster['workdir'])
                 for cluster in self._vm_clusters.values()}):
             if not os.path.exists(key):
                 self.logger.warning(
@@ -1031,12 +1034,11 @@ class WorkspaceMixin:
                 self._remove_files(files, rootdir=cluster['workdir'],
                                    scan=scan)
 
-            # Remove generated SSH keys
-            admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
-            ssh_key_files = {
-                admin_key_name: "",
-                f"{admin_key_name}.pub": "",
-            }
+            # Remove generated SSH keys, where ssh-keygen was asked to
+            # write them (workspace_file_path(), as ssh_config below)
+            admin_key = workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'), base_path)
+            ssh_key_files = {admin_key: "", f"{admin_key}.pub": ""}
             self._remove_files(ssh_key_files, rootdir=base_path, scan=scan)
 
             # Remove generated ssh_config
