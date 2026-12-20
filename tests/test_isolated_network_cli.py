@@ -416,3 +416,67 @@ class TestTheVmABareBoxmanSshGoesTo:
         assert lab.boxman("up") == 0, lab.said(logging.ERROR)
 
         assert self._gatewayhost(lab) == "lab_dev-tx"
+
+
+#: a network of the host's that holds virbr0
+DEFAULT_ON_VIRBR0 = ("<network><name>default</name><forward mode='nat'/>"
+                     "<bridge name='virbr0' stp='on' delay='0'/>"
+                     "<ip address='192.168.122.1' netmask='255.255.255.0'/>"
+                     "</network>")
+TEST_BLOCK = "      test:\n        mode: isolated\n        bridge: { stp: 'off', delay: '0' }\n"
+OUTSIDE_BLOCK = "      outside:\n        mode: isolated\n        bridge: { stp: 'off', delay: '0' }\n"
+
+
+def _with(lab, *replacements: tuple[str, str]) -> None:
+    text = lab.conf.read_text()
+    for old, new in replacements:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    lab.conf.write_text(text)
+
+
+class TestANetworkAFirstUpCannotDefine:
+    """A first ``up`` defines the networks through ``define_networks()``,
+    which let a ``ValueError`` or a ``RuntimeError`` out of ``main()``: a
+    traceback and exit 1, where ``up`` on a project that is there says one
+    line and exits 2. Every mode: ``nat`` did the same."""
+
+    @pytest.mark.parametrize("mode", ["isolated", "nat"])
+    def test_a_bridge_stp_typo(self, lab, mode):
+        _with(lab, (TEST_BLOCK, f"      test:\n        mode: {mode}\n"
+                                "        bridge: { stp: enabled, delay: '0' }\n"))
+
+        assert lab.boxman("up") == 2
+
+        assert lab.said(logging.ERROR)[-1] == (
+            "network lab/test: bridge stp must be on or off, got 'enabled'")
+        assert lab.host.networks == {}
+        assert lab.host.domains == {}
+
+    def test_a_bridge_another_network_holds(self, lab):
+        lab.host.networks["default"] = DEFAULT_ON_VIRBR0
+        _with(lab, (TEST_BLOCK, "      test:\n        mode: isolated\n"
+                                "        bridge: { name: virbr0, stp: 'off' }\n"))
+
+        assert lab.boxman("up") == 2
+
+        assert lab.said(logging.ERROR)[-1] == (
+            "network lab/test could not be defined: bridge 'virbr0' is "
+            "already in use by another active network, cannot define network "
+            f"'{TEST}'")
+        assert sorted(lab.host.networks) == ["default"]
+        assert lab.host.domains == {}
+
+    def test_two_networks_pinned_to_one_bridge(self, lab):
+        _with(lab, (TEST_BLOCK, "      test:\n        mode: isolated\n"
+                                "        bridge: { name: l2lab0 }\n"),
+              (OUTSIDE_BLOCK, "      outside:\n        mode: isolated\n"
+                              "        bridge: { name: l2lab0 }\n"))
+
+        assert lab.boxman("up") == 2
+
+        assert lab.said(logging.ERROR)[-1] == (
+            f"network lab/outside could not be defined: found 1 conflicts "
+            f"for network {OUTSIDE} in project iso")
+        assert lab.host.domains == {}
+

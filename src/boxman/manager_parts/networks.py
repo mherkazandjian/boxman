@@ -25,6 +25,13 @@ class NetworksMixin:
         libvirt and the cache before the next network picks its bridge name,
         otherwise two concurrent processes can both select the same bridge index
         and the second net-define fails with "bridge name already in use".
+
+        A value the network cannot take (``Network`` raises ``ValueError``,
+        a ``bridge.stp`` typo) is a ``ConfigError``, and a definition the
+        host refuses (``RuntimeError``: a bridge another network holds, a
+        conflict with a network the cache has) a ``NetworkError``, as the
+        reconcile of a project that is there already reports them: one
+        line and exit 2, not a traceback.
         """
         for cluster_name, cluster in self._vm_clusters.items():
             for network_name, network_info in (cluster.get('networks') or {}).items():
@@ -33,11 +40,18 @@ class NetworksMixin:
                     cluster_name=cluster_name,
                     network_name=network_name
                 )
-                defined = self.session_for_cluster(cluster_name).define_network(
-                    name=_network_name,
-                    info=network_info,
-                    workdir=cluster['workdir']
-                )
+                label = f"{cluster_name}/{network_name}"
+                try:
+                    defined = self.session_for_cluster(cluster_name).define_network(
+                        name=_network_name,
+                        info=network_info,
+                        workdir=cluster['workdir']
+                    )
+                except ValueError as exc:
+                    raise ConfigError(f"network {label}: {exc}") from exc
+                except RuntimeError as exc:
+                    raise NetworkError(
+                        f"network {label} could not be defined: {exc}") from exc
                 if not defined:
                     # Dropping this status is how `provision` -- and therefore
                     # every project's *first* `up`, which routes through it --
