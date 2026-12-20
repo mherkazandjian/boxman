@@ -673,7 +673,8 @@ class FlowsMixin:
                 # Not "to <workdir>": the memory image belongs to libvirt
                 # now, under /var/lib/libvirt/qemu/save (#164 FB-3).
                 if state == 'paused':
-                    self.logger.info(
+                    # by default: it does not come back paused, as it was
+                    self.logger.status(
                         f"VM '{vm_name}' is paused; saving it, and the next "
                         f"'up' brings it back running")
                 self.logger.info(f"saving VM '{vm_name}' state...")

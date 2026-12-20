@@ -96,6 +96,19 @@ def test_down_reports_each_running_vm_it_brings_down(cli, monkeypatch, args, met
     _visible(out, quiet, f"VM '{VM}' {line}", "infrastructure is down")
 
 
+def test_down_says_a_paused_vm_comes_back_running(cli, monkeypatch):
+    """A paused VM is saved, and the next up brings it back running, not
+    paused: the one line of down that says what the user would not guess."""
+    run, quiet = cli
+    monkeypatch.setattr(BoxmanManager, "_get_vm_states", lambda self: {VM: "paused"})
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
+    monkeypatch.setattr(LibVirtSession, "save_vm", lambda *a: True)
+    out = run("down")
+    _visible(out, quiet,
+             f"VM '{VM}' is paused; saving it, and the next 'up' brings it back running",
+             f"VM '{VM}' state saved", "infrastructure is down")
+
+
 def _run_parallel_collecting(self, tasks, **kwargs):
     results, failures = {}, {}
     for name, target, args in tasks:
