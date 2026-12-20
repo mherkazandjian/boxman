@@ -846,6 +846,17 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   <network> is declared for docker-compose, which makes no libvirt network) but
   is still defined`). Remove it with `boxman up --prune-networks`; it is not
   made again.
+- **A network's config is checked before anything is made**, by `provision`
+  (so a first `up`), `up` on a project that is there, and `update`: one line
+  naming `<cluster>/<network>`, exit 2, nothing run, and on a first `up` no
+  cache entry and no template, so the `up` after the fix needs no `--force`.
+  Refused so: a value the network does not take (`bridge.stp` neither on nor
+  off, a `mode:` boxman has not, what `mode: bridge` rejects, a `dhcp.hosts`
+  reservation outside the network, a block that is no mapping), and two
+  networks of the project with one `bridge.name`, or one address. Two
+  `mode: bridge` networks may name one host bridge. What only the host can
+  answer is found when the network is defined: a bridge another network of
+  the host's, or of another project, holds.
 
 ---
 
@@ -1686,7 +1697,10 @@ snapshot chain. Nothing was changed. Remove or rename it, or set
 ### `cannot provision — existing VM(s)` / `project is already registered`
 
 Pass `--force` (deprovisions first) or `boxman destroy` then re-up. The check
-covers both live VMs and stale cache entries.
+covers both live VMs and stale cache entries. A first `up` that a network's
+config stopped registered nothing (*Reconciliation*): fix it and run `up`
+again. One that ended when libvirt refused to define a network (a bridge
+another network holds) left the project registered: fix it, then `up --force`.
 
 ### `partial infrastructure state: the following VM(s) are missing: …`
 
@@ -1724,8 +1738,17 @@ section *"Docker and libvirt fight over the same firewall table"* has the fix.
 
 ### `bridge '<name>' is already in use by another active network`
 
-Two networks want the same bridge. Pin distinct `bridge.name` values, or omit
-them and let boxman allocate free `virbrX` names.
+A network of the host's, or of another project, holds the bridge `bridge.name`
+pins (`virbr0` is often libvirt's `default`). Pin a name nothing holds, or omit
+it and let boxman allocate a free `virbrX`.
+
+### `network <cluster>/<network>: bridge <name> is network <cluster>/<other>'s too; each network needs its own`
+
+Two networks of the project pin one `bridge.name`, and libvirt makes one bridge
+per network. The same with `address <ip> … is network …'s too` for one
+`ip.address`; `(the default: it sets no ip.address)` says it is 192.168.254.1,
+what every network without one gets, so a project with two networks gives each
+an `ip.address`. Nothing was made.
 
 ### ISO-boot VM keeps booting the installer
 
