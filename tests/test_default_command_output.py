@@ -1,5 +1,6 @@
 """Requested reports reach the CLI at default verbosity, without duplication."""
 
+import io
 import logging
 import os
 import sys
@@ -345,6 +346,46 @@ def test_collapse_reports_nothing_to_collapse_without_dry_run(cli, tmp_path, mon
         out = run("snapshot", "collapse", "--to", "s1", "-y")
     _visible(out, quiet, f"collapse: nothing is built on 's1' on {vm.VM}; nothing to collapse")
     assert set(vm.snapshots) == {"s1"}
+
+
+def _collapsing(tmp_path, monkeypatch, *snapshots):
+    """A shut-off VM with *snapshots* taken in turn, the collapse routed
+    through it: the VM and the patches to run it under."""
+    snapshot_files = tmp_path / "snapshot-files"
+    snapshot_files.mkdir()
+    vm = _RevertingLibvirt(snapshot_files, state="shut off")
+    for name in snapshots:
+        vm.take(name)
+    sm = SnapshotManager({"use_sudo": False})
+    monkeypatch.setattr("boxman.providers.libvirt.snapshot.SnapshotManager", lambda *a: sm)
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
+    monkeypatch.setattr(BoxmanManager, "_select_vm_targets", lambda *a: [
+        (vm.VM, "c1", "node01", str(vm.workdir))])
+    return vm, _restoring(sm, vm)
+
+
+def test_collapse_reports_what_it_did(cli, tmp_path, monkeypatch):
+    run, quiet = cli
+    vm, (execute, shell) = _collapsing(tmp_path, monkeypatch, "s1", "s2")
+    monkeypatch.setattr(LibVirtSession, "memory_images_recorded", vm.recorded)
+    monkeypatch.setattr(StorageManager, "is_running", lambda *a: False)
+    with execute, shell:
+        out = run("snapshot", "collapse", "--to", "s1", "-y")
+    _visible(out, quiet, f"collapse ok: {vm.VM} — runs on 's1' now; every other snapshot kept")
+    assert set(vm.snapshots) == {"s1"}
+
+
+@pytest.mark.parametrize("answer,said", [
+    ("n\n", "Aborted."), ("", "No input available, aborted.")], ids=["no", "no-input"])
+def test_a_collapse_not_confirmed_says_so(cli, tmp_path, monkeypatch, answer, said):
+    """As every other prompt of boxman: printed, so -q keeps it too."""
+    run, _quiet = cli
+    vm, (execute, shell) = _collapsing(tmp_path, monkeypatch, "s1", "s2")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+    with execute, shell:
+        out = run("snapshot", "collapse", "--to", "s1")
+    assert out.count(said) == 1
+    assert set(vm.snapshots) == {"s1", "s2"}
 
 
 def test_down_says_so_when_there_is_nothing_to_bring_down(cli, tmp_path):

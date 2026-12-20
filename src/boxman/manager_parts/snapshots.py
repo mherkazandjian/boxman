@@ -1206,7 +1206,7 @@ class SnapshotsMixin:
             if snapshot_mgr.collapse_to(
                     full_vm_name, target, dry_run=False,
                     recorded_in_use=session.memory_images_recorded):
-                log.info(
+                log.status(
                     f"collapse ok: {full_vm_name} — runs on '{target}' now; "
                     f"every other snapshot kept")
             else:
@@ -1257,12 +1257,14 @@ class SnapshotsMixin:
                 f"on {len(targets)} vm(s). This is irreversible — run "
                 f"with --dry-run first if unsure, or pass --yes to skip "
                 f"this prompt.")
+            # printed, as every prompt's answer is: -q does not hide it
             try:
                 confirm = input("continue? [y/N]: ").strip().lower()
             except EOFError:
-                confirm = ''
+                print("No input available, aborted.")
+                return
             if confirm != 'y':
-                self.logger.info("aborted")
+                print("Aborted.")
                 return
 
         # each VM's chain is collapsed through its own cluster's provider
