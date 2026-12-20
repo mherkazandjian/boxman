@@ -714,19 +714,92 @@ class NetworksMixin:
         return bool((lease_range.get('start') and lease_range.get('end'))
                     or dhcp.get('hosts'))
 
-    def _dhcp_network_names(self) -> set[str]:
-        """The full names of the project's networks boxman runs DHCP on."""
+    def _network_names(self, which) -> set[str]:
+        """The full names of the project's networks whose config *which*
+        accepts, in the clusters whose networks are boxman's."""
         names = set()
         for cluster_name, cluster in self._vm_clusters.items():
             for network_name, network_info in (
                     cluster.get('networks') or {}).items():
-                if (self._hands_out_addresses(network_info)
-                        and self._has_networks(cluster_name)):
+                if which(network_info) and self._has_networks(cluster_name):
                     names.add(self.full_network_name(
                         project_config=self.config,
                         cluster_name=cluster_name,
                         network_name=network_name))
         return names
+
+    def _dhcp_network_names(self) -> set[str]:
+        """The full names of the project's networks boxman runs DHCP on."""
+        return self._network_names(self._hands_out_addresses)
+
+    def _isolated_network_names(self) -> set[str]:
+        """The full names of the project's ``mode: isolated`` networks: the
+        host has no address on any of them, so it reaches no guest there."""
+        return self._network_names(
+            lambda info: (info or {}).get('mode') == 'isolated')
+
+    def _adapter_network(self, cluster_name: str, adapter: dict | None,
+                         names: set[str]) -> str | None:
+        """
+        The full name of the network an adapter of a VM of *cluster_name*
+        is on, when it is one of *names*; None otherwise. A shared bridge or
+        another project's network (``is_global``) is none of the project's
+        networks.
+        """
+        source = (adapter or {}).get('network_source')
+        if not source:
+            return None
+        if source in names:
+            # resolved already: provisioning resolves an adapter in place
+            return source
+        if (adapter.get('is_global')
+                or shared_bridges.is_shared_bridge(
+                    source, (self.config or {}).get('shared_networks'))):
+            return None
+        try:
+            full_name = self.full_network_name(
+                project_config=self.config, cluster_name=cluster_name,
+                network_name=source)
+        except ValueError:
+            return None
+        return full_name if full_name in names else None
+
+    def _isolated_adapter_networks(self, cluster_name: str,
+                                   vm_info: dict[str, Any] | None
+                                   ) -> tuple[set[str], bool]:
+        """
+        The ``mode: isolated`` networks a VM has an adapter on, by full name,
+        and whether every one of its adapters is on one of them. Such a VM
+        has no adapter the host can reach: no lease, no ARP entry, no
+        address boxman could ssh to. A VM with no adapter is not one.
+        """
+        adapters = (vm_info or {}).get('network_adapters') or []
+        isolated = self._isolated_network_names() if adapters else set()
+        if not isolated:
+            return set(), False
+        on = [self._adapter_network(cluster_name, adapter, isolated)
+              for adapter in adapters]
+        return {name for name in on if name}, all(on)
+
+    def _no_route_from_the_host(self, cluster_name: str,
+                                vm_info: dict[str, Any] | None) -> bool:
+        """Whether every adapter of a VM is on a ``mode: isolated`` network
+        (:meth:`_isolated_adapter_networks`): boxman neither waits for its
+        address nor adds its key, and ``ssh_config`` has no entry for it."""
+        return self._isolated_adapter_networks(cluster_name, vm_info)[1]
+
+    def _vms_with_no_route_from_the_host(self) -> set[str]:
+        """The full names of the VMs :meth:`_no_route_from_the_host` holds
+        for."""
+        config = self.config or {}
+        if ('project' not in config or not config.get('clusters')
+                or not self._isolated_network_names()):
+            return set()
+        prefix = f'bprj__{config["project"]}__bprj'
+        return {f"{prefix}_{cluster_name}_{vm_name}"
+                for cluster_name, cluster in self._vm_clusters.items()
+                for vm_name, vm_info in (cluster.get('vms') or {}).items()
+                if self._no_route_from_the_host(cluster_name, vm_info)}
 
     def _ssh_network(self, cluster_name: str,
                      vm_info: dict[str, Any] | None) -> str | None:
@@ -739,24 +812,10 @@ class NetworksMixin:
         dhcp_networks = self._dhcp_network_names() if adapters else set()
         if not dhcp_networks:
             return None
-        shared = (self.config or {}).get('shared_networks')
         for adapter in adapters:
-            source = (adapter or {}).get('network_source')
-            if not source:
-                continue
-            if source in dhcp_networks:
-                # resolved already: provisioning resolves an adapter in place
-                return source
-            if (adapter.get('is_global')
-                    or shared_bridges.is_shared_bridge(source, shared)):
-                continue
-            try:
-                full_name = self.full_network_name(
-                    project_config=self.config, cluster_name=cluster_name,
-                    network_name=source)
-            except ValueError:
-                continue
-            if full_name in dhcp_networks:
+            full_name = self._adapter_network(cluster_name, adapter,
+                                              dhcp_networks)
+            if full_name is not None:
                 return full_name
         return None
 
@@ -777,12 +836,16 @@ class NetworksMixin:
         reported" then gave ssh an address the host cannot reach.
 
         Any other VM is reached at the first address the session reports,
-        as before.
+        as before. A VM whose every adapter is on a ``mode: isolated``
+        network has none: whatever address its guest agent reports, the host
+        has no route to it (:meth:`_no_route_from_the_host`).
 
         Args:
             reported: what the session's ``get_vm_ip_addresses`` gave for
                 the VM, when the caller has asked already.
         """
+        if self._no_route_from_the_host(cluster_name, vm_info):
+            return None
         session = self.session_for_cluster(cluster_name)
         network = self._ssh_network(cluster_name, vm_info)
         if network is not None:
@@ -834,9 +897,21 @@ class NetworksMixin:
         still running is not asked again, even if a reboot hides it for a
         while.
 
+        A VM whose every adapter is on a ``mode: isolated`` network is not
+        waited for at all: the host has no route to it, so no address it
+        could get would end the wait (:meth:`_no_route_from_the_host`).
+
         Returns:
             True if they all got one and none stopped.
         """
+        no_route = self._vms_with_no_route_from_the_host()
+        if no_route & set(vm_names):
+            self.logger.info(
+                f"not waiting for the IP addresses of "
+                f"{', '.join(sorted(no_route & set(vm_names)))}: every "
+                f"adapter of theirs is on a mode: isolated network, which "
+                f"the host has no address on")
+            vm_names = [name for name in vm_names if name not in no_route]
         if not vm_names:
             return True
 

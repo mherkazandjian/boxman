@@ -1,0 +1,353 @@
+"""
+The address-free ``mode: isolated`` network, through ``main()``.
+
+Such a network has no host address, so the host has no route to a guest that
+sits only there: no lease, no ARP entry, no address ssh could use. boxman
+knows that from the config. It waited for such a VM all the same (600 s on a
+first ``up``), then counted its missing ssh key as a failure, so a first
+``up`` and every ``update`` of a cluster with an ``admin_pass`` ended in
+exit 2, and a static address the guest agent reported for the isolated NIC
+went into ``ssh_config`` and had the key copy retried there.
+
+The host here is a fake, answering every command boxman runs; workers run in
+this process, in order, so it sees every one. ``time.sleep`` is recorded,
+not slept: the waits below are what boxman asked for.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import re
+from pathlib import Path
+
+import pytest
+
+from boxman.manager import BoxmanManager
+from conftest import _run_cli, domain_listing
+from fakes.shell import Answer
+
+pytestmark = pytest.mark.unit
+
+TEMPLATE = "lab-base"
+PRJ = "bprj__iso__bprj"
+TX, RX, GW = f"{PRJ}_lab_tx", f"{PRJ}_lab_rx", f"{PRJ}_lab_gw"
+TEST = f"{PRJ}__clstr__lab__clstr__test"
+OUTSIDE = f"{PRJ}__clstr__lab__clstr__outside"
+MGMT = f"{PRJ}__clstr__lab__clstr__mgmt"
+#: the host's own subnet, on mgmt: the only addresses it reaches
+REACHABLE = "192.168.77."
+DEFINITION = "<domain type='kvm'><name>t</name><devices></devices></domain>\n"
+
+#: the review's example: tx and rx on two address-free segments
+CONF = """\
+project: iso
+workspace:
+  path: {ws}
+provider:
+  libvirt:
+    use_sudo: false
+clusters:
+  lab:
+    workdir: {ws}/lab
+    base_image: lab-base
+    admin_user: admin
+{admin_pass}    admin_key_name: id_ed25519_boxman
+    ssh_config: ssh_config
+    networks:
+      test:
+        mode: isolated
+        bridge: {{ stp: 'off', delay: '0' }}
+      outside:
+        mode: isolated
+        bridge: {{ stp: 'off', delay: '0' }}
+{more_networks}    vms:
+      tx:
+        hostname: dev-tx
+        network_adapters:
+          - {{ name: test, network_source: test, mac: '52:54:00:00:00:01' }}
+      rx:
+        hostname: dev-rx
+        network_adapters:
+          - {{ name: test, network_source: test, mac: '52:54:00:00:00:02' }}
+          - {{ name: outside, network_source: outside, mac: '52:54:00:00:00:03' }}
+{gw}"""
+#: a nat network the host has an address on; with ``ip.dhcp`` or a static plan
+NAT_DHCP = """\
+      mgmt:
+        mode: nat
+        ip:
+          address: 192.168.77.1
+          netmask: 255.255.255.0
+          dhcp:
+            range: {start: 192.168.77.2, end: 192.168.77.254}
+"""
+NAT_STATIC = """\
+      mgmt:
+        mode: nat
+        ip:
+          address: 192.168.77.1
+          netmask: 255.255.255.0
+"""
+#: a VM with an adapter on the isolated test segment first, then on mgmt
+GW_VM = """\
+      gw:
+        hostname: dev-gw
+        network_adapters:
+          - { name: test, network_source: test, mac: '52:54:00:00:00:09' }
+          - { name: mgmt, network_source: mgmt, mac: '52:54:00:00:00:0a' }
+"""
+#: each VM's NICs as domiflist lists them: (source network, mac)
+NICS = {
+    TX: [(TEST, "52:54:00:00:00:01")],
+    RX: [(TEST, "52:54:00:00:00:02"), (OUTSIDE, "52:54:00:00:00:03")],
+    GW: [(TEST, "52:54:00:00:00:09"), (MGMT, "52:54:00:00:00:0a")],
+}
+
+
+def _in_process(self, tasks, op_label="parallel task", max_workers=None,
+                on_result=None):
+    """``_run_parallel``'s contract, in this process and in order."""
+    results, failures = {}, {}
+    for label, target, args in tasks:
+        try:
+            results[label] = target(*args)
+        except Exception as exc:
+            failures[label] = f"{type(exc).__name__}: {exc}"
+            self.logger.error(f"{op_label} failed for {label}: {failures[label]}")
+            continue
+        if on_result is not None:
+            on_result(label, results[label])
+    return results, failures
+
+
+class Host:
+    """The fake host: its domains and their states, its networks, and what
+    ``domifaddr`` reports for each domain from each source."""
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        self.domains: dict[str, str] = {}
+        self.networks: dict[str, str] = {}
+        #: domain -> source -> [(interface, mac, address)]
+        self.addresses: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+        #: the ``user@address`` each ssh-copy-id was run for
+        self.copied: list[str] = []
+
+    def answer(self, call):
+        argv = call.argv
+        prog = os.path.basename(argv[0])
+        if prog == "ssh-keygen" and "-f" in argv:
+            key = Path(argv[argv.index("-f") + 1])
+            key.write_text("a private key\n")
+            key.with_name(key.name + ".pub").write_text("ssh-ed25519 AAAA boxman\n")
+            return None
+        if prog == "sshpass" and "ssh-copy-id" in argv:
+            self.copied.append(argv[-1])
+            if argv[-1].split("@")[-1].startswith(REACHABLE):
+                return None
+            return Answer(stderr="ssh: connect to host: No route to host\n",
+                          code=1)
+        if prog == "ssh" and argv[-1] == "hostname":
+            return "a-guest\n"
+        if prog == "virt-clone":
+            name = next(a.split("=", 1)[1] for a in argv if a.startswith("--name="))
+            self.domains[name] = "shut off"
+            return None
+        if prog == "virsh":
+            return self.virsh(argv)
+        return None
+
+    def virsh(self, argv):
+        words = [w for w in argv[1:] if w != "-c" and not w.startswith("qemu:")]
+        sub = next((w for w in words if not w.startswith("-")), "")
+        rest = words[words.index(sub) + 1:] if sub else []
+        name = next((w for w in rest if not w.startswith("-")), "")
+        if sub == "list" and "--with-managed-save" in rest:
+            return ""
+        if sub == "list":
+            listed = {TEMPLATE: "shut off", **self.domains}
+            names = sorted(listed)
+            if "--all" not in rest:
+                names = [n for n in names if listed[n] == "running"]
+            if "--name" in rest or "--uuid" in rest:
+                return domain_listing(tuple(rest), *names)
+            return "".join(f"{line}\n" for line in
+                           [" Id   Name   State", "-" * 22]
+                           + [f" -    {n}   {listed[n]}" for n in names])
+        if sub.startswith("net-"):
+            return self.net(sub, rest, name)
+        if name == TEMPLATE:
+            return {"domstate": "shut off\n", "dumpxml": DEFINITION}.get(sub)
+        if name not in self.domains:
+            return None
+        if sub == "domstate":
+            return self.domains[name] + "\n"
+        if sub == "start":
+            self.domains[name] = "running"
+        elif sub in ("destroy", "shutdown"):
+            self.domains[name] = "shut off"
+        elif sub == "dumpxml":
+            return DEFINITION
+        elif sub == "domiflist":
+            return (" Interface   Type      Source   Model    MAC\n" + "-" * 50 + "\n"
+                    + "".join(f" vnet{i}   network   {source}   virtio   {mac}\n"
+                              for i, (source, mac) in enumerate(NICS.get(name, ())))
+                    + "\n")
+        elif sub == "domifaddr":
+            source = next(w.split("=", 1)[1] for w in rest
+                          if w.startswith("--source="))
+            rows = (self.addresses.get(name, {}).get(source, [])
+                    if self.domains[name] == "running" else [])
+            return (" Name       MAC address          Protocol     Address\n"
+                    + "-" * 60 + "\n"
+                    + "".join(f" {iface:<10} {mac:<20} ipv4         {address}/24\n"
+                              for iface, mac, address in rows))
+        return None
+
+    def net(self, sub, rest, name):
+        if sub == "net-define":
+            xml = Path(name).read_text()
+            self.networks[re.search(r"<name>([^<]+)</name>", xml)[1]] = xml
+            return None
+        if sub == "net-list":
+            return "".join(f"{n}\n" for n in sorted(self.networks))
+        if name not in self.networks:
+            return Answer(stderr=f"error: no network '{name}'", code=1)
+        if sub == "net-dumpxml":
+            return self.networks[name]
+        if sub == "net-info":
+            return (f"Name: {name}\nActive: yes\nPersistent: yes\n"
+                    f"Autostart: yes\nBridge: virbr0\n")
+        if sub == "net-undefine":
+            del self.networks[name]
+        return None
+
+
+class Lab:
+    """The project, its host, and boxman run on it through ``main()``."""
+
+    def __init__(self, tmp_path: Path, fake_shell, captured_logs) -> None:
+        self.tmp, self.logs = tmp_path, captured_logs
+        self.ws = tmp_path / "ws"
+        self.host = Host(self.ws)
+        self.conf = tmp_path / "conf.yml"
+        (tmp_path / "boxman.yml").write_text("runtime: local\n")
+        fake_shell.on(when=lambda call: True, does=self.host.answer)
+        self.slept: list[float] = []
+        self.write()
+
+    def write(self, admin_pass: bool = True, more_networks: str = "",
+              gw: str = "") -> None:
+        self.conf.write_text(CONF.format(
+            ws=self.ws, more_networks=more_networks, gw=gw,
+            admin_pass="    admin_pass: secret\n" if admin_pass else ""))
+
+    def boxman(self, *argv: str) -> int:
+        self.logs.clear()
+        self.slept.clear()
+        return _run_cli(["--boxman-conf", str(self.tmp / "boxman.yml"),
+                         "--conf", str(self.conf), *argv])
+
+    def said(self, level: int) -> list[str]:
+        return [r.getMessage() for r in self.logs.records if r.levelno == level]
+
+    @property
+    def ssh_config(self) -> str:
+        return (self.ws / "ssh_config").read_text()
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch, fake_shell, captured_logs) -> Lab:
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _in_process)
+    monkeypatch.setattr("boxman.manager_parts.vms.Queue", queue.Queue)
+    monkeypatch.chdir(tmp_path)
+    made = Lab(tmp_path, fake_shell, captured_logs)
+    monkeypatch.setattr("time.sleep", made.slept.append)
+    return made
+
+
+STATUS = 25
+#: what connect_info says of tx and of rx, in place of their ssh lines
+NO_ROUTE = ("  connect via ssh: not from this host, every adapter is on a "
+            "mode: isolated network, which the host has no address on")
+#: tx's network as it is live before a recreate makes it isolated
+TEST_AS_NAT = (f"<network><name>{TEST}</name><forward mode='nat'/>"
+               "<bridge name='virbr5' stp='off' delay='0'/>"
+               "<mac address='52:54:00:0a:0b:0c'/>"
+               "<ip address='192.168.100.1' netmask='255.255.255.0'/></network>")
+
+
+def _about_addresses(lines: list[str]) -> list[str]:
+    return [line for line in lines if "ip address" in line.lower()]
+
+
+class TestAVmTheHostHasNoRouteTo:
+    """tx and rx: every adapter of theirs is on an isolated network. No
+    address of theirs is waited for, no key is added, ``ssh_config`` has no
+    entry for them, and connect_info says why, once each."""
+
+    @pytest.mark.parametrize("admin_pass", [True, False],
+                             ids=["admin-pass", "no-admin-pass"])
+    def test_a_first_up_does_not_wait_for_them_or_fail_on_them(
+            self, lab, admin_pass):
+        lab.write(admin_pass=admin_pass)
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert lab.slept == []
+        assert lab.host.copied == []
+        assert lab.ssh_config == ""
+        assert _about_addresses(lab.said(logging.WARNING)) == []
+        assert lab.said(STATUS).count(NO_ROUTE) == 2
+
+    @pytest.mark.parametrize("state", ["running", "shut off"])
+    def test_up_on_a_project_that_is_there_does_not_wait_or_warn(
+            self, lab, state):
+        lab.host.domains = {TX: state, RX: state}
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert lab.host.domains == {TX: "running", RX: "running"}
+        assert lab.slept == []
+        assert _about_addresses(lab.said(logging.WARNING)) == []
+        assert lab.said(STATUS).count(NO_ROUTE) == 2
+
+    def test_update_with_nothing_to_change_exits_0_every_time(self, lab):
+        lab.host.domains = {TX: "running", RX: "running"}
+
+        for _ in range(2):
+            assert lab.boxman("update", "-y") == 0, lab.said(logging.ERROR)
+
+        assert lab.host.copied == []
+        assert lab.said(STATUS).count(NO_ROUTE) == 2
+
+    def test_a_recreate_that_makes_their_network_isolated_does_not_wait(
+            self, lab):
+        lab.host.domains = {TX: "running", RX: "running"}
+        lab.host.networks[TEST] = TEST_AS_NAT
+
+        assert lab.boxman("up", "--recreate-networks", "-y") == 0, \
+            lab.said(logging.ERROR)
+
+        assert "<forward" not in lab.host.networks[TEST]
+        assert lab.slept == []
+
+    @pytest.mark.parametrize("verb", [("up",), ("update", "-y")],
+                             ids=["up", "update"])
+    def test_an_address_their_guest_agent_reports_is_not_used(
+            self, lab, verb):
+        """A static address on an isolated NIC, which only the agent
+        reports: the host has no route to it, so it is neither written to
+        ``ssh_config`` nor given the key."""
+        lab.host.addresses = {
+            TX: {"agent": [("eth0", "52:54:00:00:00:01", "10.9.9.2")]},
+            RX: {"agent": [("eth0", "52:54:00:00:00:02", "10.9.9.3")]}}
+        if verb[0] == "update":
+            lab.host.domains = {TX: "running", RX: "running"}
+
+        assert lab.boxman(*verb) == 0, lab.said(logging.ERROR)
+
+        assert "10.9.9." not in lab.ssh_config
+        assert lab.host.copied == []
