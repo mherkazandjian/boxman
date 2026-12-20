@@ -1,6 +1,7 @@
 """Requested reports reach the CLI at default verbosity, without duplication."""
 
 import logging
+import os
 import sys
 from unittest.mock import MagicMock
 
@@ -189,6 +190,37 @@ def test_compose_snapshot_list_prints_its_report(cli, monkeypatch, empty):
              "(no snapshots)" if empty else "s1  created=2026-01-01  before update")
     if not empty and not quiet:
         assert out.count("web: example:s1") == 1
+
+
+COMPOSE_PROJECT = (
+    "version: '2.0'\nproject: demo\nclusters:\n  web:\n"
+    "    provider: docker-compose\n    workdir: {workdir}\n"
+    "    boxes:\n      app:\n        image: debian:12\n")
+
+
+@pytest.mark.parametrize("record,mode,cause", [
+    ('{"s1": {"created": "2026', 0o644, "Unterminated string"),
+    ("[]", 0o644, "it holds a list, not a mapping of snapshots"),
+    pytest.param("{}", 0o000, "Permission denied", marks=pytest.mark.skipif(
+        os.geteuid() == 0, reason="root reads a file of mode 0000")),
+], ids=["truncated", "a-list", "unreadable"])
+def test_a_compose_record_that_cannot_be_read_is_an_error(cli, tmp_path, record, mode, cause):
+    """The real docker-compose session reads the cluster's record: one it
+    cannot read is not a cluster with no snapshots."""
+    run, quiet = cli
+    workdir = tmp_path / "web"
+    workdir.mkdir()
+    record_path = workdir / "snapshots.json"
+    record_path.write_text(record)
+    record_path.chmod(mode)
+    (tmp_path / "conf.yml").write_text(COMPOSE_PROJECT.format(workdir=workdir))
+    out = run("snapshot", "list", expected_exit=2)
+    assert "(no snapshots)" not in out
+    assert out.count(f"[web] could not read {record_path}: ") == 1
+    assert cause in out
+    assert "could not list the snapshots of web (see the errors above)" in out
+    if not quiet:
+        assert out.count("cluster: web (docker-compose)") == 1
 
 
 @pytest.mark.parametrize("noop", [False, True], ids=["plan", "nothing-to-collapse"])

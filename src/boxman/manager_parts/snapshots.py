@@ -405,8 +405,12 @@ class SnapshotsMixin:
                 unread.append(full_vm_name)
         # docker-compose clusters (docker commit-backed, D3)
         for cname, cluster in self._select_dc_clusters(cli_args):
-            snaps = self.session_for_cluster(cname).snapshot_list_cluster(cname, cluster)
             self.logger.status(f"cluster: {cname} (docker-compose)")
+            snaps = self.session_for_cluster(cname).snapshot_list_cluster(cname, cluster)
+            if snaps is None:
+                # its record could not be read: not a cluster with none
+                unread.append(cname)
+                continue
             if not snaps:
                 self.logger.status("  (no snapshots)")
             for name in sorted(snaps, key=lambda k: snaps[k].get('created', '')):

@@ -368,9 +368,11 @@ class DockerComposeSession(SessionConfigMixin):
 
     def snapshot_list_cluster(
         self, cluster_name: str, cluster_cfg: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Recorded snapshots for the cluster (name → metadata)."""
-        return self._read_snapshots(cluster_name, cluster_cfg)
+    ) -> dict[str, Any] | None:
+        """Recorded snapshots for the cluster (name → metadata), or ``None``
+        when the record is there and cannot be read (an error says why): a
+        report must not take it for a cluster with none."""
+        return self._read_snapshots(cluster_name, cluster_cfg, strict=True)
 
     def snapshot_delete_cluster(
         self, cluster_name: str, cluster_cfg: dict[str, Any], snapshot_name: str
@@ -553,19 +555,34 @@ class DockerComposeSession(SessionConfigMixin):
             self._workdir(cluster_cfg, cluster_name), "snapshots.json")
 
     def _read_snapshots(
-        self, cluster_name: str, cluster_cfg: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, cluster_name: str, cluster_cfg: dict[str, Any],
+        strict: bool = False,
+    ) -> dict[str, Any] | None:
+        """The cluster's record of its snapshots; ``{}`` when there is none.
+        A record that cannot be read is ``{}`` too, with a warning, unless
+        *strict*: then ``None``, with an error naming the cause."""
         path = self._snapshot_meta_path(cluster_name, cluster_cfg)
         if not os.path.isfile(path):
             return {}
         try:
             with open(path) as fobj:
                 data = json.load(fobj)
-            return data if isinstance(data, dict) else {}
         except (OSError, ValueError) as exc:
+            if strict:
+                self.logger.error(
+                    f"[{cluster_name}] could not read {path}: {exc}")
+                return None
             self.logger.warning(
                 f"[{cluster_name}] could not read {path}: {exc}")
             return {}
+        if isinstance(data, dict):
+            return data
+        if strict:
+            self.logger.error(
+                f"[{cluster_name}] could not read {path}: it holds a "
+                f"{type(data).__name__}, not a mapping of snapshots")
+            return None
+        return {}
 
     def _save_snapshots(
         self, cluster_name: str, cluster_cfg: dict[str, Any], meta: dict[str, Any]
