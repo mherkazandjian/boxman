@@ -2171,18 +2171,27 @@ class SnapshotManager:
         :meth:`_parse_snapshot_xml` (``description`` / ``parent`` /
         ``creation_time``, when present) plus the raw ``xml`` (``None``
         when the dumpxml failed, so callers can skip those entries).
-        Empty too when ``snapshot-list`` fails: see
-        :meth:`_read_snapshot_graph` to tell the two apart.
+
+        Raises:
+            SnapshotError: ``snapshot-list`` failed, naming the VM and what
+                virsh said: a list that could not be read is not an empty
+                one.
         """
-        return self._read_snapshot_graph(vm_name) or {}
+        why: list[str] = []
+        graph = self._read_snapshot_graph(vm_name, why)
+        if graph is None:
+            raise SnapshotError(
+                f"could not list the snapshots of vm {vm_name}: {why[0]}")
+        return graph
 
     def _read_snapshot_graph(self, vm_name: str,
                              why: list[str] | None = None
                              ) -> dict[str, dict] | None:
         """
-        :meth:`_snapshot_graph`, but ``None`` when ``snapshot-list`` itself
-        fails, with its error appended to *why* when given -- so a report
-        never says a VM has no snapshots when that was not established.
+        :meth:`_snapshot_graph`, but ``None`` where it raises, with virsh's
+        error appended to *why* when given, for a caller that says why
+        itself and goes on. Only the lenient :meth:`list_snapshots`
+        (``storage compress-snapshots``) takes it for no snapshots.
         An entry whose dumpxml failed carries what virsh said as ``error``.
         """
         list_result = self.virsh.execute(
@@ -2226,11 +2235,7 @@ class SnapshotManager:
                 virsh said: a list that could not be read is not an empty
                 one.
         """
-        why: list[str] = []
-        parsed = self._read_snapshot_graph(vm_name, why)
-        if parsed is None:
-            raise SnapshotError(
-                f"could not list the snapshots of vm {vm_name}: {why[0]}")
+        parsed = self._snapshot_graph(vm_name)
         if not parsed:
             return []
         names = list(parsed)
@@ -2400,6 +2405,10 @@ class SnapshotManager:
         """
         Return a mapping of snapshot_name -> set of overlay file paths
         for every external snapshot on *vm_name*.
+
+        Raises:
+            SnapshotError: the snapshot list could not be read
+                (:meth:`_snapshot_graph`).
         """
         overlays: dict[str, list[str]] = {}
         for snap, info in self._snapshot_graph(vm_name).items():
@@ -2447,10 +2456,10 @@ class SnapshotManager:
         chain order — refusing on any gap rather than skipping it.
 
         The permissive helpers behind the display verbs skip whatever they
-        cannot read: :meth:`_snapshot_graph` returns ``{}`` when the list
-        command fails and records ``xml=None`` for a dumpxml that failed,
-        and :meth:`_get_snapshot_overlay_files` then ``continue``s past
-        those entries and past XML that will not parse. That is the right
+        cannot read: :meth:`_snapshot_graph` records ``xml=None`` for a
+        dumpxml that failed, and :meth:`_get_snapshot_overlay_files` then
+        ``continue``s past those entries and past XML that will not parse
+        (a list that cannot be read raises). That is the right
         shape for drawing a table and the wrong one for deciding what a
         revert is about to delete: a snapshot missing from the inventory
         is a snapshot whose overlay nothing backs up, and

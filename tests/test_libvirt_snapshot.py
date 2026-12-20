@@ -483,17 +483,28 @@ class TestListSnapshots:
         with patch.object(sm.virsh, "execute", return_value=_result(ok=False)):
             assert sm.list_snapshots("vm01") == []
 
-    def test_the_other_readers_still_see_a_failed_list_as_empty(
+    def test_the_lenient_list_still_sees_a_failed_list_as_empty(
             self, sm: SnapshotManager, fake_shell):
-        """The lenient graph, its overlay files and ``storage
-        compress-snapshots`` read a failed list as an empty one; what
-        tells the two apart is strict on purpose: the report's list, and
-        the tree a collapse or a delete decides from
-        (``TestSnapshotTree``)."""
+        """``storage compress-snapshots`` reads a failed list as an empty
+        one, and so compresses nothing; every other reader tells the two
+        apart: the report's list, the graph (below), and the tree a
+        collapse or a delete decides from (``TestSnapshotTree``)."""
         fake_shell.on("virsh", "snapshot-list", code=1)
-        assert sm._snapshot_graph("vm01") == {}
-        assert sm._get_snapshot_overlay_files("vm01") == {}
         assert sm.list_snapshots("vm01") == []
+
+    @pytest.mark.parametrize("stderr,said", [
+        ("error: failed to get domain 'vm01'\n", "error: failed to get domain 'vm01'"),
+        ("", "virsh snapshot-list failed"),
+    ], ids=["virsh-says-why", "virsh-says-nothing"])
+    def test_the_graph_of_a_list_virsh_could_not_give_is_an_error(
+            self, sm: SnapshotManager, fake_shell, stderr, said):
+        """Not ``{}``, a VM with no snapshots: for ``snapshot log``, and
+        the overlay files read from it."""
+        fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr)
+        for reader in (sm._snapshot_graph, sm._get_snapshot_overlay_files):
+            with pytest.raises(SnapshotError) as exc:
+                reader("vm01")
+            assert str(exc.value) == f"could not list the snapshots of vm vm01: {said}"
 
     def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
             self, sm: SnapshotManager, fake_shell):
