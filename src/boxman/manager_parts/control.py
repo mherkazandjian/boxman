@@ -2,6 +2,17 @@
 
 from boxman.exceptions import ProvisionError
 
+#: Said once by ``control start`` when it is given ``--restore``. The option
+#: exists only to apply an external save file from a boxman older than the
+#: managed saves ``control save`` and ``down`` have written since 2026-09-09.
+RESTORE_IS_DEPRECATED = (
+    "'boxman control start --restore' is deprecated: the option, and the "
+    "external save file it applies (a <workdir>/<vm>.save written by boxman "
+    "before 2026-09-09), will be removed in the release after the next one. "
+    "Use 'boxman control save' or 'boxman down' instead: they write a "
+    "libvirt managed save, which 'boxman control start' and 'boxman up' "
+    "restore automatically, without this option.")
+
 
 class ControlMixin:
 
@@ -106,6 +117,10 @@ class ControlMixin:
         """
         # Ensure provider configs reflect runtime settings
         self._update_sessions_with_runtime()
+
+        if getattr(cli_args, "restore", False):
+            # once for the command, not once for each VM
+            self.logger.warning(RESTORE_IS_DEPRECATED)
 
         failed = []
         for vm_name, workdir in self._control_vm_targets(cli_args):

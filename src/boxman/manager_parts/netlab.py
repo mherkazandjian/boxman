@@ -2,9 +2,11 @@
 
 import json
 import os
+from pathlib import Path
 
 from boxman.exceptions import ConfigError
 from boxman.netlab import shared_bridges
+from boxman.runtime import canonical_runtime_name
 
 
 class NetlabMixin:
@@ -34,7 +36,7 @@ class NetlabMixin:
         # but an adapter naming a shared network directly becomes
         # source_type='bridge' (naming.py) and is attached with
         # `attach-device`, which never reaches that check at all.
-        if self.runtime in ('docker', 'docker-compose'):
+        if canonical_runtime_name(self.runtime) == 'docker-compose':
             raise ConfigError(
                 f"shared_networks is not supported with the docker runtime: "
                 f"the {len(shared)} declared bridge(s) would be created on "
@@ -84,6 +86,8 @@ class NetlabMixin:
         if netlab is None:
             return
         try:
+            # a block naming no lab is no lab to destroy either
+            self.validate_netlab_config(templates=False)
             netlab.preflight()
         except Exception as exc:
             # Binary missing post-hoc is survivable — we still want to tear
@@ -115,40 +119,91 @@ class NetlabMixin:
 
     ### end task runner functions ####
     ### netlab (containerlab) CLI handlers ####
+    #
+    # Each of them ends in a ConfigError -- one line and exit 2 -- when the
+    # project has no lab to act on, rather than log the reason and exit 0.
+    def validate_netlab_config(self, templates: bool = True) -> None:
+        """
+        Refuse a ``containerlab:`` block no lab can be made from, before
+        anything is: one without ``lab_name``, and, with *templates*, a
+        ``startup-config: *.j2`` that is not there, resolved as
+        :meth:`deploy_netlab` resolves it. A project with no enabled block
+        has nothing to check.
+
+        Raises:
+            ConfigError: naming the key, and the node of each template.
+        """
+        # read as the ``netlab`` property reads it: no lab is built to say
+        # that a project has none
+        lab_config = (self.config or {}).get("containerlab")
+        if not lab_config or not lab_config.get("enabled", True):
+            return
+        lab = self.netlab
+        if not lab.lab_config.get("lab_name"):
+            raise ConfigError("containerlab.lab_name is required")
+        if not templates:
+            return
+        root = (Path(os.path.dirname(os.path.abspath(self.config_path)))
+                if self.config_path else lab.workdir)
+        nodes = (lab.lab_config.get("topology") or {}).get("nodes") or {}
+        missing = []
+        for node, info in nodes.items():
+            startup = str((info or {}).get("startup-config") or "")
+            if startup.endswith(".j2") and not (root / startup).resolve().exists():
+                missing.append(
+                    f"containerlab.topology.nodes.{node}.startup-config: "
+                    f"template not found: {(root / startup).resolve()}")
+        if missing:
+            raise ConfigError("; ".join(missing))
+
+    def _lab(self, templates: bool = False):
+        """The project's lab, for a ``boxman netlab`` verb to act on;
+        :meth:`validate_netlab_config` has checked its block, and its
+        startup-config templates with *templates*.
+
+        Raises:
+            ConfigError: The config has no ``containerlab:`` block, or it
+                says ``enabled: false``, or the block names no lab or a
+                template that is not there.
+        """
+        if self.netlab is None:
+            raise ConfigError(
+                "no 'containerlab:' block in conf.yml (or enabled: false)")
+        self.validate_netlab_config(templates=templates)
+        return self.netlab
+
     def netlab_deploy(self, cli_args):
         """``boxman netlab deploy`` — render topology and deploy the lab."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
+        self._lab(templates=True)
         self.deploy_netlab()
 
     def netlab_destroy(self, cli_args):
-        """``boxman netlab destroy`` — destroy only the containerlab lab."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
-        self.destroy_netlab()
+        """``boxman netlab destroy`` — destroy only the containerlab lab.
+
+        Unlike ``destroy``, which goes on with its own teardown when
+        containerlab is gone, or fails, a missing tool or a failed destroy
+        ends it: the lab is what was asked for.
+        """
+        lab = self._lab()
+        lab.preflight()
+        lab.destroy(check=True)
 
     def netlab_inspect(self, cli_args):
         """``boxman netlab inspect`` — print lab state as JSON."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
-        self.netlab.preflight()
-        print(json.dumps(self.netlab.inspect(), indent=2))
+        lab = self._lab()
+        lab.preflight()
+        print(json.dumps(lab.inspect(), indent=2))
 
     def netlab_ssh(self, cli_args):
         """``boxman netlab ssh <node>`` — print ssh command for a lab node."""
-        if self.netlab is None:
-            self.logger.error(
-                "no 'containerlab:' block in conf.yml (or enabled: false)")
-            return
+        lab = self._lab()
         node_name = getattr(cli_args, "node", None)
         if not node_name:
-            self.logger.error("missing required argument: node name")
-            return
+            raise ConfigError("missing required argument: node name")
         user = getattr(cli_args, "user", None)
-        print(self.netlab.ssh_command(node_name, user=user))
+        try:
+            command = lab.ssh_command(node_name, user=user)
+        except KeyError as exc:
+            # the lab's own message: the node is not one of its nodes
+            raise ConfigError(exc.args[0]) from exc
+        print(command)

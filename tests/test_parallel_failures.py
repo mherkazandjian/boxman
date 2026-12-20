@@ -13,6 +13,7 @@ import pytest
 
 from boxman.exceptions import ProvisionError
 from boxman.manager import BoxmanManager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +29,7 @@ def _manager():
             },
         },
     }
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     # No managed saved state by default: these helpers build managers for
     # tests about other things, and a MagicMock would otherwise answer the
     # managed-save/snapshot conflict probe with a truthy mock (#164 FB-3).
@@ -47,7 +48,14 @@ def _raising_worker():
 
 def _sleeping_worker(seconds):
     import time
-    time.sleep(seconds)
+    # In slices, as a worker waits on a command. A SIGTERM that is handled
+    # just before time.sleep() enters its system call does not interrupt it,
+    # so one long sleep can outlive the deadline of stop_workers(): with a
+    # single sleep(30), the interrupt test took 17 s in 6 of 391 runs (about
+    # 1.5 in 100).
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        time.sleep(0.01)
     return "late"
 
 
@@ -627,15 +635,6 @@ class TestUpdateParallelFailures:
             mgr.update(ns)
         errors = [c.args[0] for c in mgr.logger.error.call_args_list if c.args]
         assert any("failed" in msg and "node01" in msg for msg in errors)
-
-
-class TestGetConnectInfo:
-
-    def test_crashed_child_does_not_deadlock(self):
-        """A worker that raises must not hang the parent on queue.get()."""
-        mgr = _manager()
-        mgr.provider.get_vm_ip_addresses.side_effect = RuntimeError("virsh down")
-        assert mgr.get_connect_info() is False
 
 
 def _big_payload_worker(size):

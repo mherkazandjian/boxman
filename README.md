@@ -451,7 +451,8 @@ boxman ps -p
 # 0   cluster_1  node01  running  3         bprj__myproject__bprj_cluster_1_node01
 # 1   cluster_1  node02  running  4         bprj__myproject__bprj_cluster_1_node02
 
-# Output as JSON (combine with -p for full provider info)
+# Output as JSON (combine with -p for full provider info). Every --json mode
+# (ps, list, conf) prints only the JSON on stdout; log lines go to stderr
 boxman ps --json
 boxman ps -p --json
 
@@ -1097,8 +1098,12 @@ boxman update --restart
 ## Tasks
 
 Tasks are named shell commands defined in the `tasks:` section of `conf.yml`.
-They run inside the workspace environment (env vars from `env_file` are loaded
-before execution), with the working directory set to `workspace.path`.
+They run inside the workspace environment (env vars from `env_file`, then from
+each of `workspace.extra_env_files`, your own, are loaded before execution),
+with the working directory set to the task's `workdir:`, else
+`workspace.workdir`, else `workspace.path`. The env file's relative paths
+(`INVENTORY`, `SSH_CONFIG`, `ANSIBLE_CONFIG`) are handed to the task absolute,
+under `workspace.path`, so they hold from any of those.
 
 Placeholders like `{flags}` and `{tags}` are filled from CLI arguments:
 

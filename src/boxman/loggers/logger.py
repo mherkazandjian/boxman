@@ -141,3 +141,34 @@ def suppressed(level=logging.CRITICAL + 1):
         yield
     finally:
         logger.setLevel(prev)
+
+
+def _console():
+    """The handlers that print what the boxman logger logs."""
+    return [handler for handler in logger.handlers
+            if type(handler) is logging.StreamHandler]
+
+
+def to_stderr():
+    """Write what the boxman logger prints to stderr from now on.
+
+    Its console handler writes to stdout, where a command prints its own
+    output too. A command that prints a document there for a program to read
+    (``--json``) keeps stdout for the document alone; its log lines, warnings
+    and errors included, still reach the user. :func:`streams_kept` puts the
+    handler back.
+    """
+    for handler in _console():
+        handler.setStream(sys.stderr)
+
+
+@contextmanager
+def streams_kept():
+    """Put the console handler back on the stream it writes to now when the
+    block ends, wherever :func:`to_stderr` moved it in between."""
+    streams = [(handler, handler.stream) for handler in _console()]
+    try:
+        yield
+    finally:
+        for handler, stream in streams:
+            handler.setStream(stream)

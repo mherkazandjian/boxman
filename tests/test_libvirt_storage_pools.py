@@ -18,7 +18,7 @@ from boxman.providers.libvirt.storage_pools import (
     set_autostart,
     workdir_pool_name,
 )
-from fake_libvirt_pools import FakePools
+from fakes.libvirt_pools import FakePools
 
 pytestmark = pytest.mark.unit
 

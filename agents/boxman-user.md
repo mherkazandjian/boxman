@@ -152,14 +152,18 @@ workspace:
   path: <dir>                 # written here; auto-defaults if absent. Cluster workdirs
                               # auto-derive as <workspace.path>/<cluster_name> unless
                               # cluster.workdir is set explicitly.
-  files:                      # env.sh MUST live here to be picked up
+  files:                      # env.sh MUST live here to be picked up. A key is a path
+                              # under path: no ~, $, or absolute path or .. out of it
     env.sh: |
       ...
     inventory/01-hosts.yml: |
       ...
-  env_file: <path>            # alternative: point at an existing env.sh
+  env_file: <path>            # where boxman writes its env.sh, and ssh/run read it;
+                              # relative: under path; kept if there, whatever its name
+  extra_env_files: [<path>]   # your own env files: ssh/run source them after env_file;
+                              # boxman never writes or removes them
   inventory: <path>           # override default inventory dir
-  ansible_config: <path>      # override default ansible.cfg path
+  ansible_config: <path>      # override default ansible.cfg path (kept if there)
 
 # Top-level Linux bridges (escape per-cluster namespacing)
 shared_networks:
@@ -191,8 +195,13 @@ templates:
     cloudinit_guest_exec_timeout: 120   # s — wait for guest-exec to be un-blacklisted
     cloudinit_done_timeout: 120         # s — wait for cloudinit_done_marker
     cloudinit_fallback_timeout: 180     # s — blind wait when the guest cannot be polled
-    cloudinit: |
-      #cloud-config
+                                        #     (no marker), else the shortest marker poll
+    cloudinit_network_config: |         # optional: the guests' network config, as
+      version: 2                        # NoCloud network-config v2. Default: DHCP on
+      ethernets:                        # en*/eth*; `disabled` writes none.
+        ...
+    cloudinit: |                        # user-data. NOT the place for `network:`:
+      #cloud-config                     # cloud-init ignores network config there
       ...
 
 clusters:
@@ -205,7 +214,7 @@ clusters:
     admin_user: ...
     admin_pass: file://...           # also: ${env:VAR}, or a plain literal
     admin_key_name: id_ed25519
-    ssh_config: ssh_config
+    ssh_config: ssh_config           # under workspace.path (else workdir); ~ expanded
 
     networks:
       <network_name>:
@@ -251,10 +260,10 @@ clusters:
           - { name: installer, source: /iso/ubuntu.iso }   # machine type has
         network_adapters:
           - name: adapter_1              # decorative label
-            link_state: 'up'
+            link_state: 'up'             # optional: 'up' (default) or 'down', nothing else
             network_source: <network_name | shared_network_name>
-                                         # also '<cluster>::<network>' or
-                                         # '<project>::<cluster>::<network>'
+                                         # required; also '<cluster>::<network>'
+                                         # or '<project>::<cluster>::<network>'
             mac: '52:54:00:...'          # optional, for cloud-init MAC matches
             is_global: True              # bypass cluster/project namespacing
 
@@ -268,8 +277,13 @@ containerlab:
         kind: arista_ceos | nokia_srlinux | linux | ...
         image: ...
         startup-config: configs/<node>.cfg.j2   # rendered through Jinja
+      <shared_bridge>:                 # a shared_networks: entry's `bridge:`
+        kind: bridge                   # attaches to it; does not create it
     links:
-      - endpoints: ["<node>:eth1", "host:<shared_bridge>"]
+      - endpoints: ["<node>:eth1", "<shared_bridge>:<host-side-ifname>"]
+                                       # the veth end on the bridge: at most
+                                       # 15 characters, unique on the host,
+                                       # and not eth… or en… (lab-sw1)
 
 # Optional: named shell tasks, run via `boxman run <task>`
 tasks:
@@ -282,14 +296,36 @@ tasks:
 on them: `clusters.<c>.proxy_host`; a network's `enable:` and `autostart:`
 (networks are always autostarted); `network_adapters[].name`. Real per-network
 control is `mode`/`ip`/`dhcp`; real adapter identity is `network_source` plus
-`is_global`.
+`is_global`. An adapter without `network_source` (or written `network:`) is
+refused by `up`, `provision` and `update` before anything is made, in one line
+that names the VM and the adapter (`c1.vms.vm01.network_adapters[0] has no
+network_source …`), exit 2. So is a `link_state` other than `up` or `down`
+(`… has link_state 'upp'; it must be 'up' or 'down'`).
+
+**containerlab startup configs.** boxman renders a `startup-config:` that ends
+in `.j2` through Jinja and gives containerlab the rendered file. A `.j2` that is
+not there, or a `containerlab:` block without `lab_name`, is refused by `netlab`,
+`up` and `provision` before anything is made, in one line naming the key (and
+the node), exit 2.
+
+⚠ **Nokia SR Linux: no `'` or `"` in a comment of a CLI startup config** (one of
+`set …` lines). `sr_cli` reads a quote character as opening a string even on a
+`#` line, and the string runs across lines to the next quote of the same kind.
+Every `set` line in between is part of the string: it is not run, nothing
+reports it, and the deploy succeeds. An apostrophe near the top of the file
+and one near its end (`boxman's`, `SR Linux's`) leave the node with none of
+its config. A quote inside a `set` line is fine when the same line closes it
+(`description "uplink"`).
 
 **Sudo resolution order** for a libvirt command, first match wins:
 `force_sudo_commands` → `rm` (never sudo: unlinking needs write permission on
 the boxman-owned parent directory, and a sudo that prompts would make cleanup
 fail silently) → `sudo_skip_commands` → the global `use_sudo`. Matching is on
 the basename of the first token, so `/usr/bin/qemu-img resize …` matches
-`qemu-img`. App-level and project-level lists merge per command with the
+`qemu-img`. `virsh`, `virt-install`, `virt-clone` and `virt-sysprep` follow the
+same order and also match by their own name, whatever their `*_cmd` is set to:
+with `virt_install_cmd: /bin/python3 /usr/bin/virt-install`, a list names it
+`virt-install`. App-level and project-level lists merge per command with the
 project entry winning; a command in both after the merge gets sudo.
 
 `use_sudo` describes **virsh** only. Commands that need root wherever they run
@@ -308,6 +344,10 @@ Helpers available while rendering `conf.yml` and the app config:
 - `{{ env("VAR", default="...") }}`
 - `{{ env_required("VAR") }}` — raises if unset or empty
 - `{{ env_is_set("VAR") }}` — boolean
+- `{{ env("BOXMAN_CONF_DIR") }}` / `{{ env("BOXMAN_CONF_FILE") }}` — the folder
+  and the path of the `conf.yml` being rendered, also in a `boxman` that a
+  `run` task starts for another conf. A value you export yourself is used
+  instead, for every conf.
 
 Reference syntax inside field values, resolved at provision time rather than
 template time:
@@ -324,19 +364,19 @@ template time:
 
 | Command | Purpose |
 |---|---|
-| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call. A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. |
+| `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call, and writes any workspace file that is missing (never one that is there). A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
 | `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is with a line saying so; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
 | `boxman provision [--force] [--rebuild-templates]` | Full provision from scratch. Refuses if state exists unless `--force`. |
 | `boxman update [--dry-run] [-y] [--restart] [--force-restart] [--recreate-networks]` | Non-destructive reconcile: add new VMs, hot-scale CPU/memory, add/grow/detach disks, attach/detach shared folders and cdroms, remove orphaned VMs, plus the network reconcile. Runs the network pass even when no VM changed. A change that cannot reach a running guest is written to the persistent config and the VM reported as needing a restart; `--restart` lets `update` power-cycle it (`-y` does not imply it). |
-| `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files, SSH keys, empty dirs. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
-| `boxman destroy [-y] [--templates]` | Nuke everything for this config. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
+| `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. A file of `workspace.extra_env_files` is never removed. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
+| `boxman destroy [-y] [--templates]` | Nuke everything for this config; a generated file outside the workspace goes, its folders stay. A file of `workspace.extra_env_files` stays, one in the workspace with the folders on the way to it. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
 | `boxman destroy-runtime [-y]` | Destroy only the docker runtime and `.boxman` — which holds libvirt's own state under that runtime, so every domain, network and snapshot definition goes too. |
-| `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. |
+| `boxman list [-p[=plain\|table]] [--json] [--color yes\|no]` | List provisioned projects from the cache. Before the first `provision` there is no cache file: the list is empty (`{}` with `--json`), and that is not a warning. |
 | `boxman ps [-p] [--json]` | Show VM/container states. `-p` adds provider info. |
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
-| `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`. Not for containers. |
+| `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`, reached through its own cluster's `ssh_config`. Not for containers. With no `<vm>` and no `--cluster`, the whole project (see *Multi-cluster projects*). |
 | `boxman exec <cluster>.<box> [--shell sh] [-- <cmd>]` | `docker compose exec` into a **container**. No command opens a shell. Put a command with its own flags after `--`. |
-| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. |
+| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. With no `tasks:` and no `--cmd` it is refused in one line, exit 2, before anything runs. |
 | `boxman create-templates [--templates a,b] [--force]` | Build `templates:` base images. `--force` rebuilds one that exists: the new disk and seed are built first, and the old template is removed only once they are ready, so a failure before that (no DHCP, an image that cannot be had, a seed file that cannot be written) leaves it in place. One template's failure does not stop the others (#238). |
 | `boxman import-image --uri <file://\|http(s)://> [--name N] [--directory D] [--provider libvirt]` | Import a VM from a `manifest.json` package (XML + qcow2), local or remote. Strict schema validation; every failure exits 2. |
 | `boxman image push <ref> --qcow2 <path> [--metadata vmimage.json]` | Push a qcow2 to an OCI registry via `oras`. |
@@ -348,9 +388,9 @@ template time:
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
 | `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. |
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
-| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`. |
+| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
-| `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
+| `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
 **Selection flags.** Every snapshot, storage and control subcommand takes
 `--vms`; `--cluster` exists only on `snapshot take` / `restore` / `delete` /
@@ -358,8 +398,10 @@ template time:
 Where both exist they compose. Each `--vms` entry matches either the bare VM
 name (`node01`) or the cluster-qualified short name (`cluster_1_node01`); the
 default `all` selects everything. An unknown `--cluster` is an error, not a
-silent empty selection. `--vms` names **libvirt VMs only**, so it skips
-container clusters entirely.
+silent empty selection, and so is a `--vms` name no VM of the project has in
+any cluster: one line naming it, exit 2, nothing done. A name one cluster has,
+outside the cluster `--cluster` selects, still selects nothing. `--vms` names
+**libvirt VMs only**, so it skips container clusters entirely.
 
 **Gotchas.**
 - `-p` means `--pretty` on `list` but provider-info on `ps`.
@@ -412,20 +454,100 @@ read the generated `ssh_config`.
 ## Workspace vs cluster files
 
 - **`workspace.files`** → written to `workspace.path`. **`env.sh` must live
-  here** for `boxman ssh` / `boxman run` to source it. The env loader checks
-  exactly two places: `workspace.env_file:` and `workspace.files['env.sh']`.
+  here** for `boxman ssh` / `boxman run` to source it. The env loader reads
+  boxman's env file from one of two places, `workspace.env_file:` or
+  `workspace.files['env.sh']`, then each of `workspace.extra_env_files:`.
+  A relative `workspace.env_file:` is under `workspace.path`, wherever
+  `ssh` / `run` are started: boxman writes its generated `env.sh` there when
+  it provisions the project (the first `up`). One that is not there, or a
+  file bash cannot source, ends `ssh` / `run` in one line naming the key and
+  the path, exit 2; before the first `up` it says that `up` writes it.
+  `ssh` and `run` read the env file's relative paths (`INVENTORY`,
+  `SSH_CONFIG`, `ANSIBLE_CONFIG`, and the `-F` of `ANSIBLE_SSH_ARGS`) under
+  `workspace.path`, wherever a task runs (its own `workdir:`, or
+  `workspace.workdir`), and so the workspace keys `inventory:`,
+  `ansible_config:` and `ssh_config:`. A shell that sources `env.sh` does
+  not: source it in `workspace.path`, as its first line says. What
+  `extra_env_files` sets is left as written, and so is everything without a
+  `workspace.path` (boxman writes no env file then).
+  A workspace or cluster file `provision` could not write (a folder where it
+  goes, a file where a folder on its way should be, a folder it may not
+  write into) ends `provision` before anything is made, the project not
+  registered: `<key>: cannot write <path>: <reason>`, exit 2, the key being
+  `workspace.env_file`, `workspace.ansible_config`, `workspace.inventory`,
+  `workspace.path`, `workspace.files` or `clusters.<name>.files`.
+- **`workspace.extra_env_files:`** — your own env files, a list of paths (a
+  relative one under `workspace.path`). `ssh` / `run` source each, in order,
+  after boxman's env file: each sees the values before it and wins over them.
+  The conf keys (`gateway_host`, `ssh_config`, `inventory`, `ansible_config`,
+  the cluster's for `--cluster`) still win over them. boxman never writes,
+  rewrites or removes them: `deprovision --cleanup` leaves them, and so does
+  `destroy` (one inside `workspace.path` stays with the folders on the way to
+  it: `left <path> in place: workspace.extra_env_files names it; …`). One
+  that is not there ends `ssh` / `run` before anything runs:
+  `workspace.extra_env_files: env file not found: <path>`, exit 2. A value
+  that is not a list of paths, or a path boxman writes (a `files:` entry, its
+  env file, `ansible.cfg` or inventory), is refused when the project loads,
+  exit 2. Workspace only: there is no cluster-level key. This, not
+  `workspace.env_file:`, is where a file of yours goes.
 - **`cluster.files`** → written to `cluster.workdir`. Useful for
   cluster-specific files but **not** picked up by the env loader.
+- **A `files:` key is a path under its root**, `workspace.path` or the
+  cluster's `workdir`: `x`, `sub/x`, `a/../b`, or an absolute path inside
+  it. `provision`, `up` and `update` refuse, before anything is made (one
+  line, exit 2), a key that starts with `~` or `$` (neither is expanded in a key), an
+  absolute path outside the root, or one with `..` out of it; and any
+  `workspace.files` key in a project with no `workspace.path`, which would be
+  written nowhere. A file that has to be elsewhere is one boxman names, by
+  its own key, where `~` is expanded: `workspace.env_file:`, `inventory:`,
+  `ansible_config:`, a cluster's `inventory:` or `ssh_config:`.
+  `deprovision` and `destroy` do not check: a project provisioned with such a
+  key by an earlier boxman is still torn down, and the file goes.
+- **A cluster needs a `workdir`**, its own or `<workspace.path>/<cluster>`.
+  With neither, `provision`, `up` and `update` refuse it by name.
+- **To replace a file boxman generates** (`env.sh`, `ansible.cfg`, an
+  inventory), give its key in `files:`, spelled any way that reaches the same
+  file (`./inventory/01-hosts.yml` too): yours is the one written.
+- **Several projects, one ansible run:** do not point their
+  `workspace.env_file:` / `inventory:` / `ansible_config:` at one shared path.
+  boxman writes those files, so the last project provisioned wins, and a
+  `deprovision --cleanup` or `destroy` of either removes them. Give each project
+  its own workspace, hand ansible every project's inventory (`-i`), and reach
+  each host through a file that `Include`s every project's `ssh_config`
+  (`ANSIBLE_SSH_ARGS="-F …"`). Give their clusters distinct names: a host is
+  `<cluster>_<vm>`. `boxes/libvirt-multi-project-cloudinit-ansible` does this.
 - **Auto-generated workspace files** when not declared: `env.sh`,
   `inventory/01-hosts.yml`, `ansible.cfg`. The generated inventory groups VMs
   by cluster under `<cluster>_<vm>` host keys (the VM key: `--limit` and
   `host_vars` go by it). A VM whose `hostname:` differs from its key also gets
   `ansible_host: <cluster>_<hostname>`, its SSH alias, and its `boxman_alias`
   is its `node<N>`. `env.sh`'s `GATEWAYHOST` is the first VM's SSH alias.
-- **`env.sh` and `ansible.cfg` are preserved** if they already exist on disk —
-  boxman will not clobber a customised file. `inventory/01-hosts.yml` and
-  `ssh_config` *are* rewritten on every `provision` / `up` (and `ssh_config` on
-  every `update`).
+- **The env file and the ansible config are kept** if they already exist on
+  disk, whatever their names (`workspace.env_file:`, `ansible_config:`, or
+  `env.sh` / `ansible.cfg`): boxman will not clobber a customised one. Kept,
+  they are still boxman's: `deprovision --cleanup` and `destroy` remove them,
+  edits and all. A file of your own belongs in `workspace.extra_env_files:`.
+  `provision` names, once, what a kept env file sets otherwise than boxman
+  would now: `kept the env file <path>, but it differs from what boxman would
+  write now in INVENTORY: delete it and run 'boxman up' to have it written
+  again`. A `files:` entry that merely happens to be named `env.sh` or
+  `ansible.cfg` is written like any other. Both `inventory/01-hosts.yml` and
+  the declared `files:` are rewritten on every `provision`; `ssh_config` on
+  every `provision`, `up` and `update`.
+- **`up` on a project whose VMs exist writes each workspace file that is
+  missing** (the env file, `ansible.cfg`, both inventories, the declared
+  `files:`) and leaves every one that is there as it is; one it cannot write
+  is named (`could not write the missing file <path>: <reason>`) and `up`
+  goes on. Not the key pair, which the VMs trust: a missing one is named,
+  `the ssh key pair <path> is missing; restore it, or run 'boxman update' to
+  make a new one and add it to the VMs`.
+- **A missing key pair and `update`:** `update` makes a new one and adds it
+  to every VM that is running; a stopped one gets it from a later `update`,
+  once it runs (`up` adds no key). It makes none when a VM sharing the pair
+  could never be given it (a Windows VM, whose key came from its answer ISO,
+  or a cluster without `admin_pass`):
+  `the ssh key pair <path> is missing, and boxman makes no new one: <vm>
+  (<why>) could never be given it; restore it`.
 - **A VM that is not running keeps its `ssh_config` block** with the address
   from the previous file, marked `# boxman: <vm> was not running (<state>) …
   from an earlier run`. Only a block exactly as boxman wrote it is reused.
@@ -433,13 +555,23 @@ read the generated `ssh_config`.
   a line break or `${`, or an alias holding a blank, quote, backslash, `#`,
   `=`, `*`, `?`, `!` or `,`, fails the verb (`could not write the ssh config
   …`) and leaves the file unchanged.
-- ⚠ The preserve guard matches on **basename**, not the configured path. A
-  `workspace.ansible_config: conf/my.cfg` has basename `my.cfg`, which is not
-  in the preserve list and **will be clobbered**.
 
-If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*,
-`env.sh` is in the wrong place: move it from `cluster.files` to
-`workspace.files`, or set `workspace.env_file:` to where it actually lands.
+If `boxman ssh` says *"GATEWAYHOST is not set in the workspace environment"*
+(one line, exit 2), name the VM (`boxman ssh <vm>`), or: before the first `up`
+there is no `env.sh` yet, so run `boxman up`. After one, the `env.sh` that
+`ssh` sources has no `GATEWAYHOST`:
+- a docker-compose-only project has none: reach its boxes with `boxman exec`;
+- an `env.sh` of your own (`workspace.files['env.sh']`, or one already on
+  disk, which boxman does not write over) must export it;
+- without `workspace.path`, boxman writes no `env.sh` at all;
+- an `env.sh` written by `cluster.files` is not sourced: move it to
+  `workspace.files`, or keep a file of your own out of every `files:` and
+  list it in `workspace.extra_env_files:`. Do not point `workspace.env_file:`
+  at it: that is where boxman writes its generated `env.sh`.
+
+A name with shell metacharacters, or an id `boxman ps` does not show
+(`VM id 7 out of range (0-0)`; on a project with no VM, `VM id 0: this project
+has no VMs`), also ends in one line, exit 2.
 
 ---
 
@@ -556,9 +688,22 @@ networks:
 ### `shared_networks:` — host bridges for hybrid labs
 
 A plain Linux bridge on the host: not a libvirt network, **not namespaced**.
-Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs
-(containerlab attaches via `endpoints: ["<node>:eth1", "host:<bridge>"]`),
+Use it for cross-cluster L2 glue, hybrid libvirt + containerlab labs,
 container boxes via macvlan, or an external bridge.
+
+To attach a containerlab node to a shared bridge, declare a `kind: bridge`
+node **named like the bridge** (the entry's `bridge:`, which is the interface
+on the host) and link to it:
+`endpoints: ["<node>:eth1", "<bridge>:<host-side-ifname>"]`. The second half
+names the veth end that lands on the bridge: at most 15 characters, and
+unique on the host. ⚠ Do not name it `eth…` or `en…` (`lab-sw1`, not
+`eth-sw1`): a host whose own network config has a catch-all for those names,
+such as netplan's `match: {name: "eth*"}` on a cloud image or on a VM boxman
+made, hands the new veth to systemd-networkd, which takes it off the bridge.
+The lab then deploys and nothing crosses the bridge. ⚠ Do not write
+`host:<bridge>` either: `host:<name>` makes containerlab *create* a host
+interface by that name, and with the bridge already there it refuses
+(`interface host:<bridge> is defined via topology but already exists`).
 
 Creation is idempotent: create if missing, bring up, apply `mtu` and `stp`
 **when declared**. There is **no teardown** — `destroy` leaves shared bridges
@@ -630,6 +775,25 @@ writes the name back out unescaped internally, so such a network defines fine
 and then fails at `net-start` with `EntityRef: expecting ';'`. boxman rejects
 it up front instead.
 
+### Which address boxman reaches a VM at
+
+A VM with an adapter on a network boxman runs DHCP on is reached through that
+NIC: the first such adapter, in the VM's `network_adapters` order. Such a
+network is a cluster network whose `ip.dhcp` has a `range` or `hosts`. A
+`shared_networks` bridge, a `mode: bridge` network and an `is_global` adapter
+are not. `up` waits for that NIC's address, writes it to `ssh_config` and
+copies the admin key to it. The address is matched to the NIC by its MAC,
+whether a DHCP lease, the host's ARP table or the guest agent reports it, so
+a static address on that network is found too (through `qemu-guest-agent`, or
+once the host has seen the guest's traffic).
+
+An address on any other NIC does not stand in for it. A static address on a
+second NIC (a transit address behind a containerlab router, say) is up before
+the management NIC has its lease, and boxman keeps waiting for the lease.
+
+A VM with no adapter on such a network is reached at the first address that a
+lease, the ARP table or the guest agent reports, tried in that order.
+
 ### Reconciliation — changing a network after it exists
 
 Edit a network and the next `up` or `update` picks it up; no re-provision. What
@@ -662,6 +826,27 @@ you get a prompt naming the affected VMs (skip with `-y`), and each one is
 reconnected afterwards: a hot detach/attach where the machine type supports PCI
 hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
 
+- **Removing a network from `conf.yml` does not delete it.** The network
+  reconcile (`up` on an existing cluster, and `update`) reports every network
+  this project provisioned and no longer declares; `boxman up --prune-networks`
+  removes it, a routed network's isolation rules included. A network with
+  guests still attached is left alone and the guests named. If boxman cannot
+  tell which guests are attached, or cannot read the network's forward mode,
+  `--prune-networks` leaves it in place and the run exits 2. A network that is
+  not removed keeps its cache entry, so the next run reports it again. A
+  network borrowed from another project (`project::cluster::net`) is never
+  touched.
+- **Only a VM cluster's `networks:` are libvirt networks.** A docker-compose
+  cluster's are Docker's, which `docker compose` makes, and the reconcile
+  leaves them alone. Earlier versions also defined a libvirt NAT network of
+  the same name for each of them, on every `up` and `update` of a hybrid
+  project: `bprj__<project>__bprj__clstr__<cluster>__clstr__<network>`, on a
+  `virbr` bridge that nothing used. A project that has one is told so by the
+  reconcile (`… is no longer one of the project's libvirt networks (<cluster>'s
+  <network> is declared for docker-compose, which makes no libvirt network) but
+  is still defined`). Remove it with `boxman up --prune-networks`; it is not
+  made again.
+
 ---
 
 ## Multi-cluster projects
@@ -673,6 +858,15 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   `ssh_config`, `ansible.cfg`) at one cluster's tree on `run` and `ssh`, and
   restricts `snapshot take` / `restore` / `delete` and `control` to one
   cluster. The `storage` verbs do not take it.
+- With no `--cluster`, `run`, `run --cmd` and `ssh` cover the whole project:
+  the combined inventory and the workspace's `ssh_config` / `ansible.cfg`
+  (in a project of one cluster, that cluster's tree; with no `env.sh`, the
+  project's one `ssh_config`). They are refused, one
+  line, exit 2, nothing run, when that cannot reach every host: the project
+  has no `workspace.path` (so no inventory of the whole project), or its VM
+  clusters write more than one `ssh_config` file (clusters naming different
+  `ssh_config:`). Each message names `--cluster`. `ssh <vm>` is never
+  refused for that: it reads the `ssh_config` of the VM's own cluster.
 - `--vms a,b` targets individual VMs by bare or cluster-qualified name.
 
 ---
@@ -683,8 +877,25 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   them. Cloned VMs inherit that state.
 - **Per-VM cloud-init customisation is not supported** — `cloudinit:` is
   per-template and shared across every VM cloned from it. For per-VM static
-  IPs, use `match: macaddress:` blocks in the shared template so each VM only
-  matches its own MAC.
+  IPs, use `match: macaddress:` blocks in the shared template's
+  **`cloudinit_network_config:`** so each VM only matches its own MAC, and pin
+  each NIC's MAC with `mac:` on the VM's adapter.
+- ⚠ **Network config goes under `cloudinit_network_config:`, never under
+  `network:` in `cloudinit:`.** cloud-init takes network config from its
+  datasource alone, and boxman writes that key as the NoCloud
+  `network-config`. A `network:` in the user-data is ignored: the template
+  gets the default (DHCP on every NIC), a clone keeps it, and a NIC that was
+  meant to have a static address has none.
+- A template that matches by MAC needs three more things. **A block for every
+  NIC of every VM** cloned from it: a clone keeps the template's network
+  config. **A catch-all for the template VM itself** (`match: {name: "en*"}`,
+  `dhcp4: true`): its one NIC has a MAC of its own, and it needs an address to
+  install its packages. Name the catch-all so that it **sorts after the MAC
+  blocks** (`zz-any-en`, not `all-en`): netplan writes one
+  `10-netplan-<name>.network` per block, and systemd-networkd applies the
+  first, in name order, that matches a NIC. **A template name of its own**:
+  boxman reuses a template that already exists under a name, whatever built
+  it. `boxes/multi-cluster-routed-via-frr` is a worked example.
 - **Per-VM `base_image`** lets different VMs in one cluster clone from
   different templates.
 - **Templates without `qemu-guest-agent`** make `up` slow and flaky for IP
@@ -696,16 +907,30 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   `guest-exec` to be usable (`cloudinit_guest_exec_timeout`, 120s), then polls
   for `cloudinit_done_marker` (`cloudinit_done_timeout`, 120s). A template that
   installs a large package set will blow past the marker poll — raise it
-  (`cloudinit_done_timeout: 900`). When the guest cannot be polled at all,
-  boxman falls back to a blind `cloudinit_fallback_timeout` wait (180s).
-- **A failed verification fails the template.** If a configured
-  `cloudinit_done_marker` never appears, `create-templates` logs *"cloud-init
-  did not complete — template is not usable"*, shuts the VM down and exits
-  non-zero rather than shipping a half-built base image; `provision` and `up`
-  abort rather than cloning from it. The VM is left **defined and shut off**
-  with the seed ISO attached and the cloud-init log dumped, so it can be
-  inspected; `--force` rebuilds it. A template with no marker configured is not
-  a hard failure — there is nothing to check, so boxman blind-waits and says so.
+  (`cloudinit_done_timeout: 900`). When the guest cannot be looked in yet —
+  the agent has not answered, or still refuses `guest-exec`, as Rocky/RHEL
+  agents do until the box's `runcmd` restarts them — a template **with** a
+  marker keeps polling for it, for `cloudinit_done_timeout` or
+  `cloudinit_fallback_timeout`, whichever is longer. Only a template **without**
+  a marker waits blind for `cloudinit_fallback_timeout` (180s) and is accepted.
+  The shipped Rocky 9 and CentOS 7 boxes set `cloudinit_done_timeout: 1200`.
+- **A template is accepted only once its marker has been seen.** If a
+  configured `cloudinit_done_marker` is not seen in time, `create-templates`
+  shuts the VM down and ends with exit 2 on one line that names the marker,
+  how long boxman waited, why it could not see it (the agent did not answer;
+  the agent still refused `guest-exec`; the file was not there) and the
+  timeout to raise — *"1 template(s) could not be created: template1 (the
+  cloud-init done marker /var/log/x was not seen in 330s: the guest agent
+  still refused guest-exec, …; raise cloudinit_done_timeout (now 120s) if
+  this template's cloud-init needs longer; its domain was undefined, so
+  nothing clones it, and its disk is kept for inspection at …)"*. It never
+  says "created successfully". `provision`, `up` and `update` abort rather than
+  cloning from it. The template's **domain is undefined** (a defined one would
+  be cloned by the next `up`), and its **disk is kept** at the path the message
+  names, for offline inspection (`sudo virt-cat -a <disk>
+  /var/log/cloud-init-output.log`); the next build replaces it. A template
+  with no marker configured is not a hard failure — there is nothing to check,
+  so boxman blind-waits and says so.
 - Templates that bring no `cloudinit:` block of their own (including the
   implicit ones behind `base_image: oci://…`) get
   `/var/log/boxman-cloudinit.log` — the file the stock user-data's **last**
@@ -745,7 +970,12 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   however the run ends) — read that summary. Only new clones are affected;
   existing VMs are not touched. ISO/PXE VMs are installed, not cloned, and are
   exempt. ⚠ `virt-sysprep` is often the one libvirt tool that still needs a
-  password under a command-scoped sudoers policy.
+  password under a command-scoped sudoers policy. ⚠ With `use_sudo: false` on
+  `qemu:///system` the pass cannot open a clone's disk: libvirtd creates it
+  for root alone, and the `libvirt` group gives access to libvirt, not to the
+  file. boxman then names the disk and the user. Set
+  `force_sudo_commands: [virt-sysprep]` (or `use_sudo: true`) and give the
+  user passwordless sudo for `virt-sysprep`.
 - After editing a template's cloud-init, recreate it: `boxman create-templates
   --force`, or `boxman provision --rebuild-templates`.
 - Base-image downloads are cached (default `~/.cache/boxman/images`,
@@ -962,6 +1192,13 @@ That sets boot order to `[network, hd]`, starts the VM, polls SSH at
 The libvirt network used for PXE must be the same network the PXE server's
 DHCP/TFTP/HTTP serves on.
 
+`pxe-boot` needs a VM cluster whose provider installs guests (libvirt's). The
+domain it is given selects the cluster: the one the config has it in, or the
+VM clusters for a domain the config does not name. When that is a
+VirtualBox cluster, or the project has only docker-compose clusters, it ends
+at once with one line and exit 2 (`'pxe-boot' needs install-media, which no
+selected cluster has (c1: docker-compose)`); it used to end in a traceback.
+
 ---
 
 ## Image management
@@ -1056,7 +1293,24 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 | `control suspend` / `resume` | `pause` / `unpause` | — |
 | `control start` | `start` | — |
 | `control save` | *(none)* | explains and skips |
+| `snapshot take` / `list` / `restore` / `delete`, `restore` | `commit` and friends (see **Snapshots** below) | not part of a snapshot |
+| `update`, `snapshot log` / `collapse` / `prune`, `storage df` / `trim` / `compact` / `optimize` / `compress-snapshots`, `control finish-install`, `pxe-boot` | *(none)* | **refused**: one line, exit 2 |
 
+- **What containers cannot do is refused, not passed over in silence.** The
+  sub-commands in the last row work on VMs. On a project whose clusters are
+  all docker-compose each ends at once, before it runs any command, with one
+  line and exit 2:
+
+  ```
+  'storage df' needs storage, which no selected cluster has (web: docker-compose)
+  ```
+
+  In a project that also has VM clusters they go on for the VMs and say one
+  warning for each docker-compose cluster they leave out (`'storage df' needs
+  storage, which web (docker-compose) does not have: skipped`). `snapshot
+  log` prints no log line at all, so it does not print that one. `snapshot
+  prune --cluster <a docker-compose cluster>` is refused as above. To change
+  containers, edit `conf.yml` and run `boxman up`; `update` is for VMs.
 - **Volumes:** a relative `host_path` resolves against the directory holding
   `conf.yml`, and boxman pre-creates it **as you** (left to docker, the daemon
   would create it root-owned). `workdir: <path>` on a box is shorthand for a
@@ -1314,8 +1568,10 @@ qcow2 disks grow and do not shrink on their own.
 ### `boxman up` waits forever for an IP, logs `Guest agent is not responding`
 
 The agent failure is harmless if lease/arp work. The real problem is all three
-sources returning nothing → the guest is not doing DHCP on the new NIC. Check
-inside the VM via a console:
+sources returning nothing → the guest is not doing DHCP on the new NIC. For a
+VM with an adapter on a network boxman runs DHCP on, the wait is for *that*
+NIC's address: one on another NIC does not end it (see *Which address boxman
+reaches a VM at*). Check inside the VM via a console:
 
 ```
 ip a              # any address?
@@ -1329,10 +1585,49 @@ cloud-init that does not match by MAC; or no DHCP client running at all. Fix
 the template — install `qemu-guest-agent`, add match-by-MAC config — and
 recreate it.
 
-### `boxman ssh` raises "GATEWAYHOST is not set in the workspace environment"
+### `the project's clusters write N ssh_config files (…), so a run over the whole project cannot reach every host: name one with --cluster`
 
-`env.sh` is not where the loader looks. Move it to `workspace.files`, or set
-`workspace.env_file:`.
+A `run`, `run --cmd` or bare `ssh` with no `--cluster` covers the whole
+project, and its clusters name different `ssh_config:` files, so no one
+file reaches every host. Name a cluster (`--cluster c2`), `ssh` to a VM by
+name, or give the clusters one `ssh_config:`.
+
+### `<owner>.files: '<key>' is not a path under <root> (<path>): a files: key is relative to it, with no ~, $ or .. out of it`
+
+`provision`, `up` or `update` stopped before doing anything: a `files:` key starts
+with `~` or `$`, which boxman does not expand in a key, or leads out of its
+root (`workspace.path`, or the cluster's `workdir`). Write the key as a path
+under that folder. A file that must live elsewhere is one boxman names
+itself (`workspace.env_file:`, `inventory:`, `ansible_config:`), where `~` is
+expanded; anything else, a task can copy into place.
+
+### `workspace.files: '<key>' needs workspace.path, the folder it is written under: set one`
+
+The project has `workspace.files` but no `workspace.path`, so the file would
+be written nowhere (and used to be, silently). Set `workspace.path`, or move
+the file to a cluster's `files:`.
+
+### `clusters.<name> has no workdir: set its workdir, or workspace.path for one under it`
+
+A cluster's disks, files and generated files go in its `workdir`, which
+defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
+and `update` stop here, before doing anything.
+
+### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
+
+Without `workspace.path`, boxman writes no combined inventory (nor
+`env.sh`); with several clusters a plain `run` / `ssh` has no whole
+project to cover. Name a cluster, or set `workspace.path`.
+
+### `boxman ssh` says "GATEWAYHOST is not set in the workspace environment"
+
+Before the first `up` there is no `env.sh`: name a VM, or run `boxman up`.
+After one, the `env.sh` that is sourced has no `GATEWAYHOST`. A
+docker-compose-only project has none (use `boxman exec`), and an `env.sh` of
+your own must export it. One written by `cluster.files` is not sourced: move
+it to `workspace.files`, or list a file of your own in
+`workspace.extra_env_files:`; not in `workspace.env_file:`, which is where
+boxman writes its own. See *Workspace vs cluster files* above.
 
 ### `ssh node01` (bare) → "Could not resolve hostname"
 
@@ -1377,7 +1672,9 @@ command again; both verbs are idempotent. `provision --force` and
 A shut-off VM has a `<workdir>/<vm>.save` from an older boxman. Starting it
 would discard that memory image, and restoring it unasked could apply a stale
 image to a disk that has moved on. Use it with `boxman control start --restore
---vms <vm>`, or delete the file, then `boxman up`.
+--vms <vm>`, or delete the file, then `boxman up`. `--restore` is deprecated:
+it, and support for these files, will be removed in the release after the next
+one, so do one or the other before then.
 
 ### `refusing to create the disk image <path>: a file is already there`
 
@@ -1410,6 +1707,14 @@ net-dumpxml <name> | grep dhcp-option`; if nothing comes back, migrate it with
 `boxman up --recreate-networks`. Also by design: a routed guest cannot resolve
 names, and `boxman ssh` cannot reach it.
 
+### A containerlab SR Linux node is up, but has none of its startup config
+
+`boxman netlab deploy` succeeded, and the node has no addresses: `info
+interface ethernet-1/1` shows no subinterface. Look for a `'` or `"` in a
+comment of its startup config. `sr_cli` reads one as opening a string, and
+the `set` lines up to the next one are not run. See **containerlab startup
+configs** under *`conf.yml` at a glance*.
+
 ### Guests get an address and reach the host, but nothing past it
 
 Docker and libvirt are fighting over the shared `filter` table — docker leaves
@@ -1439,6 +1744,39 @@ The PXE server did not pick up the install. Check the NIC MAC is registered
 there, that the libvirt network is the one its DHCP/TFTP serves, and that
 `--expected-ip` matches the reservation.
 
+### `'<sub-command>' needs <capability>, which no selected cluster has (…)`
+
+The sub-command works only on clusters whose provider can do it, and the
+project (or the cluster named with `--cluster`) has none: the line lists each
+selected cluster with its provider. Nothing was run. `update`, `snapshot
+log` / `collapse` / `prune`, the `storage` verbs (all but `pools`),
+`control finish-install` and `pxe-boot` need a libvirt VM cluster; for
+docker-compose clusters use `boxman up` to apply a change and `snapshot
+take` / `list` / `restore` / `delete` for snapshots. A script that ran one
+of these on a containers-only project used to get exit 0 and no effect, or
+a traceback; it now gets exit 2.
+
+On a project where some selected cluster can do it, the sub-command goes on:
+each cluster that cannot is left out, with one warning, and the rest are
+acted on. A VirtualBox cluster beside a libvirt one:
+
+```
+'update' needs update, which c2 (virtualbox) does not have: skipped
+```
+
+`update` then adds and changes the VMs of c1 alone; c2's VMs are neither
+created nor changed, and never taken for VMs removed from the config.
+
+When every VM `--vms` names is in a cluster left out, nothing would be acted
+on, and the line above is the answer, naming those clusters:
+
+```
+'storage df' needs storage, which no selected cluster has (c2: virtualbox)
+```
+
+Name VMs cluster-qualified (`--vms c1_vm01`; a bare `vm01` matches in every
+cluster), or select a cluster with `--cluster c1`.
+
 ### cloud-init password login fails on Python 3.13 / conda
 
 Recent boxman hashes cloud-init passwords with `passlib`; older versions used
@@ -1451,11 +1789,13 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 
 - **Don't** `virsh destroy` / `virsh undefine` boxman-managed VMs by hand — the
   cache will not know and the next provision collides.
-- **Don't** edit auto-generated `inventory/01-hosts.yml` or `ssh_config`; they
-  are rewritten every `provision` / `up`. Edit `conf.yml` instead. (`env.sh`
-  and `ansible.cfg` *are* preserved once they exist — but a hand-edited
-  `env.sh` then silently shadows `conf.yml` changes, so prefer editing
-  `workspace.files['env.sh']` and deleting the on-disk copy to force a regen.)
+- **Don't** edit auto-generated `inventory/01-hosts.yml` or `ssh_config`: every
+  `provision` rewrites both, and `up` and `update` rewrite `ssh_config`. Edit
+  `conf.yml` instead. (The env file and `ansible.cfg` *are* kept once they
+  exist — but a hand-edited env file then shadows `conf.yml` changes, which
+  `provision` names. Put your own variables in a file of
+  `workspace.extra_env_files:`, and delete the on-disk copy, then `boxman up`,
+  to have it written again.)
 - **Don't** delete the storage-pool directory while boxman thinks the VMs
   exist.
 - **Don't** flip `use_sudo: True` ↔ `False` mid-project — resources created by
@@ -1534,9 +1874,16 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 ## Useful shortcuts
 
 - `boxman conf | less` — exactly what boxman parsed.
-- `boxman conf --json | jq .` — same, machine-readable.
+- `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
+  (`list`, `ps`, `conf`, `snapshot log`) prints only the JSON document on
+  stdout, an empty one when there is nothing to show (`snapshot log --json`
+  with no snapshot prints `[]`, and the text `snapshot log` prints `no
+  snapshots found`); its log lines, warnings and errors go to stderr, so read
+  the exit code for failure.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.
 - `virsh list --all`, `virsh net-list --all` — ground truth for libvirt.
-- `jq . ~/.config/boxman/cache/projects.json` — what boxman thinks is provisioned.
+- `boxman list --json | jq .` — what boxman thinks is provisioned: the
+  content of `~/.config/boxman/cache/projects.json`, which the first
+  `provision` creates.

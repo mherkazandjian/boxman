@@ -14,33 +14,16 @@ Part of Phase 1.3 of the review plan
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 import boxman.metadata
-from boxman.scripts.app import main, parse_args
+from boxman.scripts.app import parse_args
+from conftest import _run_cli
 
 pytestmark = pytest.mark.smoke
-
-
-def _run_cli(argv: list[str]) -> int:
-    """
-    Invoke boxman's ``main()`` with *argv* and return its exit code.
-
-    Catches ``SystemExit`` because ``main()`` uses ``sys.exit(N)`` rather
-    than returning — standard pattern for CLI tests until a proper
-    ``main(argv) -> int`` refactor lands.
-    """
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            # argparse --help / our exit calls all come through here
-            return exc.code if isinstance(exc.code, int) else 0
 
 
 class TestHelp:

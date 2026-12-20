@@ -1,5 +1,5 @@
 """
-Unit tests for boxman.providers.libvirt.cloudinit_presets.
+Unit tests for boxman.images.cloudinit_presets.
 
 Part of Phase 2.7 of the review plan
 (see /home/mher/.claude/plans/check-the-claude-dir-fizzy-hearth.md).
@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import pytest
 
-from boxman.providers.libvirt import cloudinit as _cloudinit_mod
-from boxman.providers.libvirt.cloudinit_presets import (
+from boxman.images.cloudinit_presets import (
     DEFAULT_META_DATA,
     DEFAULT_NETWORK_CONFIG,
     DEFAULT_USER_DATA,
     hash_password,
 )
+from boxman.providers.libvirt import cloudinit as _cloudinit_mod
 
 pytestmark = pytest.mark.unit
 

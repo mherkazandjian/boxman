@@ -1,4 +1,4 @@
-"""HTTP/HTTPS download helper with wget -> curl -> urllib fallbacks."""
+"""HTTP/HTTPS download helper: curl, with a urllib fallback."""
 
 import contextlib
 import logging
@@ -7,7 +7,6 @@ import re
 import shlex
 import signal
 import urllib.request
-from urllib.parse import urlsplit
 
 from boxman import log
 from boxman.loggers.logger import is_verbose
@@ -38,54 +37,6 @@ def curl_final_status_ok(status: str) -> bool:
     return status != "206" and re.fullmatch(r"000|2[0-9][0-9]", status) is not None
 
 
-#: a status line among what ``wget -S`` printed, and a header line after it:
-#: wget indents the status line and headers of each response it got
-_WGET_STATUS_LINE = re.compile(r"[ \t]*HTTP/[0-9.]+[ \t]+([0-9]{3})\b")
-_WGET_HEADER_LINE = re.compile(r"[ \t]+([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*)")
-#: the whole length a Content-Range gives, ``bytes <first>-<last>/<length>``
-_CONTENT_RANGE = re.compile(r"bytes[ \t]+[0-9]+-[0-9]+/([0-9]+)", re.IGNORECASE)
-
-
-def _wget_final_response(output: str) -> tuple[str, dict[str, str]] | None:
-    """The status and headers of the last response ``wget -S`` printed, if any.
-
-    wget's own messages are not indented, so an indented header line after
-    the last status line is that response's.
-    """
-    final = None
-    for line in output.splitlines():
-        status = _WGET_STATUS_LINE.match(line)
-        if status:
-            final = (status.group(1), {})
-        elif final and (header := _WGET_HEADER_LINE.fullmatch(line)):
-            final[1][header.group(1).lower()] = header.group(2).strip()
-    return final
-
-
-def wget_download_ok(output: str, url: str, size: int) -> bool:
-    """Whether a download wget finished may count, by what ``wget -S`` printed.
-
-    *output* holds the status line and headers of each response wget got,
-    a redirect's among them, so the last status line is the final one's.
-    wget saves the page of a 300 that names nowhere to go and exits 0
-    (#227); a 302 without a Location, and an HTTP error, it refuses on its
-    own. So the final status must be a 2xx. A 206 is part of the image:
-    wget asks for one to resume a download that was cut off, and it counts
-    only when *size*, what wget has written, is the whole length its
-    Content-Range gives. An http(s) download whose status cannot be seen
-    does not count. An ftp:// one, which prints none, is left to wget's
-    exit status, as before.
-    """
-    final = _wget_final_response(output)
-    if final is None:
-        return urlsplit(url).scheme.lower() in ("ftp", "ftps")
-    status, headers = final
-    if status == "206":
-        whole = _CONTENT_RANGE.fullmatch(headers.get("content-range", ""))
-        return whole is not None and int(whole.group(1)) == size
-    return status.startswith("2")
-
-
 def _stopped_by_ctrl_c(result) -> bool:
     """Whether a command ended because the user pressed Ctrl-C.
 
@@ -102,19 +53,20 @@ def _stopped_by_ctrl_c(result) -> bool:
 def download_url(url: str, dst_path: str) -> bool:
     """Download *url* to *dst_path*; return True on success.
 
-    Tries wget first (best progress + redirect handling), then curl, and
-    finally a urllib fallback. A partial *dst_path* left by a failed
-    attempt is removed before the next attempt. A Ctrl-C stops the
-    download, removes what it left, and is raised as KeyboardInterrupt. A
-    kill can still leave part of a download at *dst_path*: a caller that
-    keeps what it downloads, as the image cache does, downloads beside
-    where it keeps it and renames the file into place (#227).
+    Tries curl, and falls back to Python's urllib when curl fails or is not
+    installed; urllib logs how far it got but draws no progress bar. A
+    partial *dst_path* left by a failed attempt is removed before the next
+    attempt. A Ctrl-C stops the download, removes what it left, and is
+    raised as KeyboardInterrupt. A kill can still leave part of a download
+    at *dst_path*: a caller that keeps what it downloads, as the image
+    cache does, downloads beside where it keeps it and renames the file
+    into place (#227).
 
-    Both operands are shell-quoted. These commands run through a shell, and
-    ``$(…)`` inside double quotes is still evaluated by it — so a URL or
-    destination carrying a command substitution would execute it. That is
-    survivable while every caller passes a value from the project's own
-    config; it stops being survivable the moment a URL comes from a
+    Both of curl's operands are shell-quoted. Its command runs through a
+    shell, and ``$(…)`` inside double quotes is still evaluated by it — so
+    a URL or destination carrying a command substitution would execute it.
+    That is survivable while every caller passes a value from the project's
+    own config; it stops being survivable the moment a URL comes from a
     *remote manifest* (#164 F1).
     """
     log.status(f"downloading {url} -> {dst_path}")
@@ -131,26 +83,9 @@ def _download(url: str, dst_path: str) -> bool:
     q_url = shlex.quote(url)
     q_dst = shlex.quote(dst_path)
 
-    # wget: handles redirects, proxies, SSL well; prints chunky progress.
-    # -S prints the status line and headers of every response it got, as
-    # exit 0 alone lets the page of a 300 through (#227). -o puts them, and
-    # the progress, on stderr, where a logfile set in a wgetrc would not.
-    result = _shell_run(
-        f'wget -S -o /dev/stderr --progress=dot:mega -O {q_dst} {q_url}',
-        hide=not is_verbose(logging.DEBUG), warn=True,
-    )
-    if (result.ok and os.path.isfile(dst_path) and os.path.getsize(dst_path) > 0
-            and wget_download_ok(result.stderr, url, os.path.getsize(dst_path))):
-        log.info("download complete (wget)")
-        return True
-    if os.path.exists(dst_path):
-        os.remove(dst_path)
-    if _stopped_by_ctrl_c(result):
-        raise KeyboardInterrupt
-
-    # curl fallback. --fail so an HTTP 4xx/5xx error page is not written
-    # and accepted as a valid download (wget already fails on HTTP errors),
-    # and the final status must count too, as --fail lets a 3xx through.
+    # curl. --fail so an HTTP 4xx/5xx error page is not written and
+    # accepted as a valid download, and the final status must count too,
+    # as --fail lets a 3xx through.
     result = _shell_run(
         f"curl -fL --progress-bar -w '%{{http_code}}' -o {q_dst} {q_url}",
         hide=not is_verbose(logging.DEBUG), warn=True,

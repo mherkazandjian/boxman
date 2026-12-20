@@ -134,7 +134,9 @@ class NetworkError(ProvisionError):
 
 class TemplateError(ProvisionError):
     """Raised when a base-image template cannot be built — missing image,
-    cloud-init seed ISO failure, or virt-install refusing the spec."""
+    cloud-init seed ISO failure, virt-install refusing the spec, or a
+    ``cloudinit_done_marker`` that was not seen in time: a template is
+    accepted only once its configured marker has been seen."""
 
 
 class SnapshotError(BoxmanError):
@@ -155,3 +157,9 @@ class RuntimeUnavailable(BoxmanError):  # noqa: N818 - public API name, renaming
     """Raised when the selected runtime (docker-compose, local libvirt)
     is not reachable — docker daemon down, libvirtd not responding, or
     the runtime container refused to start. Typically retriable."""
+
+
+class CapabilityError(BoxmanError):
+    """Raised when a sub-command needs a capability that the provider of no
+    selected cluster has: ``storage df`` on a project whose clusters are all
+    docker-compose. It is raised before the sub-command runs anything."""

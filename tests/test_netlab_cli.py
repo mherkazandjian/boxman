@@ -6,23 +6,12 @@ Just verifies the argparse wiring: each subcommand is reachable, accepts
 
 from __future__ import annotations
 
-import sys
-from unittest.mock import patch
-
 import pytest
 
-from boxman.scripts.app import main, parse_args
+from boxman.scripts.app import parse_args
+from conftest import _run_cli
 
 pytestmark = pytest.mark.smoke
-
-
-def _run_cli(argv: list[str]) -> int:
-    with patch.object(sys, "argv", ["boxman"] + argv):
-        try:
-            main()
-            return 0
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 0
 
 
 class TestNetlabHelp:

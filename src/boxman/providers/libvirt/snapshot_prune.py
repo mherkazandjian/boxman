@@ -38,7 +38,9 @@ import time
 from dataclasses import dataclass, field
 from xml.etree import ElementTree as ET
 
-from .disk_cleanup import FilesInUse, remove_if_unchanged
+from boxman.utils.durations import format_duration
+
+from .disk_cleanup import FilesInUse, ScanFailure, remove_if_unchanged
 from .snapshot import SnapshotManager
 
 REMOVABLE = "removable"
@@ -240,6 +242,9 @@ class Scans:
     #: (``pending_overlays``), by path and by identity: never prune's to
     #: remove, but the take's, the teardown's, or prune's drain of them
     pending: FilesInUse = field(default_factory=FilesInUse)
+    #: why G1 failed, when the in-use scan behind it failed and said why
+    #: (``disk_cleanup.last_scan_failure``)
+    held_failure: ScanFailure | None = None
 
 
 def owner_of(name: str, vms: dict[str, VmFacts],
@@ -415,36 +420,6 @@ def is_qcow2_file(path: str) -> bool | None:
             return fh.read(len(_QCOW2_MAGIC)) == _QCOW2_MAGIC
     except OSError:
         return None
-
-
-def parse_duration(text: str) -> int:
-    """
-    ``--min-age``: whole seconds, or a number followed by ``s``, ``m``,
-    ``h`` or ``d``. 0 is allowed.
-
-    Raises:
-        ValueError: anything else.
-    """
-    match = re.fullmatch(r"\s*(\d+)\s*([smhd]?)\s*", str(text))
-    if match is None:
-        raise ValueError(f"not a duration: {text!r} (say 3600, 30m, 1h or "
-                         f"2d)")
-    unit = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
-    return int(match.group(1)) * unit
-
-
-def format_duration(seconds: float) -> str:
-    """*seconds* the way ``--min-age`` takes them, in the largest unit that
-    divides them, or rounded down to minutes past an hour."""
-    seconds = max(0, int(seconds))
-    for unit, size in (("d", 86400), ("h", 3600)):
-        if seconds >= size and seconds % size == 0:
-            return f"{seconds // size}{unit}"
-    if seconds >= 3600:
-        return f"{seconds // 3600}h{seconds % 3600 // 60}m"
-    if seconds >= 60:
-        return f"{seconds // 60}m"
-    return f"{seconds}s"
 
 
 def parse_kinds(text: str) -> tuple[str, ...]:
@@ -658,8 +633,11 @@ def scan_failures(listing: Listing, scans: Scans) -> list[str]:
     failures += [f"{path} could not be listed ({why})"
                  for path, why in sorted(listing.unreadable.items())]
     if scans.held is None:
-        failures.append("what the domains use could not be told (see the "
-                        "warnings above)")
+        failures.append(
+            f"what the domains use could not be told: {scans.held_failure}"
+            if scans.held_failure else
+            "what the domains use could not be told (see the warnings "
+            "above)")
     if scans.references is None:
         failures.append("what the snapshots of every domain name could not "
                         "be told (see the warnings above)")

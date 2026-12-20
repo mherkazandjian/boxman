@@ -4,7 +4,6 @@
 import contextlib
 import hashlib
 import os
-import re
 import secrets
 import shlex
 from urllib.parse import urlparse
@@ -16,12 +15,13 @@ from boxman.exceptions import (
     TemplateError,
 )
 from boxman.image_cache import ImageCache
-from boxman.providers.libvirt.commands import VirshCommand
-from boxman.providers.libvirt.install_media import (
+from boxman.images.media import (
     INSTALL_ONLY_KEY,
     is_install_only,
     media_path,
 )
+from boxman.providers import create_session
+from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
 from boxman.utils.shell import run
@@ -36,8 +36,9 @@ class ImagesMixin:
         :param manager: The instance of the BoxmanManager
         :param cli_args: The parsed arguments from the cli
         """
-        # Phase 1 (#49): stays on the default session — import-image is a
-        # single-provider flow (the type comes from the manifest / CLI).
+        # The default session, and rightly: import-image has no project and
+        # no cluster. Its one session is built for the provider named with
+        # --provider or by the manifest.
         self.provider.import_image(
             manifest_uri=cli_args.manifest_uri,
             vm_name=cli_args.vm_name,
@@ -52,7 +53,7 @@ class ImagesMixin:
         Provider-agnostic — delegates to the ``oras`` CLI. ``self`` is unused
         but kept for signature consistency with the other CLI dispatchers.
         """
-        from boxman.providers.libvirt.oci_push import push_oci_image
+        from boxman.images.oci_push import push_oci_image
         try:
             push_oci_image(
                 image_ref=cli_args.image_ref,
@@ -74,7 +75,7 @@ class ImagesMixin:
         full blob download). ``self`` is unused but kept for signature
         consistency with the other CLI dispatchers.
         """
-        from boxman.providers.libvirt.oci_pull import (
+        from boxman.images.oci_pull import (
             format_inspect,
             inspect_oci_image,
         )
@@ -99,8 +100,11 @@ class ImagesMixin:
         Raises:
             ProvisionError: on any of those.
         """
-        session = self.provider  # Phase 1 (#49): single-VM PXE flow stays on the default session until Phase 3
         vm_name = cli_args.vm
+        # the session of the VM's cluster; a domain the config does not have
+        # gets the one the VM clusters share (session_for_vm), not the
+        # default session, which may be docker-compose's
+        session = self.session_for_vm(vm_name)
 
         self.logger.info(f"setting boot order to [network, hd] for '{vm_name}'")
         if not session.set_boot_order(vm_name, ['network', 'hd']):
@@ -146,13 +150,21 @@ class ImagesMixin:
 
         force = getattr(cli_args, 'force', False) if cli_args is not None else False
 
-        failed = self._create_templates_impl(requested=requested, force=force)
+        errors: dict[str, TemplateError] = {}
+        failed = self._create_templates_impl(
+            requested=requested, force=force, errors=errors)
         if failed:
+            # the reason goes on the line the run ends with: a cloud-init
+            # that was not seen to finish says there which timeout to raise
+            named = ", ".join(
+                f"{key} ({errors[key]})" if key in errors else key
+                for key in failed)
             raise TemplateError(
-                f"{len(failed)} template(s) could not be created: "
-                f"{', '.join(failed)}")
+                f"{len(failed)} template(s) could not be created: {named}"
+            ) from next(iter(errors.values()), None)
 
-    def _create_templates_impl(self, requested=None, force=False) -> list[str]:
+    def _create_templates_impl(self, requested=None, force=False,
+                               errors=None) -> list[str]:
         """
         Internal implementation for creating template VMs.
 
@@ -164,9 +176,9 @@ class ImagesMixin:
         Args:
             requested: Optional list of template keys to create (None = all).
             force: If True, recreate existing templates.
+            errors: A dict that, when given, is filled with the
+                :class:`TemplateError` that failed a template, by its key.
         """
-        from boxman.image_cache import ImageCache
-
         cache_conf = self.app_config.get('cache', {}) if self.app_config else {}
         image_cache = ImageCache.from_config(cache_conf)
 
@@ -192,15 +204,17 @@ class ImagesMixin:
         # the template disk images that other clusters may still reference.
         default_workdir = '~/boxman-templates'
 
+        # the libvirt session the templates are built with
+        session = self._template_session(provider_config)
+
         # --- Pre-check: detect already-existing templates ----------------
-        # Build a temporary VirshCommand to query existing VMs once.
-        _virsh = VirshCommand(provider_config=provider_config)
+        # Ask libvirt once which domains exist; a listing that fails is
+        # taken for none, as it always was.
         _existing_vms: set = set()
-        result = _virsh.execute("list", "--all", "--name", hide=True, warn=True)
-        if result.ok:
-            _existing_vms = {
-                v.strip() for v in result.stdout.strip().split("\n") if v.strip()
-            }
+        try:
+            _existing_vms = set(session.unit_names())
+        except ProvisionError:
+            pass
 
         # Identify which of the requested templates already exist
         existing_templates: list[str] = []
@@ -249,55 +263,27 @@ class ImagesMixin:
                     f"template '{tpl_key}': 'file' is not a valid key, "
                     f"did you mean 'image'? Using '{image_path}' as the image path.")
 
-            cloudinit_userdata = tpl_conf.get('cloudinit', None)
-            cloudinit_metadata = tpl_conf.get('cloudinit_metadata', None)
-            cloudinit_network_config = tpl_conf.get('cloudinit_network_config', None)
-            cloudinit_done_marker = tpl_conf.get('cloudinit_done_marker', None)
-            cloudinit_agent_timeout = tpl_conf.get('cloudinit_agent_timeout', 300)
-            cloudinit_guest_exec_timeout = tpl_conf.get('cloudinit_guest_exec_timeout', 120)
-            cloudinit_done_timeout = tpl_conf.get('cloudinit_done_timeout', 120)
-            cloudinit_fallback_timeout = tpl_conf.get('cloudinit_fallback_timeout', 180)
-            tpl_memory = tpl_conf.get('memory', 2048)
-            tpl_vcpus = tpl_conf.get('vcpus', 2)
-            tpl_os_variant = tpl_conf.get('os_variant', 'generic')
-            tpl_disk_format = tpl_conf.get('disk_format', 'qcow2')
-            tpl_disk_size = tpl_conf.get('disk_size', None)
-            tpl_network = tpl_conf.get('network', 'default')
-            tpl_bridge = tpl_conf.get('bridge', None)
             tpl_workdir = tpl_conf.get('workdir', default_workdir)
 
             ct = None
             try:
                 ct = self._prepare_template(
-                    tpl_key, tpl_name, tpl_workdir,
+                    session, tpl_key, tpl_name, tpl_workdir, tpl_conf,
                     template_name=tpl_name,
                     image_path=image_path,
-                    cloudinit_userdata=cloudinit_userdata,
-                    cloudinit_metadata=cloudinit_metadata,
-                    cloudinit_network_config=cloudinit_network_config,
-                    cloudinit_done_marker=cloudinit_done_marker,
-                    cloudinit_agent_timeout=cloudinit_agent_timeout,
-                    cloudinit_guest_exec_timeout=cloudinit_guest_exec_timeout,
-                    cloudinit_done_timeout=cloudinit_done_timeout,
-                    cloudinit_fallback_timeout=cloudinit_fallback_timeout,
                     workdir=tpl_workdir,
-                    provider_config=provider_config,
-                    memory=tpl_memory,
-                    vcpus=tpl_vcpus,
-                    os_variant=tpl_os_variant,
-                    disk_format=tpl_disk_format,
-                    disk_size=tpl_disk_size,
-                    network=tpl_network,
-                    bridge=tpl_bridge,
                     image_checksum=image_checksum,
                     image_cache=image_cache,
                 )
                 success = ct.create_template(force=force)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, TemplateError) as exc:
                 # a bad timeout or marker in the template block, a directory
-                # that cannot be made usable, a file the build cannot write:
-                # this template failed, and the others are still built (#238)
+                # that cannot be made usable, a file the build cannot write,
+                # a cloud-init that was not seen to finish: this template
+                # failed, and the others are still built (#238)
                 self.logger.error(f"template '{tpl_key}': {exc}")
+                if isinstance(exc, TemplateError) and errors is not None:
+                    errors[tpl_key] = exc
                 if ct is None and tpl_key in existing_templates:
                     # its build never began, so nothing of it was touched
                     self.logger.error(
@@ -313,8 +299,22 @@ class ImagesMixin:
 
         return failed
 
-    def _prepare_template(self, tpl_key: str, tpl_name: str,
-                          tpl_workdir: str, **template_kwargs):
+    def _template_session(self, provider_config):
+        """
+        The libvirt session templates are built with, over *provider_config*:
+        the block :meth:`_libvirt_provider_config` resolves, which templates
+        were always built with. Not a cluster's session: ``create-templates``
+        builds none, and a cluster's session lays the project's block over
+        the runtime's keys rather than under them.
+        """
+        session = create_session(
+            'libvirt', {**(self.config or {}),
+                        'provider': {'libvirt': provider_config}})
+        session.manager = self
+        return session
+
+    def _prepare_template(self, session, tpl_key: str, tpl_name: str,
+                          tpl_workdir: str, entry, **template_kwargs):
         """
         Prepare one template's directories, and return its builder.
 
@@ -344,10 +344,8 @@ class ImagesMixin:
         if os.path.isdir(nocloud):
             self._normalize_ownership(nocloud, sweep_foreign=False)
 
-        from boxman.providers.libvirt.cloudinit import CloudInitTemplate
-
         self.logger.info(f"creating template '{tpl_key}' -> VM name '{tpl_name}'")
-        return CloudInitTemplate(**template_kwargs)
+        return session.template_builder(entry, **template_kwargs)
 
     def _ensure_writable_dir(self, path: str,
                              sweep_foreign: bool = True) -> None:
@@ -399,10 +397,10 @@ class ImagesMixin:
         #      the existing file, not just the parent dir.
         self._normalize_ownership(path, sweep_foreign=sweep_foreign)
 
-        # When using a non-local runtime (e.g. docker-compose), also
-        # create the directory inside the container so that commands
+        # When the runtime does not see this host's files (docker-compose),
+        # also create the directory inside the container so that commands
         # executed via 'docker exec' can write to it.
-        if self._runtime_name != 'local':
+        if not shares_host_filesystem(self._runtime_name):
             mkdir_cmd = self.runtime_instance.wrap_command(
                 f"mkdir -p '{path}'"
             )
@@ -563,11 +561,6 @@ class ImagesMixin:
             # not fatal — the entry is left intact either way.
             self._take_ownership(entry.path, my_uid, my_gid)
 
-    #: MAC spelling accepted for a direct-boot VM's ``networks[].mac`` — the
-    #: same one ``dhcp.hosts`` reservations use (providers/libvirt/net.py), so a
-    #: pinned NIC and its reservation are guaranteed to compare equal.
-    _MAC_RE = re.compile(r'[0-9a-f]{1,2}(:[0-9a-f]{1,2}){5}')
-
     @staticmethod
     def _is_diskless_boot(vm_info: dict) -> bool:
         """True if a VM boots from network (PXE) or cdrom (ISO).
@@ -722,6 +715,62 @@ class ImagesMixin:
                     f"only an ISO-boot VM has an install for it to belong to")
         return problems
 
+    def _network_adapter_problems(self) -> list[str]:
+        """
+        The ``network_adapters`` entries no VM can be given, each naming its
+        VM and adapter.
+
+        An adapter is attached to the network its ``network_source`` names,
+        and there is no network to fall back on. One without it passed every
+        check, and each VM it was on failed with a ``KeyError`` once it had
+        been cloned. ``link_state`` may be left out: the link is then up.
+        Given, it is what libvirt's ``<link state=…>`` takes, ``up`` or
+        ``down``: any other value (a typo, a YAML ``on``) passed every check
+        and failed each VM's ``attach-device`` after its clone.
+        """
+        link_states = ('up', 'down')
+        problems = []
+        for cluster_name, cluster in (self.config.get('clusters') or {}).items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                adapters = (vm_info or {}).get('network_adapters')
+                if adapters is None:
+                    continue
+                loc = f"{cluster_name}.vms.{vm_name}.network_adapters"
+                if not isinstance(adapters, list):
+                    problems.append(
+                        f"{loc} must be a list of adapters, "
+                        f"got {type(adapters).__name__}")
+                    continue
+                for i, adapter in enumerate(adapters):
+                    where = f"{loc}[{i}]"
+                    if not isinstance(adapter, dict):
+                        problems.append(
+                            f"{where} must be a mapping with a "
+                            f"network_source, got {adapter!r}")
+                        continue
+                    if adapter.get('name'):
+                        where += f" ('{adapter['name']}')"
+                    if ('link_state' in adapter
+                            and adapter['link_state'] not in link_states):
+                        problems.append(
+                            f"{where} has link_state "
+                            f"{adapter['link_state']!r}; it must be 'up' or "
+                            f"'down'")
+                    source = adapter.get('network_source')
+                    if isinstance(source, str) and source.strip():
+                        continue
+                    if source not in (None, '') and not isinstance(source, str):
+                        problems.append(
+                            f"{where} has network_source {source!r}, which "
+                            f"is not a network's name")
+                        continue
+                    problems.append(
+                        f"{where} has no network_source, the network it "
+                        f"attaches to"
+                        + (" (the key is network_source, not network)"
+                           if 'network' in adapter else ""))
+        return problems
+
     def validate_direct_boot_config(self) -> None:
         """
         Check what can be checked from the configuration alone, before the
@@ -735,12 +784,20 @@ class ImagesMixin:
         virt-install" held solely for a project that needed no template work
         (#171 A3).
 
+        Every VM's ``network_adapters`` are checked here too: an adapter
+        without a ``network_source`` used to fail its VM after the clone.
+
         Raises:
             ConfigError: naming every offending VM at once.
         """
         shape = self._iso_shape_problems()
         if shape:
             raise ConfigError("invalid ISO configuration: " + "; ".join(shape))
+
+        adapters = self._network_adapter_problems()
+        if adapters:
+            raise ConfigError(
+                "invalid network adapter configuration: " + "; ".join(adapters))
 
         bad = []
         adapter_macs = self._adapter_mac_index()
@@ -845,7 +902,7 @@ class ImagesMixin:
         ``boxman-oci-ubuntu-24.04-latest-<8 hex>``. The hash keeps distinct refs
         that share a tag/name from colliding.
         """
-        from boxman.providers.libvirt.oci_pull import _strip_scheme
+        from boxman.images.oci_pull import _strip_scheme
         ref = _strip_scheme(image_ref)
         digest = hashlib.sha256(ref.encode('utf-8')).hexdigest()[:8]
         readable = ref.rsplit('/', 1)[-1]  # e.g. 'ubuntu-24.04:latest'
@@ -902,7 +959,7 @@ class ImagesMixin:
                     vm_info['base_image'] = _resolve(vm_info.get('base_image'))
 
     def _download_iso(self, url: str, dst_path: str) -> bool:
-        """Download an ISO from a URL, trying wget then curl then urllib.
+        """Download an ISO from a URL with curl, falling back to urllib.
 
         Thin wrapper over :func:`boxman.utils.http_download.download_url`
         (which shell-quotes URL/destination and uses ``curl --fail`` so an
@@ -1185,13 +1242,15 @@ class ImagesMixin:
         return failures
 
     def _refuse_iso_boot_under_container_runtime(self) -> None:
-        """Raise :class:`ConfigError` unless the runtime is ``local``.
+        """Raise :class:`ConfigError` unless the runtime sees this host's
+        files, which only the ``local`` one does.
 
         ISO boot needs the file visible to the in-container virt-install; the
         host cache dir is not bind-mounted under a containerized runtime.
         """
-        runtime_name = getattr(self, "_runtime_name", "local") or "local"
-        if runtime_name != "local":
+        runtime_name = (getattr(self, "_runtime_name", DEFAULT_RUNTIME)
+                        or DEFAULT_RUNTIME)
+        if not shares_host_filesystem(runtime_name):
             raise ConfigError(
                 f"ISO boot ('isos:') is not yet supported under the "
                 f"'{runtime_name}' runtime; use the local runtime "
@@ -1273,14 +1332,14 @@ class ImagesMixin:
         Make sure the ISO for *name* sits at *local_path*, and return it.
 
         Never writes over a file that already exists, and never deletes one.
-        The downloader writes straight to its destination — ``wget -O``
-        truncates on open, and the helper removes the file outright when an
-        attempt fails — so fetching over an existing ISO destroys media a
-        running guest may have attached, and evicting a checksum mismatch
-        does exactly the same. That held whether or not the cache was
-        enabled, and scoping resolution to the VMs being created does not
-        help when a new VM and a running one reference the *same* ISO
-        (#164 FB-5).
+        The downloader writes straight to its destination — ``curl -o``
+        and the urllib fallback truncate it on open, and the helper removes
+        the file outright when an attempt fails — so fetching over an
+        existing ISO destroys media a running guest may have attached, and
+        evicting a checksum mismatch does exactly the same. That held
+        whether or not the cache was enabled, and scoping resolution to the
+        VMs being created does not help when a new VM and a running one
+        reference the *same* ISO (#164 FB-5).
 
         A new download goes to a private staging file beside the destination,
         is verified there, and is published with a link that fails rather
@@ -1447,10 +1506,6 @@ class ImagesMixin:
             })
         return specs
 
-    def _resolved_network_names(self, cluster_name: str, vm_info: dict) -> list[str]:
-        """Fully-qualified libvirt names for a VM's ``networks:`` (first-NIC list)."""
-        return [s["name"] for s in self._resolved_network_specs(cluster_name, vm_info)]
-
     def _resolve_iso_config(self, full_vm_names: set | None = None) -> None:
         """Resolve ISO/cdrom/network references for direct-boot VMs, in place.
 
@@ -1502,12 +1557,10 @@ class ImagesMixin:
             for cluster_name, cluster, vm_name, vm_info in targets:
                 resolved = self._inject_resolved_iso(vm_info, resolved_isos)
                 if self._is_diskless_boot(resolved):
-                    # Specs, not names. `_resolved_network_names` is the
-                    # names-only wrapper over this one, and the {name, mac}
-                    # form is what carries a pinned MAC through to virt-install
-                    # -- taking the wrapper here would drop every pin without
-                    # failing anywhere until a DHCP reservation quietly stopped
-                    # matching its NIC.
+                    # Specs, not names. The {name, mac} form is what carries a
+                    # pinned MAC through to virt-install -- taking only the
+                    # names here would drop every pin without failing anywhere
+                    # until a DHCP reservation quietly stopped matching its NIC.
                     resolved["_resolved_networks"] = self._resolved_network_specs(
                         cluster_name, resolved)
                 cluster["vms"][vm_name] = resolved
@@ -1519,6 +1572,12 @@ class ImagesMixin:
         Check if any cluster's base_image refers to a template defined in the
         ``templates`` section of the config. If the template VM does not exist,
         create it automatically.
+
+        Only the clusters whose provider builds images (the ``images``
+        capability) are asked: a template is a VM of that provider, built
+        and kept by it. A docker-compose cluster's containers are made from
+        Docker images, and a cluster a sub-command leaves out
+        (:attr:`_vm_clusters`) is not cloned from anything.
 
         Returns:
             True if all required templates exist (or were created), False on failure.
@@ -1535,16 +1594,24 @@ class ImagesMixin:
             # also map by the key itself in case base_image uses the key
             tpl_name_to_key[tpl_key] = tpl_key
 
-        # collect which templates are referenced by clusters or individual VMs
+        # collect which templates are referenced by clusters or individual
+        # VMs, and the first cluster that clones from each
         needed_template_keys: set = set()
-        for _cluster_name, cluster in self.config.get('clusters', {}).items():
+        template_users: dict[str, str] = {}
+        for cluster_name, cluster in self._vm_clusters.items():
+            if not self.cluster_can(cluster_name, 'images'):
+                continue
             base_image = cluster.get('base_image', '')
             if base_image in tpl_name_to_key:
                 needed_template_keys.add(tpl_name_to_key[base_image])
+                template_users.setdefault(
+                    tpl_name_to_key[base_image], cluster_name)
             for _vm_name, vm_info in cluster.get('vms', {}).items():
                 vm_base = vm_info.get('base_image', '')
                 if vm_base and vm_base in tpl_name_to_key:
                     needed_template_keys.add(tpl_name_to_key[vm_base])
+                    template_users.setdefault(
+                        tpl_name_to_key[vm_base], cluster_name)
 
         if not needed_template_keys:
             return True  # no cluster uses a template as base_image
@@ -1556,21 +1623,15 @@ class ImagesMixin:
             tpl_conf = templates[tpl_key]
             tpl_vm_name = tpl_conf.get('name', tpl_key)
 
-            # ask the provider if the VM exists
-            # Phase 1 (#49): template management stays on the default
-            # session — templates are project-level and libvirt-only.
-            exists = False
-            if self.provider is not None and hasattr(self.provider, 'vm_exists'):
-                exists = self.provider.vm_exists(tpl_vm_name)
-            elif self.provider is not None:
-                # fallback: try virsh list
-                try:
-                    result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-                    if result.ok:
-                        vm_list = [v.strip() for v in result.stdout.strip().split("\n") if v.strip()]
-                        exists = tpl_vm_name in vm_list
-                except Exception as exc:
-                    self.logger.warning(f"could not check if template VM '{tpl_vm_name}' exists: {exc}")
+            # ask the provider if the VM exists: the session of a cluster
+            # that clones from it, whose provider the template is a VM of.
+            # Not the default session: on a project that names
+            # docker-compose first under provider:, that one could answer
+            # neither question, and a template whose disk is gone was taken
+            # for a sound one.
+            # A provider with images answers both questions asked here.
+            session = self.session_for_cluster(template_users[tpl_key])
+            exists = session.vm_exists(tpl_vm_name)
 
             if exists:
                 # The domain is registered, but its backing qcow2 file may
@@ -1579,13 +1640,11 @@ class ImagesMixin:
                 # rebuild via the existing force-recreate path which already
                 # does destroy + undefine --remove-all-storage on its own.
                 disks_ok = True
-                if (self.provider is not None
-                        and hasattr(self.provider, 'template_disks_present')):
-                    try:
-                        disks_ok = self.provider.template_disks_present(tpl_vm_name)
-                    except Exception as exc:
-                        self.logger.warning(
-                            f"could not verify template '{tpl_vm_name}' disks: {exc}")
+                try:
+                    disks_ok = session.template_disks_present(tpl_vm_name)
+                except Exception as exc:
+                    self.logger.warning(
+                        f"could not verify template '{tpl_vm_name}' disks: {exc}")
                 if not disks_ok:
                     self.logger.warning(
                         f"template VM '{tpl_vm_name}' is registered with libvirt "

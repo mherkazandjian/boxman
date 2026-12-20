@@ -22,17 +22,6 @@ def _session(provider: dict | None = None) -> LibVirtSession:
     return LibVirtSession(config=cfg)
 
 
-def _result(stdout: str = "", ok: bool = True, stderr: str = "",
-            return_code: int = 0) -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.stdout = stdout
-    r.stderr = stderr
-    r.ok = ok
-    r.failed = not ok
-    r.return_code = return_code
-    return r
-
-
 # ---------------------------------------------------------------------------
 # set_boot_order / restore_boot_order
 # ---------------------------------------------------------------------------

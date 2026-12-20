@@ -10,15 +10,16 @@ one-line-per-VM summary at the end of the run.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from tests.conftest import make_bare_manager
 
 from boxman.exceptions import ProvisionError
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CloneDegradation,
 )
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -175,7 +176,7 @@ class TestReportedHoweverTheRunEnds:
         manager = make_bare_manager({"project": "p", "clusters": {"c1": {
             "workdir": "/tmp/boxman-test-workdir",
             "vms": {"vm01": {}, "vm02": {}}}}})
-        manager.provider = MagicMock()
+        manager.provider = session_double()
         degraded = "bprj__p__bprj_c1_vm01"
         with patch.object(manager, "_ensure_libvirt_storage_pool"), \
              patch.object(manager, "_resolve_iso_config"), \
@@ -194,7 +195,7 @@ class TestReportedHoweverTheRunEnds:
         manager = make_bare_manager({"project": "p", "clusters": {"c1": {
             "workdir": "/tmp/boxman-test-workdir",
             "vms": {"vm01": {}, "vm02": {}}}}})
-        manager.provider = MagicMock()
+        manager.provider = session_double()
         degraded = "bprj__p__bprj_c1_vm01"
 
         def interrupted(tasks, op_label="", max_workers=None, on_result=None):

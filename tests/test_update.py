@@ -21,6 +21,8 @@ from boxman.providers.libvirt.virsh_edit import VirshEdit
 from boxman.providers.libvirt.virsh_parse import DomblkRow, parse_domblklist
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
 from conftest import make_bare_manager
+from fakes.sessions import session_double
+from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
 
@@ -698,10 +700,10 @@ class TestDiskManagerResize:
         to, which libvirt made root and 0600 (#294, finding 5)."""
         dm = _make_disk_manager()
         dm.provider_config = {'uri': 'qemu:///system', 'use_sudo': use_sudo}
-        with patch('boxman.providers.libvirt.commands._shell_run',
-                   return_value=MagicMock(ok=True)) as run:
+        with FakeShell() as shell:
+            shell.on('qemu-img', 'resize')
             assert dm.resize_disk_offline('/w/vm_disk01.s1', 4096) is True
-        assert run.call_args.args[0] == command
+        assert shell.commands == [command]
 
     @patch('boxman.providers.libvirt.disk.LibVirtCommandBase')
     def test_resize_disk_offline_failure(self, mock_cmd_cls):
@@ -827,7 +829,7 @@ class TestDestroyRemovedVm:
     def _make_manager(self):
         """Bare BoxmanManager instance with a mocked provider."""
         mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.vm_storage_devices.return_value = self.SAMPLE_ROWS
         mgr.provider.backing_chains.side_effect = (
@@ -925,7 +927,7 @@ class TestDestroyRemovedVm:
             stdout=('<disks><disk name="disk01" target="vdb" role="data" '
                     'source="/ws/test-vm_disk01.qcow2"/></disks>'))
 
-        assert mgr._vm_disk_records('test-vm') == [DiskRecord(
+        assert mgr._vm_disk_records(mgr.provider, 'test-vm') == [DiskRecord(
             name='disk01', target='vdb', role=ROLE_DATA,
             source='/ws/test-vm_disk01.qcow2')]
 
@@ -939,7 +941,7 @@ class TestDestroyRemovedVm:
             stderr='error: metadata not found: Requested metadata element '
                    'is not present')
 
-        assert mgr._vm_disk_records('test-vm') is None
+        assert mgr._vm_disk_records(mgr.provider, 'test-vm') is None
 
     @patch("boxman.manager_parts.vms.VirshCommand")
     def test_unreadable_vm_disk_records_raise(self, mock_virsh_cls):
@@ -951,7 +953,7 @@ class TestDestroyRemovedVm:
             ok=True, stderr='', stdout='<disks><disk name="x"')
 
         with pytest.raises(ProvisionError):
-            mgr._vm_disk_records('test-vm')
+            mgr._vm_disk_records(mgr.provider, 'test-vm')
 
 
 # ---------------------------------------------------------------------------
@@ -978,7 +980,7 @@ class TestRemovedVmLeftoverDisks:
         mgr = make_bare_manager(
             {'project': 'demo',
              'clusters': {'cluster_1': {'workdir': str(workdir)}}})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.confirm_vm_absent.return_value = True
         mgr.provider.disk_paths_in_use.return_value = in_use or {}
         mgr.provider.snapshot_memory_images.return_value = {}
@@ -1436,7 +1438,10 @@ class TestUpdatingAVmWhoseDataDiskHasASnapshot:
             return {s: chains[s] for s in sources if s in chains}
 
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
+        # the worker logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        mgr.provider.logger = mgr.logger
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': False}
@@ -1606,7 +1611,7 @@ class TestMemballoonUpdateResult:
 
     def _run_update(self, vm_state):
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         mgr.provider.configure_vm_memballoon.return_value = True
         result_queue = MagicMock()
@@ -1655,7 +1660,7 @@ class TestMemballoonUpdateResult:
         diff = self._balloon_only_diff('running')
         diff['memballoon_changed'] = False
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         result_queue = MagicMock()
 
@@ -1712,7 +1717,7 @@ class TestUpdateRestartFailures:
 
     def _run(self, shutdown_ok, start_ok):
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.provider_config = {'uri': 'qemu:///system'}
         # the cold-only change that makes the restart necessary
         mgr.provider.update_vm_cpu_memory.return_value = {
@@ -1782,8 +1787,7 @@ class TestMemballoonUpdateSummary:
     """
 
     def test_needs_restart_vms_are_called_out_in_the_summary(self, monkeypatch):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {
                 'cluster_1': {
@@ -1791,9 +1795,7 @@ class TestMemballoonUpdateSummary:
                     'vms': {'node01': {'memballoon': {'autodeflate': True}}},
                 },
             },
-        }
-        mgr.provider = MagicMock()
-        mgr.logger = MagicMock()
+        }, session=session_double())
         full = 'bprj__demo__bprj_cluster_1_node01'
         for name, replacement in (
                 ('_update_sessions_with_runtime', lambda self: None),
@@ -1817,3 +1819,36 @@ class TestMemballoonUpdateSummary:
         # and it must not also be reported as a finished update
         infos = [c.args[0] for c in mgr.logger.info.call_args_list if c.args]
         assert not any(m.startswith('updated:') for m in infos)
+
+
+class TestTheWorkerIsTheSessions:
+    """``_update_single_vm`` hands one VM's update to its cluster's session
+    (``update_vm``), and keeps what is the manager's: the VM's names, its
+    workdir, and the command that declares its install done."""
+
+    def test_it_hands_the_vm_to_its_session(self):
+        mgr = make_bare_manager({'project': 'demo'})
+        mgr.provider = session_double()
+        queue = MagicMock()
+        with patch("boxman.providers.libvirt.vm_update.update_vm") as body:
+            mgr._update_single_vm(
+                'c1', {'workdir': '~/wd'}, 'vm01', {'cpus': 2}, queue,
+                dry_run=True, allow_restart=True, install_done=True)
+        mgr.provider.update_vm.assert_called_once_with(
+            'vm01', 'bprj__demo__bprj_c1_vm01', {'cpus': 2},
+            os.path.abspath(os.path.expanduser('~/wd')),
+            'boxman control finish-install --vms c1_vm01', queue,
+            dry_run=True, allow_restart=True, force_restart=False,
+            install_done=True)
+        body.assert_called_once()
+
+    def test_a_vm_whose_session_is_not_found_fails_alone(self):
+        mgr = make_bare_manager({'project': 'demo'})
+        queue = MagicMock()
+        with patch.object(mgr, 'session_for_cluster',
+                          side_effect=ValueError("no session for c1")):
+            mgr._update_single_vm('c1', {}, 'vm01', {}, queue)
+        queue.put.assert_called_once_with(
+            ('vm01', {'status': 'failed', 'details': 'no session for c1'}))
+        mgr.logger.error.assert_called_once_with(
+            "VM vm01: update failed: no session for c1")

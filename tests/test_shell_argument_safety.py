@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import shlex
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from boxman.providers.libvirt.import_image import ImageImporter
 from boxman.utils.http_download import download_url
+from fakes.shell import FakeShell
 
 pytestmark = pytest.mark.unit
 
@@ -30,16 +31,6 @@ pytestmark = pytest.mark.unit
 #: no slash, so it is also a legal filename component
 SUBSTITUTION = "$(id)"
 APOSTROPHE = "it's"
-
-
-def _result(ok=True, stdout="", stderr=""):
-    r = MagicMock(name="invoke.Result")
-    r.ok = ok
-    r.failed = not ok
-    r.stdout = stdout
-    r.stderr = stderr
-    r.return_code = 0 if ok else 1
-    return r
 
 
 def _args_of(command: str) -> list[str]:
@@ -57,27 +48,27 @@ class TestDownloadUrl:
     @pytest.mark.parametrize("payload", [SUBSTITUTION, APOSTROPHE])
     def test_a_hostile_url_is_passed_as_one_literal_argument(self, payload):
         url = f"https://example.invalid/{payload}.iso"
-        with patch("boxman.utils.http_download._shell_run",
-                   return_value=_result(ok=False)) as run_fn:
+        with FakeShell() as shell:
+            shell.on("curl", code=1)
             with patch(URLLIB_OPEN, side_effect=OSError("no network")):
                 download_url(url, "/tmp/dst.iso")
 
-        for call in run_fn.call_args_list:
-            assert url in _args_of(call.args[0]), (
-                f"URL not passed literally: {call.args[0]}")
+        for call in shell.calls:
+            assert url in _args_of(call.command), (
+                f"URL not passed literally: {call.command}")
 
     @pytest.mark.parametrize("payload", [SUBSTITUTION, APOSTROPHE])
     def test_a_hostile_destination_is_passed_as_one_literal_argument(
             self, payload):
         dst = f"/tmp/{payload}.iso"
-        with patch("boxman.utils.http_download._shell_run",
-                   return_value=_result(ok=False)) as run_fn:
+        with FakeShell() as shell:
+            shell.on("curl", code=1)
             with patch(URLLIB_OPEN, side_effect=OSError("no network")):
                 download_url("https://example.invalid/x.iso", dst)
 
-        for call in run_fn.call_args_list:
-            assert dst in _args_of(call.args[0]), (
-                f"destination not passed literally: {call.args[0]}")
+        for call in shell.calls:
+            assert dst in _args_of(call.command), (
+                f"destination not passed literally: {call.command}")
 
 
 class TestImporterShellCalls:
@@ -89,11 +80,11 @@ class TestImporterShellCalls:
     def test_copy_passes_both_paths_literally(self, payload):
         src = f"/src/{payload}.qcow2"
         dst = f"/dst/{payload}.qcow2"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   return_value=_result()) as run_fn:
+        with FakeShell() as shell:
+            shell.on("rsync")
             self._importer().copy_disk_image_sparse(src, dst)
 
-        args = _args_of(run_fn.call_args.args[0])
+        args = _args_of(shell.ran("rsync").command)
         assert src in args
         assert dst in args
 
@@ -105,20 +96,20 @@ class TestImporterShellCalls:
         input, not a variant of the disk basename cases.
         """
         xml_path = str(tmp_path / f"{payload}.xml")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   return_value=_result()) as run_fn:
+        with FakeShell() as shell:
+            shell.on("virsh", "define")
             self._importer().define_vm(xml_path)
 
-        assert xml_path in _args_of(run_fn.call_args.args[0])
+        assert xml_path in _args_of(shell.ran("virsh", "define").command)
 
     @pytest.mark.parametrize("payload", [SUBSTITUTION, APOSTROPHE])
     def test_the_connection_uri_is_passed_literally(self, payload):
         uri = f"qemu+ssh://{payload}/system"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   return_value=_result(stdout="")) as run_fn:
+        with FakeShell() as shell:
+            shell.on("virsh", "list")
             self._importer(uri=uri).check_vm_exists("anything")
 
-        assert uri in _args_of(run_fn.call_args.args[0])
+        assert uri in _args_of(shell.ran("virsh", "list").command)
 
 
 class TestChecksumCommands:
@@ -129,20 +120,14 @@ class TestChecksumCommands:
 
     @pytest.mark.parametrize("payload", [SUBSTITUTION, APOSTROPHE])
     def test_checksum_paths_are_passed_literally(self, payload, tmp_path: Path):
-        import boxman.providers.libvirt.import_image as mod
-
         nasty = tmp_path / f"{payload}.qcow2"
         nasty.write_bytes(b"x")
-        seen = []
 
-        def _fake_run(cmd, *args, **kwargs):
-            seen.append(cmd)
-            return _result(stdout="deadbeef  -\n")
+        with FakeShell() as shell:
+            shell.on("sha256sum", stdout="deadbeef  -\n")
+            assert ImageImporter._sha256(str(nasty)) == "deadbeef"
 
-        with patch.object(mod, "run", side_effect=_fake_run):
-            mod.run(f"sha256sum {shlex.quote(str(nasty))}", hide=True)
-
-        assert str(nasty) in _args_of(seen[0])
+        assert str(nasty) in _args_of(shell.ran("sha256sum").command)
 
 
 # ---------------------------------------------------------------------------
@@ -176,16 +161,13 @@ def _stub_bin(directory: Path, names: list[str]) -> Path:
             # sha256sum's caller parses stdout; give it a plausible line
             "if sys.argv[0].endswith('sha256sum'):\n"
             "    print('0' * 64 + '  ' + (sys.argv[-1] if len(sys.argv) > 1 else ''))\n"
-            # download_url only accepts a downloader's success if the
-            # destination exists and is non-empty -- a stub that merely
-            # exits 0 lets it fall through wget, curl and on to real
-            # urllib (#164 F1 review round 3, finding 7)
-            "if sys.argv[0].rstrip('0123456789.').endswith(('wget', 'curl')):\n"
-            "    dst = None\n"
-            "    for flag in ('-O', '-o'):\n"
-            "        if flag in sys.argv:\n"
-            "            dst = sys.argv[sys.argv.index(flag) + 1]\n"
-            "    if dst:\n"
+            # download_url only accepts curl's success if the destination
+            # exists and is non-empty -- a stub that merely exits 0 lets it
+            # fall through curl and on to real urllib (#164 F1 review round
+            # 3, finding 7)
+            "if sys.argv[0].rstrip('0123456789.').endswith('curl'):\n"
+            "    if '-o' in sys.argv:\n"
+            "        dst = sys.argv[sys.argv.index('-o') + 1]\n"
             "        open(dst, 'wb').write(b'stub-payload')\n"
             # ...and curl's only on the 2xx it prints with -w (#224)
             "    if '-w' in sys.argv:\n"
@@ -209,7 +191,7 @@ class TestTheShellActuallyRunsThem:
 
     def _run_in(self, workdir: Path, body: str) -> subprocess.CompletedProcess:
         """Run *body* in a subprocess whose cwd and PATH we control."""
-        bindir = _stub_bin(workdir, ["wget", "curl", "sha256sum", "rsync"])
+        bindir = _stub_bin(workdir, ["curl", "sha256sum", "rsync"])
         env = dict(os.environ)
         env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
@@ -229,16 +211,19 @@ class TestTheShellActuallyRunsThem:
         url = f"https://example.invalid/{LIVE_PAYLOAD}.iso"
         proc = self._run_in(tmp_path, (
             "from boxman.utils.http_download import download_url\n"
-            f"download_url({url!r}, 'dst.iso')\n"
+            f"ok = download_url({url!r}, 'dst.iso')\n"
+            "print('RESULT', ok)\n"
         ))
 
         assert proc.returncode == 0, proc.stderr
         assert not (tmp_path / "pwned").exists(), (
             "the shell executed $(touch pwned) from the url")
         calls = _recorded(tmp_path)
-        assert calls, "no downloader ran"
-        assert any(url in call for call in calls), (
+        # curl ran, and its download counted: its quoting was exercised
+        assert any(c[0].endswith('curl') for c in calls), calls
+        assert any(url in c for c in calls if c[0].endswith('curl')), (
             f"the url did not survive as one literal argument: {calls}")
+        assert 'RESULT True' in proc.stdout, proc.stdout
 
     def test_checksums_do_not_execute_a_hostile_path(self, tmp_path: Path):
         """The apostrophe case: `'{path}'` was concatenation, not quoting."""
@@ -283,7 +268,7 @@ class TestVirshCommandsThroughARealShell:
     """
 
     def _run_in(self, workdir: Path, body: str) -> subprocess.CompletedProcess:
-        bindir = _stub_bin(workdir, ["virsh", "wget", "curl", "sha256sum"])
+        bindir = _stub_bin(workdir, ["virsh", "curl", "sha256sum"])
         env = dict(os.environ)
         env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
@@ -338,7 +323,7 @@ class TestVirshCommandsThroughARealShell:
         assert any(dst in call for call in _recorded(tmp_path))
 
     def test_the_urllib_fallback_is_never_reached(self, tmp_path):
-        """The stubs write a real destination, so wget succeeds.
+        """The stubs write a real destination, so curl succeeds.
 
         Asserted on a marker the subprocess prints, not on stderr:
         ``download_url`` catches every exception and logs it, so an
@@ -357,54 +342,3 @@ class TestVirshCommandsThroughARealShell:
 
         assert proc.returncode == 0, proc.stderr
         assert 'RESULT True URLLIB False' in proc.stdout, proc.stdout
-
-
-class TestTheCurlFallbackIsExercised:
-    """wget succeeding would otherwise hide curl's shell handling.
-
-    The stub downloaders now write a destination, so wget always wins and
-    curl is never reached — its quoting would go untested (#164 F1 review
-    round 4, non-blocking follow-up).
-    """
-
-    def _run_with_failing_wget(self, workdir: Path, body: str):
-        bindir = _stub_bin(workdir, ["curl", "sha256sum"])
-        # a wget that records its argv and then fails
-        wget = bindir / "wget"
-        log = workdir / "argv.log"
-        wget.write_text(
-            "#!/usr/bin/env python3\n"
-            "import sys\n"
-            f"open({str(log)!r}, 'a').write(chr(31).join(sys.argv) + chr(10))\n"
-            "sys.exit(1)\n"
-        )
-        wget.chmod(0o755)
-        env = dict(os.environ)
-        env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-        preamble = (
-            "import urllib.request\n"
-            "urllib.request.OpenerDirector.open = lambda *a, **k: ("
-            "_ for _ in ()).throw(RuntimeError('urllib blocked in test'))\n"
-        )
-        return subprocess.run(
-            [sys.executable, "-c", preamble + body],
-            cwd=workdir, env=env, capture_output=True, text=True, timeout=120)
-
-    def test_curl_receives_a_hostile_url_literally(self, tmp_path: Path):
-        url = f"https://example.invalid/{LIVE_PAYLOAD}.iso"
-        proc = self._run_with_failing_wget(tmp_path, (
-            "from boxman.utils.http_download import download_url\n"
-            f"ok = download_url({url!r}, 'dst.iso')\n"
-            "print('RESULT', ok)\n"
-        ))
-
-        assert proc.returncode == 0, proc.stderr
-        assert not (tmp_path / "pwned").exists(), (
-            "the shell executed $(touch pwned) from the url via curl")
-        calls = _recorded(tmp_path)
-        # reachability: both downloaders ran, so curl really was exercised
-        assert any(c[0].endswith('wget') for c in calls), calls
-        assert any(c[0].endswith('curl') for c in calls), calls
-        assert any(url in c for c in calls if c[0].endswith('curl')), calls
-        assert 'RESULT True' in proc.stdout, proc.stdout
