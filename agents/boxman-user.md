@@ -1509,16 +1509,21 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
   (not a number ≥ 0) is refused before any command runs. Disk-only snapshots
   boot fresh and need nothing. On Linux the agent needs `/sbin/hwclock`
   (`util-linux-extra` on Debian/Ubuntu, then restart `qemu-guest-agent`).
-- `snapshot list` is the raw libvirt list; `snapshot log [-n N] [--reverse]
-  [--json] [--no-graph]` is a git-log-style aggregated view with an ASCII graph
-  and a `← current` marker. Prefer `log` for a human overview.
+- `snapshot list` lists each VM's snapshots under `vm: <name> (cluster <c>)`
+  (a docker-compose cluster's under `cluster: <name> (docker-compose)`); a VM
+  or cluster with none prints `(no snapshots)`. A list, or a snapshot, that
+  cannot be read is an error naming it and the cause, never `(no snapshots)`:
+  the rest is still listed, then the command exits 2. `snapshot log [-n N]
+  [--reverse] [--json] [--no-graph]` is a git-log-style aggregated view with
+  an ASCII graph and a `← current` marker. Prefer `log` for a human overview.
 - `snapshot delete --name N` deletes a named snapshot.
 - `snapshot collapse --to N [--no-shutdown] [--dry-run] [-y]` merges every
   snapshot between `N` and the live disk head into the head to reclaim space;
   `N` and older stay revertable. After a restore and a take the snapshots
   branch; a collapse refuses while another branch is built on `N` (it would
   drop it unmerged): delete that branch first. Offline-only: it auto-shuts running VMs down unless
-  `--no-shutdown`, which skips them instead.
+  `--no-shutdown`, which skips them instead. Without `-y` it asks first; any
+  answer but `y` prints `Aborted.` and changes nothing (exit 0).
 - `snapshot prune` removes what snapshots left behind that no snapshot
   records and no domain uses: overlays a restore put back (the warning "no
   snapshot of it records them any more" names them and points at prune), a

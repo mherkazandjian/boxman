@@ -567,7 +567,14 @@ before or after the subcommand and the two are reconciled by
 `resolve_verbosity()`, with a `BOXMAN_VERBOSITY` env fallback; `-q` only after
 it. A message that a user must act on is a warning or error; progress
 narration is info or lower; a normal state, such as a machine that has not
-provisioned anything yet, is neither.
+provisioned anything yet, is neither. What a verb was asked to show is
+`status`, so a plain run prints it and `-q` hides it: a report's rows and
+its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
+`collapse ok`). A prompt's answer (`Aborted.`) is printed. A report never
+says it found nothing in a list it could not read: that is an error naming
+the cause, and the verb exits 2 once the rest is listed (`snapshot list`
+reads through `list_snapshots(strict=True)` and docker-compose's strict
+record read).
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:
