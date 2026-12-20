@@ -150,7 +150,8 @@ clusters:
 #
 # if a cluster defines an explicit 'workdir', that takes precedence.
 #
-# both are read once: '~' expanded, made absolute, and '..' folded as
+# both are read once: '~' expanded, made absolute (a relative path against
+# the directory boxman is started in, not this file's), and '..' folded as
 # written, so 'ws/link/../vms' is 'ws/vms' even when 'ws/link' is a symlink
 # (the kernel would open '<link target>/../vms'). Every file, disk and pool
 # boxman makes, and every teardown, uses that one path.

@@ -189,9 +189,10 @@ to `manager_parts/vms.py` and the function name instead.
 
    A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
    of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
-   `providers`, `capability`) are for a handler that differs from its level,
-   and `Verb`'s docstring says what each does: a new difference between verbs
-   belongs in the row, not in a branch on the handler's name. Then add the
+   `providers`, `capability`, `uses_workspace_files`) are for a handler that
+   differs from its level, and `Verb`'s docstring says what each does: a new
+   difference between verbs belongs in the row, not in a branch on the
+   handler's name. Then add the
    handler to `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup
    every sub-command gets and does not collect without it.
    `tests/test_verb_table.py` fails when the parser and the table disagree.
@@ -548,7 +549,11 @@ fails must read as "stop", never as "nothing there".
 - A VM teardown removes files only through `remove_vm_storage()`
   (`providers/libvirt/disk_cleanup.py`), which admits them from an inventory
   taken before undefining and keeps anything another domain uses. libvirt is
-  never asked to delete a VM's storage.
+  never asked to delete a VM's storage. A disk under the VM's own names that
+  no rule admits is kept and named (rule 2c), never kept in silence; a retry
+  with the saved inventory lists the boot-disk family again where it looks
+  now (`_with_boot_family_now()`), for the files that inventory holds, so a
+  corrected `workdir` lets rule 1 decide them.
 - Extra disks boxman attaches are recorded in the domain's `<metadata>`
   (`disk_ownership.py`); detach decisions read that record, never "attached
   but not declared".
@@ -771,6 +776,20 @@ python -m pytest tests
   folder only if it is empty and strictly inside the root it was given,
   resolved (`os.path.commonpath`, no symlink followed out). A generated file
   elsewhere goes, its folders stay: nothing records which folders boxman made.
+- **`workspace.path` and each cluster `workdir` are spelled once, at load**
+  (`_settle_workdir_spellings()`, first in `resolve_workspace_defaults()`),
+  by `workspace_file_path(path, None)`: `~` expanded, absolute against the
+  cwd, `..` folded as written, not through a symlink. That is the rule of
+  the named keys below, so every root `workspace_file_path()` and
+  `files_key_path()` resolve under is already absolute; do not respell a
+  root, and do not add a third rule. The spellings as written that differ
+  are kept (`_workdirs_as_written`): what a boxman before #294 left where the
+  kernel resolved them (`_split_files()`, `_split_workdirs()`) is copied by
+  `adopt_files_left_by_split()`, which `_run` calls for a row with
+  `uses_workspace_files` after the capability check, never at load, only
+  into a directory with a `.boxman-runtime` marker; it is named at teardown
+  (`_name_files_left_by_split()`), and its memory images are looked for by
+  the VM teardown and `snapshot prune`.
 - **A `files:` key's path is `files_key_path()`'s** (`utils/env_loader.py`): the key
   joined to its root as written, then `~` expanded. `write_files()`,
   `_remove_files()` and every check ask it; do not join a key to its root
@@ -779,9 +798,9 @@ python -m pytest tests
   of its root. Boxman's own keys, absolute when `workspace:` says so, are
   exempt by the key itself, and `_holds()` gives an override spelled
   otherwise the generated key's spelling. A named key (`env_file`,
-  `inventory`, `ansible_config`, a cluster's `ssh_config`) goes by
-  `workspace_file_path()` instead, `~` expanded first, wherever it is
-  written, read or removed.
+  `inventory`, `ansible_config`, a cluster's `ssh_config` and
+  `admin_key_name`) goes by `workspace_file_path()` instead, `~` expanded
+  first, wherever it is written, read or removed.
 - **The env file and the ansible config are kept once they exist**, by key:
   `write_files(keep=)` is given their `workspace.files` keys
   (`_generated_keys()`), whatever the file names. A stale kept env file

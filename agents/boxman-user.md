@@ -151,7 +151,10 @@ provider:
 workspace:
   path: <dir>                 # written here; auto-defaults if absent. Cluster workdirs
                               # auto-derive as <workspace.path>/<cluster_name> unless
-                              # cluster.workdir is set explicitly.
+                              # cluster.workdir is set explicitly. Both are read once:
+                              # ~ expanded, made absolute against the directory boxman
+                              # is started in, .. folded as written (not through a
+                              # symlink). See "How workspace.path is read".
   files:                      # env.sh MUST live here to be picked up. A key is a path
                               # under path: no ~, $, or absolute path or .. out of it
     env.sh: |
@@ -505,6 +508,37 @@ read the generated `ssh_config`.
   key by an earlier boxman is still torn down, and the file goes.
 - **A cluster needs a `workdir`**, its own or `<workspace.path>/<cluster>`.
   With neither, `provision`, `up` and `update` refuse it by name.
+- **How `workspace.path` is read.** It and each cluster `workdir` are read
+  once, as the project loads: `~` expanded, a relative path made absolute
+  against the directory boxman is started in (not the conf's folder), and
+  `..` folded as written, not through a symlink. So `ws/link/../vms` is
+  `ws/vms` even when `ws/link` points elsewhere (the kernel would open
+  `<link target>/../vms`). Every file, disk, pool and key boxman makes, and
+  every teardown, uses that one directory; a name under it with `..`
+  (`admin_key_name: ../k`, `ssh_config: ../sc`) is folded the same way. A
+  path with no `..` keeps its spelling: `/home -> /data/home` is not
+  respelled. `templates:` workdirs, `memory_snapshot_dir` and
+  `disk_snapshot_dir` are taken as written (`~` expanded). `boxman conf`
+  shows `workspace.path` as written, not as read.
+- **A workspace an earlier boxman split.** One spelled through a symlink and
+  `..`, made before this reading, had its key pair, `ssh_config` and a
+  compose cluster's `docker-compose.yml` / `snapshots.json` where the
+  kernel resolved the spelling. The first verb that uses them (`up`,
+  `provision`, `update`, `down`, `deprovision`, `destroy`, `ssh`, `run`,
+  `exec`, `snapshot take/list/restore/delete`, `control`) copies each one
+  that is missing into the directory boxman now uses, once, if the project
+  was made there (its `.boxman-runtime` marker, which `provision` leaves):
+  `copied <old> (<as the kernel opens it>) to <new>: …`. `conf`, `ps` and a
+  verb that is refused copy nothing. Nothing is moved or overwritten; a key
+  that was a link is copied as a file, and the notice says so. The
+  originals stay, since that directory is outside the workspace and may be
+  another project's: the teardown names each, and the cluster's old
+  `global_authorized_keys` too (`left <old> (…) in place: an earlier boxman
+  wrote it there, …; remove it by hand if no other project uses it`). A VM
+  teardown removes the memory images its snapshots recorded there, and
+  `snapshot prune` scans it. A project made before boxman left that marker
+  (2026-04) gets no copy: `up` names its key pair as missing; copy it from
+  the old directory by hand.
 - **To replace a file boxman generates** (`env.sh`, `ansible.cfg`, an
   inventory), give its key in `files:`, spelled any way that reaches the same
   file (`./inventory/01-hosts.yml` too): yours is the one written.
@@ -1601,6 +1635,28 @@ under that folder. A file that must live elsewhere is one boxman names
 itself (`workspace.env_file:`, `inventory:`, `ansible_config:`), where `~` is
 expanded; anything else, a task can copy into place.
 
+### `<vm>: left <disk> in place because it is outside every cluster workdir of the project`
+
+The VM's boot disk is not in its cluster's `workdir` (the `workdir` was
+changed after the VM was made). The teardown keeps it, names it, and saves
+its inventory beside it. Set the cluster's `workdir:` back to the disk's
+folder and run the teardown again: the retry removes it, checked against
+what was recorded about it. Or remove the disk by hand.
+
+### `<vm>: left <disk> in place because it is not in the directory its boot disk was looked for in, …`
+
+A disk under the VM's own name is in a cluster `workdir`, but not in the one
+its teardown looks in (another cluster's). Kept, as above. Point the
+cluster's `workdir:` at that folder and run the teardown again, or remove it
+by hand.
+
+### `copied <old> (…) to <new>: an earlier boxman wrote it where the kernel resolves the workdir as written, …`
+
+A one-time upgrade of a workspace spelled through a symlink and `..` (see
+*How `workspace.path` is read*). Nothing to do: boxman uses `<new>` from now
+on. `<old>` stays; remove it by hand once no other project uses it (the
+teardown names it).
+
 ### `workspace.files: '<key>' needs workspace.path, the folder it is written under: set one`
 
 The project has `workspace.files` but no `workspace.path`, so the file would
@@ -1847,6 +1903,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | `~/.config/boxman/boxman.yml` | App-level config: defaults, runtime, ssh keys, image cache. |
 | `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. |
 | `~/.cache/boxman/images/` | Image and ISO cache. |
+| `<workspace.path>` | Read once: `~` expanded, absolute (against the directory boxman is started in), `..` folded as written. Every path below is under that directory. |
 | `<workspace.path>/env.sh` | Sourced by `boxman ssh` / `boxman run`. |
 | `<workspace.path>/ssh_config` | OpenSSH config with `<cluster>_<hostname>` Host blocks. |
 | `<workspace.path>/inventory/` | Ansible inventory (auto-generated unless overridden). |
