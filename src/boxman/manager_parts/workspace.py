@@ -199,7 +199,12 @@ class WorkspaceMixin:
                     dst.write(data)
                     dst.flush()
                     os.fsync(dst.fileno())
-                os.link(staged, new)
+                try:
+                    os.link(staged, new)
+                except FileExistsError:
+                    # another boxman published it meanwhile: nothing is
+                    # replaced, and nothing failed
+                    continue
             except OSError as exc:
                 self.logger.warning(
                     f"could not copy {old} to {new} ({exc.strerror or exc}): "

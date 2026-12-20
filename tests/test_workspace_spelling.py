@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from boxman.manager_parts import workspace as workspace_module
 from boxman.providers.libvirt import disk_cleanup
 from boxman.utils.env_loader import workspace_file_path
 from conftest import make_bare_manager
@@ -733,3 +734,30 @@ class TestOnlyAProjectMadeThereGetsTheCopy:
 
         assert (project.lexical / "web" / "docker-compose.yml").read_bytes() \
             == old.read_bytes()
+
+
+def test_a_copy_another_boxman_published_meanwhile_is_no_failure(
+        split_project, captured_logs, monkeypatch):
+    """Review finding 7: two commands started together after the upgrade.
+    The other one publishes the key between the check and the link: it is
+    not replaced, and the user is not told that a copy failed."""
+    project = split_project
+    key = project.lexical / "id_ed25519_boxman"
+    staging = workspace_module.mkstemp_in
+
+    def raced(directory, **kwargs):
+        if not key.exists():
+            key.write_bytes(b"the other boxman's copy")
+        return staging(directory, **kwargs)
+
+    monkeypatch.setattr(workspace_module, "mkstemp_in", raced)
+
+    assert project.cli("run", "--cmd", "true") == 0
+
+    assert key.read_bytes() == b"the other boxman's copy"
+    assert not list(project.lexical.glob(".boxman-copy.*"))
+    assert not [m for m in _logged(captured_logs)
+                if m.startswith("could not copy")]
+    # the two it did copy
+    assert [m.split(" (")[0] for m in _copied(captured_logs)] == [
+        f"copied {project.ws}/{name}" for name in SSH[1:]]
