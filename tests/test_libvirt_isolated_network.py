@@ -10,6 +10,7 @@ mode was added.
 
 from __future__ import annotations
 
+import os
 import uuid
 import xml.etree.ElementTree as ET
 from unittest.mock import MagicMock, patch
@@ -26,14 +27,10 @@ pytestmark = pytest.mark.unit
 ZERO_UUID = str(uuid.UUID(int=0))
 
 
-def _result(stdout: str = "", ok: bool = True, stderr: str = "") -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.stdout = stdout
-    r.stderr = stderr
-    r.ok = ok
-    r.failed = not ok
-    r.return_code = 0 if ok else 1
-    return r
+def _virsh_verb(call) -> str:
+    """The virsh sub-command a fake-shell call ran."""
+    assert os.path.basename(call.argv[0]) == "virsh", call.argv
+    return next(word for word in call.argv[1:] if word.startswith("net-"))
 
 
 def _network(info: dict, name: str = "lab-test", manager=None) -> Network:
@@ -138,6 +135,18 @@ class TestIsolatedRendering:
                         "mac_address": ("mac", "address"),
                         "bridge_name": ("bridge", "name")}[attr]
         assert root.find(element).get(key) == payload
+
+    def test_template_escapes_the_forward_mode(self):
+        # the mode is checked against the allowlist before it is rendered;
+        # the template must not depend on that either
+        net = _network({"mode": "nat"})
+        net.forward_mode = MARKUP_PAYLOAD
+        root = ET.fromstring(net.generate_xml())
+        assert [forward.get("mode") for forward in root.iter("forward")] == [
+            MARKUP_PAYLOAD]
+        assert [ip.get("address") for ip in root.iter("ip")] == [
+            "192.168.254.1"]
+        assert root.find("dns") is None
 
     @pytest.mark.parametrize("info", ACCEPTED_ISOLATED_INFOS)
     def test_no_accepted_config_renders_forward_or_ip(self, info):
@@ -270,17 +279,19 @@ class TestIsolatedValidation:
 
 class TestIsolatedLifecycle:
 
-    def test_define_runs_no_firewall_commands(self, tmp_path):
+    def test_define_runs_no_firewall_commands(self, tmp_path, fake_shell):
+        """Whatever path the definition takes, the only commands are virsh's
+        list of the bridges in use and the three that make the network: the
+        fake shell fails the test on any other."""
+        fake_shell.on("virsh", "net-list", stdout="")
+        for verb in ("net-define", "net-start", "net-autostart"):
+            fake_shell.on("virsh", verb)
         net = _network({"mode": "isolated"})
         with patch.object(net, "check_network_exists"), \
-             patch.object(net, "_get_libvirt_bridges", return_value=set()), \
-             patch.object(net, "update_network_cache"), \
-             patch.object(net.virsh, "execute", return_value=_result()) as virsh, \
-             patch.object(net.virsh, "execute_shell") as shell:
+             patch.object(net, "update_network_cache"):
             assert net.define_network(str(tmp_path / "net.xml")) is True
-        shell.assert_not_called()
-        commands = [call.args[0] for call in virsh.call_args_list]
-        assert commands == ["net-define", "net-start", "net-autostart"]
+        assert [_virsh_verb(call) for call in fake_shell.calls] == [
+            "net-list", "net-define", "net-start", "net-autostart"]
         written = ET.fromstring((tmp_path / "net.xml").read_text())
         assert written.find("forward") is None
         assert written.find("ip") is None
@@ -319,6 +330,20 @@ class TestIsolatedLifecycle:
         net = _network({"mode": "isolated"}, manager=manager)
         net.check_network_exists()  # does not raise
 
+    def test_a_bridge_a_cached_network_holds_is_refused(self):
+        # libvirt creates this bridge, so it must not take one a network in
+        # the cache holds, while libvirt still has that network
+        manager = MagicMock()
+        manager.config = {"project": "demo"}
+        manager._runtime_name = "local"
+        manager.cache.projects = {
+            "other": {"networks": {"lab-outside": {"bridge_name": "virbr9"}}}}
+        net = _network({"mode": "isolated"}, manager=manager)
+        with patch.object(net, "_listed_networks",
+                          return_value=["lab-outside"]):
+            with pytest.raises(RuntimeError, match="found 1 conflicts"):
+                net.check_network_exists()
+
     def test_isolation_reconcile_is_skipped(self):
         net = _network({"mode": "isolated"})
         net.virsh.execute_shell = MagicMock()
@@ -326,13 +351,16 @@ class TestIsolatedLifecycle:
         assert net.apply_route_iptables_rule() is True
         net.virsh.execute_shell.assert_not_called()
 
-    def test_removal_runs_no_firewall_cleanup(self):
+    def test_removal_runs_no_firewall_cleanup(self, fake_shell):
+        """As for the definition: virsh's commands that take the network
+        down, and no other."""
+        fake_shell.on("virsh", "net-list", stdout="lab-test\n")
+        for verb in ("net-destroy", "net-autostart", "net-undefine"):
+            fake_shell.on("virsh", verb)
         net = _network({"mode": "isolated"})
-        with patch.object(net, "destroy_network", return_value=True), \
-             patch.object(net, "undefine_network", return_value=True), \
-             patch.object(net.virsh, "execute_shell") as shell:
-            assert net.remove_network() is True
-        shell.assert_not_called()
+        assert net.remove_network() is True
+        assert {_virsh_verb(call) for call in fake_shell.calls} == {
+            "net-list", "net-destroy", "net-autostart", "net-undefine"}
 
 
 # --------------------------------------------------------------------------
