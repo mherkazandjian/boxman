@@ -24,6 +24,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from boxman import log
+from boxman.exceptions import SnapshotError
 from boxman.loggers.logger import is_verbose
 
 from .commands import LibVirtCommandBase, VirshCommand
@@ -107,9 +108,25 @@ class StorageManager:
         except json.JSONDecodeError:
             return {}
 
-    def count_snapshots(self, vm_name: str) -> int:
+    def count_snapshots(self, vm_name: str, strict: bool = False) -> int:
+        """
+        How many snapshots ``virsh snapshot-list`` gives for *vm_name*; 0
+        when it fails.
+
+        Args:
+            strict: For a report: a list virsh could not give raises
+                instead, as it is not one with no snapshot in it.
+
+        Raises:
+            SnapshotError: with *strict*, the list could not be read; the
+                message names the VM and what virsh said.
+        """
         result = self.virsh.execute("snapshot-list", vm_name, "--name", warn=True)
         if not result.ok:
+            if strict:
+                raise SnapshotError(
+                    f"could not list the snapshots of vm {vm_name}: "
+                    f"{(result.stderr or '').strip() or 'virsh snapshot-list failed'}")
             return 0
         return len([line for line in result.stdout.splitlines() if line.strip()])
 

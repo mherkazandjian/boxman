@@ -1555,7 +1555,7 @@ qcow2 disks grow and do not shrink on their own.
 
 | Command | What it does |
 |---|---|
-| `storage df` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** |
+| `storage df` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** A snapshot count virsh cannot list shows `?`; after the table, one line names each such VM and what virsh said, exit 2. |
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
 | `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |

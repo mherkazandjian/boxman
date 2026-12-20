@@ -1338,10 +1338,19 @@ class SnapshotsMixin:
         """
         Per-VM disk usage table: virtual size, allocated, chain depth,
         snapshots, snapshot memory (.raw) total, estimated reclaim.
+
+        A VM whose snapshot list cannot be read shows ``?`` for ``SNAPS``;
+        once the table is printed the command fails, in one line naming
+        each such VM and what virsh said.
+
+        Raises:
+            SnapshotError: a snapshot count the table shows could not be
+                read.
         """
         from boxman.providers.libvirt.storage import vm_disk_paths
 
         rows = []
+        unread: list[str] = []
         snap_mem_total_per_vm: dict[str, int] = {}
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
@@ -1350,7 +1359,11 @@ class SnapshotsMixin:
             storage = session.storage
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
             disks = vm_disk_paths(workdir, full_vm_name, vm_info)
-            snap_count = storage.count_snapshots(full_vm_name)
+            why = None
+            try:
+                snap_count = storage.count_snapshots(full_vm_name, strict=True)
+            except SnapshotError as exc:
+                snap_count, why = None, str(exc)
             # its workdir's memory images by name, as ever, and every one
             # its snapshots recorded, wherever it is — taken before a
             # memory_snapshot_dir was set or changed, it stays where it was
@@ -1378,6 +1391,7 @@ class SnapshotsMixin:
                     mem_sizes[(st.st_dev, st.st_ino)] = st.st_size
             mem_total = sum(mem_sizes.values())
             snap_mem_total_per_vm[full_vm_name] = mem_total
+            rows_before = len(rows)
             for disk_path in disks:
                 if not os.path.isfile(disk_path):
                     continue
@@ -1400,6 +1414,10 @@ class SnapshotsMixin:
                     'snap_mem': mem_total,
                     'reclaim_est': reclaim_est,
                 })
+            # an error where the table shows the count: a VM with no disk
+            # on the host, not made yet, has no row to show it in
+            if why and len(rows) > rows_before:
+                unread.append(why)
 
         # render
         header = (f"{'VM':<48}{'DISK':<28}{'VIRTUAL':>10}{'ALLOC':>10}"
@@ -1413,13 +1431,15 @@ class SnapshotsMixin:
                 f"{self._format_bytes(row['virtual']):>10}"
                 f"{self._format_bytes(row['allocated']):>10}"
                 f"{row['chain']:>6}"
-                f"{row['snapshots']:>7}"
+                f"{'?' if row['snapshots'] is None else row['snapshots']:>7}"
                 f"{self._format_bytes(row['snap_mem']):>10}"
                 f"{self._format_bytes(row['reclaim_est']):>10}"
             )
             self.logger.status(line)
         if not rows:
             self.logger.status("(no qcow2 disks found on host)")
+        if unread:
+            raise _lists_not_read(unread)
 
     def storage_trim(self, cli_args):
         """

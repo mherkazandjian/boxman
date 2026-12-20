@@ -65,7 +65,7 @@ Column meanings:
 | `VIRTUAL` | `qemu-img info --output=json` (`virtual-size`) | The guest-visible disk size |
 | `ALLOC` | `qemu-img info` (`actual-size`) | Bytes the qcow2 is consuming on the host |
 | `CHAIN` | `qemu-img info --backing-chain` | Length of the backing-file chain (1 = no overlays) |
-| `SNAPS` | `virsh snapshot-list --name` | Number of libvirt snapshots for the VM |
+| `SNAPS` | `virsh snapshot-list --name` | Number of libvirt snapshots for the VM; `?` when virsh cannot list them, and `df` then exits 2, naming the VM and virsh's reason after the table |
 | `SNAPMEM` | sum of `<vm>_snapshot_*.raw` and `*.raw.zst` sizes in the workdir, and of every memory image its snapshots recorded (in a `memory_snapshot_dir`, say), each file once | Total memory-dump on-disk per VM (shown on the boot disk row) |
 | `RECLAIM~` | `qemu-img measure --output=json` (`required`) vs `actual-size` | Estimated bytes recoverable by `compact` |
 

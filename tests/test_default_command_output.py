@@ -140,7 +140,7 @@ def test_storage_df_prints_its_report(cli, tmp_path, monkeypatch, empty):
     run, quiet = cli
     if not empty:
         (tmp_path / f"{VM}.qcow2").write_bytes(b"disk")
-    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a: 1)
+    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a, **k: 1)
     monkeypatch.setattr(StorageManager, "snapshot_memory_files", lambda *a: [])
     monkeypatch.setattr(LibVirtSession, "snapshot_memory_images", lambda *a: {})
     monkeypatch.setattr(StorageManager, "disk_info", lambda *a: {
@@ -309,9 +309,9 @@ def test_every_vm_and_cluster_is_listed_before_it_fails(cli, tmp_path, fake_shel
         assert -1 < out.find("c1  created=2026-01-01  web kept") < end
 
 
-def _node01_unread(tmp_path, fake_shell, stderr="error: boom\n"):
-    """MIXED_PROJECT, node01's list refused with *stderr*, node02's s1 read."""
-    (tmp_path / "conf.yml").write_text(MIXED_PROJECT.format(workdir=tmp_path))
+def _node01_unread(tmp_path, fake_shell, stderr="error: boom\n", conf=MIXED_PROJECT):
+    """*conf*, node01's list refused with *stderr*, node02's s1 read."""
+    (tmp_path / "conf.yml").write_text(conf.format(workdir=tmp_path))
     fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr,
                   when=lambda call: VM in call.argv)
     fake_shell.on("virsh", "snapshot-list", stdout="s1\n",
@@ -367,6 +367,42 @@ def test_snapshot_log_names_each_vm_it_could_not_read_in_one_line(cli, tmp_path,
         f"could not list the snapshots of vm {VM}: error: failed to connect to the "
         "hypervisor error: Failed to connect socket to '/run/libvirt/virtqemud-sock'; "
         f"could not list the snapshots of vm {OTHER}: virsh snapshot-list failed\n")
+
+
+TWO_VMS = (
+    "project: demo\nprovider:\n  libvirt:\n    use_sudo: false\n"
+    "clusters:\n  c1:\n    workdir: {workdir}\n    vms:\n      node01: {{}}\n"
+    "      node02: {{}}\n")
+
+
+def test_storage_df_shows_a_count_it_could_not_read_as_unknown(cli, tmp_path, fake_shell):
+    """node01's list fails: its SNAPS is ``?``, not 0, node02's is counted,
+    and once the table is printed the command ends in one line naming
+    node01 and what virsh said, exit 2."""
+    run, quiet = cli
+    _node01_unread(tmp_path, fake_shell, conf=TWO_VMS)
+    for vm in (VM, OTHER):
+        (tmp_path / f"{vm}.qcow2").write_bytes(b"disk")
+    fake_shell.on("qemu-img", "info", stdout='{"actual-size": 1024, "virtual-size": 2048}')
+    fake_shell.on("qemu-img", "info", "--backing-chain", stdout='[{"filename": "disk"}]')
+    fake_shell.on("qemu-img", "measure", stdout='{"required": 512}')
+    lines = run("storage", "df", expected_exit=2).splitlines()
+    rows = {cells[0]: cells[5] for cells in map(str.split, lines)
+            if len(cells) == 8 and cells[1] == f"{cells[0]}.qcow2"}
+    assert rows == ({} if quiet else {VM: "?", OTHER: "1"})
+    assert lines[-1] == f"could not list the snapshots of vm {VM}: error: boom"
+
+
+def test_storage_df_of_a_vm_with_no_disk_shows_no_count_to_fail(cli, fake_shell):
+    """Not made yet: no disk, no domain. The table has no row to show its
+    count in, so the list virsh cannot give is no error."""
+    run, quiet = cli
+    fake_shell.on("virsh", "snapshot-list", code=1,
+                  stderr=f"error: failed to get domain '{VM}'\n")
+    out = run("storage", "df")
+    assert "could not list the snapshots" not in out
+    if not quiet:
+        assert out.count("(no qcow2 disks found on host)") == 1
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])

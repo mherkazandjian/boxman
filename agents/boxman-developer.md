@@ -576,7 +576,8 @@ the cause, and the verb exits 2 once the rest is listed (`snapshot list`
 reads through `list_snapshots(strict=True)` and docker-compose's strict
 record read). `snapshot log` reads through `list_snapshots_detailed()`,
 which raises `SnapshotError`; its logger is silent, so the one line it ends
-with names each VM it could not read and what virsh said.
+with names each VM it could not read and what virsh said. `storage df` ends
+the same way, through `count_snapshots(strict=True)`, its `SNAPS` cell `?`.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:
