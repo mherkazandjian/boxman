@@ -19,16 +19,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from boxman.exceptions import ConfigError
-from boxman.manager import BoxmanManager
 from boxman.scripts.app import load_boxman_config
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
 
 def _manager():
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.logger = MagicMock()
-    mgr.config_path = None
+    mgr = make_bare_manager()
     mgr.rendered_config_text = None
     return mgr
 

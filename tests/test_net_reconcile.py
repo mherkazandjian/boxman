@@ -24,6 +24,8 @@ import pytest
 
 from boxman.providers.libvirt import net_reconcile as nr
 from boxman.providers.libvirt.net import Network
+from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -459,11 +461,7 @@ class TestRecreateSequence:
 
     @staticmethod
     def _manager(remove=True, define=True, reattach='hot'):
-        from boxman.manager import BoxmanManager
-
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {'project': 'p1', 'clusters': {}}
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager({'project': 'p1', 'clusters': {}})
 
         calls = []
 
@@ -477,7 +475,7 @@ class TestRecreateSequence:
 
         mgr.cache.unregister_network.side_effect = _unregister_network
 
-        provider = MagicMock()
+        provider = session_double()
         provider.remove_network.side_effect = lambda **kw: (
             calls.append('remove') or remove)
         provider.define_network.side_effect = lambda **kw: (
@@ -490,6 +488,7 @@ class TestRecreateSequence:
 
     def _recreate(self, mgr, plan=None):
         return mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'},
             network_name='cluster_1/mgmt',
             full_name='full-net',
@@ -538,6 +537,7 @@ class TestRecreateSequence:
             'replacement_bridge_name': 'virbr1',
         }
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'},
             network_name='cluster_1/mgmt',
             full_name='full-net',
@@ -552,6 +552,7 @@ class TestRecreateSequence:
     def test_nothing_is_touched_without_the_flag(self):
         mgr, calls = self._manager()
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
             full_name='full-net', network_info={'mode': 'route'},
             plan={'structural': ['x'], 'attached_vms': ['vm1'], 'actual': {}},
@@ -562,6 +563,7 @@ class TestRecreateSequence:
     def test_dry_run_touches_nothing(self):
         mgr, calls = self._manager()
         outcome = mgr._recreate_network(
+            mgr.provider,
             cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
             full_name='full-net', network_info={'mode': 'route'},
             plan={'structural': ['x'], 'attached_vms': ['vm1'], 'actual': {}},
@@ -573,6 +575,7 @@ class TestRecreateSequence:
         mgr, calls = self._manager()
         with patch('builtins.input', side_effect=EOFError):
             outcome = mgr._recreate_network(
+                mgr.provider,
                 cluster={'workdir': '/tmp/wd'}, network_name='cluster_1/mgmt',
                 full_name='full-net', network_info={'mode': 'route'},
                 plan={'structural': ['x'], 'attached_vms': [], 'actual': {}},

@@ -55,6 +55,10 @@ class BoxmanCache:
         """
         Read the projects cache file, tolerating a missing or corrupt file.
 
+        A missing file is an empty cache, and not worth a warning: it is how
+        every machine starts, until the first ``provision`` registers a
+        project.
+
         A corrupt cache (e.g. truncated by a crashed writer) is moved aside
         and treated as empty instead of raising ``JSONDecodeError`` through
         every boxman command.
@@ -63,6 +67,8 @@ class BoxmanCache:
             with open(self.projects_cache_file) as fobj:
                 return json.load(fobj)
         except FileNotFoundError:
+            log.debug(f"no projects cache at {self.projects_cache_file} yet: "
+                      f"no project is registered")
             return {}
         except json.JSONDecodeError:
             backup = self.projects_cache_file + '.corrupt'
@@ -94,14 +100,13 @@ class BoxmanCache:
 
     def read_projects_cache(self) -> dict:
         """
-        Read the cache and return its contents.
+        Read the cache into :attr:`projects` and return it.
+
+        A missing file is an empty cache (:meth:`_load_projects_cache`).
+        Callers then read :attr:`projects` as a dict, so it is one after
+        every read, the missing file's included.
         """
-        if not os.path.exists(self.projects_cache_file):
-            log.warning(f"no projects cache file found at {self.projects_cache_file}")
-            return {}
-
         self.projects = self._load_projects_cache()
-
         return self.projects
 
     def write_projects_cache(self) -> None:

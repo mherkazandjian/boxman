@@ -12,6 +12,7 @@ import time
 from collections import Counter
 
 from boxman.exceptions import SSHAccessError
+from boxman.utils.env_loader import workspace_file_path
 from boxman.utils.hostnames import hostname_or_key, ssh_alias
 from boxman.utils.references import resolve_reference
 from boxman.utils.shell import run
@@ -258,41 +259,6 @@ def _no_password(value) -> bool:
 
 class SSHMixin:
 
-    def get_connect_info(self) -> bool:
-        """
-        Gather connection information for all VMs in all clusters.
-
-        Queries all VMs in parallel and returns True only if every VM has at
-        least one IP address.
-
-        Returns:
-            True if all VMs have at least one IP address, False otherwise
-        """
-        prj_name = f'bprj__{self.config["project"]}__bprj'
-        vm_names = [
-            f"{prj_name}_{cluster_name}_{vm_name}"
-            for cluster_name, cluster in self._vm_clusters.items()
-            for vm_name in cluster['vms']
-        ]
-
-        def _check(full_vm_name):
-            return self.session_for_vm(full_vm_name).get_vm_ip_addresses(full_vm_name)
-
-        # Routed through _run_parallel: a crashed child can no longer
-        # deadlock the parent on a blocking result_queue.get().
-        results, _failures = self._run_parallel(
-            [(n, _check, (n,)) for n in vm_names],
-            op_label='ip address check')
-
-        all_vms_have_ip = True
-        for full_vm_name in vm_names:
-            ips = results.get(full_vm_name)
-            if not ips:
-                all_vms_have_ip = False
-                self.logger.warning(f"vm {full_vm_name} does not have an ip address yet")
-
-        return all_vms_have_ip
-
     def connect_info(self) -> None:
         """
         Display connection information for all VMs in all clusters.
@@ -349,18 +315,21 @@ class SSHMixin:
                 self.logger.status("  connect via ssh:")
                 # show direct connection if ip is available; the paths are
                 # quoted so the command can be pasted when they hold a blank
-                if ip_addresses:
-                    first_ip = next(iter(ip_addresses.values()))
+                # the address boxman itself reaches it at, which is not
+                # always the first one reported
+                address = (None if state in self._NOT_RUNNING_STATES else
+                           self.vm_ssh_address(cluster_name, vm_info,
+                                               full_vm_name,
+                                               reported=ip_addresses))
+                if address:
                     self.logger.status(
                         f"    direct: ssh -i {shlex.quote(admin_key)} "
-                        f"{admin_user}@{first_ip}")
+                        f"{admin_user}@{address}")
 
                 # show connection using ssh_config if available
                 if 'ssh_config' in cluster:
-                    ssh_config = os.path.expanduser(os.path.join(
-                        base_path,
-                        cluster.get('ssh_config', 'ssh_config')
-                    ))
+                    ssh_config = workspace_file_path(
+                        cluster.get('ssh_config', 'ssh_config'), base_path)
                     self.logger.status(
                         f"    via config: ssh -F {shlex.quote(ssh_config)} "
                         f"{ssh_alias(cluster_name, vm_name, vm_info)}")
@@ -442,10 +411,9 @@ class SSHMixin:
         groups: dict[str, list[tuple[str, dict, str]]] = {}
         for cluster_name, cluster in self._vm_clusters.items():
             base_path = ws_path or cluster.get('workdir', '~')
-            ssh_config = os.path.expanduser(os.path.join(
-                base_path,
-                cluster.get('ssh_config', 'ssh_config')
-            ))
+            # a named key: ~ expanded, as the env loader reads it
+            ssh_config = workspace_file_path(
+                cluster.get('ssh_config', 'ssh_config'), base_path)
             groups.setdefault(ssh_config, []).append(
                 (cluster_name, cluster, base_path)
             )
@@ -564,17 +532,28 @@ class SSHMixin:
                     state = (None if vm_states is None
                              else vm_states.get(full_vm_name, 'not defined'))
                     if state not in self._NOT_RUNNING_STATES:
-                        # get the first ip address if available
+                        # the address boxman reaches it at, if it has it
                         ip_addresses = self.session_for_cluster(
                             cluster_name).get_vm_ip_addresses(full_vm_name)
-                        if ip_addresses:
-                            entry['address'] = next(iter(ip_addresses.values()))
-                            # every address it reports, not only the one its
-                            # block uses: a kept block pointing at any of them
-                            # reaches this VM
-                            for address in ip_addresses.values():
-                                live.setdefault(_normal_address(address),
-                                                entry['label'])
+                        address = self.vm_ssh_address(
+                            cluster_name, vm_info, full_vm_name,
+                            reported=ip_addresses)
+                        # every address it reports, not only the one its
+                        # block uses, and also while that one is not there
+                        # yet: a kept block pointing at any of them reaches
+                        # this VM
+                        for seen in (*([address] if address else []),
+                                     *ip_addresses.values()):
+                            live.setdefault(_normal_address(seen),
+                                            entry['label'])
+                        if address:
+                            entry['address'] = address
+                        elif ip_addresses:
+                            self.logger.warning(
+                                f"the vm {vm_name} has no address yet on the "
+                                f"network boxman reaches it through (it "
+                                f"reports {', '.join(ip_addresses.values())} "
+                                f"on another), skipping SSH config entry")
                         else:
                             self.logger.warning(
                                 f"no ip address available for the vm {vm_name}, "
@@ -729,7 +708,41 @@ class SSHMixin:
         return (f"{notice} `boxman up` brings it up and refreshes the entry; "
                 f"`boxman update` refreshes it once it runs.")
 
-    def generate_ssh_keys(self) -> bool:
+    def _pairs_some_vm_never_gets(self) -> set[str]:
+        """
+        ``update``'s check before it makes a key pair that is missing: one
+        that a VM sharing it could never be given -- a Windows VM, whose key
+        came from its answer ISO, or one of a cluster without an
+        ``admin_pass``, to which boxman adds no key -- is not made: a warning
+        names it and those VMs, as ``up`` names a missing pair. A VM that is
+        not running does not count: a later ``update`` adds the key once it
+        runs.
+
+        Returns:
+            The paths of the private keys held back.
+        """
+        ws_path = self.config.get('workspace', {}).get('path', '')
+        missed: dict[str, list[str]] = {}
+        for cluster_name, cluster in self._vm_clusters.items():
+            key = os.path.join(os.path.expanduser(ws_path or cluster['workdir']),
+                               cluster.get('admin_key_name', 'id_ed25519_boxman'))
+            if os.path.exists(key):
+                continue
+            for vm_name, vm_info in cluster['vms'].items():
+                why = ("Windows: its key came from its answer ISO"
+                       if self.is_windows(vm_info) else
+                       "its cluster has no admin_pass"
+                       if _no_password(cluster.get('admin_pass')) else None)
+                if why:
+                    missed.setdefault(key, []).append(
+                        f"{cluster_name}/{vm_name} ({why})")
+        for key, labels in sorted(missed.items()):
+            self.logger.warning(
+                f"the ssh key pair {key} is missing, and boxman makes no new "
+                f"one: {', '.join(labels)} could never be given it; restore it")
+        return set(missed)
+
+    def generate_ssh_keys(self, skip=()) -> bool:
         """
         Generate SSH keys for connecting to VMs.
 
@@ -740,6 +753,10 @@ class SSHMixin:
         ssh config names the private key as the IdentityFile, and only a
         host problem stops ssh-keygen here -- a missing binary, a directory
         that cannot be written, a full disk -- never a configuration.
+
+        Args:
+            skip: the private keys of pairs not to make (``update``'s
+                :meth:`_pairs_some_vm_never_gets`).
 
         Returns:
             bool: True if successful, False otherwise
@@ -753,6 +770,8 @@ class SSHMixin:
 
             admin_priv_key = os.path.join(base_path, admin_key_name)
             admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            if admin_priv_key in skip:
+                continue
 
             # create directory if it doesn't exist -- the ssh config is
             # written there too. A directory that cannot be created used to
@@ -857,22 +876,9 @@ class SSHMixin:
         """
         return resolve_reference(value)
 
-    def add_ssh_keys_to_vms(self) -> bool:
-        """
-        Add the generated SSH public key to all VMs to enable password-less login.
-
-        Uses sshpass to add the public key to each VM using the admin password.
-        Every VM is treated as running; :meth:`setup_ssh_access` passes
-        :meth:`_push_ssh_keys` the VMs' states instead.
-
-        Returns:
-            bool: True if all VMs received the key successfully, False otherwise
-        """
-        return not self._push_ssh_keys()
-
     def _push_ssh_keys(self,
                        vm_states: dict[str, str] | None = None,
-                       unreachable=()) -> list[str]:
+                       unreachable=(), held=()) -> list[str]:
         """
         Add the cluster admin key to every VM boxman expects to reach.
 
@@ -906,6 +912,9 @@ class SSHMixin:
             vm_states: full VM name -> state, as for write_ssh_config. None
                 treats every VM as running.
             unreachable: full names of the VMs not expected to answer.
+            held: the private keys of pairs ``update`` did not make
+                (:meth:`_pairs_some_vm_never_gets`, which named them):
+                their clusters are left out.
 
         Returns:
             One line per problem, naming the VMs boxman expected to reach
@@ -921,6 +930,8 @@ class SSHMixin:
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
             admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
             admin_user = cluster.get('admin_user', 'admin')
+            if os.path.join(base_path, admin_key_name) in held:
+                continue
 
             targets = []
             left_out = []
@@ -996,10 +1007,11 @@ class SSHMixin:
             self.logger.info(f"adding ssh public key to VMs in cluster {cluster_name}")
 
             for vm_name, vm_info, full_vm_name, label in targets:
-                # get the ip addresses for this vm
-                ip_addresses = self.session_for_cluster(cluster_name).get_vm_ip_addresses(full_vm_name)
+                # the address boxman reaches this vm at
+                ip_address = self.vm_ssh_address(
+                    cluster_name, vm_info, full_vm_name)
 
-                if not ip_addresses:
+                if not ip_address:
                     self.logger.error(
                         f"vm {label} is running but has no ip address, "
                         f"cannot add its ssh key")
@@ -1007,9 +1019,6 @@ class SSHMixin:
                         f"ssh key not added to {label}: it is running but "
                         f"has no ip address")
                     continue
-
-                # use first available ip address
-                ip_address = next(iter(ip_addresses.values()))
 
                 self.logger.info(f"adding ssh key to vm {vm_name} ({ip_address})...")
 
@@ -1021,8 +1030,8 @@ class SSHMixin:
                     admin_user=admin_user,
                     admin_pass=admin_pass,
                     pub_key_path=admin_pub_key,
-                    ssh_conf_path=os.path.join(
-                        base_path, cluster.get('ssh_config', 'ssh_config'))
+                    ssh_conf_path=workspace_file_path(
+                        cluster.get('ssh_config', 'ssh_config'), base_path)
                 )
 
                 if success:
@@ -1166,7 +1175,8 @@ class SSHMixin:
             self.logger.error(f"ssh connection failed for {hostname}: {result.stderr.strip()}")
             return False
 
-    def setup_ssh_access(self, fresh=(), unreachable=()) -> bool:
+    def setup_ssh_access(self, fresh=(), unreachable=(),
+                         hold_untrusted_pairs=False) -> bool:
         """
         Set up SSH access to all VMs.
 
@@ -1223,7 +1233,10 @@ class SSHMixin:
                     f"the global authorized keys of cluster {cluster_name} "
                     f"could not be written to {global_keys_path}: {reason}")
 
-        if not self.generate_ssh_keys():
+        # update's: a missing pair some VM could never be given is not made
+        held = (self._pairs_some_vm_never_gets() if hold_untrusted_pairs
+                else set())
+        if not self.generate_ssh_keys(skip=held):
             self.logger.error("failed to generate ssh keys")
             failures.append(
                 "the admin ssh key pair could not be generated, see the "
@@ -1239,7 +1252,7 @@ class SSHMixin:
         unreachable = (set(unreachable)
                        | set(getattr(self, '_reattach_failed_vms', ())))
         failures.extend(self._push_ssh_keys(
-            vm_states=vm_states, unreachable=unreachable))
+            vm_states=vm_states, unreachable=unreachable, held=held))
 
         if failures:
             raise SSHAccessError(failures)

@@ -40,6 +40,15 @@ class DomifRow(NamedTuple):
     mac: str
 
 
+class DomifaddrRow(NamedTuple):
+    """One row of ``virsh domifaddr`` output."""
+
+    name: str          # vnet0 (lease, arp) or enp1s0 (agent)
+    mac: str           # lower case; '-' when virsh printed none
+    address: str       # as printed: 192.168.1.5/24, N/A, -
+    continued: bool    # a further address of the interface of the row before
+
+
 def parse_domblklist(output: str) -> list[DomblkRow]:
     """
     Parse ``virsh domblklist --details`` output into rows.
@@ -111,6 +120,48 @@ def parse_domiflist(output: str) -> list[DomifRow]:
             mac=parts[4],
         ))
     return rows
+
+
+def parse_domifaddr(output: str) -> list[DomifaddrRow]:
+    """
+    Parse ``virsh domifaddr`` output into rows.
+
+    The two heading lines are skipped, as are lines with fewer than four
+    columns. An interface with more than one address has a row for each, and
+    virsh prints ``-`` for the name and the MAC on the rows after its first:
+    those come back with the name and the MAC of the interface they belong
+    to, and ``continued`` set.
+    """
+    rows = []
+    name, mac = '-', '-'
+    for line in output.strip().split('\n')[2:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        continued = parts[0] == '-'
+        if not continued:
+            name, mac = parts[0], parts[1].lower()
+        rows.append(DomifaddrRow(name=name, mac=mac, address=parts[3],
+                                 continued=continued))
+    return rows
+
+
+def listed_domain_names(listing) -> set[str] | None:
+    """
+    The domain names a ``virsh list --all --name`` printed, or ``None`` when
+    the listing failed: a listing that failed names nothing, which is not a
+    listing of no domains.
+
+    *listing* is the command's result. What ``None`` means, and what an
+    error of running the command does, is each caller's to decide.
+    """
+    if not listing.ok:
+        return None
+    return {
+        line.strip()
+        for line in (listing.stdout or "").splitlines()
+        if line.strip()
+    }
 
 
 def _is_header_or_separator(line: str) -> bool:

@@ -3,11 +3,11 @@
 ! Rendered by boxman via Jinja2 before `containerlab deploy`. boxman's
 ! env() / env_required() helpers are available.
 !
-! This file lands at /etc/frr/frr.conf inside the router container. The
-! kernel-side address assignments and IP forwarding sysctl are applied
-! by the topology's `exec:` block — they are duplicated here as FRR
-! interface stanzas so the FRR config self-documents the routing setup
-! and so `vtysh -c 'show ip route'` produces meaningful output.
+! This file lands at /etc/frr/frr.conf inside the router container.
+! zebra installs the two interface addresses below. The topology's
+! `exec:` block sets the same addresses from the kernel side, with
+! `ip address replace` so that it does not matter which comes first, and
+! turns on the IP forwarding sysctl.
 !
 frr defaults traditional
 hostname {{ env("BOXMAN_FRR_HOSTNAME", default="router-frr") }}

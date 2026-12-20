@@ -768,14 +768,34 @@ class Network:
 
         return bool(ok)
 
-    def attached_domains(self) -> list[str]:
+    def attached_domains(self, strict: bool = False) -> list[str]:
         """
         Return the names of domains whose interfaces use this network.
 
-        Used to tell the user which guests a recreate would disconnect.
+        Used to tell the user which guests a recreate would disconnect, and
+        -- with *strict* -- to decide whether a network may be removed.
+
+        Args:
+            strict: raise rather than answer with what could be read. The
+                lenient default leaves out what it could not ask about,
+                which is an empty list when libvirt cannot list the domains
+                at all; a caller about to delete the network must not read
+                that as "nothing is attached".
+
+        Returns:
+            list: domain names, empty when nothing is attached.
+
+        Raises:
+            NetworkError: with *strict*, when the domains, or the interfaces
+                of one of them, could not be listed.
         """
         result = self.virsh.execute("list", "--all", "--name", hide=True, warn=True)
         if not result.ok:
+            if strict:
+                raise NetworkError(
+                    f"network {self.name}: could not list the domains to see "
+                    f"which use it: "
+                    f"{(result.stderr or '').strip() or '(no stderr)'}")
             return []
 
         attached = []
@@ -783,6 +803,11 @@ class Network:
             iflist = self.virsh.execute(
                 "domiflist", domain, hide=True, warn=True)
             if not iflist.ok:
+                if strict:
+                    raise NetworkError(
+                        f"network {self.name}: could not read the interfaces "
+                        f"of domain {domain}: "
+                        f"{(iflist.stderr or '').strip() or '(no stderr)'}")
                 continue
             for row in parse_domiflist(iflist.stdout):
                 if row.type == 'network' and row.source == self.name:
@@ -1115,8 +1140,17 @@ class Network:
                 self.logger.info(f"network {self.name} does not exist, nothing to destroy")
                 return True
 
-            # destroy only when the network itself is active
-            if self.is_active():
+            # destroy only when the network itself is active -- and "could not
+            # ask" is not "not active": the undefine that follows would leave
+            # a running network running, as a transient one that keeps its
+            # bridge, while its caller records it as removed
+            active = self._listed_networks(active_only=True)
+            if active is None:
+                self.logger.error(
+                    f"could not ask libvirt whether network {self.name} is "
+                    f"running")
+                return False
+            if self.name in active:
                 self.virsh.execute("net-destroy", self.name)
                 self.logger.info(f"network {self.name} destroyed successfully")
 
@@ -1993,7 +2027,7 @@ class NetworkInterface:
 
     def add_interface(self,
                       network_source: str,
-                      link_state: str = 'active',
+                      link_state: str = 'up',
                       mac_address: str | None = None,
                       model: str = 'virtio',
                       source_type: str = 'network') -> bool:
@@ -2002,7 +2036,8 @@ class NetworkInterface:
 
         Args:
             network_source: Name of the network to attach to
-            link_state: State of the link ('active' or 'inactive')
+            link_state: State of the link: 'up' (the default, libvirt's
+                own) or 'down'
             mac_address: Optional MAC address for the interface
             model: NIC model (default: virtio)
             source_type: ``'network'`` (libvirt-managed network, default) or
@@ -2067,6 +2102,10 @@ class NetworkInterface:
         """
         Configure a network interface from configuration.
 
+        ``network_source`` is required: the manager refuses an adapter
+        without it before anything is made. ``link_state`` may be left out,
+        and the link is then up, as libvirt's is with no ``<link>``.
+
         Args:
             adapter_config: Dictionary with network adapter configuration
 
@@ -2074,7 +2113,7 @@ class NetworkInterface:
             True if successful, False otherwise
         """
         network_source = adapter_config['network_source']
-        link_state = adapter_config['link_state']
+        link_state = adapter_config.get('link_state', 'up')
         mac_address = adapter_config.get('mac', None)
         model = adapter_config.get('model', 'virtio')
         source_type = adapter_config.get('source_type', 'network')

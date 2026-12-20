@@ -6,11 +6,11 @@ import stat
 from typing import Any
 
 from boxman.exceptions import ProvisionError
+from boxman.images.media import media_path
 
 from .cdrom import CDROMManager
 from .commands import virt_install_path
 from .direct_vm import DirectInstallVM
-from .install_media import media_path
 
 
 class IsoBootVM(DirectInstallVM):

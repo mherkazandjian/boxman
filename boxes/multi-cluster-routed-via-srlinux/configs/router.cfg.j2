@@ -1,10 +1,14 @@
 # Minimal Nokia SR Linux startup-config for the inter-cluster router.
 #
-# Rendered by boxman via Jinja2 before `containerlab deploy`. boxman's
-# env() / env_required() helpers are available. SR Linux accepts a
-# newline-separated sequence of `set` commands as its startup config
-# (same form you would type at the `sr_cli` prompt in configuration
-# mode).
+# No quote characters in these comments, single or double. sr_cli reads a
+# quote as opening a string even on a comment line, and the string runs
+# across lines to the next quote of its kind: every set line in between
+# is swallowed, and nothing reports it.
+#
+# Rendered by boxman via Jinja2 before containerlab deploy; the env() and
+# env_required() helpers of boxman are available. SR Linux accepts a
+# newline-separated sequence of set commands as its startup config (the
+# form typed at the sr_cli prompt in configuration mode).
 #
 set / system information location "boxman-lab {{ env('BOXMAN_LAB_NAME', default='netlab') }}"
 set / system information contact  "boxman"
@@ -35,5 +39,6 @@ set / network-instance default admin-state enable
 set / network-instance default interface ethernet-1/1.0
 set / network-instance default interface ethernet-1/2.0
 #
-set / system ssh-server admin-state enable
+# SSH needs no line: the ssh-server that SR Linux ships, mgmt, is enabled
+# already, and ssh-server takes a name in this version.
 #

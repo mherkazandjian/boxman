@@ -6,6 +6,7 @@ import invoke
 
 from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.runtime import RUNTIMES
 from boxman.runtime.docker_compose import docker_exec_wrap
 from boxman.utils.shell import run as _shell_run
 
@@ -27,6 +28,12 @@ class LibVirtCommandBase:
     #: passwordless ``rm`` rule would fail cleanup silently. Overridable per
     #: command via ``force_sudo_commands``.
     _NEVER_SUDO_COMMANDS: frozenset = frozenset({'rm'})
+
+    #: str: the tool a subclass runs, by the name it goes by in
+    #: ``force_sudo_commands`` and ``sudo_skip_commands`` whatever its
+    #: ``*_cmd`` is set to (``/bin/python3 /usr/bin/virt-install`` is still
+    #: ``virt-install``). Empty for the base, which has no tool of its own.
+    _binary = ''
 
     def __init__(self,
                  override_config_use_sudo: bool | None = None,
@@ -94,14 +101,15 @@ class LibVirtCommandBase:
         Returns:
             Complete command string ready for execution
         """
-        # Start with the prefix (sudo if needed)
-        command_parts = []
-        if self.use_sudo:
-            command_parts.append("sudo")
-
         # Add the tool's path
-        if self.command_path:
-            command_parts.append(self.command_path)
+        return self._build(
+            [self.command_path] if self.command_path else [], args, kwargs)
+
+    def _build(self, tool: list[str], args: tuple, kwargs: dict) -> str:
+        """*tool*, written as it is given, then *args* and *kwargs* as
+        :meth:`build_command` renders them, after ``sudo`` where the
+        command takes one (:meth:`_tool_needs_sudo`)."""
+        command_parts = list(tool)
 
         # Add positional arguments
         command_parts.extend([shlex.quote(str(arg)) for arg in args])
@@ -116,6 +124,14 @@ class LibVirtCommandBase:
             else:
                 command_parts.append(
                     f"--{key.replace('_', '-')}={shlex.quote(str(value))}")
+
+        # The prefix, by the resolution order a shell command's is decided
+        # by. It was ``use_sudo`` alone, so neither per-command list reached
+        # virsh, virt-install, virt-clone or virt-sysprep: with
+        # ``use_sudo: false``, ``force_sudo_commands: [virt-sysprep]`` ran
+        # virt-sysprep as the user all the same
+        if self._tool_needs_sudo(" ".join(command_parts)):
+            command_parts.insert(0, "sudo")
 
         return " ".join(command_parts)
 
@@ -162,12 +178,22 @@ class LibVirtCommandBase:
         anything."""
         return read_cache.CHANGE
 
+    #: How :meth:`execute` words the line it logs when verbose, a failed exit
+    #: and an error of the runner; :meth:`execute_shell` has its own three.
+    _EXECUTE_WORDING = ("executing", "Command failed", "Error executing command")
+    _SHELL_WORDING = ("Executing shell command", "Shell command failed",
+                      "Error executing shell command")
+
     def _execute_built(self, command: str, hide: bool, warn: bool,
-                       timeout: int | None) -> invoke.runners.Result:
+                       timeout: int | None,
+                       wording: tuple[str, str, str] = _EXECUTE_WORDING,
+                       ) -> invoke.runners.Result:
         """:meth:`execute` of *command*, built and wrapped for the
-        runtime."""
+        runtime; :meth:`execute_shell` runs its own through here too, in
+        its own *wording*."""
+        announced, failed, errored = wording
         if self.verbose:
-            self.logger.info(f"executing: {command}")
+            self.logger.info(f"{announced}: {command}")
 
         try:
             run_kwargs: dict[str, Any] = {'hide': hide, 'warn': warn}
@@ -177,7 +203,7 @@ class LibVirtCommandBase:
 
             if not result.ok and not warn:
                 error_message = (
-                    f"Command failed: {command}\n"
+                    f"{failed}: {command}\n"
                     f"Exit code: {result.return_code}\n"
                     f"Stdout: {result.stdout}\n"
                     f"Stderr: {result.stderr}"
@@ -189,7 +215,7 @@ class LibVirtCommandBase:
         except invoke.exceptions.UnexpectedExit as exc:
             if not warn:
                 error_message = (
-                    f"Error executing command: {exc}\n"
+                    f"{errored}: {exc}\n"
                     f"Command: {command}\n"
                     f"Exit code: {exc.result.return_code}\n"
                     f"Stdout: {exc.result.stdout}\n"
@@ -238,14 +264,50 @@ class LibVirtCommandBase:
         command string (e.g. ``/usr/bin/qemu-img resize …`` matches
         ``qemu-img``).
         """
-        first_token = command.split()[0] if command.strip() else ''
-        cmd_name = os.path.basename(first_token)
+        return self._sudo_for_names([self._command_name(command)])
 
-        if cmd_name in self.force_sudo_commands:
+    @staticmethod
+    def _command_name(command: str) -> str:
+        """The name *command* goes by in the per-command lists: the basename
+        of its first token."""
+        first_token = command.split()[0] if command.strip() else ''
+        return os.path.basename(first_token)
+
+    def _sudo_for_names(self, names: list[str]) -> bool:
+        """The resolution order of :meth:`_should_use_sudo_for_command`, for
+        a command that goes by any of *names*."""
+        if any(name in self.force_sudo_commands for name in names):
             return True
-        if cmd_name in self._NEVER_SUDO_COMMANDS or cmd_name in self.sudo_skip_commands:
+        if any(name in self._NEVER_SUDO_COMMANDS
+               or name in self.sudo_skip_commands for name in names):
             return False
         return self.use_sudo
+
+    def _tool_needs_sudo(self, command: str) -> bool:
+        """
+        Whether *command*, which this object's own tool is at the head of,
+        is run with ``sudo``: the resolution order of
+        :meth:`_should_use_sudo_for_command`.
+
+        The command goes by the basename of its first token, as a shell
+        command does, and by the tool's own name as well (:attr:`_binary`).
+        With ``virt_install_cmd: /bin/python3 /usr/bin/virt-install`` the
+        first token is ``python3``, and ``virt-install`` is the name a list
+        gives it.
+        """
+        names = [self._command_name(command)]
+        if self._binary:
+            names.append(self._binary)
+        return self._sudo_for_names(names)
+
+    def tool_needs_sudo(self) -> bool:
+        """
+        Whether this object's tool is run with ``sudo``: what
+        :meth:`build_command` decides, for a caller that writes the tool's
+        command, and so its ``sudo``, itself (virt-install's, which takes
+        ``--disk`` twice).
+        """
+        return self._tool_needs_sudo(self.command_path or '')
 
     def _runs_as_root(self) -> bool:
         """
@@ -259,8 +321,14 @@ class LibVirtCommandBase:
         process itself. The host euid must therefore never decide a
         docker-runtime command: it would prefix ``sudo`` inside a container
         that is already root and may not even ship a ``sudo`` binary.
+
+        Which it is, is the runtime's own to say
+        (:attr:`boxman.runtime.RuntimeBase.runs_as_root`). The provider
+        config carries the runtime's name, never an alias; a name no
+        runtime goes by is treated as this host.
         """
-        if self.runtime == 'docker-compose':
+        runtime = RUNTIMES.get(self.runtime)
+        if runtime is not None and runtime.runs_as_root:
             return True
         return os.geteuid() == 0
 
@@ -332,35 +400,8 @@ class LibVirtCommandBase:
         # wrap for runtime environment
         command = self._wrap_for_runtime(command)
 
-        if self.verbose:
-            self.logger.info(f"Executing shell command: {command}")
-
-        try:
-            result = _shell_run(command, hide=hide, warn=warn)
-
-            if not result.ok and not warn:
-                error_message = (
-                    f"Shell command failed: {command}\n"
-                    f"Exit code: {result.return_code}\n"
-                    f"Stdout: {result.stdout}\n"
-                    f"Stderr: {result.stderr}"
-                )
-                self.logger.error(error_message)
-                raise RuntimeError(error_message)
-
-            return result
-        except invoke.exceptions.UnexpectedExit as exc:
-            if not warn:
-                error_message = (
-                    f"Error executing shell command: {exc}\n"
-                    f"Command: {command}\n"
-                    f"Exit code: {exc.result.return_code}\n"
-                    f"Stdout: {exc.result.stdout}\n"
-                    f"Stderr: {exc.result.stderr}"
-                )
-                self.logger.error(error_message)
-                raise RuntimeError(error_message) from exc
-            return exc.result
+        return self._execute_built(command, hide, warn, None,
+                                   wording=self._SHELL_WORDING)
 
     def _wrap_for_runtime(self, command: str) -> str:
         """
@@ -399,6 +440,9 @@ class VirshCommand(LibVirtCommandBase):
     Class for executing virsh commands for managing libvirt domains,
     networks, storage, etc.
     """
+
+    _binary = 'virsh'
+
     def __init__(self, provider_config: dict[str, Any] | None = None):
         """
         Initialize a virsh command executor.
@@ -431,32 +475,11 @@ class VirshCommand(LibVirtCommandBase):
         Returns:
             Complete command string ready for execution
         """
-        # start with the prefix (sudo if needed)
-        command_parts = []
-        if self.use_sudo:
-            command_parts.append("sudo")
-
-        # add the virsh command with connection URI
-        command_parts.append(f"{self.command_path} -c {shlex.quote(self.uri)}")
-
-        # add the actual virsh subcommand
-        command_parts.append(cmd)
-
-        # add positional arguments
-        command_parts.extend([shlex.quote(str(arg)) for arg in args])
-
-        # add keyword arguments as options
-        for key, value in kwargs.items():
-            if value is True:
-                command_parts.append(f"--{key.replace('_', '-')}")
-            elif value is False or value is None:
-                # skip False or None values
-                continue
-            else:
-                command_parts.append(
-                    f"--{key.replace('_', '-')}={shlex.quote(str(value))}")
-
-        return " ".join(command_parts)
+        # the virsh command with connection URI, then the actual virsh
+        # subcommand
+        return self._build(
+            [f"{self.command_path} -c {shlex.quote(self.uri)}", cmd],
+            args, kwargs)
 
     def _read_kind(self, args: tuple, kwargs: dict) -> str:
         """What ``virsh <args>`` is, to :mod:`.read_cache`
@@ -531,30 +554,38 @@ def virt_install_path(path: str, vm_name: str, sub_option: bool = True) -> str:
     return path
 
 
-class VirtInstallCommand(LibVirtCommandBase):
+class _ConnectingCommand(LibVirtCommandBase):
     """
-    Class for executing virt-install commands for creating new libvirt
-    virtual machines.
+    A libvirt tool that is told its connection with ``--connect=<uri>``. A
+    subclass names the provider config key that holds its binary, and the
+    binary to use when that key is not set.
     """
+
+    #: str: the provider config key holding the path to the binary
+    _binary_key = ''
+
+    #: str: the binary used when the provider config does not name one,
+    #: which is also the tool's name in the per-command sudo lists
+    _binary = ''
 
     def __init__(self, provider_config: dict[str, Any] | None = None):
         """
-        Initialize a virt-install command executor.
+        Initialize the command executor.
 
         Args:
             provider_config: Dictionary containing provider-specific configuration
         """
         super().__init__(provider_config=provider_config)
 
-        #: str: the path to virt-install binary
-        self.command_path = self.provider_config.get('virt_install_cmd', 'virt-install')
+        #: str: the path to the tool's binary
+        self.command_path = self.provider_config.get(self._binary_key, self._binary)
 
         #: str: the connection URI for libvirt
         self.uri = self.provider_config.get('uri', 'qemu:///system')
 
     def build_command(self, *args, **kwargs) -> str:
         """
-        Build a complete virt-install command string with options.
+        Build a complete command string with options.
 
         Args:
             *args: Positional arguments for the command
@@ -570,55 +601,33 @@ class VirtInstallCommand(LibVirtCommandBase):
         return super().build_command(*args, **kwargs)
 
 
-class VirtCloneCommand(LibVirtCommandBase):
+class VirtInstallCommand(_ConnectingCommand):
+    """
+    Class for executing virt-install commands for creating new libvirt
+    virtual machines.
+    """
+
+    _binary_key = 'virt_install_cmd'
+    _binary = 'virt-install'
+
+
+class VirtCloneCommand(_ConnectingCommand):
     """
     Class for executing virt-clone commands for cloning existing libvirt
     virtual machines.
     """
 
-    def __init__(self, provider_config: dict[str, Any] | None = None):
-        """
-        Initialize a virt-clone command executor.
-
-        Args:
-            provider_config: Dictionary containing provider-specific configuration
-        """
-        super().__init__(provider_config=provider_config)
-
-        #: str: the path to virt-clone binary
-        self.command_path = self.provider_config.get('virt_clone_cmd', 'virt-clone')
-
-        #: str: the connection URI for libvirt
-        self.uri = self.provider_config.get('uri', 'qemu:///system')
-
-    def build_command(self, *args, **kwargs) -> str:
-        """
-        Build a complete virt-clone command string with options.
-
-        Args:
-            *args: Positional arguments for the command
-            **kwargs: Keyword arguments that will be converted to command options
-
-        Returns:
-            Complete command string ready for execution
-        """
-        # Add URI option if not already in kwargs
-        if 'connect' not in kwargs:
-            kwargs['connect'] = self.uri
-
-        return super().build_command(*args, **kwargs)
+    _binary_key = 'virt_clone_cmd'
+    _binary = 'virt-clone'
 
 
-class VirtSysprepCommand(LibVirtCommandBase):
+class VirtSysprepCommand(_ConnectingCommand):
     """Execute ``virt-sysprep`` against a domain on the configured URI."""
 
     TIMEOUT_KILL_GRACE = 10
 
-    def __init__(self, provider_config: dict[str, Any] | None = None):
-        super().__init__(provider_config=provider_config)
-        self.command_path = self.provider_config.get(
-            'virt_sysprep_cmd', 'virt-sysprep')
-        self.uri = self.provider_config.get('uri', 'qemu:///system')
+    _binary_key = 'virt_sysprep_cmd'
+    _binary = 'virt-sysprep'
 
     def build_command(self, *args,
                       execution_timeout: int | None = None,
@@ -631,13 +640,12 @@ class VirtSysprepCommand(LibVirtCommandBase):
         disk after Boxman continues. The outer runner deadline remains a
         final guard for a wedged runtime wrapper.
         """
-        if 'connect' not in kwargs:
-            kwargs['connect'] = self.uri
         command = super().build_command(*args, **kwargs)
 
         if command.startswith("sudo "):
             # Sysprep is always non-interactive, even for direct callers that
-            # do not request an execution timeout.
+            # do not request an execution timeout: whether the sudo is from
+            # ``use_sudo`` or from ``force_sudo_commands``.
             command = f"sudo -n {command[len('sudo '):]}"
 
         if execution_timeout is None:

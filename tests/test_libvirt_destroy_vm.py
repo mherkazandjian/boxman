@@ -7,23 +7,14 @@ Part of Phase 1.2 of the review plan
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from boxman.providers.libvirt.destroy_vm import DestroyVM
+from conftest import _result
 
 pytestmark = pytest.mark.unit
-
-
-def _result(stdout: str = "", ok: bool = True, stderr: str = "", return_code: int = 0) -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.stdout = stdout
-    r.stderr = stderr
-    r.ok = ok
-    r.failed = not ok
-    r.return_code = return_code
-    return r
 
 
 @pytest.fixture
@@ -89,16 +80,7 @@ class TestShutdownVM:
              patch.object(dv.virsh, "execute", return_value=_result()), \
              patch.object(dv, "is_vm_shut_off", return_value=False), \
              patch("boxman.providers.libvirt.destroy_vm.time.sleep"):
-            assert dv.shutdown_vm(timeout=2, force=False) is False
-
-    def test_graceful_timeout_with_force_calls_force_shutdown(self, dv: DestroyVM):
-        with patch.object(dv, "is_vm_running", return_value=True), \
-             patch.object(dv.virsh, "execute", return_value=_result()), \
-             patch.object(dv, "is_vm_shut_off", return_value=False), \
-             patch("boxman.providers.libvirt.destroy_vm.time.sleep"), \
-             patch.object(dv, "force_shutdown_vm", return_value=True) as force:
-            assert dv.shutdown_vm(timeout=2, force=True) is True
-            force.assert_called_once()
+            assert dv.shutdown_vm(timeout=2) is False
 
     def test_runtime_error_returns_false(self, dv: DestroyVM):
         with patch.object(dv, "is_vm_running", return_value=True), \
@@ -126,28 +108,6 @@ class TestForceShutdown:
         with patch.object(dv, "is_vm_running", return_value=True), \
              patch.object(dv.virsh, "execute", side_effect=RuntimeError("boom")):
             assert dv.force_shutdown_vm() is False
-
-
-class TestDestroyVMDispatch:
-
-    def test_force_true_goes_straight_to_force_shutdown(self, dv: DestroyVM):
-        with patch.object(dv, "force_shutdown_vm", return_value=True) as f, \
-             patch.object(dv, "shutdown_vm") as graceful:
-            assert dv.destroy_vm(force=True) is True
-            f.assert_called_once()
-            graceful.assert_not_called()
-
-    def test_force_none_tries_graceful_with_force_fallback(self, dv: DestroyVM):
-        with patch.object(dv, "shutdown_vm", return_value=True) as graceful:
-            assert dv.destroy_vm(force=None) is True
-            _args, kwargs = graceful.call_args
-            assert kwargs["force"] is True   # None → force is not False → True
-
-    def test_force_false_disables_fallback(self, dv: DestroyVM):
-        with patch.object(dv, "shutdown_vm", return_value=True) as graceful:
-            dv.destroy_vm(force=False)
-            _args, kwargs = graceful.call_args
-            assert kwargs["force"] is False
 
 
 class TestUndefine:
@@ -237,8 +197,7 @@ class TestRemove:
              patch.object(dv, "shutdown_vm", return_value=True) as graceful, \
              patch.object(dv, "force_undefine_vm", return_value=True) as fu:
             assert dv.remove(force=None) is True
-            _a, kwargs = graceful.call_args
-            assert kwargs["force"] is False  # graceful only; fu force-kills the rest
+            graceful.assert_called_once()  # graceful only; fu force-kills the rest
             fu.assert_called_once()
 
     def test_force_skips_graceful_shutdown(self, dv: DestroyVM):

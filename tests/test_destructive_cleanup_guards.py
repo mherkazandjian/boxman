@@ -28,13 +28,21 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
-import fake_libvirt_pools
 from boxman.exceptions import ProvisionError
 from boxman.manager import BoxmanManager
-from boxman.providers.libvirt.disk_cleanup import FilesInUse, StorageOutcome
+from boxman.providers.libvirt.disk_cleanup import (
+    FilesInUse,
+    ScanFailure,
+    StorageOutcome,
+    record_scan_failure,
+)
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.utils import retained_tree
-from fake_libvirt_pools import FakePools
+from conftest import make_bare_manager
+from fakes import libvirt_pools
+from fakes.libvirt_pools import FakePools
+from fakes.sessions import session_double
+from fakes.shell_doubles import answered_by
 
 pytestmark = pytest.mark.unit
 
@@ -46,7 +54,12 @@ _run = subprocess.run
 @pytest.fixture(autouse=True)
 def _never_the_real_docker(monkeypatch):
     """No test here may run the real ``docker run ... alpine rm -rf``
-    fallback: one that needs it replaces this with a fake of its own."""
+    fallback: one that needs it gives ``docker`` an answer through the
+    fake shell, which then stands in place of this.
+
+    This one is under ``subprocess.run``'s own name, and not the fake shell
+    for the whole file: tests here ask a real shell whether a path is there
+    (``path_absent``), and the fake shell would answer that too."""
     def docker(*args, **kwargs):
         raise AssertionError(f"the real docker fallback was run: {args}")
     monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run", docker)
@@ -135,12 +148,11 @@ class TestSafeDeleteTarget:
 class TestForceRmtree:
 
     def test_a_rejected_path_reaches_neither_rmtree_nor_docker(self,
-                                                               monkeypatch):
+                                                               monkeypatch, fake_shell):
         calls = []
         monkeypatch.setattr("boxman.manager_parts.flows.shutil.rmtree",
                             lambda *a, **k: calls.append("rmtree"))
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            lambda *a, **k: calls.append("docker"))
+        fake_shell.on("docker", does=lambda call: calls.append("docker"))
         with pytest.raises(ProvisionError):
             BoxmanManager._force_rmtree("/")
         assert calls == []
@@ -148,12 +160,11 @@ class TestForceRmtree:
     @pytest.mark.skipif(os.geteuid() == 0,
                         reason="root searches a mode-000 directory")
     def test_a_directory_that_cannot_be_looked_up_is_not_taken_for_gone(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         """#221 review R4: only "no such file" is absence."""
         workspace = tmp_path / "workspaces" / "demo"
         (workspace / "c1").mkdir(parents=True)
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            lambda *a, **k: pytest.fail("docker was run"))
+        # no answer for docker: the fake shell fails the test if it is run
         (tmp_path / "workspaces").chmod(0)
         try:
             with pytest.raises(ProvisionError, match="could not look up"):
@@ -166,7 +177,7 @@ class TestForceRmtree:
                         reason="root searches a mode-000 directory")
     @pytest.mark.parametrize("when", ["the direct removal", "the fallback"])
     def test_a_parent_made_unsearchable_mid_removal_is_not_success(
-            self, tmp_path, monkeypatch, when):
+            self, tmp_path, monkeypatch, when, fake_shell):
         """Codex's interleaving (#221 review R4a): the parent is made
         unsearchable right before the removal runs, so it removes nothing,
         and the check after it could not see the directory. That read as
@@ -189,8 +200,7 @@ class TestForceRmtree:
 
         monkeypatch.setattr("boxman.manager_parts.flows.shutil.rmtree",
                             removal)
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         try:
             with pytest.raises(ProvisionError, match="could not look up"):
                 BoxmanManager._force_rmtree(str(workspace))
@@ -199,21 +209,20 @@ class TestForceRmtree:
         assert _left(workspace) == ["c1", "c1/x", "top.txt"]
 
     def test_a_directory_is_told_by_the_one_lookup(self, tmp_path,
-                                                   monkeypatch):
+                                                   monkeypatch, fake_shell):
         """Nothing after the explicit lookup reinterprets a lookup error as
         "not a directory" (#221 review R4a): os.path.isdir is not asked."""
         workspace = _tree(tmp_path / "workspaces" / "demo", "top.txt")
         monkeypatch.setattr("boxman.manager_parts.flows.os.path.isdir",
                             lambda *_: False)
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            lambda *a, **k: pytest.fail("docker was run"))
+        # no answer for docker: the fake shell fails the test if it is run
 
         BoxmanManager._force_rmtree(str(workspace))
 
         assert not workspace.exists()
 
     def test_raises_when_the_directory_survives_both_attempts(self, tmp_path,
-                                                              monkeypatch):
+                                                              monkeypatch, fake_shell):
         """A cleanup that silently failed used to be a warning, so the caller
         went on to unregister the project over a directory that is still
         there."""
@@ -221,9 +230,19 @@ class TestForceRmtree:
         workspace.mkdir(parents=True)
         monkeypatch.setattr("boxman.manager_parts.flows.shutil.rmtree",
                             lambda *a, **k: None)
-        monkeypatch.setattr(
-            "boxman.manager_parts.flows.subprocess.run",
-            lambda *a, **k: SimpleNamespace(returncode=0))
+        fake_shell.on("docker", "run")
+        with pytest.raises(ProvisionError, match="could not remove"):
+            BoxmanManager._force_rmtree(str(workspace))
+
+    def test_a_fallback_that_cannot_run_is_that_error_too(
+            self, tmp_path, monkeypatch, fake_shell):
+        """docker failing to start the container at all (exit 125: no
+        daemon, no image) is the same one-line error, not a traceback."""
+        workspace = tmp_path / "workspaces" / "demo"
+        workspace.mkdir(parents=True)
+        monkeypatch.setattr("boxman.manager_parts.flows.shutil.rmtree",
+                            lambda *a, **k: None)
+        fake_shell.on("docker", "run", code=125)
         with pytest.raises(ProvisionError, match="could not remove"):
             BoxmanManager._force_rmtree(str(workspace))
 
@@ -242,9 +261,7 @@ class _TeardownGate:
                             self.remove)
 
     def _base_manager(self):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {"project": "demo"}
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager({"project": "demo"})
         self.inventory = SimpleNamespace(saved_at=None, locator_at=None,
                                          memory_images={})
         mgr._capture_vm_storage = MagicMock(return_value=self.inventory)
@@ -257,7 +274,7 @@ class TestDestroyVmAndDisksGate(_TeardownGate):
 
     def _manager(self):
         mgr = self._base_manager()
-        session = MagicMock()
+        session = session_double()
         mgr.session_for_cluster = MagicMock(return_value=session)
         return mgr, session
 
@@ -308,7 +325,7 @@ class TestDestroyRemovedVmGate(_TeardownGate):
 
     def _manager(self):
         mgr = self._base_manager()
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         return mgr
 
     def test_unconfirmed_absence_preserves_the_disks(self):
@@ -341,8 +358,7 @@ class TestDestroyNetworksWorker:
     NET = "bprj__demo__bprj_cluster_1_net1"
 
     def _manager(self, tmp_path, removed):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.config = {
+        mgr = make_bare_manager({
             "project": "demo",
             "clusters": {
                 "cluster_1": {
@@ -351,9 +367,8 @@ class TestDestroyNetworksWorker:
                     "networks": {"net1": {}},
                 },
             },
-        }
-        mgr.logger = MagicMock()
-        session = MagicMock()
+        })
+        session = session_double()
         session.remove_network.return_value = removed
         mgr.session_for_cluster = MagicMock(return_value=session)
         mgr.full_network_name = MagicMock(return_value=self.NET)
@@ -396,8 +411,7 @@ class TestDestroyNetworksWorker:
 # X2 — destroy only deletes irreversible state on a confirmed teardown
 # --------------------------------------------------------------------------
 def _destroy_manager(workspace):
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = {
+    mgr = make_bare_manager({
         "project": "demo",
         "workspace": {"path": str(workspace)},
         "clusters": {
@@ -406,10 +420,8 @@ def _destroy_manager(workspace):
                 "vms": {"node01": {}},
             },
         },
-    }
+    }, session=session_double())
     mgr.config_path = "conf.yml"
-    mgr.provider = MagicMock()
-    mgr.logger = MagicMock()
     mgr.cache = MagicMock()
     mgr.cache.projects = {"demo": {}}
     mgr._runtime_instance = MagicMock()   # not a DockerComposeRuntime
@@ -640,13 +652,12 @@ class TestDestroyRuntimeLookup:
     @pytest.mark.skipif(os.geteuid() == 0,
                         reason="root searches a mode-000 directory")
     def test_a_boxman_dir_that_cannot_be_looked_up_is_not_absent(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         """``destroy-runtime``: a .boxman behind an unsearchable directory
         is not "no .boxman directory to remove" (#221 review R4a)."""
         from boxman.runtime.docker_compose import DockerComposeRuntime
 
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            lambda *a, **k: pytest.fail("docker was run"))
+        # no answer for docker: the fake shell fails the test if it is run
         mgr = _destroy_manager(tmp_path / "workspaces" / "demo")
         runtime = MagicMock(spec=DockerComposeRuntime)
         runtime.name = "docker-compose"
@@ -674,8 +685,7 @@ class TestPrepareRuntimeWorkdirs:
     def test_startup_never_sweeps_the_workdir_contents(self):
         """Every docker-runtime command runs this over every workdir,
         including ones holding live VM disks."""
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager()
         mgr._ensure_writable_dir = MagicMock()
 
         mgr.prepare_runtime_workdirs(["/ws/demo", "/ws/demo/cluster_1"])
@@ -686,8 +696,7 @@ class TestPrepareRuntimeWorkdirs:
         ]
 
     def test_a_failure_to_prepare_one_workdir_is_not_fatal(self):
-        mgr = BoxmanManager.__new__(BoxmanManager)
-        mgr.logger = MagicMock()
+        mgr = make_bare_manager()
         mgr._ensure_writable_dir = MagicMock(
             side_effect=[PermissionError("nope"), None])
 
@@ -776,12 +785,9 @@ class TestDestroySparesFilesInUse:
     USED = "cluster_1/bprj__demo__bprj_cluster_1_node01.qcow2"
 
     @pytest.fixture(autouse=True)
-    def _no_docker(self, monkeypatch):
-        """The user can delete all of these: the fallback is never due."""
-        def docker(*args, **kwargs):
-            raise AssertionError(f"docker was run: {args}")
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+    def _no_docker(self, fake_shell):
+        """The user can delete all of these: the fallback is never due, and
+        the fake shell has no answer for it."""
 
     def _manager(self, tmp_path):
         workspace = _tree(
@@ -1352,6 +1358,29 @@ class TestDestroySparesFilesInUse:
         mgr._retire_stale_teardown_locators.assert_not_called()
         mgr.unregister_from_cache.assert_not_called()
 
+    def test_a_scan_that_failed_is_named_in_the_error(self, tmp_path):
+        """The scan said why it failed -- which domain, which file -- and
+        the error names it, rather than pointing at warnings that may not
+        be there (#294, finding 3)."""
+        mgr, _workspace = self._manager(tmp_path)
+        failure = ScanFailure("could not read the backing chain of "
+                              "/u/other/d.qcow2, a disk of domain vm-foreign "
+                              "(Permission denied)", "set use_sudo: true")
+
+        def scan():
+            record_scan_failure(failure)
+            return None
+
+        mgr.provider.disk_paths_in_use.side_effect = scan
+
+        with pytest.raises(ProvisionError) as raised:
+            mgr.destroy(ARGS)
+
+        assert str(raised.value) == (
+            f"destroy did not complete — could not tell which files in the "
+            f"workspace other domains use, so none of it was removed: "
+            f"{failure}")
+
     @unless_root
     def test_a_directory_that_cannot_be_listed_keeps_everything(
             self, tmp_path):
@@ -1451,7 +1480,7 @@ class TestDestroySparesFilesInUse:
 
     @unless_root
     def test_a_project_without_libvirt_clusters_is_not_scanned(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         """... nor its workspace walked: a directory a container made
         unreadable there goes through the docker fallback, as before."""
         mgr, workspace = self._manager(tmp_path)
@@ -1469,8 +1498,7 @@ class TestDestroySparesFilesInUse:
                     entry.unlink()
             return SimpleNamespace(returncode=0)
 
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         try:
             mgr.destroy(ARGS)
         finally:
@@ -1504,12 +1532,12 @@ class TestDestroyRetiresPools:
     def _libvirt(self, monkeypatch):
         """This libvirt's pools and domains, for every virsh destroy runs;
         the absence probe is the real one (it runs no virsh)."""
-        fake_libvirt_pools.reset()
+        libvirt_pools.reset()
         self.virsh = FakePools()
         monkeypatch.setattr("boxman.manager_parts.flows.VirshCommand",
                             lambda provider_config=None: self.virsh)
         yield
-        deleted = [c for c in fake_libvirt_pools.ISSUED
+        deleted = [c for c in libvirt_pools.ISSUED
                    if c[0] == "pool-delete"]
         assert not deleted, f"pool-delete was issued: {deleted}"
 
@@ -1572,6 +1600,23 @@ class TestDestroyRetiresPools:
         assert self.virsh.retired() == []
         assert self.virsh.verbs("list") == []     # nothing left to ask
         mgr.unregister_from_cache.assert_called_once()
+
+    def test_a_scan_that_fails_keeps_every_pool_and_says_so(self, tmp_path):
+        """The workspace is kept whole, so the pools on it are too, and the
+        error says so (#294, finding 3)."""
+        mgr, workspace = self._manager(tmp_path)
+        self.virsh.define("cluster_1", str(workspace / "cluster_1"))
+        mgr.provider.disk_paths_in_use.return_value = None
+
+        with pytest.raises(ProvisionError, match="destroy did not complete"):
+            mgr.destroy(ARGS)
+
+        assert (workspace / "cluster_1" / "vm.qcow2").exists()
+        assert self.virsh.retired() == []
+        errors = " ".join(str(c.args[0])
+                          for c in mgr.logger.error.call_args_list)
+        assert ("keeping the workspace, template dirs, the libvirt storage "
+                "pools on them, generated files") in errors
 
     @pytest.mark.parametrize("kept", [False, True])
     def test_a_workspace_that_is_the_cluster_workdir(self, tmp_path, kept):
@@ -1946,12 +1991,9 @@ class TestForceRmtreeExcept:
     that is no longer what the scan found (#221 review R2)."""
 
     @pytest.fixture(autouse=True)
-    def _no_docker(self, monkeypatch):
-        """Unless a test says otherwise, the fallback is never due."""
-        def docker(*args, **kwargs):
-            raise AssertionError(f"docker was run: {args}")
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+    def _no_docker(self, fake_shell):
+        """Unless a test gives it an answer, the fallback is never due: the
+        fake shell has none for it."""
 
     def test_the_scan_records_what_the_removal_checks(self, tmp_path):
         workspace = _tree(tmp_path / "ws", "c1/sub/keep.qcow2",
@@ -2164,7 +2206,7 @@ class TestForceRmtreeExcept:
         assert (workspace / "top.txt").exists()
 
     def test_a_directory_swapped_for_a_symlink_mid_removal_is_not_followed(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, monkeypatch, fake_shell):
         """Between looking an entry that goes up and opening it, it becomes
         a symlink to a directory outside: it is removed as a link, never
         entered."""
@@ -2189,8 +2231,7 @@ class TestForceRmtreeExcept:
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(os, "stat", stat_then_swap)
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         BoxmanManager._force_rmtree_except(str(workspace), tree)
 
         assert swapped
@@ -2224,7 +2265,7 @@ class TestForceRmtreeExcept:
 
     @unless_root
     def test_leftovers_go_through_docker_but_a_kept_file_never(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         workspace, tree = self._locked(tmp_path)
         real = os.path.realpath(workspace)
         asked = []
@@ -2234,8 +2275,7 @@ class TestForceRmtreeExcept:
             self._as_root(workspace, argv)
             return SimpleNamespace(returncode=0)
 
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         try:
             BoxmanManager._force_rmtree_except(str(workspace), tree)
         finally:
@@ -2243,18 +2283,31 @@ class TestForceRmtreeExcept:
 
         assert _left(workspace) == ["c1", "c1/keep.qcow2"]
         [argv] = asked
-        assert argv[:6] == ["docker", "run", "--rm", "-v",
-                            f"{real}:/cleanup", "alpine"]
+        assert argv[:9] == ["docker", "run", "--rm", "-v",
+                            f"{real}:/cleanup", "alpine", "rm", "-rf", "--"]
         assert sorted(argv[argv.index("--") + 1:]) == [
             "/cleanup/c1/drop.qcow2", "/cleanup/c1/sub"]
 
     @unless_root
     def test_raises_when_a_leftover_survives_both_attempts(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         workspace, tree = self._locked(tmp_path)
-        monkeypatch.setattr(
-            "boxman.manager_parts.flows.subprocess.run",
-            lambda *a, **k: SimpleNamespace(returncode=0))
+        fake_shell.on("docker", "run")
+        try:
+            with pytest.raises(ProvisionError, match="could not remove"):
+                BoxmanManager._force_rmtree_except(str(workspace), tree)
+        finally:
+            (workspace / "c1").chmod(0o755)
+
+        assert (workspace / "c1" / "keep.qcow2").exists()
+
+    @unless_root
+    def test_a_fallback_that_fails_is_that_error_too(
+            self, tmp_path, fake_shell):
+        """Its rm exiting non-zero, or docker itself: the same one-line
+        error over what is still there, not a traceback."""
+        workspace, tree = self._locked(tmp_path)
+        fake_shell.on("docker", "run", code=1)
         try:
             with pytest.raises(ProvisionError, match="could not remove"):
                 BoxmanManager._force_rmtree_except(str(workspace), tree)
@@ -2295,7 +2348,7 @@ class TestForceRmtreeExcept:
 
     @unless_root
     def test_the_tree_is_verified_again_after_the_fallback(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, fake_shell):
         """The fallback resolves paths by name: a kept file it took with it
         through a replaced directory is found out once it is done."""
         workspace, tree = self._locked(tmp_path)
@@ -2306,8 +2359,7 @@ class TestForceRmtreeExcept:
             (workspace / "c1" / "keep.qcow2").unlink()
             return SimpleNamespace(returncode=0)
 
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         with pytest.raises(ProvisionError, match="could not be found again"):
             BoxmanManager._force_rmtree_except(str(workspace), tree)
 
@@ -2440,7 +2492,7 @@ class TestForceRmtreeExcept:
 
     @unless_root
     def test_a_mount_point_beside_a_leftover_does_not_stop_the_fallback(
-            self, tmp_path, monkeypatch):
+            self, tmp_path, monkeypatch, fake_shell):
         workspace, tree = self._locked(tmp_path)
         real = os.path.realpath(workspace)
         monkeypatch.setattr(retained_tree, "_mount_points", lambda: [
@@ -2451,8 +2503,7 @@ class TestForceRmtreeExcept:
             self._as_root(workspace, argv)
             return SimpleNamespace(returncode=0)
 
-        monkeypatch.setattr("boxman.manager_parts.flows.subprocess.run",
-                            docker)
+        answered_by(fake_shell, docker, "docker", "run", argv=True)
         try:
             BoxmanManager._force_rmtree_except(str(workspace), tree)
         finally:

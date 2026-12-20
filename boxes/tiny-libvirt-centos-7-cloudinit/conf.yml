@@ -21,6 +21,9 @@ templates:
     memory: 2048
     vcpus: 2
     cloudinit_done_marker: /var/log/hello-cloudinit.log
+    # guest-exec stays refused until runcmd restarts the guest agent, after
+    # the package step: boxman polls this long for the done marker.
+    cloudinit_done_timeout: 1200
     cloudinit: |
       #cloud-config
       hostname: hello-cloudinit

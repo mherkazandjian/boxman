@@ -9,6 +9,8 @@ import time
 from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
+from boxman.netlab import shared_bridges
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt import net_reconcile
 
 
@@ -50,12 +52,51 @@ class NetworksMixin:
                         f"would be attached to a network that does not exist.")
                 self.logger.status(f"defined network {_network_name} in {cluster['workdir']}")
 
+    def _has_networks(self, cluster_name: str) -> bool:
+        """
+        Whether the ``networks:`` of *cluster_name* are networks for boxman
+        to reconcile: its provider has the ``networks`` capability
+        (:attr:`boxman.providers.ProviderSpec.capabilities`). A
+        docker-compose cluster's are Docker's, which ``docker compose``
+        makes; a libvirt network of that name would be a stray.
+        """
+        return self.cluster_can(cluster_name, 'networks')
+
+    def _networks_session(self):
+        """
+        The session of the project's networks as a whole: the one the
+        clusters with networks (:meth:`_has_networks`) share. It removes the
+        networks dropped from the config, which belong to no cluster any
+        more. Not the default session: on a project that names
+        docker-compose first under ``provider:``, that one has no networks,
+        and the libvirt clusters' networks were left alone.
+
+        Returns:
+            That session, or None when no session keeps the project's
+            networks: there is no reconciling to do at all. With no cluster
+            whose provider has ``networks`` (or with clusters of more than
+            one such provider), it is the default session when the
+            project's own provider has ``networks``, which is how a project
+            of docker-compose clusters with no ``provider:`` section, whose
+            default session is libvirt's, still has the networks it once
+            provisioned reported.
+        """
+        session = self._shared_session(
+            [name for name in (self.config.get('clusters') or {})
+             if self._has_networks(name)])
+        if session is not self.provider:
+            return session
+        spec = provider_spec(primary_provider_type(self.config))
+        return session if spec is not None and 'networks' in spec.capabilities else None
+
     def reconcile_networks(self,
                            dry_run: bool = False,
                            allow_recreate: bool = False,
-                           auto_accept: bool = False) -> dict[str, str]:
+                           auto_accept: bool = False,
+                           prune: bool = False) -> dict[str, str]:
         """
-        Bring the libvirt networks in line with the configuration.
+        Bring the libvirt networks in line with the configuration: those of
+        the clusters whose provider has networks (:meth:`_has_networks`).
 
         Three outcomes per network, decided by comparing the configuration
         against ``virsh net-dumpxml``:
@@ -70,23 +111,35 @@ class NetworksMixin:
           attached guests with a dead nic, so it only happens with
           *allow_recreate*, and the guests are re-attached afterwards.
 
+        A network the project provisioned but no longer declares is
+        reported every run, and removed only with *prune* — see
+        :meth:`_prune_orphaned_networks`.
+
         Args:
             dry_run: report the plan and change nothing
             allow_recreate: permit the disruptive path
             auto_accept: skip the confirmation prompt for a recreate
+            prune: remove networks dropped from the config, rather than
+                only reporting them
 
         Returns:
             A mapping of network name to the action taken: one of ``created``,
-            ``updated``, ``recreated``, ``skipped`` or ``failed``.
+            ``updated``, ``recreated``, ``skipped``, ``failed`` or
+            ``removed``.
         """
-        if not hasattr(self.provider, 'plan_network'):
+        if self._networks_session() is None:
             self.logger.debug(
                 "provider does not support network reconciliation, skipping")
             return {}
 
-        results: dict[str, str] = {}
+        results: dict[str, str] = self._prune_orphaned_networks(
+            dry_run=dry_run, prune=prune)
 
         for cluster_name, cluster in self.config['clusters'].items():
+            if not self._has_networks(cluster_name):
+                continue
+            # each cluster's networks through its own session
+            session = self.session_for_cluster(cluster_name)
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 full_name = self.full_network_name(
                     project_config=self.config,
@@ -94,7 +147,7 @@ class NetworksMixin:
                     network_name=network_name)
 
                 try:
-                    plan = self.provider.plan_network(
+                    plan = session.plan_network(
                         name=full_name, info=network_info)
                 except (ConfigError, ValueError) as exc:
                     # the network block itself does not validate (a bad dhcp
@@ -126,7 +179,7 @@ class NetworksMixin:
                         results[full_name] = 'skipped'
                         continue
                     results[full_name] = self._define_network(
-                        label=label, full_name=full_name,
+                        session, label=label, full_name=full_name,
                         network_info=network_info, workdir=cluster['workdir'])
 
                 elif plan['action'] == 'live':
@@ -143,16 +196,17 @@ class NetworksMixin:
                         self.logger.info(
                             f"network {label}: is defined but not running, "
                             f"starting it")
-                        ok = self.provider.start_network(
+                        ok = session.start_network(
                             name=full_name, info=network_info)
 
                     if ok and (plan['host_ops'] or plan['range_ops']):
-                        ok = self.provider.apply_network_live_plan(
+                        ok = session.apply_network_live_plan(
                             name=full_name, info=network_info, plan=plan)
                     results[full_name] = 'updated' if ok else 'failed'
 
                 elif plan['action'] == 'recreate':
                     results[full_name] = self._recreate_network(
+                        session,
                         cluster=cluster,
                         network_name=label,
                         full_name=full_name,
@@ -178,7 +232,8 @@ class NetworksMixin:
     def _reconcile_network_isolation(
             self, dry_run: bool = False) -> dict[str, str]:
         """
-        Re-apply the host isolation of every routed network in the config.
+        Re-apply the host isolation of every routed network in the config
+        that :meth:`reconcile_networks` reconciles.
 
         Reported rather than done silently: a routed network that lost its
         rules has been reachable from the host, and from the guests' point of
@@ -186,10 +241,13 @@ class NetworksMixin:
         even though it is being fixed here and now.
         """
         outcomes: dict[str, str] = {}
-        if not hasattr(self.provider, 'reconcile_network_isolation'):
+        if self._networks_session() is None:
             return outcomes
 
         for cluster_name, cluster in self.config['clusters'].items():
+            if not self._has_networks(cluster_name):
+                continue
+            session = self.session_for_cluster(cluster_name)
             for network_name, network_info in (cluster.get('networks') or {}).items():
                 if (network_info or {}).get('mode') != 'route':
                     continue
@@ -199,7 +257,7 @@ class NetworksMixin:
                     cluster_name=cluster_name,
                     network_name=network_name)
                 try:
-                    outcome = self.provider.reconcile_network_isolation(
+                    outcome = session.reconcile_network_isolation(
                         name=full_name, info=network_info,
                         check_only=dry_run)
                 except Exception as exc:
@@ -229,6 +287,358 @@ class NetworksMixin:
                         f"network {label}: could not apply isolation rules")
 
         return outcomes
+
+    def _declared_network_names(self) -> set:
+        """
+        The full names of every network this project's config declares
+        for boxman to reconcile: those of the clusters
+        :meth:`reconcile_networks` walks.
+
+        A network that an earlier boxman made for another cluster, one whose
+        provider has no networks, is therefore not declared: it is reported
+        as orphaned, and ``--prune-networks`` removes it. A cluster this
+        command leaves out (:meth:`leave_out`) still declares its own.
+
+        Returns:
+            set: fully qualified network names.
+        """
+        return {
+            self.full_network_name(project_config=self.config,
+                                   cluster_name=cluster_name,
+                                   network_name=network_name)
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
+            if self._has_networks(cluster_name)
+            for network_name in (cluster.get('networks') or {})
+        }
+
+    def _orphaned_networks(self) -> dict:
+        """
+        Networks this project provisioned and no longer declares.
+
+        Every lifecycle loop iterates the *declared* networks, so one
+        dropped from ``conf.yml`` is by construction absent from all of
+        them: it stays defined and active, holding its bridge and subnet,
+        and ``check_network_exists`` counts its cache record as a conflict
+        against any later network of the same name (#189).
+
+        The cache is the record of what was provisioned. Only this
+        project's own entries are considered, and only those whose name
+        carries this project's prefix — a ``project::cluster::net``
+        reference resolves to *another* project's network, which this
+        project may use but does not own.
+
+        Returns:
+            dict: ``{full_name: cached_info}`` for each orphan, empty when
+            the declared set accounts for everything provisioned.
+        """
+        project = (self.config or {}).get('project')
+        if not project:
+            return {}
+
+        try:
+            self.cache.read_projects_cache()
+        except (OSError, ValueError) as exc:
+            # an unreadable cache is not an empty one; saying "nothing was
+            # provisioned" here would hide every orphan there is
+            self.logger.warning(
+                f"could not read the projects cache ({exc}); not checking "
+                f"for networks dropped from the config")
+            return {}
+
+        entry = (self.cache.projects or {}).get(project) or {}
+        provisioned = entry.get('networks') or {}
+        if not provisioned:
+            return {}
+
+        declared = self._declared_network_names()
+        owned_prefix = f'bprj__{project}__bprj__'
+        return {
+            name: info for name, info in provisioned.items()
+            if name not in declared and name.startswith(owned_prefix)
+        }
+
+    def _prune_orphaned_networks(self,
+                                 dry_run: bool = False,
+                                 prune: bool = False) -> dict[str, str]:
+        """
+        Report — and with *prune*, remove — networks dropped from the config.
+
+        Removing a network from ``conf.yml`` used to leak it: every
+        lifecycle loop iterates the declared networks, so the dropped one
+        was destroyed by nothing, kept its bridge and subnet, and its cache
+        record then counted as a conflict against any later network of the
+        same name (#189).
+
+        Reporting is unconditional because the leak is otherwise invisible;
+        removal is not, because a network is infrastructure and guests may
+        still be attached to it. A network with attached domains is never
+        removed even under *prune* — the guests would be left with a dead
+        nic — and the refusal names them. Nor is one whose attachments
+        could not be determined: under *prune* that is a failure, since the
+        removal that was asked for could not be done safely.
+
+        Args:
+            dry_run: say what would happen and change nothing.
+            prune: actually remove the orphans.
+
+        Returns:
+            dict: ``{full_name: outcome}`` for each orphan — ``removed``,
+            ``failed``, or ``skipped`` when it was only reported.
+        """
+        orphans = self._orphaned_networks()
+        if not orphans:
+            return {}
+
+        results: dict[str, str] = {}
+        for full_name, cached in sorted(orphans.items()):
+            gone = self._why_orphaned(full_name)
+            attached, unknown = self._attached_domains(full_name)
+            if unknown:
+                removing = prune and not dry_run
+                (self.logger.error if removing else self.logger.warning)(
+                    f"{gone}, but whether guests are still attached to it "
+                    f"could not be determined ({unknown}); not removing it.")
+                results[full_name] = 'failed' if removing else 'skipped'
+                continue
+
+            if attached:
+                self.logger.warning(
+                    f"{gone} but "
+                    f"{len(attached)} guest(s) are still attached to it "
+                    f"({', '.join(sorted(attached))}); leaving it alone. "
+                    f"Detach or destroy them first.")
+                results[full_name] = 'skipped'
+                continue
+
+            if not prune:
+                self.logger.warning(
+                    f"{gone} but is still defined (bridge "
+                    f"{cached.get('bridge_name') or 'unknown'}). It is "
+                    f"holding its bridge and subnet, and will collide with a "
+                    f"later network of the same name. Remove it with "
+                    f"`boxman up --prune-networks`.")
+                results[full_name] = 'skipped'
+                continue
+
+            if dry_run:
+                self.logger.info(f"[dry-run] would remove network {full_name}")
+                results[full_name] = 'skipped'
+                continue
+
+            results[full_name] = self._remove_orphaned_network(
+                full_name, cached)
+
+        return results
+
+    def _why_orphaned(self, full_name: str) -> str:
+        """
+        How what is said of the orphan *full_name* begins: a network
+        dropped from the config, or one an earlier boxman made for a
+        cluster whose provider has no networks of boxman's, which the
+        config still declares under that name for its own provider (a
+        docker-compose cluster's are Docker's).
+        """
+        for cluster_name, cluster in (self.config.get('clusters') or {}).items():
+            if self._has_networks(cluster_name):
+                continue
+            for network_name in (cluster.get('networks') or {}):
+                if self.full_network_name(project_config=self.config,
+                                          cluster_name=cluster_name,
+                                          network_name=network_name) == full_name:
+                    return (f"network {full_name} is no longer one of the "
+                            f"project's libvirt networks ({cluster_name}'s "
+                            f"{network_name} is declared for "
+                            f"{self.provider_type_for_cluster(cluster_name)}, "
+                            f"which makes no libvirt network)")
+        return f"network {full_name} is no longer in the config"
+
+    def _attached_domains(self, full_name: str) -> tuple[list, str | None]:
+        """
+        The guests attached to *full_name*, as the provider reports them.
+
+        An empty list from a provider that cannot answer is the dangerous
+        direction here — it reads as "nothing is attached" and lets the
+        removal proceed — so a provider without the capability, or one that
+        fails to answer, is reported as an unknown rather than as an empty
+        list.
+
+        Args:
+            full_name: the fully qualified network name.
+
+        Returns:
+            tuple: ``(domain names, None)``, or ``([], reason)`` when the
+            question could not be answered.
+        """
+        # a network dropped from the config is no cluster's any more
+        session = self._networks_session()
+        if session is None:
+            return [], 'the provider does not report attachments'
+        try:
+            return list(session.network_attached_domains(full_name)), None
+        except Exception as exc:
+            return [], f'{type(exc).__name__}: {exc}'
+
+    def _record_orphan_state(self, full_name: str, mode: str,
+                             bridge_name: str | None) -> None:
+        """
+        Write a network's live forward mode and bridge into its cache entry.
+
+        ``remove_network`` undefines a network before it withdraws a routed
+        network's isolation rules, so a removal that fails between the two
+        leaves no definition to read the mode from on the next run. The
+        record is what lets that run finish the teardown rather than guess.
+
+        Raises:
+            KeyError: when the entry is no longer in the cache.
+            OSError, ValueError: when the cache cannot be read or written.
+        """
+        self.cache.read_projects_cache()
+        record = self.cache.projects[self.config['project']]['networks'][full_name]
+        if (record.get('mode') == mode
+                and (not bridge_name or record.get('bridge_name') == bridge_name)):
+            return
+        record['mode'] = mode
+        if bridge_name:
+            record['bridge_name'] = bridge_name
+        self.cache.write_projects_cache()
+
+    def _orphan_teardown_info(self, full_name: str,
+                              cached: dict) -> dict | None:
+        """
+        Describe an orphaned network for ``remove_network``, or refuse to.
+
+        The forward mode decides whether removal also withdraws iptables
+        rules -- only ``route`` has boxman-owned ones -- and ``Network``
+        takes a missing mode for ``nat``, which skips exactly that teardown.
+        So the mode is never left out and never guessed:
+
+        - a defined network is described from its *live* definition, and
+          that mode and bridge are recorded in the cache entry before
+          anything is torn down;
+        - a network libvirt no longer has is described from that record --
+          left by an earlier removal that stopped half way -- and a routed
+          one only while no defined network holds its bridge, whose rules
+          would otherwise be the ones withdrawn;
+        - anything that cannot be read, or was never recorded, is a refusal.
+
+        Args:
+            full_name: the fully qualified network name.
+            cached: its cache record.
+
+        Returns:
+            dict: the ``info`` for ``remove_network``, or None when it must
+            not be removed; the reason has been logged.
+        """
+        def refuse(reason: str) -> None:
+            self.logger.error(
+                f"not removing the orphaned network {full_name}: {reason}. "
+                f"Its cache entry is kept, so it is reported again on the "
+                f"next run.")
+
+        # None, or a session whose provider has networks, which answers
+        # both questions below
+        session = self._networks_session()
+        if session is None:
+            refuse("the provider cannot report its live definition, so its "
+                   "forward mode is unknown")
+            return None
+        try:
+            actual = session.live_network_state(full_name)
+        except Exception as exc:
+            refuse(f"its live definition could not be read "
+                   f"({type(exc).__name__}: {exc}), and its forward mode "
+                   f"decides whether isolation rules have to be removed too")
+            return None
+
+        if actual is not None:
+            mode, bridge = actual.get('mode'), actual.get('bridge_name')
+            if not mode:
+                refuse("its live definition names no forward mode")
+                return None
+            if mode == 'route' and not bridge:
+                refuse("it is a routed network with no bridge in its live "
+                       "definition, so its isolation rules cannot be found")
+                return None
+            try:
+                self._record_orphan_state(full_name, mode, bridge)
+            except (KeyError, OSError, ValueError) as exc:
+                refuse(f"its forward mode could not be recorded in the "
+                       f"projects cache first ({type(exc).__name__}: {exc})")
+                return None
+            return self._teardown_info({'actual': actual}, cached)
+
+        mode, bridge = cached.get('mode'), cached.get('bridge_name')
+        if not mode:
+            refuse(f"libvirt no longer has it and its forward mode was never "
+                   f"recorded, so whether it left isolation rules on bridge "
+                   f"{bridge or '(unknown)'} cannot be told. Check for "
+                   f"BXM_ISO_* chains on that bridge and remove the entry "
+                   f"from the projects cache by hand")
+            return None
+
+        info: dict[str, Any] = {'mode': mode}
+        if mode == 'route':
+            if not bridge:
+                refuse("it was a routed network and no bridge is recorded "
+                       "for it, so its isolation rules cannot be found")
+                return None
+            try:
+                holders = sorted(name for name, held in
+                                 session.network_bridges().items()
+                                 if held == bridge)
+            except Exception as exc:
+                refuse(f"whether another network now holds bridge {bridge} "
+                       f"could not be determined ({type(exc).__name__}: "
+                       f"{exc})")
+                return None
+            if holders:
+                refuse(f"bridge {bridge} now belongs to "
+                       f"{', '.join(holders)}, and withdrawing the isolation "
+                       f"rules on it would withdraw that network's")
+                return None
+        if bridge:
+            info['bridge'] = {'name': bridge}
+        return info
+
+    def _remove_orphaned_network(self, full_name: str, cached: dict) -> str:
+        """
+        Remove one orphaned network and forget its cache entry.
+
+        See :meth:`_orphan_teardown_info` for how the network is described
+        to the removal, and when it is not removed at all.
+
+        Args:
+            full_name: the fully qualified network name.
+            cached: its cache record, for the address and bridge.
+
+        Returns:
+            str: ``removed`` or ``failed``.
+        """
+        info = self._orphan_teardown_info(full_name, cached)
+        if info is None:
+            return 'failed'
+
+        try:
+            removed = self._networks_session().remove_network(
+                name=full_name, info=info)
+        except Exception as exc:
+            self.logger.error(
+                f"failed to remove the orphaned network {full_name}: "
+                f"{type(exc).__name__}: {exc}. Its cache entry is kept so the "
+                f"next run tries again.")
+            return 'failed'
+
+        if not removed:
+            self.logger.error(
+                f"failed to remove the orphaned network {full_name} "
+                f"completely. Its cache entry is kept so the next run tries "
+                f"again.")
+            return 'failed'
+
+        self.logger.info(
+            f"removed network {full_name}, which is no longer in the config")
+        self._forget_cached_network(full_name)
+        return 'removed'
 
     def report_network_results(self, results: dict[str, str]) -> None:
         """
@@ -287,9 +697,133 @@ class NetworksMixin:
                      not in self._NOT_RUNNING_STATES}
         return sorted(names)
 
+    @staticmethod
+    def _hands_out_addresses(network_info: dict[str, Any] | None) -> bool:
+        """
+        Whether a network with this config hands out addresses itself: it
+        declares a DHCP range or reservations, and is not an existing host
+        bridge (``mode: bridge``), where DHCP is somebody else's. The test
+        the libvirt network applies to what it is given
+        (``Network._dhcp_is_declared``), asked of the config.
+        """
+        info = network_info or {}
+        if info.get('mode') == 'bridge':
+            return False
+        dhcp = (info.get('ip') or {}).get('dhcp') or {}
+        lease_range = dhcp.get('range') or {}
+        return bool((lease_range.get('start') and lease_range.get('end'))
+                    or dhcp.get('hosts'))
+
+    def _dhcp_network_names(self) -> set[str]:
+        """The full names of the project's networks boxman runs DHCP on."""
+        names = set()
+        for cluster_name, cluster in self._vm_clusters.items():
+            for network_name, network_info in (
+                    cluster.get('networks') or {}).items():
+                if (self._hands_out_addresses(network_info)
+                        and self._has_networks(cluster_name)):
+                    names.add(self.full_network_name(
+                        project_config=self.config,
+                        cluster_name=cluster_name,
+                        network_name=network_name))
+        return names
+
+    def _ssh_network(self, cluster_name: str,
+                     vm_info: dict[str, Any] | None) -> str | None:
+        """
+        The network boxman reaches a VM through, by its full name: of the
+        VM's adapters, in their order, the first on a network boxman runs
+        DHCP on. None when it has no such adapter.
+        """
+        adapters = (vm_info or {}).get('network_adapters') or []
+        dhcp_networks = self._dhcp_network_names() if adapters else set()
+        if not dhcp_networks:
+            return None
+        shared = (self.config or {}).get('shared_networks')
+        for adapter in adapters:
+            source = (adapter or {}).get('network_source')
+            if not source:
+                continue
+            if source in dhcp_networks:
+                # resolved already: provisioning resolves an adapter in place
+                return source
+            if (adapter.get('is_global')
+                    or shared_bridges.is_shared_bridge(source, shared)):
+                continue
+            try:
+                full_name = self.full_network_name(
+                    project_config=self.config, cluster_name=cluster_name,
+                    network_name=source)
+            except ValueError:
+                continue
+            if full_name in dhcp_networks:
+                return full_name
+        return None
+
+    def vm_ssh_address(self, cluster_name: str,
+                       vm_info: dict[str, Any] | None, full_vm_name: str,
+                       reported: dict[str, str] | None = None) -> str | None:
+        """
+        The address boxman reaches a VM at, or None while it has none: the
+        one choice of every step that needs "the VM's address" -- the wait
+        for addresses, the ssh config, the key copy, the connection summary.
+
+        A VM with a NIC on a network boxman runs DHCP on is reached through
+        that NIC (:meth:`_ssh_network`), and only that NIC's address counts:
+        the session finds the NIC by its MAC, in a lease, in the ARP table
+        or from the guest agent. An address on another NIC does not stand in
+        for it. A NIC with a fixed address is up at boot, before the DHCP
+        lease of the management NIC exists; taking "the first address
+        reported" then gave ssh an address the host cannot reach.
+
+        Any other VM is reached at the first address the session reports,
+        as before.
+
+        Args:
+            reported: what the session's ``get_vm_ip_addresses`` gave for
+                the VM, when the caller has asked already.
+        """
+        session = self.session_for_cluster(cluster_name)
+        network = self._ssh_network(cluster_name, vm_info)
+        if network is not None:
+            reported = session.get_vm_ip_addresses(full_vm_name, network=network)
+        elif reported is None:
+            reported = session.get_vm_ip_addresses(full_vm_name)
+        return next(iter(reported.values()), None)
+
+    def _vm_named(self, full_vm_name: str) -> tuple[str, dict[str, Any]] | None:
+        """The cluster and the config of the VM with this full name, or None
+        when the config has no such VM."""
+        config = self.config or {}
+        if 'project' not in config or not config.get('clusters'):
+            return None
+        prefix = f'bprj__{config["project"]}__bprj'
+        for cluster_name, cluster in self._vm_clusters.items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                if f"{prefix}_{cluster_name}_{vm_name}" == full_vm_name:
+                    return cluster_name, vm_info or {}
+        return None
+
+    def _has_its_address(self, full_vm_name: str) -> bool:
+        """Whether a VM has the address boxman reaches it at
+        (:meth:`vm_ssh_address`). A VM the config does not have is asked for
+        any address, as before."""
+        found = self._vm_named(full_vm_name)
+        if found is None:
+            return bool(self.session_for_vm(full_vm_name).get_vm_ip_addresses(
+                full_vm_name))
+        cluster_name, vm_info = found
+        return self.vm_ssh_address(
+            cluster_name, vm_info, full_vm_name) is not None
+
     def wait_for_vm_ips(self, vm_names: list[str], max_wait: int = 300) -> bool:
         """
-        Wait until every named VM reports an address, or *max_wait* passes.
+        Wait until every named VM has the address boxman reaches it at, or
+        *max_wait* passes.
+
+        Which address that is, is :meth:`vm_ssh_address`'s choice: for a VM
+        with a NIC on a network boxman runs DHCP on, that NIC's address, and
+        an address on another NIC does not end the wait.
 
         A VM that stops running meanwhile has no lease coming, so it is
         reported and no longer waited for: an ISO-boot guest left off by its
@@ -330,7 +864,7 @@ class NetworksMixin:
                         f"its IP address, while boxman waited for the others")
                 stopped.append(name)
             pending = [name for name in pending
-                       if not self.provider.get_vm_ip_addresses(name)]
+                       if not self._has_its_address(name)]
             if not pending:
                 break
             if total_waited >= max_wait:
@@ -353,6 +887,7 @@ class NetworksMixin:
         return False
 
     def _define_network(self,
+                        session,
                         label: str,
                         full_name: str,
                         network_info: dict[str, Any],
@@ -365,9 +900,11 @@ class NetworksMixin:
         address. That is the right guard when two projects collide, but it
         raises before the try inside ``define_network``, so left alone it
         reaches the CLI as a traceback.
+
+        *session* is the session of the cluster the network is declared in.
         """
         try:
-            ok = self.provider.define_network(
+            ok = session.define_network(
                 name=full_name, info=network_info, workdir=workdir)
         except (ConfigError, RuntimeError) as exc:
             self.logger.error(f"network {label}: could not be defined: {exc}")
@@ -425,6 +962,7 @@ class NetworksMixin:
         return info
 
     def _recreate_network(self,
+                          session,
                           cluster: dict[str, Any],
                           network_name: str,
                           full_name: str,
@@ -438,6 +976,7 @@ class NetworksMixin:
 
         Split out of :meth:`reconcile_networks` because the disruptive path is
         where all the caveats live and it deserves to be read on its own.
+        *session* is the session of *cluster*, the network's.
         """
         attached = plan.get('attached_vms', [])
         attached_text = ', '.join(attached) if attached else 'none'
@@ -480,7 +1019,7 @@ class NetworksMixin:
         self.logger.info(f"network {network_name}: removing")
         removed = True
         try:
-            removed = self.provider.remove_network(
+            removed = session.remove_network(
                 name=full_name, info=self._teardown_info(plan, network_info))
         except RuntimeError as exc:
             # remove_network destroys and undefines before it touches iptables,
@@ -517,7 +1056,7 @@ class NetworksMixin:
                 'name': replacement_bridge,
             }
         if self._define_network(
-                label=network_name, full_name=full_name,
+                session, label=network_name, full_name=full_name,
                 network_info=definition_info,
                 workdir=cluster['workdir']) == 'failed':
             self.logger.error(
@@ -527,7 +1066,7 @@ class NetworksMixin:
 
         reattach_failed = []
         for domain in attached:
-            outcome = self.provider.reattach_domain_network(domain, full_name)
+            outcome = session.reattach_domain_network(domain, full_name)
             if outcome == 'failed':
                 reattach_failed.append(domain)
                 # remembered so the post-recreate IP wait does not sit on a

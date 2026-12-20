@@ -13,7 +13,7 @@ as a raw ``--disk``: declared in ``cdroms:``, the ISO was put back by every
 a removed drive and detached it.
 
 Only virsh is faked: :class:`InstallDomain` adds the guest agent and the
-eject to the libvirt 10.0 model of ``test_cdrom_running_vm``.
+eject to the libvirt 10.0 model of ``fakes.libvirt_cdrom_domain``.
 """
 
 from __future__ import annotations
@@ -26,17 +26,18 @@ import invoke
 import pytest
 
 from boxman.exceptions import ConfigError, ProvisionError
+from boxman.images.media import is_install_only
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.install_media import (
     InstallMediaOutcome,
     installed_system_is_up,
-    is_install_only,
     parse_guestinfo,
     root_filesystem_disks,
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import make_bare_manager
-from test_cdrom_running_vm import VM, FakeDomain, Result, _diff, _virsh
+from fakes.libvirt_cdrom_domain import VM, FakeDomain, Result, _diff, _virsh
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -525,7 +526,7 @@ class TestTheManagerPass:
         config['clusters']['c1']['vms']['linux01'] = {
             'boot_order': ['cdrom'], 'cdroms': [{'name': 'drivers'}]}
         mgr = _manager(config, tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = outcome
         session.virsh_invocation.side_effect = (
             lambda *args: 'virsh ' + ' '.join(args))
@@ -622,7 +623,7 @@ class TestTheVerbsAsk:
     def test_an_up_that_starts_vms_asks_for_the_ones_that_came_up(
             self, monkeypatch):
         mgr = self._up_manager(monkeypatch, 'shut off')
-        session = MagicMock()
+        session = session_double()
         session.start_vm.return_value = True
         mgr.session_for_vm = MagicMock(return_value=session)
         monkeypatch.setattr(BoxmanManager, "_refuse_stale_external_save",
@@ -709,7 +710,7 @@ class TestTheVerbsAsk:
         mgr.ensure_templates_exist = MagicMock(return_value=True)
         mgr._get_project_vm_names = MagicMock(return_value=[FULL])
         mgr._get_vm_states = MagicMock(return_value={FULL: 'running'})
-        mgr.session_for_cluster = MagicMock()
+        mgr.session_for_cluster = MagicMock(return_value=session_double())
         mgr.eject_install_media = MagicMock(return_value=[])
         return mgr
 
@@ -782,7 +783,7 @@ class TestDeclaringTheInstallDone:
         config['clusters']['c1']['vms']['linux01'] = {
             'boot_order': ['cdrom'], 'cdroms': [{'name': 'drivers'}]}
         mgr = _manager(config, tmp_path)
-        session = MagicMock()
+        session = session_double()
         session.eject_install_media.return_value = (
             outcome or InstallMediaOutcome())
         mgr.session_for_cluster = MagicMock(return_value=session)
@@ -878,9 +879,12 @@ class TestNoRestartMidInstall:
     def _run(held, allow_restart=True, force_restart=False, dry_run=False,
              install_done=False, state='running'):
         from boxman.providers.libvirt.vm_differ import VMStateDiffer
-        from test_update_restart_opt_in import _diff
+        from fakes.vm_diff import _diff
         mgr = make_bare_manager({'project': 'demo'})
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
+        # the worker logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        mgr.provider.logger = mgr.logger
         mgr.provider.update_vm_cpu_memory.return_value = {
             'success': True, 'restart_needed': True}
         mgr.provider.shutdown_and_wait.return_value = True

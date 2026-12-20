@@ -29,7 +29,7 @@ SUPPORTED_PROVIDERS = list(PROVIDERS)
 
 def _prune_min_age(text: str) -> int:
     """``snapshot prune --min-age``: seconds, or ``30m``, ``1h``, ``2d``."""
-    from boxman.providers.libvirt.snapshot_prune import parse_duration
+    from boxman.utils.durations import parse_duration
     try:
         return parse_duration(text)
     except ValueError as exc:
@@ -104,23 +104,18 @@ def parse_args():
 
     parser.add_argument(
         '--conf',
-        type=str,
         help='the name of the configuration file',
-        dest='conf',
         default='conf.yml'
     )
 
     parser.add_argument(
         '--boxman-conf',
-        type=str,
         help='the name of the boxman configuration file',
-        dest='boxman_conf',
         default='~/.config/boxman/boxman.yml'
     )
 
     parser.add_argument(
         '--runtime',
-        type=str,
         help=(
             'the runtime environment in which to execute provider commands.\n'
             'overrides the "runtime" setting in boxman.yml.\n'
@@ -128,8 +123,6 @@ def parse_args():
             '  docker         - run inside the boxman docker-compose container\n'
             '  docker-compose - alias for docker\n'
         ),
-        dest='runtime',
-        default=None,
         choices=['local', 'docker', 'docker-compose']
     )
 
@@ -158,14 +151,12 @@ def parse_args():
         '-v', '--verbose',
         action='count',
         default=0,
-        dest='verbose',
         help='increase output verbosity (repeatable: -v, -vv, -vvv)'
     )
     common.add_argument(
         '-q', '--quiet',
         action='count',
         default=0,
-        dest='quiet',
         help='minimal output: warnings and errors only'
     )
 
@@ -174,61 +165,64 @@ def parse_args():
     vms_parent = argparse.ArgumentParser(add_help=False)
     vms_parent.add_argument(
         '--vms',
-        type=str,
         help='the names of the vms as a csv list',
-        dest='vms',
         default='all'
     )
 
     cluster_parent = argparse.ArgumentParser(add_help=False)
     cluster_parent.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        dest='cluster',
         help='restrict to a single cluster (honoured for docker-compose clusters)'
     )
 
     cluster_env_parent = argparse.ArgumentParser(add_help=False)
     cluster_env_parent.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        help='cluster name to scope the workspace environment to',
-        dest='cluster'
+        help='cluster name to scope the workspace environment to'
     )
 
     force_parent = argparse.ArgumentParser(add_help=False)
     force_parent.add_argument(
         '--force',
         action='store_true',
-        default=False,
-        help='if VMs already exist, deprovision them first and then provision',
-        dest='force'
+        help='if VMs already exist, deprovision them first and then provision'
     )
 
     rebuild_templates_parent = argparse.ArgumentParser(add_help=False)
     rebuild_templates_parent.add_argument(
         '--rebuild-templates',
         action='store_true',
-        default=False,
-        help='force-rebuild all templates (destroy and recreate) before provisioning',
-        dest='rebuild_templates'
+        help='force-rebuild all templates (destroy and recreate) before provisioning'
     )
 
     recreate_networks_parent = argparse.ArgumentParser(add_help=False)
     recreate_networks_parent.add_argument(
         '--recreate-networks',
         action='store_true',
-        default=False,
         help=('apply network changes that libvirt cannot make in place '
               '(forward mode, ip address, netmask, mac, bridge name/stp/delay) '
               'by destroying and redefining the network; attached VMs are '
-              'reconnected, by a reboot if their machine type cannot hot-plug'),
-        dest='recreate_networks'
+              'reconnected, by a reboot if their machine type cannot hot-plug')
     )
 
-    subparsers = parser.add_subparsers(help="sub-commands for boxman")
+    prune_networks_parent = argparse.ArgumentParser(add_help=False)
+    prune_networks_parent.add_argument(
+        '--prune-networks',
+        action='store_true',
+        help=('remove networks this project provisioned but no longer '
+              'declares in conf.yml; without it they are only reported. '
+              'A network with guests still attached is never removed')
+    )
+
+    auto_accept_parent = argparse.ArgumentParser(add_help=False)
+    auto_accept_parent.add_argument(
+        '--auto-accept', '-y', action='store_true',
+        help='skip the confirmation prompt and proceed immediately')
+
+    # ``command``, and ``subcommand`` below it, are the words the sub-command
+    # was typed in: a handler can have two (``restore``, ``snapshot restore``)
+    subparsers = parser.add_subparsers(help="sub-commands for boxman",
+                                       dest='command')
 
     #
     # sub parser for importing images
@@ -238,7 +232,6 @@ def parse_args():
 
     parser_import_image.add_argument(
         '--uri',
-        type=str,
         help='the URI of the manifest of the image to import',
         dest='manifest_uri',
         required=True
@@ -246,30 +239,23 @@ def parse_args():
 
     parser_import_image.add_argument(
         '--name',
-        type=str,
         help='the name to assign to the imported vm',
-        dest='vm_name',
-        required=False    # the default is used from the manifest
+        dest='vm_name'    # not required: the default is used from the manifest
     )
 
     parser_import_image.add_argument(
         '--directory',
-        type=str,
         help='the directory to download/extract the image into',
-        dest='vm_dir',
-        required=False
+        dest='vm_dir'
     )
 
     parser_import_image.add_argument(
         '--provider',
-        type=str,
         help=(
             'the provider to import the image into '
             f'(one of: {", ".join(SUPPORTED_PROVIDERS)}; '
             'default: inferred from the image manifest)'
         ),
-        dest='provider',
-        required=False,
         choices=SUPPORTED_PROVIDERS)
 
     #
@@ -278,7 +264,8 @@ def parse_args():
     parser_image = subparsers.add_parser(
         'image', parents=[common],
         help='OCI registry image operations (push, ...)')
-    subparsers_image = parser_image.add_subparsers(help='sub-commands for boxman image')
+    subparsers_image = parser_image.add_subparsers(
+        help='sub-commands for boxman image', dest='subcommand')
 
     #
     # sub parser for the 'image push' subsubcommand
@@ -289,22 +276,16 @@ def parse_args():
     parser_image_push.set_defaults(handler='push_image')
     parser_image_push.add_argument(
         'image_ref',
-        type=str,
         help='OCI image reference (e.g. registry.example.com/repo:tag)'
     )
     parser_image_push.add_argument(
         '--qcow2',
-        type=str,
         help='path to the qcow2 disk image file to push',
-        dest='qcow2',
         required=True
     )
     parser_image_push.add_argument(
         '--metadata',
-        type=str,
-        help='optional path to a vmimage.json metadata file',
-        dest='metadata',
-        required=False
+        help='optional path to a vmimage.json metadata file'
     )
 
     #
@@ -316,7 +297,6 @@ def parse_args():
     parser_image_inspect.set_defaults(handler='inspect_image')
     parser_image_inspect.add_argument(
         'image_ref',
-        type=str,
         help='OCI image reference (e.g. oci://registry.example.com/repo:tag)'
     )
 
@@ -329,17 +309,13 @@ def parse_args():
     parser_create_templates.set_defaults(handler='create_templates')
     parser_create_templates.add_argument(
         '--templates',
-        type=str,
         help='comma-separated list of template keys to create (default: all)',
-        dest='template_names',
-        default=None
+        dest='template_names'
     )
     parser_create_templates.add_argument(
         '--force',
         action='store_true',
-        default=False,
-        help='force creation even if VM already exists',
-        dest='force'
+        help='force creation even if VM already exists'
     )
 
     #
@@ -351,29 +327,22 @@ def parse_args():
     list_format_group = parser_list.add_mutually_exclusive_group()
     list_format_group.add_argument(
         '--pretty', '-p',
-        type=str,
         nargs='?',
         const='plain',
-        default=None,
         choices=['plain', 'table'],
-        help='display in a human-readable format without logger prefixes (plain or table)',
-        dest='pretty'
+        help='display in a human-readable format without logger prefixes (plain or table)'
     )
     list_format_group.add_argument(
         '--json',
         action='store_true',
-        default=False,
-        help='output the project list as JSON',
-        dest='json'
+        help='output the project list as JSON'
     )
 
     parser_list.add_argument(
         '--color',
-        type=str,
         default='yes',
         choices=['yes', 'no'],
-        help='enable or disable colored output (default: yes)',
-        dest='color'
+        help='enable or disable colored output (default: yes)'
     )
 
     #
@@ -384,31 +353,26 @@ def parse_args():
     parser_prov.add_argument(
         '--docker-compose',
         action='store_true',
-        default=False,
-        help='provision using the docker-compose setup',
-        dest='docker_compose'
+        help='provision using the docker-compose setup'
     )
 
     #
     # sub parser for the 'up' subcommand
     #
     parser_up = subparsers.add_parser(
-        'up', parents=[common, force_parent, rebuild_templates_parent, recreate_networks_parent],
+        'up', parents=[common, force_parent, rebuild_templates_parent,
+                       recreate_networks_parent, prune_networks_parent],
         help='bring up the infrastructure: provision if not created, start if powered off')
     parser_up.set_defaults(handler='up')
     parser_up.add_argument(
         '--docker-compose',
         action='store_true',
-        default=False,
-        help='use the docker-compose setup',
-        dest='docker_compose'
+        help='use the docker-compose setup'
     )
     parser_up.add_argument(
         '--yes', '-y',
         action='store_true',
-        default=False,
-        help='skip the confirmation prompt for recreating a network',
-        dest='yes'
+        help='skip the confirmation prompt for recreating a network'
     )
 
     #
@@ -421,48 +385,38 @@ def parse_args():
     parser_update.add_argument(
         '--dry-run',
         action='store_true',
-        default=False,
-        help='show what would change without applying modifications',
-        dest='dry_run'
+        help='show what would change without applying modifications'
     )
     parser_update.add_argument(
         '--docker-compose',
         action='store_true',
-        default=False,
-        help='use the docker-compose setup',
-        dest='docker_compose'
+        help='use the docker-compose setup'
     )
     parser_update.add_argument(
         '--yes', '-y',
         action='store_true',
-        default=False,
-        help='skip confirmation prompt for VM removal',
-        dest='yes'
+        help='skip confirmation prompt for VM removal'
     )
     parser_update.add_argument(
         '--restart',
         action='store_true',
-        default=False,
         help=(
             'allow restarting running VMs when a change cannot be applied '
             'live (raising a vCPU/memory ceiling, some shared-folder and '
             'memballoon changes). Without this, such changes are written to '
             'the persistent config and the VM is reported as needing a '
             'restart. --yes does not imply this.'
-        ),
-        dest='restart'
+        )
     )
     parser_update.add_argument(
         '--force-restart',
         action='store_true',
-        default=False,
         help=(
             'implies --restart, and restarts a VM even while its install is '
             'not known to be done (install-only media still attached), '
             'which --restart skips. Declaring the install done first '
             '(boxman control finish-install) is the safer way.'
-        ),
-        dest='force_restart'
+        )
     )
 
     #
@@ -475,35 +429,27 @@ def parse_args():
     parser_down.add_argument(
         '--suspend',
         action='store_true',
-        default=False,
-        help='suspend (pause) VMs instead of saving their state to disk',
-        dest='suspend'
+        help='suspend (pause) VMs instead of saving their state to disk'
     )
 
     #
     # sub parser for destroying the runtime environment
     #
     parser_destroy_rt = subparsers.add_parser(
-        'destroy-runtime', parents=[common],
+        'destroy-runtime', parents=[common, auto_accept_parent],
         help='destroy the docker-compose runtime environment and clean up .boxman')
-    parser_destroy_rt.add_argument(
-        '--auto-accept', '-y', action='store_true', default=False,
-        help='skip the confirmation prompt and proceed immediately')
     parser_destroy_rt.set_defaults(handler='destroy_runtime')
 
     #
     # sub parser for the full-teardown 'destroy' command
     #
     parser_destroy = subparsers.add_parser(
-        'destroy', parents=[common],
+        'destroy', parents=[common, auto_accept_parent],
         help=('nuke everything provisioned by this config: VMs, networks, '
               'generated files, the docker runtime (if used) and the '
               'workspace workdir. Prompts [y/N] unless -y is given.'))
     parser_destroy.add_argument(
-        '--auto-accept', '-y', action='store_true', default=False,
-        help='skip the confirmation prompt and proceed immediately')
-    parser_destroy.add_argument(
-        '--templates', action='store_true', default=False,
+        '--templates', action='store_true',
         help=('also remove template workdirs (~/boxman-templates by '
               'default, or a per-template workdir override). Off by '
               'default because templates are often shared across projects.'))
@@ -517,16 +463,12 @@ def parse_args():
     parser_deprov.add_argument(
         '--docker-compose',
         action='store_true',
-        default=False,
-        help='deprovision using the docker-compose setup',
-        dest='docker_compose'
+        help='deprovision using the docker-compose setup'
     )
     parser_deprov.add_argument(
         '--cleanup',
         action='store_true',
-        default=False,
-        help='also remove provisioned files, SSH keys, and empty directories',
-        dest='cleanup'
+        help='also remove provisioned files, SSH keys, and empty directories'
     )
 
     #
@@ -535,7 +477,7 @@ def parse_args():
     parser_snap = subparsers.add_parser('snapshot', parents=[common], help='manage snapshots the state of the vms')
 
     subparsers_snap = parser_snap.add_subparsers(
-        help="sub-commands for boxman snapshot")
+        help="sub-commands for boxman snapshot", dest='subcommand')
 
     #
     # sub parser for the 'snapshot take' subsubcommand
@@ -544,14 +486,10 @@ def parse_args():
     parser_snap_take.set_defaults(handler='snapshot_take')
     parser_snap_take.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        dest='cluster',
         help='restrict the snapshot to a single cluster',
     )
     parser_snap_take.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
         dest='snapshot_name',
         default=snap_name
@@ -559,7 +497,6 @@ def parse_args():
     parser_snap_take.add_argument(
         "--description",
         '-m',
-        type=str,
         help='the description of the snapshot',
         dest='snapshot_descr',
         default=f'boxman snapshot {snap_name}'
@@ -567,7 +504,6 @@ def parse_args():
     parser_snap_take.add_argument(
         '--compress-memory',
         action='store_true',
-        dest='compress_memory',
         help='zstd-compress the memory .raw file after the snapshot is '
              'created (decompressed transparently on restore)',
     )
@@ -575,13 +511,11 @@ def parse_args():
         '--memory-compress-level',
         type=int,
         default=3,
-        dest='memory_compress_level',
         help='zstd compression level (default 3 — sweet spot)',
     )
     parser_snap_take.add_argument(
         '--force', '--overwrite', '--replace',
         action='store_true',
-        dest='force',
         help='if a snapshot named --name already exists (or leftover '
              'overlay/memory files from a prior deletion remain), remove '
              'it/them first and re-take, instead of failing with a name '
@@ -604,7 +538,6 @@ def parse_args():
     parser_snap_log.add_argument(
         '-n', '--max',
         type=int,
-        default=None,
         dest='max_count',
         help='show at most N entries (newest first; pair with --reverse '
              'for the oldest N)',
@@ -618,13 +551,11 @@ def parse_args():
     parser_snap_log.add_argument(
         '--reverse',
         action='store_true',
-        dest='reverse',
         help='oldest first',
     )
     parser_snap_log.add_argument(
         '--no-graph',
         action='store_true',
-        dest='no_graph',
         help='suppress the leftmost graph column (useful for piping)',
     )
 
@@ -635,17 +566,12 @@ def parse_args():
     parser_snap_restore.set_defaults(handler='snapshot_restore')
     parser_snap_restore.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        dest='cluster',
         help='restrict the restore to a single cluster',
     )
     parser_snap_restore.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
-        dest='snapshot_name',
-        default=None
+        dest='snapshot_name'
     )
 
     #
@@ -655,17 +581,12 @@ def parse_args():
     parser_snap_delete.set_defaults(handler='snapshot_delete')
     parser_snap_delete.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        dest='cluster',
         help='restrict the delete to a single cluster',
     )
     parser_snap_delete.add_argument(
         '--name',
-        type=str,
         help='the name of the snapshot',
-        dest='snapshot_name',
-        default=None
+        dest='snapshot_name'
     )
 
     #
@@ -678,7 +599,6 @@ def parse_args():
     parser_snap_collapse.set_defaults(handler='snapshot_collapse')
     parser_snap_collapse.add_argument(
         '--to',
-        type=str,
         required=True,
         dest='target',
         help='oldest snapshot to keep revertable; everything between '
@@ -688,20 +608,17 @@ def parse_args():
     parser_snap_collapse.add_argument(
         '--no-shutdown',
         action='store_true',
-        dest='no_shutdown',
         help='skip running VMs instead of auto-shutting them down '
              '(rebase requires the VM offline)',
     )
     parser_snap_collapse.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
         help='print what would be merged; no writes',
     )
     parser_snap_collapse.add_argument(
         '-y', '--yes',
         action='store_true',
-        dest='yes',
         help='skip the destructive-action confirmation prompt',
     )
 
@@ -711,7 +628,7 @@ def parse_args():
     parser_snap_prune = subparsers_snap.add_parser(
         'prune', parents=[common, vms_parent],
         formatter_class=RawTextHelpFormatter,
-        help='list the snapshot files nothing records or uses any more',
+        help='remove the snapshot files nothing records or uses any more',
         description=(
             "List the files snapshots of the vms left behind that no\n"
             "snapshot records and no domain uses any more: overlays a\n"
@@ -723,22 +640,32 @@ def parse_args():
             "before; never the image cache or a directory holding an ISO\n"
             "a domain uses.\n"
             "\n"
-            "This version lists only: run it with --dry-run. Removing what\n"
-            "it lists comes in a later version. It exits 2 when a scan\n"
-            "fails, after listing every file as unknown."),
+            "Then it removes the removable ones, after a prompt that lists\n"
+            "them (-y skips it), each only while it is still the file\n"
+            "listed, newest layer first. Without a PATH it also removes the\n"
+            "overlays of CD-ROM images the vms' restores left for later, as\n"
+            "`snapshot take` does. Given PATHs, only those, all or nothing.\n"
+            "--min-age 0 also counts what a snapshot command running right\n"
+            "now may still need: use it only while none runs.\n"
+            "\n"
+            "It exits 2 when a scan fails (after listing every file as\n"
+            "unknown), when a PATH is not removable, or when a removal\n"
+            "fails (after the others)."),
     )
     parser_snap_prune.set_defaults(handler='snapshot_prune')
     parser_snap_prune.add_argument(
+        'paths',
+        nargs='*',
+        metavar='PATH',
+        help='remove only these files, all or nothing',
+    )
+    parser_snap_prune.add_argument(
         '--cluster',
-        type=str,
-        default=None,
-        dest='cluster',
         help='restrict to a single cluster',
     )
     parser_snap_prune.add_argument(
         '--kind',
         type=_prune_kinds,
-        default=None,
         dest='kinds',
         metavar='KIND[,KIND]',
         help='overlay, memory and/or preserve (default: all three)',
@@ -747,7 +674,6 @@ def parse_args():
         '--min-age',
         type=_prune_min_age,
         default=3600,
-        dest='min_age',
         metavar='AGE',
         help='list a file as removable only once it has not changed for\n'
              'this long: seconds, or 30m, 1h, 2d (default 1h; 0 allowed)',
@@ -761,9 +687,12 @@ def parse_args():
     parser_snap_prune.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
-        help='list what would be removed; change nothing (required in\n'
-             'this version)',
+        help='list what would be removed; change nothing',
+    )
+    parser_snap_prune.add_argument(
+        '-y', '--yes',
+        action='store_true',
+        help='skip the confirmation prompt',
     )
 
     #
@@ -782,7 +711,7 @@ def parse_args():
         'storage', parents=[common], help='inspect and reclaim qcow2 disk space')
 
     subparsers_storage = parser_storage.add_subparsers(
-        help='sub-commands for boxman storage')
+        help='sub-commands for boxman storage', dest='subcommand')
 
     #
     # sub parser for the 'storage df' subsubcommand
@@ -801,7 +730,6 @@ def parse_args():
     parser_storage_trim.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
         help='print what would be done; do not run fstrim',
     )
 
@@ -816,27 +744,23 @@ def parse_args():
         '--method',
         choices=['auto', 'sparsify', 'convert', 'convert-compressed'],
         default='auto',
-        dest='method',
         help='compaction method (auto picks sparsify when snapshots exist, '
              'convert otherwise)',
     )
     parser_storage_compact.add_argument(
         '--no-shutdown',
         action='store_true',
-        dest='no_shutdown',
         help='do not auto-shutdown running vms; skip them instead',
     )
     parser_storage_compact.add_argument(
         '--drop-snapshots',
         action='store_true',
-        dest='drop_snapshots',
         help='allow chain-flattening methods (convert/convert-compressed) '
              'when snapshots exist',
     )
     parser_storage_compact.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
         help='print before/after estimates; do not write',
     )
 
@@ -851,35 +775,29 @@ def parse_args():
         '--method',
         choices=['auto', 'sparsify', 'convert', 'convert-compressed'],
         default='auto',
-        dest='method',
     )
     parser_storage_optimize.add_argument(
         '--skip-trim',
         action='store_true',
-        dest='skip_trim',
         help='skip the guest-side fstrim phase',
     )
     parser_storage_optimize.add_argument(
         '--skip-compact',
         action='store_true',
-        dest='skip_compact',
         help='skip the host-side qcow2 compact phase',
     )
     parser_storage_optimize.add_argument(
         '--no-shutdown',
         action='store_true',
-        dest='no_shutdown',
         help='do not auto-shutdown running vms during compact',
     )
     parser_storage_optimize.add_argument(
         '--drop-snapshots',
         action='store_true',
-        dest='drop_snapshots',
     )
     parser_storage_optimize.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
     )
 
     #
@@ -894,13 +812,11 @@ def parse_args():
         '--level',
         type=int,
         default=3,
-        dest='level',
         help='zstd compression level (default 3)',
     )
     parser_storage_compress.add_argument(
         '--decompress',
         action='store_true',
-        dest='decompress',
         help='decompress .raw.zst back to .raw instead of compressing',
     )
 
@@ -931,28 +847,23 @@ def parse_args():
     pools_which.add_argument(
         '--stale',
         action='store_true',
-        dest='stale',
         help='list only the directory pools whose target is gone',
     )
     pools_which.add_argument(
         '--prune',
         nargs='*',
         metavar='POOL',
-        dest='prune',
-        default=None,
         help='remove the stale pools (every one, or only the POOLs named)\n'
              'after a prompt that lists them',
     )
     parser_storage_pools.add_argument(
         '--dry-run',
         action='store_true',
-        dest='dry_run',
         help='with --prune: list what would be removed; change nothing',
     )
     parser_storage_pools.add_argument(
         '-y', '--yes',
         action='store_true',
-        dest='yes',
         help='with --prune: skip the confirmation prompt',
     )
 
@@ -962,7 +873,7 @@ def parse_args():
     parser_ctrl = subparsers.add_parser('control', parents=[common], help='control the state of vms')
 
     subparsers_ctrl = parser_ctrl.add_subparsers(
-        help="sub-commands for boxman control")
+        help="sub-commands for boxman control", dest='subcommand')
 
     #
     # sub parser for the 'control suspend' subsubcommand
@@ -1000,9 +911,7 @@ def parse_args():
     parser_ctrl_finish.add_argument(
         '--dry-run',
         action='store_true',
-        default=False,
-        help='show what would be ejected without ejecting it',
-        dest='dry_run'
+        help='show what would be ejected without ejecting it'
     )
 
     parser_ctrl_start = subparsers_ctrl.add_parser('start', parents=[common, vms_parent, cluster_parent], help='start the vms')
@@ -1010,12 +919,10 @@ def parse_args():
     parser_ctrl_start.add_argument(
         '--restore',
         action='store_true',
-        default=False,
-        help='restore the saved state before starting. Managed saves are '
+        help='(deprecated) restore the saved state before starting. Managed saves are '
              'restored automatically without this flag; pass it to apply an '
              'external <workdir>/<vm>.save left by an older boxman, which up '
-             'refuses to use on its own',
-        dest='restore'
+             'refuses to use on its own'
     )
 
     #
@@ -1047,9 +954,7 @@ def parse_args():
 
     parser_run.add_argument(
         'task_name',
-        type=str,
         nargs='?',
-        default=None,
         help='name of the task to run (defined in conf.yml tasks section)'
     )
     parser_run.add_argument(
@@ -1061,23 +966,16 @@ def parse_args():
     parser_run.add_argument(
         '--list', '-l',
         action='store_true',
-        default=False,
         help='list available tasks',
         dest='list_tasks'
     )
     parser_run.add_argument(
         '--cmd',
-        type=str,
-        default=None,
-        help='run an ad-hoc command with the workspace environment loaded',
-        dest='cmd'
+        help='run an ad-hoc command with the workspace environment loaded'
     )
     parser_run.add_argument(
         '--ansible-flags',
-        type=str,
-        default=None,
-        help='flags passed to ansible for --cmd',
-        dest='ansible_flags'
+        help='flags passed to ansible for --cmd'
     )
 
     # ── ps ───────────────────────────────────────────────────────────
@@ -1098,16 +996,13 @@ def parse_args():
     parser_ps.add_argument(
         '-p',
         action='store_true',
-        default=False,
         help='show provider-specific information (virsh Id, virsh Name)',
         dest='provider_info'
     )
     parser_ps.add_argument(
         '--json',
         action='store_true',
-        default=False,
-        help='output as JSON instead of a table',
-        dest='json'
+        help='output as JSON instead of a table'
     )
 
     # ── conf ─────────────────────────────────────────────────────────
@@ -1130,9 +1025,7 @@ def parse_args():
     parser_conf.add_argument(
         '--json',
         action='store_true',
-        default=False,
-        help='output as JSON',
-        dest='json'
+        help='output as JSON'
     )
 
     # ── ssh ──────────────────────────────────────────────────────────
@@ -1155,9 +1048,7 @@ def parse_args():
 
     parser_ssh.add_argument(
         'vm_name',
-        type=str,
         nargs='?',
-        default=None,
         help='VM name to ssh into (default: gateway host)'
     )
 
@@ -1183,13 +1074,10 @@ def parse_args():
     parser_exec.set_defaults(handler='exec_container')
     parser_exec.add_argument(
         'target',
-        type=str,
         help='container to exec into, as <cluster>.<box>'
     )
     parser_exec.add_argument(
         '--shell',
-        type=str,
-        default=None,
         help='interactive shell to open when no command is given (default: sh)'
     )
     parser_exec.add_argument(
@@ -1223,31 +1111,23 @@ def parse_args():
     parser_pxe.set_defaults(handler='pxe_boot')
     parser_pxe.add_argument(
         '--vm',
-        type=str,
         required=True,
-        help='full domain name of the VM to PXE boot',
-        dest='vm'
+        help='full domain name of the VM to PXE boot'
     )
     parser_pxe.add_argument(
         '--expected-ip',
-        type=str,
-        default=None,
-        help='IP address to poll for SSH after the OS is installed',
-        dest='expected_ip'
+        help='IP address to poll for SSH after the OS is installed'
     )
     parser_pxe.add_argument(
         '--wait-timeout',
         type=int,
         default=600,
-        help='maximum seconds to wait for SSH (default: 600)',
-        dest='wait_timeout'
+        help='maximum seconds to wait for SSH (default: 600)'
     )
     parser_pxe.add_argument(
         '--restore-after',
         action='store_true',
-        default=False,
-        help='restore boot order to [hd] after SSH becomes available',
-        dest='restore_after'
+        help='restore boot order to [hd] after SSH becomes available'
     )
 
     # ── netlab (containerlab) ────────────────────────────────────────
@@ -1269,7 +1149,7 @@ def parse_args():
         formatter_class=RawTextHelpFormatter,
     )
     subparsers_netlab = parser_netlab.add_subparsers(
-        help="sub-commands for boxman netlab")
+        help="sub-commands for boxman netlab", dest='subcommand')
 
     parser_netlab_deploy = subparsers_netlab.add_parser(
         'deploy', parents=[common], help='render topology and deploy the containerlab lab')
@@ -1290,15 +1170,11 @@ def parse_args():
     parser_netlab_ssh.set_defaults(handler='netlab_ssh')
     parser_netlab_ssh.add_argument(
         'node',
-        type=str,
         help='lab node name as declared in containerlab.topology.nodes',
     )
     parser_netlab_ssh.add_argument(
         '--user',
-        type=str,
-        default=None,
         help='override the ssh user (default: node login-user or "admin")',
-        dest='user',
     )
 
     return parser
