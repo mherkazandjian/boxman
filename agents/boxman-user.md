@@ -1342,13 +1342,17 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
   `docker commit` captures the writable layer only, so a restore rolls the
   container filesystem back and leaves volume data untouched. Back volumes up
   separately. A restore is a point-in-time recreate, **not a pin**: a later
-  `boxman up` regenerates from `conf.yml`.
+  `boxman up` regenerates from `conf.yml`. A `snapshots.json` that cannot be
+  read (truncated, not a mapping, unreadable) is never taken for one with no
+  snapshot: `snapshot take` refuses before it commits anything, rather than
+  write it again with the new snapshot alone.
 
 | Symptom | Cause |
 |---|---|
 | `requires runtime 'local'` | The provider was used under the `docker` **runtime**. |
 | `'docker compose' … not available` | Compose v2 plugin missing, or docker needs `use_sudo: true`. |
 | `snapshot 'x' already exists` | Names are single-use; delete first. Names differing only by punctuation collide too. |
+| `refusing to take snapshot 'x': the record of the cluster's snapshots cannot be read` | `snapshots.json` is truncated, not a mapping, or unreadable; the error before it names the file and why. Fix the file (each snapshot's images are still tagged `boxman/<project>_<cluster>_<box>:<name>`), then take again. |
 | `No python interpreters found` | Ansible module against a minimal image. |
 | `no containers to snapshot` | The cluster is not up. |
 | Container state lost after `up` | `up` runs `docker compose up -d --wait`, which keeps an unchanged container but recreates one whose config or image changed — and the first `up` after a `snapshot restore` reverts every box to its declared image. A recreated container's filesystem comes from the image; persist data in a volume. |

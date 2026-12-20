@@ -407,6 +407,10 @@ Practical rules:
 - A snapshot name must be unused — `delete` it first, or pick another. (libvirt
   rejects duplicate snapshot names too.) Names that differ only by punctuation
   are rejected as well, since they would sanitize to the same docker tag.
+- A `snapshots.json` that cannot be read (truncated, not a mapping,
+  unreadable) refuses a `take` before anything is committed, naming the file
+  and why: written again, it would hold the new snapshot alone. Fix the file
+  first; each snapshot's images are still tagged.
 - A restore is a **point-in-time recreate, not a permanent pin**: a later
   `boxman up` regenerates from `conf.yml` and returns to the declared images.
 - Restore pre-validates that every recorded image still exists, so a snapshot

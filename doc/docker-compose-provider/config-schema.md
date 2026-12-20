@@ -322,7 +322,11 @@ containers appear alongside VMs, and no verb tracebacks on an unsupported op.
   box at a time, so a failure midway would leave the snapshot part old and part
   new. `boxman snapshot delete --name <name>` first (libvirt rejects a
   duplicate snapshot name too). If a commit fails partway, the images already
-  written for that take are removed again.
+  written for that take are removed again. A `snapshots.json` that cannot be
+  read (truncated, not a mapping, unreadable) refuses the take before anything
+  is committed: taken for none, it would be written again with the new
+  snapshot alone. One that can no longer be read once the commits are done
+  undoes the take the same way.
 - **`boxman snapshot restore --name <name>`** regenerates the compose file with
   those snapshot image tags and runs `up --force-recreate`. Every recorded
   image is checked to still exist first, so a snapshot whose images were pruned

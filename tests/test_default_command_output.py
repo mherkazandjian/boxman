@@ -508,6 +508,73 @@ def test_a_compose_record_that_cannot_be_read_is_an_error(cli, tmp_path, record,
         assert out.count("cluster: web (docker-compose)") == 1
 
 
+def _compose_record(tmp_path, fake_shell, record):
+    """COMPOSE_PROJECT, its record holding *record*, and its one container
+    up: the record's path."""
+    workdir = tmp_path / "web"
+    workdir.mkdir()
+    record_path = workdir / "snapshots.json"
+    record_path.write_text(record)
+    (tmp_path / "conf.yml").write_text(COMPOSE_PROJECT.format(workdir=workdir))
+    fake_shell.on("env", "docker", "compose", "ps",
+                  stdout='{"Service":"app","Name":"demo-app-1"}')
+    return record_path
+
+
+@pytest.mark.parametrize("record,mode,cause", [
+    ('{"s1": {"created": "2026', 0o644, "Unterminated string"),
+    ("[]", 0o644, "it holds a list, not a mapping of snapshots"),
+    pytest.param("{}", 0o000, "Permission denied", marks=pytest.mark.skipif(
+        os.geteuid() == 0, reason="root reads a file of mode 0000")),
+], ids=["truncated", "a-list", "unreadable"])
+def test_a_compose_take_refuses_a_record_it_cannot_read(cli, tmp_path, fake_shell,
+                                                        record, mode, cause):
+    """Taken for a record of no snapshots, it let the take commit -- had the
+    name been one it holds, over that snapshot's tag -- and then write it
+    again with the new snapshot alone. Now nothing is run, and the record is
+    left as it is: the take fails naming the file and the cause."""
+    run, _quiet = cli
+    record_path = _compose_record(tmp_path, fake_shell, record)
+    record_path.chmod(mode)
+    fake_shell.on("docker", "commit")
+    out = run("snapshot", "take", "--name", "s2", expected_exit=2)
+    record_path.chmod(0o644)
+    assert record_path.read_text() == record
+    assert fake_shell.calls == []
+    assert out.count(f"[web] could not read {record_path}: ") == 1
+    assert cause in out
+    assert out.count(
+        "[web] snapshot take failed: [web] refusing to take snapshot 's2': the record of "
+        "the cluster's snapshots cannot be read (the error above says why), and a take "
+        "writes it again; nothing was committed\n") == 1
+    assert out.endswith("snapshot take failed for docker-compose cluster(s): web\n")
+
+
+def test_a_compose_take_does_not_write_a_record_it_can_no_longer_read(cli, tmp_path,
+                                                                     fake_shell):
+    """Read as the take began, the record is broken by the time it is to be
+    written again, with the new snapshot in it: the take is undone, and the
+    record is left as it is."""
+    run, _quiet = cli
+    record_path = _compose_record(tmp_path, fake_shell, (
+        '{"s1": {"boxes": {"app": "boxman/demo_web_app:s1"}, "created": "2026"}}'))
+
+    def breaks_the_record(_call):
+        record_path.write_text('{"s1": {"boxes"')
+
+    fake_shell.on("docker", "commit", does=breaks_the_record)
+    fake_shell.on("docker", "image", "rm")
+    out = run("snapshot", "take", "--name", "s2", expected_exit=2)
+    assert record_path.read_text() == '{"s1": {"boxes"'
+    committed = [call.argv[-1] for call in fake_shell.calls if call.argv[1] == "commit"]
+    removed = [call.argv[-1] for call in fake_shell.calls if call.argv[1:3] == ["image", "rm"]]
+    assert len(committed) == 1 and removed == committed
+    assert out.count(
+        "[web] snapshot take failed: [web] snapshot 's2' not taken: the record of the "
+        "cluster's snapshots cannot be read now (the error above says why), and written "
+        "again it would hold this one alone; its images were removed again\n") == 1
+
+
 @pytest.mark.parametrize("noop", [False, True], ids=["plan", "nothing-to-collapse"])
 def test_collapse_dry_run_prints_plan_without_mutating(cli, tmp_path, monkeypatch, noop):
     run, quiet = cli

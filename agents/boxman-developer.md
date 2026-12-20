@@ -562,7 +562,10 @@ fails must read as "stop", never as "nothing there".
   through `count_snapshots(strict=True)` before anything is run on the VM, and
   refuses that VM with virsh's reason. `SnapshotManager._snapshot_tree()`
   returns None for one, naming it: a collapse, and the delete of an external
-  snapshot, refuse, and the cleanup after a collapse removes nothing.
+  snapshot, refuse, and the cleanup after a collapse removes nothing. The
+  docker-compose `snapshot take` reads its cluster's `snapshots.json` strictly
+  (`_read_snapshots(strict=True)`), before it commits and again before it
+  writes the record: one it cannot read refuses the take.
 
 ### Logging
 
