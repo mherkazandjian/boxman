@@ -21,16 +21,20 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from boxman.manager import BoxmanManager
 from boxman.manager_parts import workspace as workspace_module
 from boxman.providers.libvirt import disk_cleanup
 from boxman.utils.env_loader import workspace_file_path
-from conftest import make_bare_manager
+from conftest import _run_cli, make_bare_manager
+from test_cluster_sessions import VM as PAIRS_VM
+from test_cluster_sessions import Libvirt, _in_process
 from test_vm_teardown_storage import VM, _file, _inventory, _record, _Teardown
 from test_workspace_user_files import CONF_VARS, Host, Project
 
@@ -822,3 +826,76 @@ def test_the_old_global_authorized_keys_is_named_at_teardown(
     assert [m.split(" (")[0] for m in left] == [
         *(f"left {project.ws}/{name}" for name in SSH),
         f"left {project.ws}/c1/global_authorized_keys"]
+
+
+PAIRS = """\
+project: pairs
+workspace:
+  path: {ws}
+provider:
+  libvirt:
+    use_sudo: false
+clusters:
+  c1:
+    workdir: {workdir}
+    base_image: some-template
+    admin_user: admin
+    admin_pass: secret
+    networks:
+      mgmt:
+        network: 10.77.0.0/24
+    vms:
+      vm01:
+        hostname: vm01
+        network_adapters:
+          - name: adapter_1
+            network_source: mgmt
+"""
+
+
+class TestABootDiskKeptOutsideTheWorkdir:
+    """Review finding 2: the cluster's workdir edited after its VM was
+    made. deprovision keeps the boot disk as outside every cluster workdir
+    (rule 2c, named), and saves its inventory beside it. Once the workdir
+    is corrected, the retry -- the domain gone by then -- decided with the
+    family the first attempt listed elsewhere: it kept the disk again, "not
+    in the directory its boot disk was looked for in", on every retry."""
+
+    def _deprovision(self, tmp_path, workdir) -> int:
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PAIRS.format(ws=tmp_path / "ws", workdir=workdir))
+        return _run_cli(["--conf", str(conf), "--boxman-conf",
+                         str(tmp_path / "boxman.yml"), "deprovision"])
+
+    def test_the_retry_removes_it_once_the_workdir_is_corrected(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        monkeypatch.setattr(BoxmanManager, "_run_parallel", _in_process)
+        monkeypatch.setattr("boxman.manager_parts.vms.Queue", queue.Queue)
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "boxman.yml").write_text("runtime: local\n")
+        made_in = tmp_path / "elsewhere"
+        host = Libvirt(str(made_in), {PAIRS_VM: "shut off"})
+        fake_shell.on("virsh", does=host.virsh)
+        fake_shell.on("qemu-img", "info", "--backing-chain",
+                      does=lambda call: json.dumps([{
+                          "filename": call.argv[-1], "format": "qcow2",
+                          "virtual-size": 1, "actual-size": 1}]))
+        boot = _file(Path(host.disk(PAIRS_VM)))
+        saved = Path(disk_cleanup.teardown_inventory_path(str(made_in),
+                                                          PAIRS_VM))
+
+        assert self._deprovision(tmp_path, tmp_path / "ws" / "c1") == 0
+
+        assert PAIRS_VM not in host.domains and boot.exists()
+        assert (f"{PAIRS_VM}: left {boot} in place because "
+                f"{disk_cleanup._OUTSIDE}") in _logged(captured_logs)
+        assert saved.exists()
+
+        captured_logs.clear()
+        assert self._deprovision(tmp_path, made_in) == 0
+
+        assert not boot.exists()
+        assert not [m for m in _logged(captured_logs) if str(boot) in m]
+        # with nothing kept, the inventory has done its job
+        assert not saved.exists()

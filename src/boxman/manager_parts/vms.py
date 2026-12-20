@@ -1087,7 +1087,8 @@ class VMsMixin:
                 disk_dirs = self._vm_disk_dirs(full_vm_name, [])
             saved = self._load_saved_inventory(full_vm_name, disk_dirs)
             if saved is not None:
-                return self._with_current_chains(session, saved)
+                return self._with_current_chains(
+                    session, self._with_boot_family_now(saved, disk_dirs))
             rows, exists = [], False
 
         disk_sources, media_sources = [], []
@@ -1472,6 +1473,33 @@ class VMsMixin:
                 self.logger.info(
                     f"{full_vm_name}: removed the teardown locator of "
                     f"{inventory}, which went with the workspace")
+
+    @staticmethod
+    def _with_boot_family_now(saved: StorageInventory,
+                              disk_dirs: list[str]) -> StorageInventory:
+        """
+        *saved*, with its boot-disk family listed again in *disk_dirs*, the
+        directories this retry looks in, for the files the first attempt
+        inventoried (by the path their identity was saved under).
+
+        A first attempt that kept the boot disk as outside every cluster
+        workdir -- the workdir edited after the VM was made -- saved a
+        family listed elsewhere. Once the workdir is corrected, the retry
+        finds the disk where it looks, and rule 1 decides it: against the
+        identity saved, the in-use scan and every other protection, as at a
+        first teardown. A file there the first attempt did not inventory is
+        not added, and a directory that cannot be listed adds nothing.
+        """
+        found = set(saved.boot_family)
+        for directory in disk_dirs:
+            try:
+                found.update(path for path in boot_family_candidates(
+                    directory, saved.vm_name) if path in saved.identities)
+            except OSError:
+                continue
+        if found == set(saved.boot_family):
+            return saved
+        return dataclasses.replace(saved, boot_family=sorted(found))
 
     def _with_current_chains(self, session,
                              saved: StorageInventory) -> StorageInventory:
