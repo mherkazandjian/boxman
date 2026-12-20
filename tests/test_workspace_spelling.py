@@ -11,7 +11,8 @@ second and kept both disks, the data disk as "outside every cluster
 workdir", the boot disk without a word.
 
 Regression: the workspace path and each explicit cluster workdir are
-respelled once, as the config is loaded (``workdir_spelling``), and every
+respelled once, as the config is loaded (``workspace_file_path`` with no
+root, the rule of the files ``workspace:`` names), and every
 writer and the teardown use that spelling.
 """
 
@@ -24,8 +25,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from boxman.manager_parts.workspace import workdir_spelling
 from boxman.providers.libvirt import disk_cleanup
+from boxman.utils.env_loader import workspace_file_path
 from conftest import make_bare_manager
 from test_vm_teardown_storage import VM, _file, _inventory, _record, _Teardown
 
@@ -68,7 +69,7 @@ class TestTheSpelling:
     def test_dotdot_is_folded_as_written_not_through_the_link(self, tmp_path):
         written, lexical, kernel = _split(tmp_path)
 
-        assert workdir_spelling(written) == str(lexical)
+        assert workspace_file_path(written, None) == str(lexical)
         # what the kernel would open is another directory
         assert os.path.realpath(written) == str(kernel)
 
@@ -77,11 +78,12 @@ class TestTheSpelling:
         monkeypatch.setenv('HOME', str(tmp_path / 'home'))
         monkeypatch.chdir(tmp_path)
 
-        assert workdir_spelling('~/ws/./vms/') == str(tmp_path / 'home/ws/vms')
-        assert workdir_spelling('rel/vms') == str(tmp_path / 'rel/vms')
+        assert workspace_file_path('~/ws/./vms/', None) == str(
+            tmp_path / 'home/ws/vms')
+        assert workspace_file_path('rel/vms', None) == str(tmp_path / 'rel/vms')
 
     def test_a_plain_absolute_path_is_unchanged(self):
-        assert workdir_spelling('/srv/boxman/ws') == '/srv/boxman/ws'
+        assert workspace_file_path('/srv/boxman/ws', None) == '/srv/boxman/ws'
 
 
 class TestDecidedOnceAtLoad:

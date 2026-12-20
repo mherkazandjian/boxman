@@ -118,9 +118,10 @@ class SnapshotsMixin:
         VMs: its ``memory_snapshot_dir`` -- ``~`` expanded, and otherwise as
         written: ``..`` after a symlink is the parent of where the symlink
         points, which only the filesystem can tell -- else its ``workdir``,
-        in the one spelling the config load gave it (``workdir_spelling``,
-        #294 finding 4). A boxman before that wrote them to the workdir as
-        written; a teardown looks there too (``_split_workdirs``).
+        in the one spelling the config load gave it (``workspace_file_path``
+        with no root, #294 finding 4). A boxman before that wrote them to the
+        workdir as written; a teardown looks there too
+        (``_split_workdirs``).
 
         Only the memory images (``<vm>_snapshot_<name>.raw``, and the
         ``.raw.zst`` that compression leaves) go there. A disk snapshot is

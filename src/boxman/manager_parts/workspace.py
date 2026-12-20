@@ -20,26 +20,6 @@ from boxman.utils.io import mkstemp_in, write_files
 from boxman.utils.retained_tree import identity
 
 
-def workdir_spelling(path: str) -> str:
-    """
-    The one spelling of a configured ``workspace.path`` or cluster
-    ``workdir`` that boxman writes to and records (#294 finding 4): ``~``
-    expanded, made absolute, and ``.``/``..`` folded as written, by
-    ``os.path.abspath`` -- not resolved through symlinks, as the kernel
-    would open the path.
-
-    Lexical, because every other path boxman derives from it was already
-    spelled so: the disks (``libvirt_disk_source``; virt-install's own
-    paths), the cluster files (``write_files``), the workdir pools, and the
-    tree ``destroy`` removes. Only the SSH key pair and ``ssh_config``, and
-    a docker-compose cluster's ``docker-compose.yml`` and ``snapshots.json``,
-    took the path as given, so through ``link/..`` they went to another
-    directory, where nothing tore them down. With no ``..`` after a
-    symlink the two spellings name the same directory.
-    """
-    return os.path.abspath(os.path.expanduser(path))
-
-
 def _as_opened(path: str) -> str:
     """*path* as the kernel opens it, for a message only: its directory
     with symlinks resolved, or as written if that cannot be told."""
@@ -56,8 +36,19 @@ class WorkspaceMixin:
                                   clusters: dict) -> None:
         """
         Respell ``workspace.path`` and each explicit cluster ``workdir`` in
-        the config as :func:`workdir_spelling` gives it, once, as the
-        config is loaded, so every writer and teardown reads the same one.
+        the config once, as the config is loaded, so every writer and
+        teardown reads the same one: by the rule of the files ``workspace:``
+        names, :func:`~boxman.utils.env_loader.workspace_file_path`, with no
+        root -- ``~`` expanded, made absolute against the current directory,
+        and ``..`` folded as written, not through a symlink (#294 finding
+        4). Every path boxman derives from them, by that rule or
+        :func:`~boxman.utils.env_loader.files_key_path`, was already folded
+        so: the disks (``libvirt_disk_source``, virt-install's own paths),
+        the ``files:``, the pools and the tree ``destroy`` removes. Only the
+        SSH key pair, ``ssh_config``, the memory images and a docker-compose
+        cluster's files took the root as given, which the kernel resolves
+        through ``link/..`` to another directory. With no ``..`` after a
+        symlink the two name the same directory, and the spelling is kept.
 
         Every spelling as written that differs from its new one is kept, by
         the new one, and so is the one a workdir derived from
@@ -73,7 +64,7 @@ class WorkspaceMixin:
         def settle(path):
             if not isinstance(path, str) or not path:
                 return path
-            spelled = workdir_spelling(path)
+            spelled = workspace_file_path(path, None)
             keep(spelled, path)
             return spelled
 
