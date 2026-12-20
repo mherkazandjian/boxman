@@ -39,6 +39,8 @@ clusters:
         enable: True
         autostart: True
       isolated1:
+        # a routed network, isolated by boxman's firewall rules; its name
+        # predates mode: isolated, the address-free network further down
         mode: route
         bridge:
           stp: 'on'
@@ -66,13 +68,14 @@ clusters:
       #   # Address-free lab network: no <forward> and no <ip>. libvirt creates
       #   # the bridge, but the host holds no address on it and libvirt serves
       #   # no DHCP; guests configure their own addresses (static, or a DHCP
-      #   # server running in a guest). ip, dhcp and ipv6 are rejected here,
-      #   # and boxman installs no firewall rules for it.
+      #   # server running in a guest). It takes bridge and mac only: ip,
+      #   # dhcp, ipv6 and any other key are rejected. boxman installs no
+      #   # firewall rules for it, and a VM with no adapter on another kind
+      #   # of network gets no ssh_config entry: the host cannot reach it.
       #   mode: isolated
       #   bridge:
       #     stp: 'off'
       #     delay: '0'
-      #   enable: True
 
     vms:
       boxman01:
