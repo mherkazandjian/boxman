@@ -2548,34 +2548,6 @@ class LibVirtSession(SessionConfigMixin):
             self.logger.error(traceback.format_exc())
             return False
 
-    def add_network_interface(self,
-                              vm_name: str,
-                              network_source: str,
-                              link_state: str = 'active',
-                              mac_address: str | None = None,
-                              model: str = 'virtio') -> bool:
-        """
-        Add a network interface to a VM.
-
-        Args:
-            vm_name: Name of the VM
-            network_source: Name of the network to attach to
-            link_state: State of the link ('active' or 'inactive')
-            mac_address: Optional MAC address for the interface
-            model: NIC model (default: virtio)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        network_interface = NetworkInterface(vm_name=vm_name, provider_config=self.provider_config)
-
-        return network_interface.add_interface(
-            network_source=network_source,
-            link_state=link_state,
-            mac_address=mac_address,
-            model=model
-        )
-
     def configure_vm_network_interfaces(self,
                                        vm_name: str,
                                        network_adapters: list[dict[str, Any]]) -> bool:
