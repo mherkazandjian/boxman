@@ -1361,7 +1361,7 @@ class SnapshotsMixin:
             disks = vm_disk_paths(workdir, full_vm_name, vm_info)
             why = None
             try:
-                snap_count = storage.count_snapshots(full_vm_name, strict=True)
+                snap_count = storage.count_snapshots(full_vm_name)
             except SnapshotError as exc:
                 snap_count, why = None, str(exc)
             # its workdir's memory images by name, as ever, and every one
@@ -1518,8 +1518,7 @@ class SnapshotsMixin:
                 f"was passed; skipping")
             return
         try:
-            has_snapshots = storage.count_snapshots(
-                full_vm_name, strict=True) > 0
+            has_snapshots = storage.count_snapshots(full_vm_name) > 0
         except SnapshotError as exc:
             raise SnapshotError(
                 f"{' '.join(str(exc).split())}; whether a compact would drop "

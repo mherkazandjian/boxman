@@ -559,8 +559,8 @@ fails must read as "stop", never as "nothing there".
   (`manager_parts/flows.py`).
 - A snapshot list a destructive step decides from is read strictly: one virsh
   could not give is never a VM with no snapshots. `storage compact` counts
-  through `count_snapshots(strict=True)` before anything is run on the VM, and
-  refuses that VM with virsh's reason. `SnapshotManager._snapshot_tree()`
+  through `count_snapshots()`, which raises for one, before anything is run on
+  the VM, and refuses that VM with virsh's reason. `SnapshotManager._snapshot_tree()`
   returns None for one, naming it: a collapse, and the delete of an external
   snapshot, refuse, and the cleanup after a collapse removes nothing. The
   docker-compose `snapshot take` reads its cluster's `snapshots.json` strictly
@@ -586,7 +586,7 @@ reads through `list_snapshots(strict=True)` and docker-compose's strict
 record read). `snapshot log` reads through `list_snapshots_detailed()`,
 which raises `SnapshotError`; its logger is silent, so the one line it ends
 with names each VM it could not read and what virsh said. `storage df` ends
-the same way, through `count_snapshots(strict=True)`, its `SNAPS` cell `?`.
+the same way, through `count_snapshots()`, its `SNAPS` cell `?`.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:

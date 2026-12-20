@@ -108,28 +108,24 @@ class StorageManager:
         except json.JSONDecodeError:
             return {}
 
-    def count_snapshots(self, vm_name: str, strict: bool = False) -> int:
+    def count_snapshots(self, vm_name: str) -> int:
         """
-        How many snapshots ``virsh snapshot-list`` gives for *vm_name*; 0
-        when it fails.
+        How many snapshots ``virsh snapshot-list`` gives for *vm_name*.
 
-        Args:
-            strict: A list virsh could not give raises instead, as it is
-                not one with no snapshot in it: for a report, and for a
-                compact, which decides from the count whether flattening
-                the chain would drop a snapshot.
+        A list virsh could not give is not one with no snapshot in it:
+        ``storage df`` would show it as 0, and a compact, which decides
+        from the count whether flattening the chain would drop a snapshot,
+        would flatten it.
 
         Raises:
-            SnapshotError: with *strict*, the list could not be read; the
-                message names the VM and what virsh said.
+            SnapshotError: the list could not be read; the message names
+                the VM and what virsh said.
         """
         result = self.virsh.execute("snapshot-list", vm_name, "--name", warn=True)
         if not result.ok:
-            if strict:
-                raise SnapshotError(
-                    f"could not list the snapshots of vm {vm_name}: "
-                    f"{(result.stderr or '').strip() or 'virsh snapshot-list failed'}")
-            return 0
+            raise SnapshotError(
+                f"could not list the snapshots of vm {vm_name}: "
+                f"{(result.stderr or '').strip() or 'virsh snapshot-list failed'}")
         return len([line for line in result.stdout.splitlines() if line.strip()])
 
     def has_discard_unmap(self, vm_name: str) -> bool:

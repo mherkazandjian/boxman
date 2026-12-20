@@ -276,7 +276,7 @@ class TestCompactWorkerShutdown:
             "could not list the snapshots of vm vm1: error: failed to connect "
             "error: no socket; whether a compact would drop one cannot be told, "
             "so its disks were left untouched")
-        storage.count_snapshots.assert_called_once_with("vm1", strict=True)
+        storage.count_snapshots.assert_called_once_with("vm1")
         storage.shutdown_and_wait.assert_not_called()
         storage.compact_disk.assert_not_called()
         storage.start.assert_not_called()

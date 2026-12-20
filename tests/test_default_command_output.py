@@ -140,7 +140,7 @@ def test_storage_df_prints_its_report(cli, tmp_path, monkeypatch, empty):
     run, quiet = cli
     if not empty:
         (tmp_path / f"{VM}.qcow2").write_bytes(b"disk")
-    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a, **k: 1)
+    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a: 1)
     monkeypatch.setattr(StorageManager, "snapshot_memory_files", lambda *a: [])
     monkeypatch.setattr(LibVirtSession, "snapshot_memory_images", lambda *a: {})
     monkeypatch.setattr(StorageManager, "disk_info", lambda *a: {
@@ -166,7 +166,7 @@ def test_storage_compact_dry_run_prints_what_it_would_do(cli, tmp_path, monkeypa
     (tmp_path / f"{VM}.qcow2").write_bytes(b"disk")
     monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
     monkeypatch.setattr(StorageManager, "is_running", lambda *a: True)
-    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a, **k: 0)
+    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a: 0)
     monkeypatch.setattr(StorageManager, "disk_info", lambda *a: {"actual-size": 1024})
     monkeypatch.setattr(StorageManager, "disk_measure", lambda *a: {"required": 512})
     for verb in ("shutdown_and_wait", "compact_disk", "start"):
