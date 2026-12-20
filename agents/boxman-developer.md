@@ -133,7 +133,7 @@ live in `manager_parts/`:
 
 | Module | Owns |
 |---|---|
-| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation) |
+| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation), the shape of every block read as a mapping (`_check_block_shapes()`) |
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
@@ -394,6 +394,13 @@ one on an argv, where `ps` and `/proc` show it.
 
 - Add it to `data/templates/conf.libvirt.yml` (or `boxman.yml`) with a comment
   — that file is the canonical example users copy.
+- A key whose value is a block boxman reads as a mapping (iterates with
+  `.items()`, reads with `.get()`) goes into `_check_block_shapes()`
+  (`manager_parts/config.py`), which runs as the config is loaded, for every
+  verb: a list, a string or a number there is then one line naming its path
+  (`clusters.c1.vms is a list; …`), exit 2, and `[]` or nothing under it is
+  the empty block. What is inside the block is checked where it is first
+  read, below.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,

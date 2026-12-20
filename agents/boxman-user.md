@@ -1613,6 +1613,21 @@ A cluster's disks, files and generated files go in its `workdir`, which
 defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
 and `update` stop here, before doing anything.
 
+### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
+
+Every command, `conf` and `ps` included, stops as the config is loaded,
+before it does anything: the block `<path>` names (`clusters.c1.vms`,
+`clusters.c1.vms.vm01.cpus`, `tasks.build`, or the file itself) is read as
+a mapping of `name: value` entries, and is something else. Most often it is
+written as a list (`vms:` then `- vm01`): drop the `- `, so each entry is a
+`name:` key with its settings under it. `cpus:` takes `sockets:`, `cores:`
+and `threads:`, not a number. A block with nothing under it, or `[]`, is an
+empty block (`vms: []` is no VM, as `vms:` alone is), but a named entry with
+nothing under it (a cluster, a VM or box, a template, a shared network, a
+task) is refused as `is empty`: give it its settings or remove it. An empty
+`conf.yml`, or one that is only `[]`, is a project with nothing in it:
+`conf` and `ps` say `no project config found (conf.yml)`.
+
 ### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
 
 Without `workspace.path`, boxman writes no combined inventory (nor
