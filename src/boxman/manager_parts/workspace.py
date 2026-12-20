@@ -143,10 +143,13 @@ class WorkspaceMixin:
     def adopt_files_left_by_split(self) -> None:
         """
         Copy each file :meth:`_split_files` names into the directory boxman
-        now uses, where it is missing there, for a project made before the
-        fix -- that directory, or the workspace, exists: its running VMs
-        trust that key pair, and a compose cluster is torn down by that
-        file. A symlink there is read through, as boxman used it.
+        now uses, where it is missing there, for a project an earlier boxman
+        made there -- that directory, or the workspace, holds the runtime
+        marker ``provision`` leaves (:attr:`RUNTIME_SENTINEL_FILENAME`); a
+        directory that is merely there may be a new project's, and the
+        other one another project's: its running VMs trust that key pair,
+        and a compose cluster is torn down by that file. A symlink there is
+        read through, as boxman used it.
 
         Asked by the CLI for a verb that uses those files
         (``Verb.uses_workspace_files``), once nothing has refused it: not at
@@ -160,10 +163,14 @@ class WorkspaceMixin:
         left under the file's name, and nothing already there is replaced.
         """
         ws_path = ((self.config or {}).get('workspace') or {}).get('path')
+
+        def made_here(path):
+            return bool(path) and os.path.isfile(
+                os.path.join(path, self.RUNTIME_SENTINEL_FILENAME))
+
         for directory, name, old_dir in self._split_files():
             new, old = os.path.join(directory, name), os.path.join(old_dir, name)
-            if not (os.path.isdir(directory)
-                    or (ws_path and os.path.isdir(ws_path))):
+            if not (made_here(directory) or made_here(ws_path)):
                 continue
             try:
                 os.lstat(new)

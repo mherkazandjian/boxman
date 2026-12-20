@@ -67,6 +67,12 @@ def _loaded(config):
     return mgr
 
 
+def _made(directory):
+    """*directory* as provision leaves it: with its runtime marker, the
+    sign that an earlier boxman made the project there."""
+    return _file(directory / '.boxman-runtime', b'local\n')
+
+
 def _adopted(config):
     """Loaded, then the upgrade copy made, as the CLI makes it for a verb
     that uses the files it copies."""
@@ -346,6 +352,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         os.chmod(old[0], 0o600)
         if new_dir:
             _file(lexical / 'cluster_1' / f'{VM}.qcow2')  # its disks
+            _made(lexical)
         return written, lexical, kernel, old
 
     @staticmethod
@@ -404,7 +411,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         written, lexical, kernel = _split(tmp_path)
         old = [_file(kernel / 'dc1' / name, f'old {name}'.encode())
                for name in ('docker-compose.yml', 'snapshots.json')]
-        (lexical / 'dc1').mkdir(parents=True)
+        _made(lexical / 'dc1')
         config = {'project': 'demo', 'workspace': {'path': written},
                   'clusters': {'dc1': {'provider': 'docker-compose',
                                        'boxes': {'web': {'image': 'nginx'}}}}}
@@ -465,7 +472,7 @@ class TestTheUpgradeCopyIsCareful:
         os.chmod(real_key, 0o600)
         kernel.mkdir(parents=True)
         (kernel / 'id_ed25519_boxman').symlink_to(real_key)
-        _file(lexical / 'cluster_1' / f'{VM}.qcow2')
+        _made(lexical)
 
         _adopted(_config(written))
 
@@ -479,7 +486,7 @@ class TestTheUpgradeCopyIsCareful:
         left nothing in its new workdir; the workspace says it was made."""
         written, lexical, kernel = _split(tmp_path)
         manifest = _file(kernel / 'dc1' / 'docker-compose.yml', b'services: {}')
-        _file(lexical / 'env.sh')
+        _made(lexical)
         config = {'project': 'demo', 'workspace': {'path': written},
                   'clusters': {'dc1': {'provider': 'docker-compose',
                                        'boxes': {'web': {'image': 'nginx'}}}}}
@@ -493,7 +500,7 @@ class TestTheUpgradeCopyIsCareful:
                                                          monkeypatch):
         written, lexical, kernel = _split(tmp_path)
         _file(kernel / 'id_ed25519_boxman', b'the trusted key')
-        _file(lexical / 'cluster_1' / f'{VM}.qcow2')
+        _made(lexical)
 
         def full(_fd):
             raise OSError(28, 'No space left on device')
@@ -501,7 +508,7 @@ class TestTheUpgradeCopyIsCareful:
         monkeypatch.setattr(os, 'fsync', full)
         mgr = _adopted(_config(written))
 
-        assert sorted(p.name for p in lexical.iterdir()) == ['cluster_1']
+        assert sorted(p.name for p in lexical.iterdir()) == ['.boxman-runtime']
         assert any(str(c.args[0]).startswith('could not copy')
                    for c in mgr.logger.warning.call_args_list)
 
@@ -517,7 +524,7 @@ class TestTheUpgradeCopyIsCareful:
         reused nor removed: the copy stages under a name of its own."""
         written, lexical, kernel = _split(tmp_path)
         _file(kernel / 'id_ed25519_boxman', b'the trusted key')
-        _file(lexical / 'cluster_1' / f'{VM}.qcow2')
+        _made(lexical)
         other = _file(lexical / f'.boxman-copy.{os.getpid()}.id_ed25519_boxman',
                       b'not ours')
 
@@ -674,3 +681,55 @@ class TestTheCopyIsMadeForAVerbThatUsesIt:
         captured_logs.clear()
         assert project.cli(*argv) == 0
         assert _copied(captured_logs) == []
+
+
+class TestOnlyAProjectMadeThereGetsTheCopy:
+    """Review finding 5: a directory that is there is no sign the project
+    was made there. A new project whose workspace exists, empty, while
+    where the kernel resolves its spelling is another project's
+    workspace, got that project's key pair, and then used it."""
+
+    @pytest.fixture
+    def new_project(self, split_project):
+        project = split_project
+        # nothing of this project's yet: no runtime marker, nothing made
+        for path in sorted(project.lexical.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        return project
+
+    def test_another_projects_files_are_not_copied(self, new_project,
+                                                   captured_logs):
+        project = new_project
+
+        assert project.cli("run", "--cmd", "true") == 0
+
+        assert sorted(os.listdir(project.lexical)) == []
+        assert _copied(captured_logs) == []
+
+    def test_provision_makes_a_key_pair_of_its_own(self, new_project,
+                                                   captured_logs):
+        project = new_project
+        theirs = (project.kernel / "id_ed25519_boxman").read_bytes()
+
+        project.cli("provision")
+
+        keygen = project.shell.ran("ssh-keygen")
+        assert keygen.argv[keygen.argv.index("-f") + 1] == str(
+            project.lexical / "id_ed25519_boxman")
+        assert (project.lexical / "id_ed25519_boxman").read_bytes() != theirs
+        assert (project.kernel / "id_ed25519_boxman").read_bytes() == theirs
+        assert _copied(captured_logs) == []
+
+    def test_a_compose_cluster_not_made_yet_is_covered_by_the_workspace(
+            self, split_project):
+        """The workspace's marker: a compose cluster all of whose services
+        come from compose_extra left its own directory empty."""
+        project = split_project
+        project.conf.write_text(COMPOSE.format(ws=project.ws))
+        old = _file(project.kernel / "web" / "docker-compose.yml",
+                    b"services: {}\n")
+
+        assert project.cli("exec", "web.app", "--", "true") == 0
+
+        assert (project.lexical / "web" / "docker-compose.yml").read_bytes() \
+            == old.read_bytes()
