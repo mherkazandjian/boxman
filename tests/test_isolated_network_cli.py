@@ -514,3 +514,33 @@ class TestALiveNetworkWithAnIpv6Address:
             lab.said(logging.ERROR)
 
         assert "<ip" not in lab.host.networks[TEST]
+
+
+class TestAKeyAnIsolatedNetworkDoesNotTake:
+    """``netmask``, ``forward``, ``dns`` and the like were silently ignored:
+    the network was defined, exit 0. In a mode where nothing else is
+    configured, one is refused with the others before anything is made."""
+
+    def test_is_refused_by_name(self, lab):
+        _with(lab, (TEST_BLOCK,
+                    "      test:\n        mode: isolated\n"
+                    "        netmask: 255.255.255.0\n        forward: nat\n"
+                    "        dns: {enable: 'no'}\n"
+                    "        bridge: { stpp: 'off', delay: '0' }\n"))
+
+        assert lab.boxman("up") == 2
+
+        assert lab.said(logging.ERROR)[-1] == (
+            f"network {TEST}: mode 'isolated' is address-free (no <forward> "
+            f"and no <ip>); remove netmask, forward, dns, bridge.stpp (an "
+            f"isolated network takes only bridge.name, bridge.stp, "
+            f"bridge.delay and mac)")
+        assert lab.host.networks == {}
+        assert lab.host.domains == {}
+
+    def test_enable_is_let_through_as_in_every_mode(self, lab):
+        _with(lab, (TEST_BLOCK, TEST_BLOCK + "        enable: false\n"))
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert TEST in lab.host.networks

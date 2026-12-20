@@ -48,6 +48,14 @@ class Network:
                 "supported on isolated networks yet",
     }
 
+    #: Everything else an ``isolated`` network takes. Any other key is
+    #: refused: in this mode nothing else is configured, and a key boxman
+    #: does not read (``netmask``, ``forward``, ``dns``) was silently
+    #: ignored. ``enable`` is let through, as in every mode, which none
+    #: reads.
+    _ISOLATED_KEYS = frozenset({'mode', 'bridge', 'mac', 'enable'})
+    _ISOLATED_BRIDGE_KEYS = frozenset({'name', 'stp', 'delay'})
+
     def __init__(self,
                 name: str,
                 info: dict[str, Any],
@@ -252,21 +260,30 @@ class Network:
                 + ', '.join(forbidden))
 
     def _validate_isolated(self) -> None:
-        """Reject settings that contradict an address-free network.
+        """Reject settings that contradict an address-free network, and any
+        key it does not take (:attr:`_ISOLATED_KEYS`).
 
         Presence is what counts, not the value: ``ip:`` with nothing under it
         (None to yaml) still says the author expected an address, and quietly
         dropping it would define a network that is not what they wrote.
         Every offending key is reported at once.
         """
-        offending = [key for key in self._ISOLATED_FORBIDDEN_KEYS
+        offending = [f"{key} ({self._ISOLATED_FORBIDDEN_KEYS[key]})"
+                     for key in self._ISOLATED_FORBIDDEN_KEYS
                      if key in self.info]
+        unknown = [str(key) for key in self.info
+                   if key not in self._ISOLATED_KEYS
+                   and key not in self._ISOLATED_FORBIDDEN_KEYS]
+        unknown += [f"bridge.{key}" for key in (self._raw_bridge_info or {})
+                    if key not in self._ISOLATED_BRIDGE_KEYS]
+        if unknown:
+            offending.append(
+                f"{', '.join(unknown)} (an isolated network takes only "
+                f"bridge.name, bridge.stp, bridge.delay and mac)")
         if offending:
             raise ConfigError(
                 f"network {self.name}: mode 'isolated' is address-free (no "
-                "<forward> and no <ip>); remove "
-                + '; '.join(f"{key} ({self._ISOLATED_FORBIDDEN_KEYS[key]})"
-                            for key in offending))
+                "<forward> and no <ip>); remove " + '; '.join(offending))
 
         # The accepted keys are rendered as XML attributes, so each must be
         # the plain value libvirt expects. The template escapes them as well,
