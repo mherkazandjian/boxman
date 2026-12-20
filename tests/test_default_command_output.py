@@ -311,9 +311,36 @@ def test_collapse_dry_run_prints_plan_without_mutating(cli, tmp_path, monkeypatc
         _visible(out, quiet, "nothing to collapse")
     else:
         _visible(out, quiet, "would drop 1 snapshot(s)", "would rebase", "would keep ['s1']",
-                 "would remove")
+                 "would record", "it is the disk vda runs on", "would remove")
     assert all(p.read_bytes() == data for p, data in before.items())
     assert set(vm.snapshots) == ({"s1"} if noop else {"s1", "s2"})
+
+
+def test_collapse_reports_nothing_to_collapse_without_dry_run(cli, tmp_path, monkeypatch):
+    run, quiet = cli
+    snapshot_files = tmp_path / "snapshot-files"
+    snapshot_files.mkdir()
+    vm = _RevertingLibvirt(snapshot_files, state="shut off")
+    vm.take("s1")
+    sm = SnapshotManager({"use_sudo": False})
+    execute, shell = _restoring(sm, vm)
+    monkeypatch.setattr("boxman.providers.libvirt.snapshot.SnapshotManager", lambda *a: sm)
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
+    monkeypatch.setattr(BoxmanManager, "_select_vm_targets", lambda *a: [
+        (vm.VM, "c1", "node01", str(vm.workdir))])
+    with execute, shell:
+        out = run("snapshot", "collapse", "--to", "s1", "-y")
+    _visible(out, quiet, f"collapse: nothing is built on 's1' on {vm.VM}; nothing to collapse")
+    assert set(vm.snapshots) == {"s1"}
+
+
+def test_down_says_so_when_there_is_nothing_to_bring_down(cli, tmp_path):
+    run, quiet = cli
+    (tmp_path / "conf.yml").write_text(
+        "project: demo\nprovider:\n  libvirt:\n    use_sudo: false\n"
+        f"clusters:\n  c1:\n    workdir: {tmp_path}\n    vms: {{}}\n")
+    out = run("down")
+    _visible(out, quiet, "no VMs found in configuration")
 
 
 def test_collapse_errors_remain_visible_even_when_quiet(cli, monkeypatch):
