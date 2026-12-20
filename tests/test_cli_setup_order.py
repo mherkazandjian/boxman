@@ -636,11 +636,8 @@ def no_conf_under_the_docker_runtime(case, run):
 
 
 def an_empty_conf(case, run):
-    if SHAPE[case.handler] in WITHOUT_A_PROJECT:
-        return _ok(case, run)
-    # ODDITY 4: a traceback
-    return Outcome(["manager(conf)", "render conf", "workspace defaults"],
-                   None, raised=AttributeError)
+    # the empty mapping, as the load takes it (ODDITY 4, a traceback, fixed)
+    return a_conf_that_is_an_empty_mapping(case, run)
 
 
 def a_conf_that_is_an_empty_mapping(case, run):
@@ -1467,14 +1464,13 @@ class TestOddities:
 
     @pytest.mark.parametrize("conf", ["", "# nothing but a comment\n"],
                              ids=["empty", "only-a-comment"])
-    def test_oddity_4_an_empty_conf_is_a_traceback(self, tmp_path, conf):
-        """Not one line and exit 2: an AttributeError out of main(), after
-        the rendered copy has been written."""
+    def test_oddity_4_fixed_an_empty_conf_is_an_empty_mapping(self, tmp_path, conf):
+        """It was an AttributeError out of main(), after the rendered copy
+        had been written. The load takes it for the empty mapping now, which
+        goes as oddity 5 says: `up` carries on to its handler."""
         run = _run(tmp_path, "up", conf=conf)
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == "'NoneType' object has no attribute 'get'"
-        assert run.errors == []
+        assert (run.status, run.errors) == (0, [])
+        assert run.at_handler is not None
         assert run.rendered.is_file()
 
     @every_case()
@@ -1521,33 +1517,30 @@ class TestOddities:
         assert ("ensure_ready" in before) is (name != "destroy")
         assert run.built == []
 
-    def test_oddity_8_conf_is_a_traceback_on_a_provider_block_left_empty(
+    def test_oddity_8_fixed_a_provider_block_left_empty_is_an_empty_block(
             self, tmp_path):
-        """``libvirt:`` with nothing under it. A session is built with an
-        empty block for it; `conf` reads the block as it is and fails."""
+        """``libvirt:`` with nothing under it. `conf` read the block as it
+        was and failed with an AttributeError; the load makes it the empty
+        mapping now. A session is built with an empty block for it, as
+        before."""
         shown = _run(tmp_path / "conf", "conf", conf=AN_EMPTY_BLOCK)
-        assert shown.status is None
-        assert type(shown.raised) is AttributeError
-        assert str(shown.raised) == "'NoneType' object has no attribute 'get'"
-        assert shown.steps[-1] == "create runtime local"
+        assert (shown.status, shown.errors) == (0, [])
 
         built = _run(tmp_path / "up", "up", conf=AN_EMPTY_BLOCK)
         assert built.status == 0
         assert built.built == [("libvirt", {"runtime": "local", **SUDO_LISTS})]
 
-    @pytest.mark.parametrize("name, lacks, last", [
-        ("conf", "get", "create runtime local"),
-        ("up", "keys", "ensure_ready")])
-    def test_oddity_9_a_provider_section_left_empty_is_a_traceback(
-            self, tmp_path, name, lacks, last):
-        """``provider:`` with nothing under it, where leaving the section
-        out altogether means libvirt."""
+    @pytest.mark.parametrize("name", ["conf", "up"])
+    def test_oddity_9_fixed_a_provider_section_left_empty_is_libvirt(
+            self, tmp_path, name):
+        """``provider:`` with nothing under it was an AttributeError out of
+        `conf` and `up`; the load makes it the empty mapping now, which
+        means libvirt, as leaving the section out altogether does."""
         run = _run(tmp_path, name, conf=AN_EMPTY_PROVIDER_SECTION)
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == (
-            f"'NoneType' object has no attribute '{lacks}'")
-        assert run.steps[-1] == last
+        assert (run.status, run.errors) == (0, [])
+        left_out = _run(tmp_path / "left-out", name, conf=LIBVIRT.replace(
+            "provider:\n" + _BLOCK, ""))
+        assert (run.steps, run.built) == (left_out.steps, left_out.built)
 
     @pytest.mark.parametrize("conf", [AN_EMPTY_BLOCK, AN_EMPTY_PROVIDER_SECTION],
                              ids=["block", "section"])
@@ -1555,7 +1548,8 @@ class TestOddities:
     def test_an_unknown_runtime_is_said_before_oddities_8_and_9_are_met(
             self, tmp_path, name, conf):
         """The runtime is made before the project's provider block is
-        read, so of the two faults this is the one reported."""
+        read. Oddities 8 and 9 are fixed, so it is the one fault these
+        projects have left, and it is reported."""
         run = _run(tmp_path, name, conf=conf, app_config="runtime: podman\n")
         assert (run.status, run.errors) == (2, [UNKNOWN_RUNTIME])
 

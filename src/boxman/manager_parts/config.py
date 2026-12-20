@@ -21,6 +21,53 @@ from boxman.utils.config_diagnostics import (
 from boxman.utils.jinja_env import create_jinja_env
 
 
+def _not_a_mapping(where: str, value: Any) -> ConfigError:
+    """The one line for *where*, which is *value* where a mapping is read."""
+    if isinstance(value, list):
+        return ConfigError(
+            f"{where} is a list; it must be a mapping: write what is under "
+            f"it as 'name: ...' lines, with no '- ' before them")
+    if isinstance(value, bool):
+        what = f"a boolean ({str(value).lower()})"
+    elif isinstance(value, int | float):
+        what = f"a number ({value})"
+    elif isinstance(value, str):
+        shown = value if len(value) <= 40 else value[:37] + '...'
+        what = f"a string ({shown!r})"
+    else:
+        what = f"a {type(value).__name__} ({value})"
+    return ConfigError(f"{where} is {what}; it must be a mapping")
+
+
+def _block(parent: dict, key: Any, where: str, empty: str = 'mapping') -> dict:
+    """
+    *parent*'s block *key*, as a mapping; ``{}`` when it is not there.
+
+    One there with nothing under it, or written ``[]``, is taken for what
+    *empty* says: ``'mapping'``, the empty mapping; ``'nothing'``, the key
+    with nothing under it (``None``); ``'out'``, no block (the key is taken
+    out); ``'refused'``, a named entry, which is nothing boxman can make.
+
+    Raises:
+        ConfigError: naming *where* and what it is, for a block that is no
+            mapping, or an empty one *empty* refuses.
+    """
+    if key not in parent:
+        return {}
+    value = parent[key]
+    if value is None or (isinstance(value, list) and not value):
+        if empty == 'refused':
+            raise ConfigError(f"{where} is empty; it must be a mapping")
+        if empty == 'out':
+            del parent[key]
+            return {}
+        parent[key] = {} if empty == 'mapping' else None
+        return parent[key] or {}
+    if not isinstance(value, dict):
+        raise _not_a_mapping(where, value)
+    return value
+
+
 class ConfigMixin:
 
     def load_app_config(self, config: dict[str, Any]) -> None:
@@ -154,6 +201,14 @@ class ConfigMixin:
         except yaml.YAMLError as exc:
             raise yaml_config_error(exc, raw_path, rendered_path) from exc
 
+        # an empty file, or one that is only [], is an empty project, which
+        # the verbs that need one refuse; any other thing is no project
+        # config (its readers ended in an AttributeError traceback)
+        if conf is None or conf == []:
+            conf = {}
+        elif not isinstance(conf, dict):
+            raise _not_a_mapping(raw_path, conf)
+
         # apply schema-version handling (v2.0 boxes:→vms: normalization etc.)
         # before returning, so every downstream consumer sees the internal
         # (v1.0-shaped) config regardless of the on-disk schema version.
@@ -174,9 +229,10 @@ class ConfigMixin:
           validation).
         - anything else → :class:`~boxman.exceptions.ConfigError`.
 
-        Whatever the version, a ``clusters:``, ``vms:`` or ``boxes:`` block
-        that rendered empty is then normalised from ``None`` to ``{}`` by
-        :meth:`_normalize_empty_blocks`.
+        Whatever the version, the blocks boxman reads as mappings are first
+        checked, and an empty one made the empty block, by
+        :meth:`_check_block_shapes`: the version's own handling iterates
+        them too.
 
         The value is compared as a string so unquoted YAML numerics work:
         ``version: 2`` and ``version: 2.0`` both select v2.0. Quoting
@@ -186,20 +242,22 @@ class ConfigMixin:
         Args:
             conf: The parsed project configuration. A non-mapping root
                 (``None``, list, scalar — e.g. an empty file) is returned
-                unchanged rather than raising, so malformed input surfaces
-                later through the normal path, not as an ``AttributeError``
-                here.
+                unchanged rather than raising, not as an ``AttributeError``
+                here: :meth:`load_config` makes an empty one ``{}`` and
+                refuses the rest before it calls this.
 
         Returns:
             The version-normalized configuration.
 
         Raises:
-            ConfigError: If ``version:`` is set to an unsupported value.
+            ConfigError: If ``version:`` is set to an unsupported value, or
+                a block is no mapping (:meth:`_check_block_shapes`).
         """
         if not isinstance(conf, dict):
             return conf
 
         version = str(conf.get('version', '1.0')).strip()
+        self._check_block_shapes(conf, v2=version in ('2', '2.0'))
         if version in ('1', '1.0'):
             self._reject_v1_docker_compose(conf)
             self._warn_on_v1_boxes(conf)
@@ -211,38 +269,76 @@ class ConfigMixin:
                 f"(supported: '1.0', '2.0')"
             )
 
-        return self._normalize_empty_blocks(conf)
+        return conf
 
     @staticmethod
-    def _normalize_empty_blocks(conf: dict[str, Any]) -> dict[str, Any]:
+    def _check_block_shapes(conf: dict[str, Any], v2: bool) -> None:
         """
-        Turn a block that rendered empty into the empty mapping its readers
-        expect.
+        Check, at load, each block boxman reads as a mapping, and make an
+        empty one the empty block its readers expect. A cluster's ``boxes:``
+        is read only under version 2.0 (*v2*); version 1.0 warns of it and
+        reads none, so it is left as it is there.
 
-        ``clusters:``, ``vms:`` or ``boxes:`` followed by nothing parses as
-        ``None`` — the natural output of a Jinja loop that selected no entry,
-        such as a per-site ``vms:`` block on the site that owns no VM. Every
-        downstream reader iterates these as mappings, so the ``None`` surfaced
-        as an ``AttributeError`` traceback from ``boxman ps`` (and any other
-        verb) instead of "nothing defined". Only a *present* empty block is
-        normalised; an absent key stays absent, so "no such block" keeps its
-        meaning for the readers that test for it.
+        A block that is something else -- a list, a string, a number -- is a
+        :class:`~boxman.exceptions.ConfigError` naming it by its path
+        (``clusters.c1.vms``) and what it is. Its readers, written for a
+        mapping, ended in an ``AttributeError`` or ``TypeError`` traceback,
+        on every verb for most of them.
 
-        An empty ``workspace:`` is no workspace: it is taken out, so every
-        reader sees what it sees with the key absent (``workspace.get(...)``
-        on ``None`` was an ``AttributeError`` traceback at load).
+        A block there with nothing under it parses as ``None``: the natural
+        output of a Jinja loop that selected no entry, such as a per-site
+        ``vms:`` block on the site that owns no VM. That, or ``[]``, is:
+
+        - the empty mapping, for ``clusters``, ``templates``,
+          ``shared_networks``, ``tasks``, ``containerlab``, ``provider`` and
+          a registered provider's block in it, ``workspace.files``, and a
+          cluster's ``vms``, ``boxes``, ``networks`` and ``files``;
+        - no workspace, for ``workspace``: it is taken out, so every reader
+          sees what it sees with the key absent;
+        - nothing (``None``), as with the key and nothing under it, for a
+          VM's ``cpus`` and ``memballoon``, and a docker-compose cluster's
+          or box's ``compose_extra``;
+        - refused, for a named entry: a cluster, a VM or box, a template, a
+          shared network, a task.
+
+        An absent key stays absent, so "no such block" keeps its meaning for
+        the readers that test for it. Not checked here: ``isos:``, which is
+        refused where it is read; a network's own block, which is the
+        network's to check; and what may be a mapping or something else
+        (``unattend``, a box's ``build``).
         """
-        if 'workspace' in conf and conf['workspace'] is None:
-            del conf['workspace']
-        if 'clusters' in conf and conf['clusters'] is None:
-            conf['clusters'] = {}
-        for cluster in (conf.get('clusters') or {}).values():
-            if not isinstance(cluster, dict):
-                continue
-            for key in ('vms', 'boxes'):
-                if key in cluster and cluster[key] is None:
-                    cluster[key] = {}
-        return conf
+        workspace = _block(conf, 'workspace', 'workspace', 'out')
+        _block(workspace, 'files', 'workspace.files')
+        providers = _block(conf, 'provider', 'provider')
+        for name in list(providers):
+            if name in PROVIDERS:
+                _block(providers, name, f'provider.{name}')
+        for key in ('templates', 'shared_networks', 'tasks'):
+            entries = _block(conf, key, key)
+            for name in list(entries):
+                _block(entries, name, f'{key}.{name}', 'refused')
+        _block(conf, 'containerlab', 'containerlab')
+        clusters = _block(conf, 'clusters', 'clusters')
+        for cname in list(clusters):
+            where = f'clusters.{cname}'
+            cluster = _block(clusters, cname, where, 'refused')
+            spec = provider_spec(
+                cluster.get('provider') or primary_provider_type(conf))
+            compose = spec is not None and spec.unit_key != 'vms'
+            for key in ('networks', 'files'):
+                _block(cluster, key, f'{where}.{key}')
+            if compose:
+                _block(cluster, 'compose_extra', f'{where}.compose_extra',
+                       'nothing')
+            for key in ('vms', 'boxes') if v2 else ('vms',):
+                units = _block(cluster, key, f'{where}.{key}')
+                for name in list(units):
+                    unit = _block(units, name, f'{where}.{key}.{name}',
+                                  'refused')
+                    for sub in (('compose_extra',) if compose
+                                else ('cpus', 'memballoon')):
+                        _block(unit, sub, f'{where}.{key}.{name}.{sub}',
+                               'nothing')
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """

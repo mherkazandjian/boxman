@@ -1,0 +1,324 @@
+"""
+A config block boxman reads as a mapping, written as something else.
+
+Each block below is read with ``.items()``, ``.get()``, ``in`` or a
+subscript by some verb. Written as a list (``vms: [vm01]``), a string or a
+number, it ended in an ``AttributeError`` or ``TypeError`` traceback: on
+every verb for the project file itself, ``clusters``, a cluster, its
+``vms`` / ``boxes`` and ``files``, a VM, ``workspace``, ``workspace.files``
+and ``provider``; on most for a provider's block; on ``up`` and ``update``
+for ``templates``, ``shared_networks``, a cluster's ``networks`` and their
+entries; on ``run`` for ``tasks``. A VM's ``cpus`` and ``memballoon``, a
+docker-compose box and ``compose_extra`` failed once the VM or the cluster
+was being made.
+
+The load now refuses each in one line naming it by its path and saying what
+it is, exit 2, before anything runs, whatever the verb. A block there with
+nothing under it, or written ``[]``, is the empty block (as #355 made
+``vms:`` with nothing under it); a named entry with nothing under it (a
+cluster, a VM or box, a template, a shared network, a task) is refused.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import re
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from boxman.manager import BoxmanManager
+from conftest import _run_cli, make_bare_manager
+
+pytestmark = pytest.mark.unit
+
+#: what the line says after the path of a block written as a list
+A_LIST = ("is a list; it must be a mapping: write what is under it as "
+          "'name: ...' lines, with no '- ' before them")
+
+
+def libvirt(ws: str) -> dict:
+    return {
+        'project': 'shapes',
+        'workspace': {'path': ws, 'files': {'notes.txt': 'hi\n'}},
+        'provider': {'libvirt': {'use_sudo': False}},
+        'templates': {'t1': {'name': 'unused-template',
+                             'image': {'uri': 'file:///nonexistent.qcow2'}}},
+        'shared_networks': {'sn1': {'bridge': 'brsn1'}},
+        'tasks': {'hello': {'command': 'echo hi', 'description': 'say hi'}},
+        'clusters': {'c1': {
+            'workdir': f'{ws}/c1', 'base_image': 'some-template',
+            'admin_user': 'admin', 'admin_pass': 'secret',
+            'files': {'extra.txt': 'x\n'},
+            'networks': {'mgmt': {'mode': 'nat', 'ip': {
+                'address': '10.77.0.1', 'netmask': '255.255.255.0',
+                'dhcp': {'range': {'start': '10.77.0.10',
+                                   'end': '10.77.0.100'}}}}},
+            'vms': {'vm01': {
+                'hostname': 'vm01', 'memory': 1024,
+                'cpus': {'sockets': 1, 'cores': 1, 'threads': 1},
+                'memballoon': {'autodeflate': True},
+                'network_adapters': [{'name': 'adapter_1',
+                                      'network_source': 'mgmt'}]}}}},
+    }
+
+
+def libvirt_v2(ws: str) -> dict:
+    """The same project under ``version: '2.0'``: its VMs under ``boxes:``."""
+    conf = libvirt(ws)
+    conf['version'] = '2.0'
+    conf['clusters']['c1']['boxes'] = conf['clusters']['c1'].pop('vms')
+    return conf
+
+
+def compose(ws: str) -> dict:
+    return {
+        'version': '2.0', 'project': 'shapes',
+        'workspace': {'path': ws},
+        'provider': {'docker-compose': {'project_name': 'shapes'}},
+        'clusters': {'web': {
+            'provider': 'docker-compose', 'workdir': f'{ws}/web',
+            'compose_extra': {'x-note': 'n'},
+            'boxes': {'app': {'image': 'nginx:1',
+                              'compose_extra': {'labels': {'a': 'b'}}}}}},
+    }
+
+
+KINDS = {'libvirt': libvirt, 'v2': libvirt_v2, 'compose': compose}
+
+#: every block the load checks, by the project it is in and its path
+BLOCKS = [
+    ('libvirt', 'workspace'), ('libvirt', 'workspace.files'),
+    ('libvirt', 'provider'), ('libvirt', 'provider.libvirt'),
+    ('compose', 'provider.docker-compose'),
+    ('libvirt', 'templates'), ('libvirt', 'templates.t1'),
+    ('libvirt', 'shared_networks'), ('libvirt', 'shared_networks.sn1'),
+    ('libvirt', 'tasks'), ('libvirt', 'tasks.hello'),
+    ('libvirt', 'containerlab'),
+    ('libvirt', 'clusters'), ('libvirt', 'clusters.c1'),
+    ('libvirt', 'clusters.c1.networks'), ('libvirt', 'clusters.c1.files'),
+    ('libvirt', 'clusters.c1.vms'), ('libvirt', 'clusters.c1.vms.vm01'),
+    ('libvirt', 'clusters.c1.vms.vm01.cpus'),
+    ('libvirt', 'clusters.c1.vms.vm01.memballoon'),
+    ('v2', 'clusters.c1.boxes'), ('v2', 'clusters.c1.boxes.vm01'),
+    ('v2', 'clusters.c1.boxes.vm01.cpus'),
+    ('compose', 'clusters.web'), ('compose', 'clusters.web.compose_extra'),
+    ('compose', 'clusters.web.boxes'), ('compose', 'clusters.web.boxes.app'),
+    ('compose', 'clusters.web.boxes.app.compose_extra'),
+]
+#: the named entries: one with nothing under it is refused too
+ENTRIES = {'templates.t1', 'shared_networks.sn1', 'tasks.hello', 'clusters.c1',
+           'clusters.c1.vms.vm01', 'clusters.c1.boxes.vm01', 'clusters.web',
+           'clusters.web.boxes.app'}
+#: what a block there with nothing under it is, once loaded: the empty
+#: mapping, nothing, or no block at all
+EMPTY_IS = {'workspace': 'absent', 'clusters.c1.vms.vm01.cpus': None,
+            'clusters.c1.vms.vm01.memballoon': None,
+            'clusters.c1.boxes.vm01.cpus': None,
+            'clusters.web.compose_extra': None,
+            'clusters.web.boxes.app.compose_extra': None}
+EMPTIES = [(kind, path) for kind, path in BLOCKS if path not in ENTRIES]
+
+VERBS = [['conf'], ['ps'], ['up'], ['destroy', '-y']]
+
+
+def _ids(blocks):
+    return [path if kind != 'v2' else f'v2:{path}' for kind, path in blocks]
+
+
+def _put(conf: dict, path: str, value) -> None:
+    *parents, key = path.split('.')
+    for name in parents:
+        conf = conf[name]
+    conf[key] = copy.deepcopy(value)
+
+
+def _write(where: Path, kind: str, path: str, value) -> str:
+    """The project of *kind*, with *value* at *path*, as ``conf.yml`` in
+    *where*; its workspace under *where* too."""
+    where.mkdir(parents=True, exist_ok=True)
+    conf = KINDS[kind](str(where / 'ws'))
+    _put(conf, path, value)
+    (where / 'conf.yml').write_text(yaml.safe_dump(conf, sort_keys=False))
+    return str(where / 'conf.yml')
+
+
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.fixture
+def here(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, 'sleep', lambda *_: None)
+    monkeypatch.delenv('GATEWAYHOST', raising=False)
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def _app_config() -> Path:
+    return Path(os.environ['HOME']) / '.config' / 'boxman' / 'boxman.yml'
+
+
+class TestABlockThatIsNoMapping:
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('kind, path', BLOCKS, ids=_ids(BLOCKS))
+    def test_a_list_is_refused_in_one_line_before_anything_runs(
+            self, here, fake_shell, captured_logs, kind, path, verb):
+        conf = _write(here, kind, path, ['x'])
+
+        assert _run_cli(['--conf', conf, *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{path} {A_LIST}"]
+        assert fake_shell.calls == []
+        # refused at load: before boxman.yml is read (or made), and nothing
+        # of the workspace is there
+        assert not _app_config().exists()
+        assert not (here / 'ws').exists()
+
+    @pytest.mark.parametrize('kind, path, value, what', [
+        ('libvirt', 'clusters.c1.vms', 'vm01', "a string ('vm01')"),
+        ('libvirt', 'clusters.c1.vms.vm01', 'ubuntu', "a string ('ubuntu')"),
+        ('libvirt', 'clusters.c1.vms.vm01.cpus', 4, "a number (4)"),
+        ('libvirt', 'clusters.c1.vms.vm01.memballoon', True,
+         "a boolean (true)"),
+        ('libvirt', 'workspace.files', 'x' * 50, f"a string ('{'x' * 37}...')"),
+        ('libvirt', 'clusters', 2.5, "a number (2.5)"),
+        ('compose', 'clusters.web.boxes.app.compose_extra', 'labels',
+         "a string ('labels')"),
+    ], ids=lambda value: str(value)[:20])
+    def test_a_string_or_a_number_is_said_to_be_one(
+            self, here, fake_shell, captured_logs, kind, path, value, what):
+        conf = _write(here, kind, path, value)
+
+        assert _run_cli(['--conf', conf, 'ps']) == 2
+
+        assert _errors(captured_logs) == [f"{path} is {what}; it must be a mapping"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('empty', [None, []], ids=['nothing', 'empty-list'])
+    @pytest.mark.parametrize('kind, path', [
+        (kind, path) for kind, path in BLOCKS if path in ENTRIES],
+        ids=_ids([(kind, path) for kind, path in BLOCKS if path in ENTRIES]))
+    def test_an_entry_with_nothing_under_it_is_refused(
+            self, here, fake_shell, captured_logs, kind, path, empty):
+        conf = _write(here, kind, path, empty)
+
+        assert _run_cli(['--conf', conf, 'up']) == 2
+
+        assert _errors(captured_logs) == [f"{path} is empty; it must be a mapping"]
+        assert fake_shell.calls == []
+
+
+class TestTheProjectFile:
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('text, what', [
+        ('- project: p\n  clusters: {}\n', A_LIST),
+        ('hello\n', "is a string ('hello'); it must be a mapping"),
+        ('3\n', "is a number (3); it must be a mapping"),
+    ], ids=['list', 'string', 'number'])
+    def test_one_that_is_no_mapping_is_refused(
+            self, here, fake_shell, captured_logs, text, what, verb):
+        (here / 'conf.yml').write_text(text)
+
+        assert _run_cli(['--conf', str(here / 'conf.yml'), *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{here / 'conf.yml'} {what}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('verb', [['conf'], ['ps']])
+    @pytest.mark.parametrize('text', ['', '[]\n', '{}\n'],
+                             ids=['empty-file', 'empty-list', 'empty-mapping'])
+    def test_an_empty_one_is_no_project(self, here, fake_shell, captured_logs,
+                                        text, verb):
+        (here / 'conf.yml').write_text(text)
+
+        assert _run_cli(['--conf', str(here / 'conf.yml'), *verb]) == 1
+
+        assert _errors(captured_logs) == ["no project config found (conf.yml)"]
+        assert fake_shell.calls == []
+
+
+class TestAnEmptyListIsTheEmptyBlock:
+
+    @pytest.mark.parametrize('kind, path', EMPTIES, ids=_ids(EMPTIES))
+    def test_it_loads_as_the_block_with_nothing_under_it(self, here, kind, path):
+        def load(value, where):
+            return make_bare_manager().load_config(
+                _write(here / where, kind, path, value))
+
+        empty_list, nothing = load([], 'a'), load(None, 'b')
+
+        # a libvirt cluster's boxes: are its vms: once loaded
+        loaded = path.replace('c1.boxes', 'c1.vms') if kind == 'v2' else path
+        *parents, key = loaded.split('.')
+        for name in parents:
+            empty_list, nothing = empty_list[name], nothing[name]
+        expected = EMPTY_IS.get(path, {})
+        if expected == 'absent':
+            assert key not in empty_list and key not in nothing
+        else:
+            assert empty_list[key] == nothing[key] == expected
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('kind, path', EMPTIES, ids=_ids(EMPTIES))
+    def test_every_verb_does_what_it_does_with_nothing_under_it(
+            self, here, monkeypatch, fake_shell, captured_logs, kind, path,
+            verb):
+        """The same exit, error lines and commands, each run in a folder,
+        a ``HOME`` and a projects cache of its own."""
+        fake_shell.on(when=lambda call: True)
+
+        def run(value, where):
+            home = here / f'home-{where}'
+            home.mkdir()
+            monkeypatch.setenv('HOME', str(home))
+            monkeypatch.setenv('XDG_CONFIG_HOME', str(home / '.config'))
+            monkeypatch.setattr('boxman.config_cache.DEFAULT_CACHE_DIR',
+                                str(here / f'cache-{where}'))
+            conf = _write(here / where, kind, path, value)
+            first_call, first_record = len(fake_shell.calls), len(captured_logs.records)
+            code = _run_cli(['--conf', conf, *verb])
+            same = re.compile(re.escape(str(here)) + r'/(home-)?' + where
+                              # a compose file is checked under a name of its own
+                              + r'|\.[0-9a-f]{8}\.candidate')
+            return (code,
+                    [same.sub('<here>', r.getMessage())
+                     for r in captured_logs.records[first_record:]
+                     if r.levelno >= logging.ERROR],
+                    [same.sub('<here>', call.command)
+                     for call in fake_shell.calls[first_call:]])
+
+        assert run([], 'a') == run(None, 'b')
+
+
+class TestWhatTheLoadLeavesAlone:
+    """Shapes the load must not refuse: each is read as what it is, or not
+    read at all."""
+
+    @pytest.mark.parametrize('kind, path, value', [
+        # beside a provider's block, as data/templates/conf.libvirt.yml has
+        ('libvirt', 'provider.verbose', True),
+        # a compose box drops a key it does not know, with a warning
+        ('compose', 'clusters.web.boxes.app.cpus', 0.5),
+        # a mapping, or true
+        ('libvirt', 'clusters.c1.vms.vm01.unattend', True),
+        # a mapping, or the image's uri
+        ('libvirt', 'templates.t1.image', 'file:///nonexistent.qcow2'),
+        # a compose box's build: a context, or a mapping
+        ('compose', 'clusters.web.boxes.app.build', '.'),
+        # version 1.0 reads no boxes:, it only warns of them
+        ('libvirt', 'clusters.c1.boxes', ['web']),
+    ], ids=lambda value: str(value))
+    def test_it_loads(self, here, kind, path, value):
+        conf = BoxmanManager(config=_write(here, kind, path, value)).config
+
+        *parents, key = path.split('.')
+        for name in parents:
+            conf = conf[name]
+        assert conf[key] == value
