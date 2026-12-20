@@ -480,3 +480,37 @@ class TestANetworkAFirstUpCannotDefine:
             f"for network {OUTSIDE} in project iso")
         assert lab.host.domains == {}
 
+
+
+#: test as it is live: forward-less, with an IPv6 host address and no other
+TEST_WITH_IPV6 = (f"<network><name>{TEST}</name>"
+                  "<bridge name='virbr5' stp='off' delay='0'/>"
+                  "<mac address='52:54:00:0a:0b:0c'/>"
+                  "<ip family='ipv6' address='fd00:77::1' prefix='64'/>"
+                  "</network>")
+
+
+class TestALiveNetworkWithAnIpv6Address:
+    """Its ``<ip>``'s prefix was read as an IPv4 netmask: ``'64' is not a
+    valid netmask``, exit 2, with or without ``--recreate-networks``, so
+    the flag meant to clear the drift could not. It is drift: a host
+    address on a network declared address-free."""
+
+    def test_is_planned_as_a_recreate(self, lab):
+        lab.host.domains = {TX: "running", RX: "running"}
+        lab.host.networks[TEST] = TEST_WITH_IPV6
+
+        assert lab.boxman("-v", "up") == 0, lab.said(logging.ERROR)
+
+        assert ("network lab/test: host address (<ip> element) True -> "
+                "False (needs recreate)") in lab.said(logging.INFO)
+        assert lab.host.networks[TEST] == TEST_WITH_IPV6
+
+    def test_is_recreated_with_recreate_networks(self, lab):
+        lab.host.domains = {TX: "running", RX: "running"}
+        lab.host.networks[TEST] = TEST_WITH_IPV6
+
+        assert lab.boxman("up", "--recreate-networks", "-y") == 0, \
+            lab.said(logging.ERROR)
+
+        assert "<ip" not in lab.host.networks[TEST]

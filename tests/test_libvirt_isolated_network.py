@@ -391,6 +391,27 @@ class TestIsolatedReconcile:
         assert state["mode"] == "isolated"
         assert state["has_ip"] is True
 
+    def test_parse_sees_an_ipv6_host_address_and_reads_no_netmask_from_it(
+            self):
+        state = nr.parse_network_xml(
+            "<network><name>n</name><bridge name='virbr9'/>"
+            "<ip family='ipv6' address='fd00:77::1' prefix='64'/></network>")
+        assert state["has_ip"] is True
+        assert (state["ip_address"], state["netmask"]) == (None, None)
+
+    def test_parse_reads_the_ipv4_address_beside_an_ipv6_one(self):
+        state = nr.parse_network_xml(
+            "<network><name>n</name><forward mode='nat'/>"
+            "<bridge name='virbr9'/>"
+            "<ip family='ipv6' address='fd00:77::1' prefix='64'/>"
+            "<ip address='192.168.77.1' prefix='24'>"
+            "<dhcp><range start='192.168.77.2' end='192.168.77.9'/></dhcp>"
+            "</ip></network>")
+        assert (state["ip_address"], state["netmask"]) == (
+            "192.168.77.1", "255.255.255.0")
+        assert state["dhcp_range"] == {"start": "192.168.77.2",
+                                       "end": "192.168.77.9"}
+
     def test_desired_state(self):
         assert nr.desired_state(_network({"mode": "isolated"})) == {
             "mode": "isolated", "bridge_name": "virbr9",

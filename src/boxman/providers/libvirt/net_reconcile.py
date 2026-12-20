@@ -97,7 +97,12 @@ def parse_network_xml(xml_text: str) -> dict[str, Any]:
     forward = root.find('forward')
     bridge = root.find('bridge')
     mac = root.find('mac')
-    ip = root.find('ip')
+    ips = root.findall('ip')
+    # the IPv4 <ip>: the address, netmask and DHCP boxman's schema describes.
+    # An IPv6 one has a prefix no IPv4 netmask can spell, and holds none of
+    # them; it still counts as a host address on the bridge (has_ip)
+    ip = next((element for element in ips
+               if (element.get('family') or 'ipv4').lower() != 'ipv6'), None)
 
     state: dict[str, Any] = {
         # libvirt's own meaning of a network without <forward> is "isolated":
@@ -113,7 +118,7 @@ def parse_network_xml(xml_text: str) -> dict[str, Any]:
         'dhcp_hosts': [],
         'dhcp_options_trimmed': _dhcp_options_trimmed(root),
         # any family: an IPv6-only <ip> is still a host address on the bridge
-        'has_ip': ip is not None,
+        'has_ip': bool(ips),
         # libvirt treats a missing attribute as 'no'; normalise so the two
         # spellings compare equal
         'ipv6': _normalise_ipv6(root.get('ipv6')),
