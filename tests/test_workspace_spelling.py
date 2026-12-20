@@ -24,7 +24,6 @@ import os
 import queue
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -187,22 +186,22 @@ class TestEveryWriterUsesIt:
         assert f"{lexical}/.ansible_facts" in (
             lexical / 'ansible.cfg').read_text()
 
-    def test_the_ssh_key_pair(self, tmp_path):
+    def test_the_ssh_key_pair(self, tmp_path, fake_shell):
         written, lexical, kernel = _split(tmp_path)
         mgr = _loaded(_config(written))
-        made = []
 
-        def keygen(cmd, **_kw):
-            path = cmd.split(' -f ')[1].split(' ')[0].strip("'")
-            made.append(path)
+        def keygen(call):
+            path = call.argv[call.argv.index('-f') + 1]
             Path(path).write_text('private')
             Path(f"{path}.pub").write_text('public')
-            return MagicMock(ok=True)
 
-        with patch('boxman.manager_parts.ssh.run', side_effect=keygen):
-            assert mgr.generate_ssh_keys()
+        fake_shell.on('ssh-keygen', does=keygen)
 
-        assert made == [str(lexical / 'id_ed25519_boxman')]
+        assert mgr.generate_ssh_keys()
+
+        (call,) = fake_shell.calls
+        assert call.argv[call.argv.index('-f') + 1] == str(
+            lexical / 'id_ed25519_boxman')
         assert (lexical / 'id_ed25519_boxman.pub').is_file()
         assert not kernel.exists()
 
@@ -399,16 +398,16 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         assert len(warnings) == 3
         assert all(w.startswith(f"copied {written}/") for w in warnings)
 
-    def test_the_copied_key_pair_is_the_one_used(self, tmp_path):
+    def test_the_copied_key_pair_is_the_one_used(self, tmp_path, fake_shell):
         """``up`` on running VMs only rewrites ssh_config: the IdentityFile
         it names is the key the VMs trust, not a missing one."""
         written, lexical, _kernel, old = self._made_before_the_fix(tmp_path)
         mgr = _adopted(_config(written))
 
-        with patch('boxman.manager_parts.ssh.run') as keygen:
-            assert mgr.generate_ssh_keys()
+        # no answer for ssh-keygen: a run of it fails the test
+        assert mgr.generate_ssh_keys()
 
-        keygen.assert_not_called()
+        assert fake_shell.calls == []
         assert (lexical / 'id_ed25519_boxman').read_bytes() == old[0].read_bytes()
 
     def test_a_file_already_there_is_never_overwritten(self, tmp_path):
@@ -988,3 +987,4 @@ def test_a_dotdot_in_a_name_under_the_workspace_is_folded_as_written(
 
     assert not any(path.exists() for path in folded)
     assert sorted(os.listdir(root / "data")) == ["deep"]
+
