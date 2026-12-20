@@ -21,6 +21,7 @@ import logging
 import os
 import queue
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -582,5 +583,23 @@ class TestAForwardLessNetworkDroppedFromTheConfig:
 
         assert GONE not in lab.host.networks
         assert GONE not in json.loads(cache.read_text())["iso"]["networks"]
+        assert not [call for call in lab.shell.calls
+                    if "iptables" in call.command]
+
+
+class TestUpdateOnAProjectThatIsThere:
+    """``update`` reconciles the networks of the clusters whose provider has
+    networks (#332): an isolated one in a libvirt cluster like any other."""
+
+    def test_defines_them_bare_and_runs_no_firewall_command(self, lab):
+        lab.write(admin_pass=False)
+        lab.host.domains = {TX: "running", RX: "running"}
+
+        assert lab.boxman("update", "-y") == 0, lab.said(logging.ERROR)
+
+        for name in (TEST, OUTSIDE):
+            root = ET.fromstring(lab.host.networks[name])
+            assert [child.tag for child in root] == [
+                "name", "uuid", "bridge", "mac"]
         assert not [call for call in lab.shell.calls
                     if "iptables" in call.command]
