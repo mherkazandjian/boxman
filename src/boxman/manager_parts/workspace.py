@@ -53,9 +53,14 @@ class WorkspaceMixin:
         Every spelling as written that differs from its new one is kept, by
         the new one, and so is the one a workdir derived from
         ``workspace.path`` had: a boxman before this fix wrote some files
-        by it, where the kernel resolves it (:meth:`_split_files`).
+        by it, where the kernel resolves it (:meth:`_split_files`). Added to
+        what an earlier call kept: a second call finds the config settled
+        already, and has nothing to add.
         """
-        as_written: dict[str, list[str]] = {}
+        as_written: dict[str, list[str]] | None = getattr(
+            self, '_workdirs_as_written', None)
+        if as_written is None:
+            as_written = self._workdirs_as_written = {}
 
         def keep(spelled, path):
             if path != spelled and path not in as_written.get(spelled, []):
@@ -81,7 +86,6 @@ class WorkspaceMixin:
                 # derived from workspace.path in resolve_workspace_defaults
                 keep(os.path.join(workspace['path'], name),
                      os.path.join(written_ws, name))
-        self._workdirs_as_written = as_written
 
     def _split_files(self) -> list[tuple[str, str, str, bool]]:
         """

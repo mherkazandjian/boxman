@@ -138,6 +138,22 @@ class TestDecidedOnceAtLoad:
 
         assert mgr._workdirs_as_written == {}
 
+    def test_a_second_load_keeps_what_the_first_recorded(self, tmp_path):
+        """Review finding 9: the config is settled by then, so a second
+        call records nothing, and used to replace the map with that.
+        Latent -- the constructor is the only caller -- so asked here."""
+        written, lexical, _kernel = _split(tmp_path)
+        _file(lexical.parent.parent / 'other' / 'vms' / 'ssh_config')
+        mgr = _loaded(_config(written))
+        first = (dict(mgr._workdirs_as_written), mgr._split_files(),
+                 mgr._split_workdirs())
+
+        mgr.resolve_workspace_defaults()
+
+        assert (mgr._workdirs_as_written, mgr._split_files(),
+                mgr._split_workdirs()) == first
+        assert first[1] and first[2]
+
     def test_two_spellings_of_one_directory_are_both_kept(self, tmp_path):
         """workspace.path and a cluster workdir that settle to one path:
         neither spelling as written hides the other's."""
