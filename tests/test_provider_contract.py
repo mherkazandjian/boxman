@@ -73,14 +73,14 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
             "image_locks_held", "disk_snapshot_pool_dirs"}),
     },
     "networks": {
-        # ``reconcile_networks``, the isolation rules and the pruning of
-        # orphans (``manager_parts/networks.py``), each behind
-        # ``_has_networks`` or ``_networks_session``
+        # ``reconcile_networks``, the isolation rules, the pruning of
+        # orphans and the config-only check (``manager_parts/networks.py``),
+        # each behind ``_has_networks`` or ``_networks_session``
         "vm": frozenset({
             "plan_network", "start_network", "apply_network_live_plan",
             "reattach_domain_network", "reconcile_network_isolation",
             "network_attached_domains", "live_network_state",
-            "network_bridges"}),
+            "network_bridges", "validate_networks"}),
     },
     "update": {
         # update (``_update_single_vm``, ``manager_parts/vms.py``): one VM's

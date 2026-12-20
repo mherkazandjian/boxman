@@ -63,6 +63,7 @@ class FlowsMixin:
         self.validate_cluster_workdirs()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
+        self.validate_network_config()
         self.validate_iso_runtime()
         self.validate_snapshot_dirs()
         # os: windows, and the answer ISOs of the VMs this run installs: a
@@ -280,6 +281,7 @@ class FlowsMixin:
         self.validate_snapshot_dirs()
         self.validate_netlab_config()
         self.validate_files_keys()
+        self.validate_network_config()
         config = self.config
         expected_vms = self._get_project_vm_names()
 

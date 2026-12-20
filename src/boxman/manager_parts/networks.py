@@ -52,6 +52,31 @@ class NetworksMixin:
                         f"would be attached to a network that does not exist.")
                 self.logger.status(f"defined network {_network_name} in {cluster['workdir']}")
 
+    def validate_network_config(self) -> None:
+        """
+        Check the networks boxman makes for this project from the config
+        alone, asking libvirt nothing: ``provision`` (so a first ``up``),
+        ``up`` on a project that is there, and ``update`` run it with their
+        other config-only checks.
+
+        A network was checked only where it was defined: on a first ``up``,
+        after the project was registered in the cache and its templates
+        built, so the ``up`` after the fix needed ``--force``.
+
+        Raises:
+            ConfigError: naming each network as ``cluster/network``.
+        """
+        networks = {
+            f"{cluster_name}/{network_name}": network_info
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
+            if self._has_networks(cluster_name)
+            for network_name, network_info in (cluster.get('networks') or {}).items()}
+        if not networks:
+            return
+        session = self._networks_session()
+        if session is not None:
+            session.validate_networks(networks)
+
     def _has_networks(self, cluster_name: str) -> bool:
         """
         Whether the ``networks:`` of *cluster_name* are networks for boxman

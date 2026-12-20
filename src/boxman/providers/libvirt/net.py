@@ -34,9 +34,13 @@ class Network:
                 info: dict[str, Any],
                 assign_new_bridge: bool = True,
                 provider_config: dict[str, Any] | None = None,
-                manager = None):
+                manager = None,
+                ask_libvirt: bool = True):
         """
         Initialize the network definition with a dictionary-based configuration.
+
+        Every value is read from *info* first, and the ones the network
+        refuses raise; the bridge is chosen last, as that may ask libvirt.
 
         Args:
             name: Name of the network
@@ -45,6 +49,8 @@ class Network:
             assign_new_bridge: Whether to assign a bridge name automatically
             provider_config: Configuration for the libvirt provider
             cache: Optional cache object for storing network definitions
+            ask_libvirt: False for the config alone (:meth:`validate_config`):
+                no bridge but the one the config pins, and nothing run
         """
         #: VirshCommand: Command executor for virsh
         self.virsh = VirshCommand(provider_config=provider_config)
@@ -79,32 +85,6 @@ class Network:
         #: separate from the one actually in use so that reconciliation can
         #: tell "the config asked for virbr42" apart from "boxman picked one"
         self.pinned_bridge_name = bridge_info.get('name')
-
-        if self.forward_mode == 'bridge':
-            # A bridge-mode libvirt network is only a named indirection to an
-            # existing host bridge. Libvirt neither creates nor configures it.
-            bridge_name = self.pinned_bridge_name
-        elif self.pinned_bridge_name:
-            # A configured name is the effective desired name even while
-            # inspecting an existing definition. The live name is parsed from
-            # net-dumpxml separately during reconciliation.
-            bridge_name = self.pinned_bridge_name
-        elif assign_new_bridge:
-            # No configured name: allocate the first available virbrX.
-            bridge_name = self.find_available_bridge_name()
-        else:
-            if bridge_name := Network.get_bridge_from_network(name, provider_config=self.provider_config):
-                self.logger.debug(f"found existing bridge {bridge_name} for network {name}")
-            else:
-                # not an error: an undefined network has no bridge yet, which
-                # is exactly what reconciliation asks about before creating one
-                bridge_name = self.pinned_bridge_name
-                self.logger.debug(
-                    f"no bridge in libvirt for network {name} "
-                    f"(it is not defined yet)")
-
-        #: str: the name of the bridge interface
-        self.bridge_name = bridge_name
 
         #: str: use stp on/off for the bridge
         self.bridge_stp = (None if self.forward_mode == 'bridge' else
@@ -176,6 +156,94 @@ class Network:
 
         #: bool: whether the network should be enabled
         self.enable = info.get('enable', True)
+
+        #: str: the name of the bridge interface
+        self.bridge_name = (self._choose_bridge(assign_new_bridge)
+                            if ask_libvirt else self.pinned_bridge_name)
+
+    def _choose_bridge(self, assign_new_bridge: bool) -> str | None:
+        """The bridge the network is on: the one the config pins, else a
+        free ``virbrX`` (*assign_new_bridge*) or the one libvirt has for it."""
+        name = self.name
+        if self.forward_mode == 'bridge':
+            # A bridge-mode libvirt network is only a named indirection to an
+            # existing host bridge. Libvirt neither creates nor configures it.
+            bridge_name = self.pinned_bridge_name
+        elif self.pinned_bridge_name:
+            # A configured name is the effective desired name even while
+            # inspecting an existing definition. The live name is parsed from
+            # net-dumpxml separately during reconciliation.
+            bridge_name = self.pinned_bridge_name
+        elif assign_new_bridge:
+            # No configured name: allocate the first available virbrX.
+            bridge_name = self.find_available_bridge_name()
+        else:
+            if bridge_name := Network.get_bridge_from_network(name, provider_config=self.provider_config):
+                self.logger.debug(f"found existing bridge {bridge_name} for network {name}")
+            else:
+                # not an error: an undefined network has no bridge yet, which
+                # is exactly what reconciliation asks about before creating one
+                bridge_name = self.pinned_bridge_name
+                self.logger.debug(
+                    f"no bridge in libvirt for network {name} "
+                    f"(it is not defined yet)")
+        return bridge_name
+
+    @classmethod
+    def validate_config(cls, networks: dict[str, Any]) -> None:
+        """
+        Check *networks* from their config alone, asking libvirt nothing.
+
+        Each one's own checks (the values ``__init__`` reads, such as a
+        ``bridge.stp`` that is neither on nor off or a dhcp reservation
+        outside the network, and :meth:`validate_definition`), and the two
+        :meth:`check_network_exists` makes between networks of one project:
+        two networks libvirt makes the bridge of may not have one bridge
+        name, or one address. That one was refused only once the first of
+        the two was defined.
+
+        What only the host can answer stays with :meth:`define_network`: a
+        bridge or an address another network of the host's, or of another
+        project, holds.
+
+        Args:
+            networks: each network's block, by the name its problems are
+                reported under (``cluster/network``)
+
+        Raises:
+            ConfigError: naming every problem, in one line.
+        """
+        problems: list[str] = []
+        holders: dict[tuple[str, str], str] = {}
+        for name, info in networks.items():
+            if not isinstance(info, dict):
+                problems.append(f"network {name}: must be a mapping, got {info!r}")
+                continue
+            try:
+                network = cls(name, info, ask_libvirt=False)
+                network.validate_definition()
+            except (ConfigError, ValueError) as exc:
+                text = str(exc)
+                problems.append(text if text.startswith(f"network {name}:")
+                                else f"network {name}: {text}")
+                continue
+            if network.forward_mode == 'bridge':
+                # names a host bridge, which another network may share
+                continue
+            default = ('' if 'address' in (info.get('ip') or {})
+                       else ' (the default: it sets no ip.address)')
+            for what, value, note in (
+                    ('bridge', network.pinned_bridge_name, ''),
+                    ('address', network.ip_address, default)):
+                if value is None:
+                    continue
+                holder = holders.setdefault((what, str(value)), name)
+                if holder != name:
+                    problems.append(
+                        f"network {name}: {what} {value}{note} is network "
+                        f"{holder}'s too; each network needs its own")
+        if problems:
+            raise ConfigError('; '.join(problems))
 
     def validate_definition(self) -> None:
         """Validate fields needed to define or reconcile this network.

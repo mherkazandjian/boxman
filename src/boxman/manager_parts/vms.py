@@ -2081,6 +2081,7 @@ class VMsMixin:
         self.validate_files_keys()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
+        self.validate_network_config()
         self.validate_snapshot_dirs()
         self.validate_guest_os_config()
         # A new VM installed unattended needs its password, its computer
