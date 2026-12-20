@@ -2962,24 +2962,22 @@ class LibVirtSession(SessionConfigMixin):
             return None
         return ip_address
 
-    def _nic_mac_on_network(self, virsh, vm_name: str, network: str) -> str | None:
+    def _nic_macs(self, virsh, vm_name: str) -> list[tuple[str, str]]:
         """
-        The MAC of *vm_name*'s first NIC on the libvirt network *network*,
-        lower case, as ``domiflist`` has it. None when it has no NIC there,
-        or the list cannot be read.
+        Each NIC of *vm_name* as ``domiflist`` lists it: the network it is
+        on and its MAC, lower case. Empty when the list cannot be read.
         """
         iflist = virsh.execute("domiflist", vm_name, hide=True, warn=True)
         if not iflist.ok:
             self.logger.debug(
                 f"domiflist failed for {vm_name}: {iflist.stderr.strip()}")
-            return None
-        for row in parse_domiflist(iflist.stdout):
-            if row.source == network and row.mac != '-':
-                return row.mac.lower()
-        return None
+            return []
+        return [(row.source, row.mac.lower())
+                for row in parse_domiflist(iflist.stdout) if row.mac != '-']
 
     def get_vm_ip_addresses(self, vm_name: str,
-                            network: str | None = None) -> dict[str, str]:
+                            network: str | None = None,
+                            skip_networks=()) -> dict[str, str]:
         """
         Get the IP addresses of a VM.
 
@@ -3002,9 +3000,16 @@ class LibVirtSession(SessionConfigMixin):
         (a static address on that network) is found. A VM with no NIC on
         *network* is answered as with no *network*.
 
+        Where every NIC counts, the NICs on the networks *skip_networks*
+        names do not: an address on a ``mode: isolated`` network is on a
+        segment the host has no address on, and is never one it reaches.
+        They are found by MAC, as for *network*.
+
         Args:
             vm_name: Name of the VM
             network: The libvirt network whose NIC to answer for.
+            skip_networks: The libvirt networks whose NICs' addresses do
+                not count.
 
         Returns:
             Dictionary mapping interface names to IP addresses
@@ -3025,8 +3030,14 @@ class LibVirtSession(SessionConfigMixin):
                 return {}
 
             mac = None
+            passed_over: set[str] = set()
+            if network is not None or skip_networks:
+                nics = self._nic_macs(virsh, vm_name)
+                passed_over = {nic_mac for source, nic_mac in nics
+                               if source in skip_networks}
             if network is not None:
-                mac = self._nic_mac_on_network(virsh, vm_name, network)
+                mac = next((nic_mac for source, nic_mac in nics
+                            if source == network), None)
                 if mac is None:
                     self.logger.debug(
                         f"{vm_name} has no NIC on {network} that domiflist "
@@ -3047,7 +3058,8 @@ class LibVirtSession(SessionConfigMixin):
                     if mac is None:
                         # every interface's address, as it always was; a
                         # further address of an interface is not taken
-                        if not row.continued and row.name:
+                        if (not row.continued and row.name
+                                and row.mac not in passed_over):
                             addrs[row.name] = ip_address
                     elif row.mac == mac:
                         addrs.setdefault(row.name, ip_address)

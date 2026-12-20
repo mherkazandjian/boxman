@@ -838,20 +838,30 @@ class NetworksMixin:
         Any other VM is reached at the first address the session reports,
         as before. A VM whose every adapter is on a ``mode: isolated``
         network has none: whatever address its guest agent reports, the host
-        has no route to it (:meth:`_no_route_from_the_host`).
+        has no route to it (:meth:`_no_route_from_the_host`). Nor is an
+        address on a NIC of a VM on such a network ever the one: the session
+        passes those NICs over, by MAC.
 
         Args:
             reported: what the session's ``get_vm_ip_addresses`` gave for
                 the VM, when the caller has asked already.
         """
-        if self._no_route_from_the_host(cluster_name, vm_info):
+        isolated, only_isolated = self._isolated_adapter_networks(
+            cluster_name, vm_info)
+        if only_isolated:
             return None
         session = self.session_for_cluster(cluster_name)
         network = self._ssh_network(cluster_name, vm_info)
+        # asked only of a VM on an isolated network, so any other is asked
+        # as before
+        passing_over = {'skip_networks': sorted(isolated)} if isolated else {}
         if network is not None:
-            reported = session.get_vm_ip_addresses(full_vm_name, network=network)
-        elif reported is None:
-            reported = session.get_vm_ip_addresses(full_vm_name)
+            reported = session.get_vm_ip_addresses(
+                full_vm_name, network=network, **passing_over)
+        elif isolated or reported is None:
+            # what the caller was given counted every NIC
+            reported = session.get_vm_ip_addresses(
+                full_vm_name, **passing_over)
         return next(iter(reported.values()), None)
 
     def _vm_named(self, full_vm_name: str) -> tuple[str, dict[str, Any]] | None:

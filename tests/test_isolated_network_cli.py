@@ -351,3 +351,44 @@ class TestAVmTheHostHasNoRouteTo:
 
         assert "10.9.9." not in lab.ssh_config
         assert lab.host.copied == []
+
+
+#: what gw's guest agent reports: the isolated NIC first, as it may
+GW_ADDRESSES = {"agent": [("eth0", "52:54:00:00:00:09", "10.9.9.9"),
+                          ("eth1", "52:54:00:00:00:0a", "192.168.77.50")]}
+
+
+class TestAVmWithAnAdapterTheHostCanReach:
+    """gw: an adapter on the isolated test segment first, then one on mgmt,
+    a nat network the host has an address on. Its isolated NIC's address is
+    never the one boxman reaches it at. With ``ip.dhcp`` on mgmt that was so
+    already (#334: the NIC on the DHCP network decides); with a static plan
+    boxman took the first address reported, the isolated one."""
+
+    @pytest.mark.parametrize("mgmt", [NAT_STATIC, NAT_DHCP],
+                             ids=["static-plan", "dhcp"])
+    def test_is_reached_at_its_address_on_that_network(self, lab, mgmt):
+        lab.write(more_networks=mgmt, gw=GW_VM)
+        lab.host.addresses[GW] = GW_ADDRESSES
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert "Hostname 192.168.77.50\n" in lab.ssh_config
+        assert "10.9.9.9" not in lab.ssh_config
+        assert lab.host.copied == ["admin@192.168.77.50"]
+        assert lab.said(STATUS).count(NO_ROUTE) == 2      # tx and rx
+
+    def test_its_isolated_address_alone_does_not_end_the_wait(self, lab):
+        """Until its mgmt NIC has an address, gw has none boxman can
+        reach: the wait goes on, and gives up without one."""
+        lab.write(more_networks=NAT_STATIC, gw=GW_VM)
+        lab.host.addresses[GW] = {"agent": GW_ADDRESSES["agent"][:1]}
+
+        assert lab.boxman("up") == 2
+
+        assert sum(lab.slept) >= 600
+        assert "10.9.9.9" not in lab.ssh_config
+        assert lab.host.copied == []
+        assert lab.said(logging.ERROR)[-1].startswith(
+            "provision finished, but ssh key not added to lab/gw: it is "
+            "running but has no ip address")
