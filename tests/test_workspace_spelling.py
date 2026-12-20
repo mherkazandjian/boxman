@@ -24,6 +24,7 @@ import os
 import queue
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -988,3 +989,98 @@ def test_a_dotdot_in_a_name_under_the_workspace_is_folded_as_written(
     assert not any(path.exists() for path in folded)
     assert sorted(os.listdir(root / "data")) == ["deep"]
 
+
+# ---------------------------------------------------------------------------
+# review finding 10: the rules no test pinned (the review's five tests, with
+# the copy made as the CLI makes it, and the marker as the sign)
+# ---------------------------------------------------------------------------
+
+def _mgr_warnings(mgr):
+    return [str(c.args[0]) for c in mgr.logger.warning.call_args_list]
+
+
+class TestRulesNoTestPinned:
+
+    def test_a_symlinked_path_with_no_dotdot_keeps_its_spelling(
+            self, tmp_path):
+        """/home -> /data/home: nothing to fold, so nothing is respelled."""
+        root = Path(os.path.realpath(tmp_path))
+        (root / 'data' / 'home' / 'u').mkdir(parents=True)
+        (root / 'home').symlink_to(root / 'data' / 'home')
+        config = _config(f"{root}/home/u/ws")
+
+        mgr = _loaded(config)
+
+        assert config['workspace']['path'] == f"{root}/home/u/ws"
+        assert (config['clusters']['cluster_1']['workdir']
+                == f"{root}/home/u/ws/cluster_1")
+        assert mgr._split_files() == [] and mgr._split_workdirs() == []
+
+    def test_a_file_published_meanwhile_is_not_replaced(self, tmp_path,
+                                                        monkeypatch):
+        """Another boxman publishes the key between the check and the
+        link: link() never replaces it (os.replace would)."""
+        written, lexical, kernel = _split(tmp_path)
+        _file(kernel / 'id_ed25519_boxman', b'old')
+        _made(lexical)
+        staging = workspace_module.mkstemp_in
+
+        def raced(directory, **kwargs):
+            (lexical / 'id_ed25519_boxman').write_bytes(b'the other boxman')
+            return staging(directory, **kwargs)
+
+        monkeypatch.setattr(workspace_module, 'mkstemp_in', raced)
+
+        _adopted(_config(written))
+
+        assert (lexical / 'id_ed25519_boxman').read_bytes() == (
+            b'the other boxman')
+        assert not list(lexical.glob('.boxman-copy.*'))
+
+    def test_a_source_that_is_no_regular_file_is_left_alone(self, tmp_path):
+        """A directory here; a FIFO under that name would block the open."""
+        written, lexical, kernel = _split(tmp_path)
+        (kernel / 'ssh_config').mkdir(parents=True)
+        _made(lexical)
+
+        mgr = _adopted(_config(written))
+
+        assert not (lexical / 'ssh_config').exists()
+        assert _mgr_warnings(mgr) == []
+
+    def test_nothing_is_named_when_there_is_no_split(self, tmp_path,
+                                                     monkeypatch):
+        """As destroy calls it: the scan spares the workspace's own files,
+        so they are still there when what is left is named."""
+        monkeypatch.setenv('HOME', str(tmp_path))
+        for name in SSH:
+            _file(tmp_path / 'ws' / name)
+        mgr = _loaded(_config('~/ws'))
+        mgr.logger.reset_mock()
+        tree = MagicMock()
+        tree.holds.return_value = True
+
+        mgr.deprovision_files((MagicMock(), tree))
+
+        assert mgr._split_files() == []
+        assert _mgr_warnings(mgr) == []
+
+    def test_only_memory_images_go_from_the_old_directory(self, tmp_path):
+        """The old directory is where memory images are looked for, not a
+        cluster workdir: nothing else under the vm's names goes from it."""
+        written, lexical, kernel = _split(tmp_path)
+        boot = _file(lexical / 'cluster_1' / f'{VM}.qcow2')
+        data = _file(kernel / 'cluster_1' / f'{VM}_disk01.qcow2')
+        stray = _file(kernel / 'cluster_1' / f'{VM}.s1')
+        t = _Teardown(lexical / 'cluster_1', disks=[boot, data],
+                      records=[_record('disk01', data)])
+        config = _config(written)
+        t.mgr.config = config
+        t.mgr.resolve_workspace_defaults()
+        cluster = config['clusters']['cluster_1']
+
+        t.mgr._destroy_vm_and_disks('cluster_1', cluster, 'web',
+                                    cluster['vms']['web'])
+
+        assert not boot.exists()
+        assert data.exists() and stray.exists()
