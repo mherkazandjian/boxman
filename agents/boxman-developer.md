@@ -557,6 +557,10 @@ fails must read as "stop", never as "nothing there".
   a symlink; an occupied path raises `DiskPathOccupiedError`.
 - A recursive delete of a configured path is vetted by `_safe_delete_target()`
   (`manager_parts/flows.py`).
+- A snapshot list a destructive step decides from is read strictly: one virsh
+  could not give is never a VM with no snapshots. `storage compact` counts
+  through `count_snapshots(strict=True)` before anything is run on the VM, and
+  refuses that VM with virsh's reason.
 
 ### Logging
 

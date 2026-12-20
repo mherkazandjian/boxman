@@ -259,6 +259,28 @@ class TestCompactWorkerShutdown:
         storage.shutdown_and_wait.assert_not_called()
         storage.compact_disk.assert_not_called()
 
+    def test_a_count_it_could_not_read_runs_nothing_on_the_vm(self, managers, disk):
+        """Counted strictly, before the shutdown: refused, the VM is not
+        shut down, so there is nothing to start again; virsh's reason, of
+        two lines, is on one."""
+        _snapshot_mgr, storage = managers
+        storage.is_running.return_value = True
+        storage.count_snapshots.side_effect = SnapshotError(
+            "could not list the snapshots of vm vm1: error: failed to connect\n"
+            "error: no socket")
+
+        with pytest.raises(SnapshotError) as raised:
+            _compact()
+
+        assert str(raised.value) == (
+            "could not list the snapshots of vm vm1: error: failed to connect "
+            "error: no socket; whether a compact would drop one cannot be told, "
+            "so its disks were left untouched")
+        storage.count_snapshots.assert_called_once_with("vm1", strict=True)
+        storage.shutdown_and_wait.assert_not_called()
+        storage.compact_disk.assert_not_called()
+        storage.start.assert_not_called()
+
 
 class TestCompactWorkerRestartOrdering:
 

@@ -1481,12 +1481,19 @@ class SnapshotsMixin:
         """Worker target for parallel compact — must be picklable.
 
         Raises:
-            SnapshotError: if a shutdown boxman attempted was lost, if any
-                disk failed to compact, or if the restart failed. A
-                running VM under ``--no-shutdown`` stays a deliberate
-                skip and is *not* a failure; a shutdown boxman tried and
-                lost is one, since the disks it was asked to compact are
-                untouched.
+            SnapshotError: if its snapshot list could not be read, if a
+                shutdown boxman attempted was lost, if any disk failed to
+                compact, or if the restart failed. A running VM under
+                ``--no-shutdown`` stays a deliberate skip and is *not* a
+                failure; a shutdown boxman tried and lost is one, since the
+                disks it was asked to compact are untouched.
+
+        The snapshots are counted before anything is run on the VM, and a
+        list virsh could not give is not one with none in it: the VM is
+        refused, with virsh's reason, neither shut down nor compacted.
+        ``auto`` flattens the chain (``convert``) of a VM it counts no
+        snapshot for, and the refusal to flatten one that has them, without
+        ``--drop-snapshots``, asks the same count.
 
         Once boxman has powered a VM down the restart is attempted
         whatever the disk loop did — including when it raised — so a
@@ -1504,14 +1511,23 @@ class SnapshotsMixin:
             return
 
         was_running = storage.is_running(full_vm_name)
+        if was_running and no_shutdown:
+            # A requested skip, not a failure (see _collapse_one_vm).
+            log.warning(
+                f"compact: vm {full_vm_name} is running and --no-shutdown "
+                f"was passed; skipping")
+            return
+        try:
+            has_snapshots = storage.count_snapshots(
+                full_vm_name, strict=True) > 0
+        except SnapshotError as exc:
+            raise SnapshotError(
+                f"{' '.join(str(exc).split())}; whether a compact would drop "
+                f"one cannot be told, so its disks were left untouched"
+            ) from exc
+
         did_shutdown = False
         if was_running:
-            if no_shutdown:
-                # A requested skip, not a failure (see _collapse_one_vm).
-                log.warning(
-                    f"compact: vm {full_vm_name} is running and --no-shutdown "
-                    f"was passed; skipping")
-                return
             if dry_run:
                 log.status(f"[dry-run] would shutdown {full_vm_name}")
             else:
@@ -1524,7 +1540,6 @@ class SnapshotsMixin:
         failed_disks: list[str] = []
         restart_error = None
         try:
-            has_snapshots = storage.count_snapshots(full_vm_name) > 0
             for disk_path in disks:
                 before = storage.disk_info(disk_path).get('actual-size', 0)
                 if dry_run:
@@ -1578,6 +1593,10 @@ class SnapshotsMixin:
         default (use ``--no-shutdown`` to skip running VMs instead). Refuses
         chain-flattening methods when snapshots exist unless
         ``--drop-snapshots`` is passed.
+
+        A VM whose snapshot list virsh cannot give is refused, and nothing
+        is run on it (:meth:`_compact_one_vm`); the others are compacted,
+        and the command then fails naming it.
         """
         targets = []
         for full_vm_name, cluster_name, vm_name, workdir in (

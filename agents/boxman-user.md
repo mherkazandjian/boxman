@@ -1557,7 +1557,7 @@ qcow2 disks grow and do not shrink on their own.
 |---|---|
 | `storage df` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** A snapshot count virsh cannot list shows `?`; after the table, one line names each such VM and what virsh said, exit 2. |
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
-| `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. |
+| `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. A VM whose snapshots virsh cannot list is refused, with virsh's reason, and nothing is run on it, not even a shutdown; the other VMs are compacted, then the command exits 2 (`--dry-run` too). |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |
 | `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. |
 

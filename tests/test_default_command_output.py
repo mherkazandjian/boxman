@@ -166,7 +166,7 @@ def test_storage_compact_dry_run_prints_what_it_would_do(cli, tmp_path, monkeypa
     (tmp_path / f"{VM}.qcow2").write_bytes(b"disk")
     monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
     monkeypatch.setattr(StorageManager, "is_running", lambda *a: True)
-    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a: 0)
+    monkeypatch.setattr(StorageManager, "count_snapshots", lambda *a, **k: 0)
     monkeypatch.setattr(StorageManager, "disk_info", lambda *a: {"actual-size": 1024})
     monkeypatch.setattr(StorageManager, "disk_measure", lambda *a: {"required": 512})
     for verb in ("shutdown_and_wait", "compact_disk", "start"):
@@ -403,6 +403,61 @@ def test_storage_df_of_a_vm_with_no_disk_shows_no_count_to_fail(cli, fake_shell)
     assert "could not list the snapshots" not in out
     if not quiet:
         assert out.count("(no qcow2 disks found on host)") == 1
+
+
+def _compact_host(tmp_path, fake_shell):
+    """Two running VMs, each with a disk on the host, and node01's snapshot
+    list refused. Each VM is compacted in a worker process of its own,
+    whose commands the fake answers but cannot record: what changes a VM
+    is noted, by whichever process runs it, in the file returned."""
+    (tmp_path / "conf.yml").write_text(TWO_VMS.format(workdir=tmp_path))
+    for vm in (VM, OTHER):
+        (tmp_path / f"{vm}.qcow2").write_bytes(b"disk")
+    ran = tmp_path / "ran"
+    ran.write_text("")
+
+    def note(call):
+        with open(ran, "a") as fobj:
+            fobj.write(" ".join(call.argv) + "\n")
+
+    def domstate(call):
+        down = f"shutdown {call.argv[-1]}" in ran.read_text()
+        return "shut off\n" if down else "running\n"
+
+    fake_shell.on("virsh", "domstate", does=domstate)
+    fake_shell.on("virsh", "snapshot-list", code=1, stderr="error: boom\n",
+                  when=lambda call: VM in call.argv)
+    fake_shell.on("virsh", "snapshot-list", stdout="\n", when=lambda call: OTHER in call.argv)
+    for words in (("virsh", "shutdown"), ("virsh", "start"), ("qemu-img", "convert")):
+        fake_shell.on(*words, does=note)
+    fake_shell.on("qemu-img", "info", stdout='{"actual-size": 1024}')
+    fake_shell.on("qemu-img", "measure", stdout='{"required": 512}')
+    return ran
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["compact", "dry-run"])
+def test_storage_compact_refuses_a_vm_whose_snapshots_it_could_not_count(
+        cli, tmp_path, fake_shell, dry_run):
+    """node01's list fails, which auto took for none and flattened its chain
+    (convert), past the refusal to drop snapshots. Now nothing is run on it,
+    not even the shutdown. node02 is shut down, compacted and started again
+    all the same; then the command fails naming node01 and what virsh said,
+    in one line, exit 2. A dry run, which tells what the compact would do,
+    fails the same way."""
+    run, _quiet = cli
+    ran = _compact_host(tmp_path, fake_shell)
+    out = run("storage", "compact", *(["--dry-run"] if dry_run else []), expected_exit=2)
+    assert out.count(
+        f"storage compact failed for {VM}: SnapshotError: could not list the snapshots "
+        f"of vm {VM}: error: boom; whether a compact would drop one cannot be told, so "
+        "its disks were left untouched\n") == 1
+    assert out.endswith(f"storage compact failed for 1 VM(s) ({VM}); see the preceding "
+                        "per-VM errors for the cause.\n")
+    disk = tmp_path / f"{OTHER}.qcow2"
+    assert sorted(ran.read_text().splitlines()) == ([] if dry_run else sorted([
+        f"virsh -c qemu:///system shutdown {OTHER}",
+        f"qemu-img convert -O qcow2 {disk} {disk}.compact-tmp",
+        f"virsh -c qemu:///system start {OTHER}"]))
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])

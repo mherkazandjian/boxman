@@ -114,8 +114,10 @@ class StorageManager:
         when it fails.
 
         Args:
-            strict: For a report: a list virsh could not give raises
-                instead, as it is not one with no snapshot in it.
+            strict: A list virsh could not give raises instead, as it is
+                not one with no snapshot in it: for a report, and for a
+                compact, which decides from the count whether flattening
+                the chain would drop a snapshot.
 
         Raises:
             SnapshotError: with *strict*, the list could not be read; the

@@ -139,6 +139,12 @@ Boxman refuses these methods when snapshots exist unless you pass
 `--drop-snapshots` to opt in. `auto` quietly steers around this by
 choosing `sparsify` when snapshots are present.
 
+Both decide from the VM's snapshot count, read before anything is run on
+it. A VM whose snapshots virsh cannot list is refused, with virsh's
+reason: it is neither shut down nor compacted, whatever the method. The
+other VMs are compacted, and the command then exits 2. `--dry-run` fails
+the same way.
+
 ### Flags
 
 | Flag | Default | Purpose |
@@ -887,6 +893,7 @@ boxman storage optimize --dry-run
 | `could not set the clock of … refused (… not currently supported …)` | A Linux guest without `/sbin/hwclock`, whose agent then refuses to set the time | In the guest: `sudo apt install util-linux-extra` (Debian, Ubuntu), then `sudo systemctl restart qemu-guest-agent`: the agent looks for `hwclock` once |
 | `compact` refuses with "snapshots present and --drop-snapshots not given" | Method `convert`/`convert-compressed` would flatten the chain | Either pass `--drop-snapshots`, or use `--method sparsify` (or default `auto`) which preserves the chain |
 | `compact` refuses with "vm … is running and --no-shutdown was passed" | You opted out of auto-shutdown but the VM is up | Drop `--no-shutdown`, or shut the VM down manually first |
+| `compact` fails with "could not list the snapshots of vm …: …; whether a compact would drop one cannot be told" | virsh could not list the VM's snapshots: libvirt is not reachable, or the domain is not defined | Fix what virsh's reason says (`virsh snapshot-list <vm>` shows it), then run `compact` again; nothing was done to that VM |
 | `virt-sparsify not found in the runtime` | `guestfs-tools` not installed in the active runtime | Install `guestfs-tools` with `dnf` (RHEL/Rocky) or `apt` (Debian/Ubuntu); or use `--method convert`; or switch to the docker runtime which already includes it |
 | `zstd not found in runtime` (during compress / decompress) | `zstd` missing on the host or in the runtime | Install zstd; the docker runtime image already includes it |
 | `could not read the backing chain of …, a disk of domain …` (every file kept) | The in-use scan cannot read that domain's disk: usually another user's VM, with its disk in a directory you may not read | Make the file readable, fix or undefine that domain, or set `use_sudo: true` ([The in-use scan](#the-in-use-scan)) |
