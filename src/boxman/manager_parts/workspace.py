@@ -100,24 +100,19 @@ class WorkspaceMixin:
         writes again, which is only named. Everything else it wrote was
         already spelled with ``..`` folded.
         """
-        config = self.config or {}
         as_written = getattr(self, '_workdirs_as_written', None) or {}
-        ws_path = (config.get('workspace') or {}).get('path')
+        ws_path = (self.config.get('workspace') or {}).get('path')
         groups: list[tuple[str, list[str], bool]] = []
-        for name, cluster in (config.get('clusters') or {}).items():
-            if not isinstance(cluster, dict):
-                continue
-            if self._is_compose_cluster(name):
-                groups.append((cluster.get('workdir'),
-                               ['docker-compose.yml', 'snapshots.json'], True))
-            else:
-                key = cluster.get('admin_key_name', 'id_ed25519_boxman')
-                groups.append((ws_path or cluster.get('workdir'),
-                               [key, f"{key}.pub",
-                                cluster.get('ssh_config', 'ssh_config')],
-                               True))
-                groups.append((cluster.get('workdir'),
-                               ['global_authorized_keys'], False))
+        for cluster in self._vm_clusters.values():
+            key = cluster.get('admin_key_name', 'id_ed25519_boxman')
+            groups.append((ws_path or cluster.get('workdir'),
+                           [key, f"{key}.pub",
+                            cluster.get('ssh_config', 'ssh_config')], True))
+            groups.append((cluster.get('workdir'),
+                           ['global_authorized_keys'], False))
+        for cluster in self._compose_clusters.values():
+            groups.append((cluster.get('workdir'),
+                           ['docker-compose.yml', 'snapshots.json'], True))
         found: list[tuple[str, str, str, bool]] = []
         for directory, names, copied in groups:
             for written in as_written.get(directory, []):
@@ -139,12 +134,10 @@ class WorkspaceMixin:
         took the workdir as written), so a teardown looks there for them as
         in a ``memory_snapshot_dir``, and ``snapshot prune`` scans it.
         """
-        config = self.config or {}
         as_written = getattr(self, '_workdirs_as_written', None) or {}
         found: list[str] = []
-        for name, cluster in (config.get('clusters') or {}).items():
-            if (not isinstance(cluster, dict) or self._is_compose_cluster(name)
-                    or (clusters is not None and name not in clusters)):
+        for name, cluster in self._vm_clusters.items():
+            if clusters is not None and name not in clusters:
                 continue
             directory = cluster.get('workdir')
             for written in as_written.get(directory, []):
