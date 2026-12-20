@@ -483,6 +483,37 @@ class TestListSnapshots:
         with patch.object(sm.virsh, "execute", return_value=_result(ok=False)):
             assert sm.list_snapshots("vm01") == []
 
+    def test_the_other_readers_still_see_a_failed_list_as_empty(
+            self, sm: SnapshotManager, fake_shell):
+        """Only the report's strict list tells a failed list from an empty
+        one; ``snapshot log``, the collapse and delete's tree and
+        ``storage compress-snapshots`` read it as before."""
+        fake_shell.on("virsh", "snapshot-list", code=1)
+        assert sm._snapshot_graph("vm01") == {}
+        assert sm._get_snapshot_overlay_files("vm01") == {}
+        assert sm._snapshot_tree("vm01") == {}
+        assert sm.list_snapshots("vm01") == []
+
+    def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
+            self, sm: SnapshotManager, fake_shell):
+        fake_shell.on("virsh", "snapshot-list", raises=OSError("virsh: not found"))
+        assert sm.list_snapshots("vm01") == []
+        assert sm.list_snapshots("vm01", strict=True) is None
+
+    def test_only_the_strict_list_carries_what_it_could_not_read(
+            self, sm: SnapshotManager, fake_shell):
+        fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n")
+        fake_shell.on("virsh", "snapshot-dumpxml", code=1, stderr="error: denied\n",
+                      when=lambda call: call.argv[-1] == "s1")
+        fake_shell.on("virsh", "snapshot-dumpxml",
+                      stdout="<domainsnapshot><name>s2</name><state>running</state>"
+                             "<description>s2 kept</description></domainsnapshot>",
+                      when=lambda call: call.argv[-1] == "s2")
+        kept = {"name": "s2", "description": "s2 kept", "disk_only": False}
+        assert sm.list_snapshots("vm01") == [kept]
+        assert sm.list_snapshots("vm01", strict=True) == [
+            {"name": "s1", "unreadable": True}, kept]
+
 
 class TestMemoryImages:
     """The memory file libvirt recorded for each snapshot that saved the

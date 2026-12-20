@@ -185,6 +185,62 @@ def test_snapshot_list_names_a_snapshot_it_could_not_read(cli, fake_shell, reada
         assert out.count("Snapshot: s2 - Description: s2 kept") == 1
 
 
+def test_a_list_virsh_refused_is_an_error_not_an_empty_one(cli, fake_shell):
+    run, _quiet = cli
+    fake_shell.on("virsh", "snapshot-list", code=1,
+                  stderr=f"error: failed to get domain '{VM}'\n")
+    out = run("snapshot", "list", expected_exit=2)
+    assert "(no snapshots)" not in out
+    assert out.count(f"could not list the snapshots of vm {VM}: "
+                     f"error: failed to get domain '{VM}'") == 1
+
+
+def test_a_list_virsh_could_not_run_is_an_error_not_an_empty_one(cli, fake_shell):
+    run, _quiet = cli
+    fake_shell.on("virsh", "snapshot-list", raises=OSError("virsh: not found"))
+    out = run("snapshot", "list", expected_exit=2)
+    assert "(no snapshots)" not in out
+    assert out.count(f"error listing snapshots for vm {VM}: virsh: not found") == 1
+
+
+def test_a_failed_list_that_says_nothing_still_names_the_command(cli, fake_shell):
+    run, _quiet = cli
+    fake_shell.on("virsh", "snapshot-list", code=1)
+    out = run("snapshot", "list", expected_exit=2)
+    assert out.count(
+        f"could not list the snapshots of vm {VM}: virsh snapshot-list failed") == 1
+
+
+OTHER = VM.replace("node01", "node02")
+MIXED_PROJECT = (
+    "version: '2.0'\nproject: demo\nprovider:\n  libvirt:\n    use_sudo: false\n"
+    "clusters:\n  c1:\n    workdir: {workdir}\n    vms:\n      node01: {{}}\n"
+    "      node02: {{}}\n  web:\n    provider: docker-compose\n"
+    "    workdir: {workdir}/web\n    boxes:\n      app:\n        image: debian:12\n")
+
+
+def test_every_vm_and_cluster_is_listed_before_it_fails(cli, tmp_path, fake_shell):
+    """node01's list fails: node02 and the docker-compose cluster after it
+    are still listed, and only then does the command fail."""
+    run, quiet = cli
+    (tmp_path / "conf.yml").write_text(MIXED_PROJECT.format(workdir=tmp_path))
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "snapshots.json").write_text(
+        '{"c1": {"created": "2026-01-01", "description": "web kept"}}')
+    fake_shell.on("virsh", "snapshot-list", code=1, stderr="error: boom\n",
+                  when=lambda call: VM in call.argv)
+    fake_shell.on("virsh", "snapshot-list", stdout="s1\n",
+                  when=lambda call: OTHER in call.argv)
+    fake_shell.on("virsh", "snapshot-dumpxml", stdout=DUMP.format("s1"))
+    out = run("snapshot", "list", expected_exit=2)
+    end = out.index(f"could not list the snapshots of {VM} (see the errors above)")
+    assert -1 < out.find(f"could not list the snapshots of vm {VM}: error: boom") < end
+    if not quiet:
+        assert -1 < out.find("Snapshot: s1 - Description: s1 kept") < end
+        assert -1 < out.find("cluster: web (docker-compose)") < end
+        assert -1 < out.find("c1  created=2026-01-01  web kept") < end
+
+
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])
 def test_compose_snapshot_list_prints_its_report(cli, monkeypatch, empty):
     run, quiet = cli
