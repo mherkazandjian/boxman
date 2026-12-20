@@ -2476,10 +2476,13 @@ class TestListSnapshotsDetailed:
                           return_value=_result(stdout="\n")):
             assert sm.list_snapshots_detailed("vm01") == []
 
-    def test_failure_returns_empty_list(self, sm: SnapshotManager):
+    def test_a_list_virsh_could_not_give_is_an_error(self, sm: SnapshotManager):
+        """Not an empty list: ``snapshot log`` would say a VM has none."""
         with patch.object(sm.virsh, "execute",
                           return_value=_result(ok=False, stderr="boom")):
-            assert sm.list_snapshots_detailed("vm01") == []
+            with pytest.raises(SnapshotError,
+                               match="^could not list the snapshots of vm vm01: boom$"):
+                sm.list_snapshots_detailed("vm01")
 
     def test_orders_by_chain_oldest_first_with_depth(self, sm: SnapshotManager):
         # Listed by virsh out of order → topo sort restores chain.

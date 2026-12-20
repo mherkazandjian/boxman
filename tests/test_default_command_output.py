@@ -1,6 +1,7 @@
 """Requested reports reach the CLI at default verbosity, without duplication."""
 
 import io
+import json
 import logging
 import os
 import sys
@@ -38,7 +39,8 @@ def cli(request, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(log, "handlers", [handler])
     previous_level = log.level
 
-    def run(*args, expected_exit=0):
+    def run(*args, expected_exit=0, stderr=False):
+        """stdout; with *stderr*, ``(stdout, stderr)``, else stderr is empty."""
         handler.stream = sys.stdout
         monkeypatch.setattr(sys, "argv", [
             "boxman", "--conf", str(conf), "--boxman-conf", str(app_conf),
@@ -50,6 +52,8 @@ def cli(request, tmp_path, monkeypatch, capsys):
         else:
             app.main()
         out, err = capsys.readouterr()
+        if stderr:
+            return out, err
         assert not err
         return out
 
@@ -303,6 +307,66 @@ def test_every_vm_and_cluster_is_listed_before_it_fails(cli, tmp_path, fake_shel
         assert -1 < out.find("Snapshot: s1 - Description: s1 kept") < end
         assert -1 < out.find("cluster: web (docker-compose)") < end
         assert -1 < out.find("c1  created=2026-01-01  web kept") < end
+
+
+def _node01_unread(tmp_path, fake_shell, stderr="error: boom\n"):
+    """MIXED_PROJECT, node01's list refused with *stderr*, node02's s1 read."""
+    (tmp_path / "conf.yml").write_text(MIXED_PROJECT.format(workdir=tmp_path))
+    fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr,
+                  when=lambda call: VM in call.argv)
+    fake_shell.on("virsh", "snapshot-list", stdout="s1\n",
+                  when=lambda call: OTHER in call.argv)
+    fake_shell.on("virsh", "snapshot-dumpxml", stdout=DUMP.format("s1"))
+    fake_shell.on("virsh", "snapshot-current", stdout="s1\n")
+
+
+LOG_ROW = '* s1  ?  "s1 kept"  [c1_node02]  ← current\n'
+
+
+def test_snapshot_log_prints_what_it_read_then_fails(cli, tmp_path, fake_shell):
+    """node01's list fails: node02's row is printed all the same, and the
+    command ends in one line naming node01 and what virsh said, exit 2.
+    Printed, and logged at error: -q keeps both."""
+    run, _quiet = cli
+    _node01_unread(tmp_path, fake_shell)
+    out = run("snapshot", "log", expected_exit=2)
+    assert out == LOG_ROW + f"could not list the snapshots of vm {VM}: error: boom\n"
+
+
+def test_snapshot_log_json_is_what_it_read_its_error_on_stderr(cli, tmp_path, fake_shell):
+    run, _quiet = cli
+    _node01_unread(tmp_path, fake_shell)
+    out, err = run("snapshot", "log", "--json", expected_exit=2, stderr=True)
+    assert [(row["name"], row["vms"], row["current_for"]) for row in json.loads(out)] == [
+        ("s1", ["c1_node02"], ["c1_node02"])]
+    assert err == f"could not list the snapshots of vm {VM}: error: boom\n"
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_snapshot_log_that_read_nothing_says_no_snapshots_nowhere(cli, fake_shell, as_json):
+    """No list read: the text says nothing in place of the rows, as it read
+    no list to find nothing in; the JSON is the rows read, none."""
+    run, _quiet = cli
+    fake_shell.on("virsh", "snapshot-list", code=1,
+                  stderr=f"error: failed to get domain '{VM}'\n")
+    out, err = run("snapshot", "log", *(["--json"] if as_json else []),
+                   expected_exit=2, stderr=True)
+    error = f"could not list the snapshots of vm {VM}: error: failed to get domain '{VM}'\n"
+    assert (out, err) == (("[]\n", error) if as_json else (error, ""))
+
+
+def test_snapshot_log_names_each_vm_it_could_not_read_in_one_line(cli, tmp_path, fake_shell):
+    """virsh's reason in two lines, and none at all: one line still."""
+    run, _quiet = cli
+    _node01_unread(tmp_path, fake_shell, stderr=(
+        "error: failed to connect to the hypervisor\n"
+        "error: Failed to connect socket to '/run/libvirt/virtqemud-sock'\n"))
+    fake_shell.on("virsh", "snapshot-list", code=1, when=lambda call: OTHER in call.argv)
+    out = run("snapshot", "log", expected_exit=2)
+    assert out == (
+        f"could not list the snapshots of vm {VM}: error: failed to connect to the "
+        "hypervisor error: Failed to connect socket to '/run/libvirt/virtqemud-sock'; "
+        f"could not list the snapshots of vm {OTHER}: virsh snapshot-list failed\n")
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])

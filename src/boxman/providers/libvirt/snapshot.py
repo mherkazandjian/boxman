@@ -2220,8 +2220,17 @@ class SnapshotManager:
         (:meth:`_holds_no_memory`). Calls ``snapshot-list`` once, then
         ``snapshot-dumpxml`` once per snapshot — everything else is parsed
         out of the XML via :meth:`_parse_snapshot_xml`.
+
+        Raises:
+            SnapshotError: ``snapshot-list`` failed, naming the VM and what
+                virsh said: a list that could not be read is not an empty
+                one.
         """
-        parsed = self._snapshot_graph(vm_name)
+        why: list[str] = []
+        parsed = self._read_snapshot_graph(vm_name, why)
+        if parsed is None:
+            raise SnapshotError(
+                f"could not list the snapshots of vm {vm_name}: {why[0]}")
         if not parsed:
             return []
         names = list(parsed)

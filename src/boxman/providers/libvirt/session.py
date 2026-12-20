@@ -3127,6 +3127,10 @@ class LibVirtSession(SessionConfigMixin):
         Return data for ``boxman snapshot log`` aggregation:
         ``{'chain': [...detailed snapshot dicts in chain order...],
             'current': name | None}``.
+
+        Raises:
+            SnapshotError: the VM's snapshot list could not be read
+                (:meth:`SnapshotManager.list_snapshots_detailed`).
         """
         snapshot_mgr = SnapshotManager(self.provider_config)
         return {

@@ -574,7 +574,9 @@ its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
 says it found nothing in a list it could not read: that is an error naming
 the cause, and the verb exits 2 once the rest is listed (`snapshot list`
 reads through `list_snapshots(strict=True)` and docker-compose's strict
-record read).
+record read). `snapshot log` reads through `list_snapshots_detailed()`,
+which raises `SnapshotError`; its logger is silent, so the one line it ends
+with names each VM it could not read and what virsh said.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:

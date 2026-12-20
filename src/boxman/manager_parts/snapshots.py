@@ -109,6 +109,16 @@ def _search_through(path: str, identities: set[tuple[int, int]],
     return changed
 
 
+def _lists_not_read(reasons: list[str]) -> SnapshotError:
+    """
+    The error a snapshot report ends with, once it has printed what it
+    could read: each of *reasons* (a VM and what virsh said), all on one
+    line, as virsh's own can take several.
+    """
+    return SnapshotError("; ".join(" ".join(reason.split())
+                                   for reason in reasons))
+
+
 class SnapshotsMixin:
 
     ### snapshot directories ####
@@ -439,24 +449,49 @@ class SnapshotsMixin:
         ``--reverse`` flips it. ``--no-graph`` suppresses the leftmost
         ``*``/``|`` column; ``--json`` emits machine-readable output
         matching the shape of ``boxman ps --json``.
+
+        A VM whose snapshot list cannot be read has no row, and the rest
+        are printed all the same; then the command fails, in one line
+        naming each such VM and what virsh said. Under ``--json`` that line
+        is on stderr and the document, of what could be read, on stdout.
+
+        Raises:
+            SnapshotError: a VM's snapshot list could not be read.
+        """
+        # 1. Per-VM data.
+        per_vm: dict[str, dict] = {}
+        unread: list[str] = []
+        for full_vm_name, cluster_name, _vm_name, _workdir in (
+                self._select_vm_targets(cli_args)):
+            session = self.session_for_cluster(cluster_name)
+            try:
+                per_vm[full_vm_name] = session.snapshot_log_data(full_vm_name)
+            except SnapshotError as exc:
+                # in the error the command ends with: the logger is silent
+                # for this verb (app.py), so a logged one reaches no one
+                unread.append(str(exc))
+        self._print_snapshot_log(per_vm, cli_args, read_all=not unread)
+        if unread:
+            raise _lists_not_read(unread)
+
+    def _print_snapshot_log(self, per_vm: dict[str, dict], cli_args,
+                            read_all: bool) -> None:
+        """
+        Print :meth:`snapshot_log`'s rows, of the VMs in *per_vm*. With no
+        row, the JSON is ``[]``, and the text ``(no snapshots)`` only when
+        *read_all* -- every selected VM's list was read: it is never said
+        of a list that could not be read.
         """
         from boxman.utils.snapshot_graph import render_graph
 
         prj_name = f'bprj__{self.config["project"]}__bprj'
         prj_prefix = f'{prj_name}_'
 
-        # 1. Per-VM data.
-        per_vm: dict[str, dict] = {}
-        for full_vm_name, cluster_name, _vm_name, _workdir in (
-                self._select_vm_targets(cli_args)):
-            data = self.session_for_cluster(cluster_name).snapshot_log_data(full_vm_name)
-            per_vm[full_vm_name] = data
-
         if not any(d.get('chain') for d in per_vm.values()):
             if getattr(cli_args, 'as_json', False):
                 # the list of rows below, with no row in it: still JSON
                 print(json.dumps([], indent=2))
-            else:
+            elif read_all:
                 # printed, as the rows are: the logger is silent for this
                 # verb (app.py), so a logged line never reached anyone. The
                 # words of snapshot list's, in place of the rows

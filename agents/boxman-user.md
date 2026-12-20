@@ -1516,6 +1516,8 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
   the rest is still listed, then the command exits 2. `snapshot log [-n N]
   [--reverse] [--json] [--no-graph]` is a git-log-style aggregated view with
   an ASCII graph and a `← current` marker. Prefer `log` for a human overview.
+  A VM whose list cannot be read has no row in it: the other VMs' rows are
+  printed, then one line names each such VM and what virsh said, exit 2.
 - `snapshot delete --name N` deletes a named snapshot.
 - `snapshot collapse --to N [--no-shutdown] [--dry-run] [-y]` merges every
   snapshot between `N` and the live disk head into the head to reclaim space;
@@ -1885,7 +1887,8 @@ Upgrade boxman so `passlib` is present, and recreate the template.
   with no snapshot prints `[]`, and the text `snapshot log` prints
   `(no snapshots)`, as `snapshot list` does for a VM with none); its log
   lines, warnings and errors go to stderr, so read
-  the exit code for failure.
+  the exit code for failure. `snapshot log --json` with a VM whose list
+  cannot be read prints the rows of the rest, and exits 2.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.
