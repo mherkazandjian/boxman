@@ -196,6 +196,18 @@ def test_snapshot_list_names_each_vm_as_the_conf_does(cli, request, monkeypatch)
     assert out.count(f"list the snapshots for the vm: {VM}") == (1 if verbose else 0)
 
 
+def test_both_snapshot_reports_say_none_alike(cli, fake_shell):
+    """One wording for a list read with nothing in it: ``(no snapshots)``,
+    where the report's rows would be, in snapshot list (under each VM) and
+    in snapshot log (printed, as its rows are, so -q keeps it)."""
+    run, quiet = cli
+    fake_shell.on("virsh", "snapshot-list")
+    fake_shell.on("virsh", "snapshot-current", code=1,
+                  stderr="error: domain has no current snapshot\n")
+    _visible(run("snapshot", "list"), quiet, "vm: node01 (cluster c1)\n", "  (no snapshots)\n")
+    assert run("snapshot", "log") == "(no snapshots)\n"
+
+
 def test_snapshot_list_never_reports_an_unread_list_as_empty(cli, monkeypatch):
     run, _quiet = cli
 

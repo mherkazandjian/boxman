@@ -458,8 +458,9 @@ class SnapshotsMixin:
                 print(json.dumps([], indent=2))
             else:
                 # printed, as the rows are: the logger is silent for this
-                # verb (app.py), so a logged line never reached anyone
-                print("no snapshots found")
+                # verb (app.py), so a logged line never reached anyone. The
+                # words of snapshot list's, in place of the rows
+                print("(no snapshots)")
             return
 
         # 2. Aggregate by snapshot name.

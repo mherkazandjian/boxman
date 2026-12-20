@@ -1877,8 +1877,9 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 - `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
   (`list`, `ps`, `conf`, `snapshot log`) prints only the JSON document on
   stdout, an empty one when there is nothing to show (`snapshot log --json`
-  with no snapshot prints `[]`, and the text `snapshot log` prints `no
-  snapshots found`); its log lines, warnings and errors go to stderr, so read
+  with no snapshot prints `[]`, and the text `snapshot log` prints
+  `(no snapshots)`, as `snapshot list` does for a VM with none); its log
+  lines, warnings and errors go to stderr, so read
   the exit code for failure.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
