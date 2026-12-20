@@ -216,12 +216,17 @@ class WorkspaceMixin:
                 if staged is not None:
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(staged)
+            # a link (a key pointing at the user's own) becomes key
+            # material of its own here, perhaps on another filesystem: said
+            linked = (f". It was a link to {os.path.realpath(old)}: the copy "
+                      f"is a file of its own, holding what that holds"
+                      if os.path.islink(old) else "")
             self.logger.warning(
                 f"copied {old} ({_as_opened(old)}) to {new}: an earlier "
                 f"boxman wrote it where the kernel resolves the workdir as "
                 f"written, and boxman now uses {directory} (.. folded as "
                 f"written, #294). The original stays, and is named when the "
-                f"project is torn down")
+                f"project is torn down{linked}")
 
     def _name_files_left_by_split(self) -> list[str]:
         """

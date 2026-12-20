@@ -761,3 +761,27 @@ def test_a_copy_another_boxman_published_meanwhile_is_no_failure(
     # the two it did copy
     assert [m.split(" (")[0] for m in _copied(captured_logs)] == [
         f"copied {project.ws}/{name}" for name in SSH[1:]]
+
+
+def test_a_key_that_was_a_link_is_said_to_be_one(split_project, tmp_path,
+                                                 captured_logs):
+    """Review finding 6: a key that is a link to the user's own key is
+    copied through the link (a new key would lock the VMs out), and the
+    notice says that the copy is key material of its own now."""
+    project = split_project
+    real_key = _file(tmp_path / "keys" / "personal", b"the trusted key")
+    old = project.kernel / "id_ed25519_boxman"
+    old.unlink()
+    old.symlink_to(real_key)
+
+    assert project.cli("run", "--cmd", "true") == 0
+
+    copy = project.lexical / "id_ed25519_boxman"
+    assert not copy.is_symlink() and copy.read_bytes() == b"the trusted key"
+    [notice] = [m for m in _copied(captured_logs)
+                if m.startswith(f"copied {project.ws}/id_ed25519_boxman ")]
+    assert notice.endswith(
+        f"project is torn down. It was a link to {real_key}: the copy is a "
+        f"file of its own, holding what that holds")
+    assert all("It was a link" not in m for m in _copied(captured_logs)
+               if m != notice)
