@@ -31,10 +31,13 @@ import pytest
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import workspace as workspace_module
 from boxman.providers.libvirt import disk_cleanup
+from boxman.scripts import app
 from boxman.utils.env_loader import workspace_file_path
 from conftest import _run_cli, make_bare_manager
 from test_cluster_sessions import VM as PAIRS_VM
 from test_cluster_sessions import Libvirt, _in_process
+from test_snapshot_prune_cli import VM as DEMO_VM
+from test_snapshot_prune_cli import _rows, _Session
 from test_vm_teardown_storage import VM, _file, _inventory, _record, _Teardown
 from test_workspace_user_files import CONF_VARS, Host, Project
 
@@ -899,3 +902,42 @@ class TestABootDiskKeptOutsideTheWorkdir:
         assert not [m for m in _logged(captured_logs) if str(boot) in m]
         # with nothing kept, the inventory has done its job
         assert not saved.exists()
+
+
+def test_snapshot_prune_scans_the_old_workdir_too(tmp_path, monkeypatch,
+                                                  capsys):
+    """Review finding 4: a memory image an earlier boxman wrote to the
+    workdir as the kernel resolves it, whose snapshot is gone, is where
+    snapshot delete sends the user to prune. prune scanned only the folded
+    workdir, so no verb removed it. Through main(), with the prune tests'
+    session double for libvirt."""
+    written, lexical, kernel = _split(tmp_path)
+    (lexical / "c1").mkdir(parents=True)
+    orphan = _file(kernel / "c1" / f"{DEMO_VM}_snapshot_gone.raw", b"ram")
+    conf = tmp_path / "conf.yml"
+    conf.write_text(f"project: demo\nworkspace:\n  path: {written}\n"
+                    f"clusters:\n  c1:\n    vms:\n      vm01: {{}}\n")
+    (tmp_path / "boxman.yml").write_text("runtime: local\n")
+    session = _Session()
+
+    def sessions(manager, _boxman_config, _providers):
+        manager._sessions = {"libvirt": session}
+        manager._provider = session
+
+    monkeypatch.setattr(app, "_build_sessions", sessions)
+
+    assert _run_cli(["--conf", str(conf), "--boxman-conf",
+                     str(tmp_path / "boxman.yml"), "snapshot", "prune",
+                     "--dry-run", "--min-age", "0"]) == 0
+
+    out = capsys.readouterr().out
+    # under its spelling as written, which the kernel resolves to kernel/c1
+    old_dir = f"{written}/c1"
+    assert out.splitlines()[0].endswith(
+        f"2 directories: {lexical / 'c1'}, {old_dir}"), out
+    assert _rows(out)[f"{old_dir}/{orphan.name}"][0] == "removable", out
+
+    assert _run_cli(["--conf", str(conf), "--boxman-conf",
+                     str(tmp_path / "boxman.yml"), "snapshot", "prune",
+                     "-y", "--min-age", "0"]) == 0
+    assert not orphan.exists()

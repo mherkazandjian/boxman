@@ -89,8 +89,10 @@ class SnapshotPruneMixin:
         never removes a file beside an image, nor one such a record names.
 
         The directories, de-duplicated by identity, are each selected
-        cluster's workdir, its ``disk_snapshot_dir`` and
-        ``memory_snapshot_dir``, those set before -- a storage pool boxman
+        cluster's workdir (and where an earlier boxman resolved it through
+        a symlink and ``..``, which held its memory images: #294), its
+        ``disk_snapshot_dir`` and ``memory_snapshot_dir``, those set
+        before -- a storage pool boxman
         defined for its ``disk_snapshot_dir`` is still on one, or a snapshot
         records an overlay or a memory image there under the name a take
         gives it -- but never the image cache, the directory of a domain's
@@ -437,6 +439,11 @@ class SnapshotPruneMixin:
             found.append(ScopeDir(
                 self.cluster_memory_snapshot_dir(cluster_name),
                 f"the memory_snapshot_dir of cluster {cluster_name}"))
+            # where an earlier boxman wrote its memory images (#294)
+            for old in self._split_workdirs([cluster_name]):
+                found.append(ScopeDir(
+                    old, f"the workdir of cluster {cluster_name} as an "
+                         f"earlier boxman resolved it"))
         for vm in vms:
             snapshots = (references.snapshots.get(vm.name, {})
                          if references is not None else {})

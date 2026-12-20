@@ -130,19 +130,21 @@ class WorkspaceMixin:
                         found.append(entry)
         return found
 
-    def _split_workdirs(self) -> list[str]:
+    def _split_workdirs(self, clusters=None) -> list[str]:
         """
-        Each VM cluster's workdir as a boxman before #294's fix spelled it,
-        where the kernel resolves that to another directory than the one
-        boxman now uses: it wrote the memory images of snapshots there
-        (``cluster_memory_snapshot_dir`` took the workdir as written), so
-        a teardown looks there for them as in a ``memory_snapshot_dir``.
+        Each VM cluster's workdir (of *clusters*, by name, if given) as a
+        boxman before #294's fix spelled it, where the kernel resolves that
+        to another directory than the one boxman now uses: it wrote the
+        memory images of snapshots there (``cluster_memory_snapshot_dir``
+        took the workdir as written), so a teardown looks there for them as
+        in a ``memory_snapshot_dir``, and ``snapshot prune`` scans it.
         """
         config = self.config or {}
         as_written = getattr(self, '_workdirs_as_written', None) or {}
         found: list[str] = []
         for name, cluster in (config.get('clusters') or {}).items():
-            if not isinstance(cluster, dict) or self._is_compose_cluster(name):
+            if (not isinstance(cluster, dict) or self._is_compose_cluster(name)
+                    or (clusters is not None and name not in clusters)):
                 continue
             directory = cluster.get('workdir')
             for written in as_written.get(directory, []):
