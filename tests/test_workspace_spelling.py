@@ -785,3 +785,24 @@ def test_a_key_that_was_a_link_is_said_to_be_one(split_project, tmp_path,
         f"file of its own, holding what that holds")
     assert all("It was a link" not in m for m in _copied(captured_logs)
                if m != notice)
+
+
+def test_the_old_global_authorized_keys_is_named_at_teardown(
+        split_project, captured_logs):
+    """Review finding 8: an earlier boxman wrote it in the cluster's workdir
+    as written. It holds public keys only, and the next ssh setup writes it
+    again where boxman now looks, so it is not copied; the teardown names
+    it with the key pair and ssh_config, so "the originals are named" is
+    whole."""
+    project = split_project
+    old = _file(project.kernel / "c1" / "global_authorized_keys", b"ssh-ed25519 A")
+
+    assert project.cli("deprovision", "--cleanup") == 0
+
+    assert old.exists()
+    assert not (project.lexical / "c1" / "global_authorized_keys").exists()
+    left = [m for m in _logged(captured_logs) if m.startswith("left ")
+            and "where the kernel resolves the workdir" in m]
+    assert [m.split(" (")[0] for m in left] == [
+        *(f"left {project.ws}/{name}" for name in SSH),
+        f"left {project.ws}/c1/global_authorized_keys"]

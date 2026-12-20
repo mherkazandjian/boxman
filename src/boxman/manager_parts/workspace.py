@@ -83,37 +83,45 @@ class WorkspaceMixin:
                      os.path.join(written_ws, name))
         self._workdirs_as_written = as_written
 
-    def _split_files(self) -> list[tuple[str, str, str]]:
+    def _split_files(self) -> list[tuple[str, str, str, bool]]:
         """
-        ``(directory, name, old directory)`` for each file a boxman before
-        #294's fix wrote by a workdir's spelling as written, where the
-        kernel resolves it, when that is another directory than the one
-        boxman now uses: the SSH key pair and ``ssh_config`` of the VMs'
-        clusters, and a docker-compose cluster's ``docker-compose.yml`` and
-        ``snapshots.json``. Everything else it wrote was already spelled
-        with ``..`` folded.
+        ``(directory, name, old directory, copied)`` for each file a boxman
+        before #294's fix wrote by a workdir's spelling as written, where
+        the kernel resolves it, when that is another directory than the one
+        boxman now uses. *copied*: the SSH key pair and ``ssh_config`` of
+        the VMs' clusters, and a docker-compose cluster's
+        ``docker-compose.yml`` and ``snapshots.json``, which a project still
+        needs (:meth:`adopt_files_left_by_split`); not a VM cluster's
+        ``global_authorized_keys``, public keys that the next ssh setup
+        writes again, which is only named. Everything else it wrote was
+        already spelled with ``..`` folded.
         """
         config = self.config or {}
         as_written = getattr(self, '_workdirs_as_written', None) or {}
         ws_path = (config.get('workspace') or {}).get('path')
-        found: list[tuple[str, str, str]] = []
+        groups: list[tuple[str, list[str], bool]] = []
         for name, cluster in (config.get('clusters') or {}).items():
             if not isinstance(cluster, dict):
                 continue
             if self._is_compose_cluster(name):
-                directory = cluster.get('workdir')
-                names = ['docker-compose.yml', 'snapshots.json']
+                groups.append((cluster.get('workdir'),
+                               ['docker-compose.yml', 'snapshots.json'], True))
             else:
-                directory = ws_path or cluster.get('workdir')
                 key = cluster.get('admin_key_name', 'id_ed25519_boxman')
-                names = [key, f"{key}.pub",
-                         cluster.get('ssh_config', 'ssh_config')]
+                groups.append((ws_path or cluster.get('workdir'),
+                               [key, f"{key}.pub",
+                                cluster.get('ssh_config', 'ssh_config')],
+                               True))
+                groups.append((cluster.get('workdir'),
+                               ['global_authorized_keys'], False))
+        found: list[tuple[str, str, str, bool]] = []
+        for directory, names, copied in groups:
             for written in as_written.get(directory, []):
                 old_dir = os.path.expanduser(written)
                 if os.path.realpath(old_dir) == os.path.realpath(directory):
                     continue
                 for fname in names:
-                    entry = (directory, fname, old_dir)
+                    entry = (directory, fname, old_dir, copied)
                     if entry not in found:
                         found.append(entry)
         return found
@@ -168,9 +176,9 @@ class WorkspaceMixin:
             return bool(path) and os.path.isfile(
                 os.path.join(path, self.RUNTIME_SENTINEL_FILENAME))
 
-        for directory, name, old_dir in self._split_files():
+        for directory, name, old_dir, copied in self._split_files():
             new, old = os.path.join(directory, name), os.path.join(old_dir, name)
-            if not (made_here(directory) or made_here(ws_path)):
+            if not copied or not (made_here(directory) or made_here(ws_path)):
                 continue
             try:
                 os.lstat(new)
@@ -236,7 +244,7 @@ class WorkspaceMixin:
         another project's.
         """
         warnings = []
-        for directory, name, old_dir in self._split_files():
+        for directory, name, old_dir, _copied in self._split_files():
             old = os.path.join(old_dir, name)
             try:
                 os.lstat(old)
