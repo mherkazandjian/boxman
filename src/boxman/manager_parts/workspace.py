@@ -130,10 +130,16 @@ class WorkspaceMixin:
             # dict used to be the tell, until VM rows started carrying their own
             # host-key options, so the connection plugin is asked instead.
             # It is named by its ssh_config alias, which `boxman ssh` hands
-            # to `ssh -F ssh_config` (#247).
-            first_vm = next(
-                (ev.get('ansible_host', hk) for (_c, _n, hk, ev) in all_hosts
-                 if not ev.get('ansible_connection')), '')
+            # to `ssh -F ssh_config` (#247). A VM whose every adapter is on
+            # a mode: isolated network has no entry there, so the first VM
+            # the host can reach is taken; the first VM when none can be.
+            vms = [(c, n, ev.get('ansible_host', hk))
+                   for (c, n, hk, ev) in all_hosts
+                   if not ev.get('ansible_connection')]
+            reachable = [alias for (c, n, alias) in vms
+                         if not self._no_route_from_the_host(
+                             c, (clusters[c].get('vms') or {}).get(n))]
+            first_vm = next(iter(reachable or [alias for (_c, _n, alias) in vms]), '')
             inv_val = custom_inventory if custom_inventory else 'inventory'
             cfg_val = custom_ansible_config if custom_ansible_config else 'ansible.cfg'
             # who sources it in their own shell: from where (run and ssh

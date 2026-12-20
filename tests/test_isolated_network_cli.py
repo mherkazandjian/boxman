@@ -392,3 +392,27 @@ class TestAVmWithAnAdapterTheHostCanReach:
         assert lab.said(logging.ERROR)[-1].startswith(
             "provision finished, but ssh key not added to lab/gw: it is "
             "running but has no ip address")
+
+
+class TestTheVmABareBoxmanSshGoesTo:
+    """env.sh's GATEWAYHOST, which ``boxman ssh`` with no name connects to:
+    it was the project's first VM, tx, which has no ``ssh_config`` entry."""
+
+    @staticmethod
+    def _gatewayhost(lab) -> str:
+        env = (lab.ws / "env.sh").read_text()
+        return re.search(r"^export GATEWAYHOST=(.*)$", env, re.MULTILINE)[1]
+
+    def test_is_the_first_vm_the_host_can_reach(self, lab):
+        lab.write(more_networks=NAT_DHCP, gw=GW_VM)
+        lab.host.addresses[GW] = GW_ADDRESSES
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert self._gatewayhost(lab) == "lab_dev-gw"
+        assert "Host lab_dev-gw " in lab.ssh_config
+
+    def test_is_the_first_vm_when_the_host_can_reach_none(self, lab):
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert self._gatewayhost(lab) == "lab_dev-tx"
