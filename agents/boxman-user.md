@@ -1525,7 +1525,10 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
   branch; a collapse refuses while another branch is built on `N` (it would
   drop it unmerged): delete that branch first. Offline-only: it auto-shuts running VMs down unless
   `--no-shutdown`, which skips them instead. Without `-y` it asks first; any
-  answer but `y` prints `Aborted.` and changes nothing (exit 0).
+  answer but `y` prints `Aborted.` and changes nothing (exit 0). A VM whose
+  snapshot list virsh cannot give is refused, naming it and what virsh said,
+  exit 2; a list lost after the merge keeps every file the cleanup could not
+  check, each named in a warning, for `snapshot prune`.
 - `snapshot prune` removes what snapshots left behind that no snapshot
   records and no domain uses: overlays a restore put back (the warning "no
   snapshot of it records them any more" names them and points at prune), a

@@ -326,6 +326,13 @@ collapse to a later snapshot of the VM's own line (`collapse --to s3`,
 once s4 is taken after it). `--dry-run` says the same before anything
 is touched, and the refusal leaves a running VM running.
 
+What a collapse drops, and what it removes once the head is rebased, is
+decided from the VM's snapshot list. A list virsh cannot give is not one
+with no snapshots in it. Before the rebase, the collapse is refused,
+naming the VM and what virsh said (`--dry-run` too). After it, the
+cleanup keeps every file it would have removed, each named in a warning,
+for `boxman snapshot prune` to remove once nothing uses it.
+
 ### Usage
 
 ```bash

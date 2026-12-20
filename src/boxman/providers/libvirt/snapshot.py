@@ -4418,12 +4418,23 @@ class SnapshotManager:
     def _snapshot_tree(self, vm_name: str) -> dict[str, str | None] | None:
         """
         ``{snapshot: parent}`` for every snapshot of *vm_name*, None as the
-        parent of one built on none -- or None, said why, when a snapshot
-        cannot be read. A collapse or a delete decides from it what it
-        drops, and one left out of it could be built on one of those.
+        parent of one built on none -- or None, said why, when the list or
+        a snapshot cannot be read. A collapse or a delete decides from it
+        what it drops, and the cleanup after a collapse what it may remove
+        (:meth:`_settle_target`): one left out of it could be built on one
+        of those, or record one. A list virsh could not give is not one
+        with nothing in it: taken for that, the cleanup kept only the heads.
         """
+        why: list[str] = []
+        graph = self._read_snapshot_graph(vm_name, why)
+        if graph is None:
+            self.logger.error(
+                f"could not list the snapshots of vm {vm_name}: "
+                f"{' '.join(why[0].split())}; nothing shows what is built on "
+                f"them")
+            return None
         parents: dict[str, str | None] = {}
-        for name, info in self._snapshot_graph(vm_name).items():
+        for name, info in graph.items():
             try:
                 if info['xml'] is None:
                     raise ET.ParseError("its snapshot-dumpxml failed")

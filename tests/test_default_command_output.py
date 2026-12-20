@@ -15,7 +15,7 @@ from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.storage import StorageManager
 from boxman.scripts import app
-from test_libvirt_snapshot import _restoring, _RevertingLibvirt
+from test_libvirt_snapshot import _restoring, _result, _RevertingLibvirt
 
 pytestmark = pytest.mark.unit
 
@@ -553,12 +553,12 @@ def test_collapse_reports_nothing_to_collapse_without_dry_run(cli, tmp_path, mon
     assert set(vm.snapshots) == {"s1"}
 
 
-def _collapsing(tmp_path, monkeypatch, *snapshots):
+def _collapsing(tmp_path, monkeypatch, *snapshots, libvirt=_RevertingLibvirt):
     """A shut-off VM with *snapshots* taken in turn, the collapse routed
     through it: the VM and the patches to run it under."""
     snapshot_files = tmp_path / "snapshot-files"
     snapshot_files.mkdir()
-    vm = _RevertingLibvirt(snapshot_files, state="shut off")
+    vm = libvirt(snapshot_files, state="shut off")
     for name in snapshots:
         vm.take(name)
     sm = SnapshotManager({"use_sudo": False})
@@ -578,6 +578,66 @@ def test_collapse_reports_what_it_did(cli, tmp_path, monkeypatch):
         out = run("snapshot", "collapse", "--to", "s1", "-y")
     _visible(out, quiet, f"collapse ok: {vm.VM} — runs on 's1' now; every other snapshot kept")
     assert set(vm.snapshots) == {"s1"}
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["collapse", "dry-run"])
+def test_a_collapse_names_the_list_virsh_could_not_give(cli, monkeypatch, fake_shell,
+                                                        dry_run):
+    """Not "snapshot 's1' not in chain", as for a list with nothing in it:
+    the VM and what virsh said, then the refusal, exit 2; nothing else is
+    run."""
+    run, _quiet = cli
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _run_parallel)
+    fake_shell.on("virsh", "snapshot-info")
+    fake_shell.on("virsh", "snapshot-list", code=1, stderr="error: boom\n")
+    out = run("snapshot", "collapse", "--to", "s1", "--dry-run" if dry_run else "-y",
+              expected_exit=2)
+    assert out.count(f"could not list the snapshots of vm {VM}: error: boom; nothing "
+                     "shows what is built on them\n") == 1
+    assert "not in chain" not in out
+    assert [" ".join(call.argv[-3:]) for call in fake_shell.calls] == (
+        [f"snapshot-info {VM} s1"] if dry_run else []) + [f"snapshot-list {VM} --name"]
+
+
+class _ListLostAfterTheDrop(_RevertingLibvirt):
+    """libvirt that cannot be reached for a snapshot list once a collapse
+    has dropped a snapshot, and refuses every redefine, so the target still
+    records the overlay the collapse merged into the head."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.fail_redefine = "error: failed to connect to the hypervisor"
+
+    def __call__(self, *args, **kw):
+        if args[0] == "snapshot-list" and any(c[0] == "snapshot-delete" for c in self.calls):
+            self.calls.append(args)
+            return _result(ok=False, stderr="error: failed to connect to the hypervisor\n"
+                                            "error: no socket\n")
+        return super().__call__(*args, **kw)
+
+
+def test_a_collapse_removes_nothing_it_cannot_check_after_a_lost_list(
+        cli, tmp_path, monkeypatch):
+    """After the rebase, the cleanup asks the snapshots left what they still
+    record. A list virsh could not give was taken for none of them: only the
+    heads were kept, and s1's overlay, which its record still names, was
+    removed. Now it is kept, and named; the collapse itself is done."""
+    run, quiet = cli
+    vm, (execute, shell) = _collapsing(tmp_path, monkeypatch, "s1", "s2",
+                                       libvirt=_ListLostAfterTheDrop)
+    monkeypatch.setattr(LibVirtSession, "memory_images_recorded", vm.recorded)
+    monkeypatch.setattr(StorageManager, "is_running", lambda *a: False)
+    overlay, head = vm.snapshots["s1"]["disks"]["vda"], vm.live["vda"]
+    with execute, shell:
+        out = run("snapshot", "collapse", "--to", "s1", "-y")
+    assert os.path.isfile(overlay)
+    assert vm.snapshots["s1"]["disks"]["vda"] == overlay
+    assert out.count(f"could not list the snapshots of vm {vm.VM}: error: failed to "
+                     "connect to the hypervisor error: no socket; nothing shows what is "
+                     "built on them\n") == 1
+    assert out.count(f"not removing {overlay}, merged into {head}: ") == 1
+    assert out.count(f"collapse ok: {vm.VM} — runs on 's1' now; every other snapshot "
+                     "kept") == (0 if quiet else 1)
 
 
 @pytest.mark.parametrize("answer,said", [

@@ -485,13 +485,14 @@ class TestListSnapshots:
 
     def test_the_other_readers_still_see_a_failed_list_as_empty(
             self, sm: SnapshotManager, fake_shell):
-        """Only the report's strict list tells a failed list from an empty
-        one; ``snapshot log``, the collapse and delete's tree and
-        ``storage compress-snapshots`` read it as before."""
+        """The lenient graph, its overlay files and ``storage
+        compress-snapshots`` read a failed list as an empty one; what
+        tells the two apart is strict on purpose: the report's list, and
+        the tree a collapse or a delete decides from
+        (``TestSnapshotTree``)."""
         fake_shell.on("virsh", "snapshot-list", code=1)
         assert sm._snapshot_graph("vm01") == {}
         assert sm._get_snapshot_overlay_files("vm01") == {}
-        assert sm._snapshot_tree("vm01") == {}
         assert sm.list_snapshots("vm01") == []
 
     def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
@@ -2856,6 +2857,20 @@ class TestSnapshotTree:
              patch.object(sm.logger, "error") as error:
             assert sm._snapshot_tree("vm01") is None
         assert "snap2" in str(error.call_args.args[0])
+
+    @pytest.mark.parametrize("stderr,said", [
+        ("error: failed to connect\nerror: no socket\n",
+         "error: failed to connect error: no socket"),
+        ("", "virsh snapshot-list failed")], ids=["virsh-says-why", "virsh-says-nothing"])
+    def test_a_list_virsh_could_not_give_is_no_tree(self, sm, fake_shell, stderr, said):
+        """Not ``{}``, a VM with no snapshots: the cleanup after a collapse
+        took that for one with nothing left to record what it removed."""
+        fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr)
+        with patch.object(sm.logger, "error") as error:
+            assert sm._snapshot_tree("vm01") is None
+        error.assert_called_once_with(
+            f"could not list the snapshots of vm vm01: {said}; nothing shows "
+            f"what is built on them")
 
     TREE = {"s1": None, "s2": "s1", "s4": "s2", "s3": "s1", "s5": "s3"}
 
