@@ -159,20 +159,30 @@ def test_snapshot_list_never_reports_an_unread_list_as_empty(cli, monkeypatch):
     assert f"could not list the snapshots of {VM} (see the errors above)" in out
 
 
+DUMP = ("<domainsnapshot><name>{0}</name><state>running</state>"
+        "<description>{0} kept</description></domainsnapshot>")
+
+
 @pytest.mark.parametrize("readable", [True, False], ids=["some-read", "none-read"])
-def test_snapshot_list_names_a_snapshot_it_could_not_read(cli, monkeypatch, readable):
+@pytest.mark.parametrize("stderr,cause", [
+    ("error: Permission denied on s1\n", "error: Permission denied on s1"),
+    ("", "virsh snapshot-dumpxml failed"),
+], ids=["virsh-says-why", "virsh-says-nothing"])
+def test_snapshot_list_names_a_snapshot_it_could_not_read(cli, fake_shell, readable,
+                                                          stderr, cause):
     run, quiet = cli
-    graph = {"s1": {"xml": None}}
-    if readable:
-        graph["s2"] = {"xml": "<domainsnapshot/>", "description": "kept"}
-    monkeypatch.setattr(SnapshotManager, "_read_snapshot_graph", lambda *a, **k: graph)
+    fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n" if readable else "s1\n")
+    fake_shell.on("virsh", "snapshot-dumpxml", code=1, stderr=stderr,
+                  when=lambda call: call.argv[-1] == "s1")
+    fake_shell.on("virsh", "snapshot-dumpxml", stdout=DUMP.format("s2"),
+                  when=lambda call: call.argv[-1] == "s2")
     out = run("snapshot", "list", expected_exit=2)
-    assert out.count(f"could not read snapshot(s) s1 of vm {VM}; "
+    assert out.count(f"could not read snapshot s1 of vm {VM}: {cause}; "
                      "left out of the list") == 1
     assert "(no snapshots)" not in out
     assert "Snapshot: s1 " not in out
     if readable and not quiet:
-        assert out.count("Snapshot: s2 - Description: kept") == 1
+        assert out.count("Snapshot: s2 - Description: s2 kept") == 1
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])

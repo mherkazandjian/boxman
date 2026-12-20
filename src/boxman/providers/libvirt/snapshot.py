@@ -2183,6 +2183,7 @@ class SnapshotManager:
         :meth:`_snapshot_graph`, but ``None`` when ``snapshot-list`` itself
         fails, with its error appended to *why* when given -- so a report
         never says a VM has no snapshots when that was not established.
+        An entry whose dumpxml failed carries what virsh said as ``error``.
         """
         list_result = self.virsh.execute(
             "snapshot-list", vm_name, "--name", warn=True)
@@ -2203,6 +2204,9 @@ class SnapshotManager:
             info = (self._parse_snapshot_xml(xml_text)
                     if xml_text is not None else {})
             info['xml'] = xml_text
+            if xml_text is None:
+                info['error'] = ((xml_result.stderr or "").strip()
+                                 or "virsh snapshot-dumpxml failed")
             graph[name] = info
         return graph
 
@@ -2348,7 +2352,7 @@ class SnapshotManager:
             strict: For a report: ``None``, with an error naming the cause,
                 when the snapshot list cannot be read (otherwise that reads
                 as an empty list); and an error naming each snapshot whose
-                description cannot be read, which is then returned as
+                description cannot be read, and why, which is then returned as
                 ``{'name': ..., 'unreadable': True}`` rather than left out,
                 so an incomplete list is never taken for a complete one.
 
@@ -2366,12 +2370,11 @@ class SnapshotManager:
                         f"{why[0]}")
                     return None
                 graph = {}
-            unreadable = [name for name, info in graph.items()
-                          if info['xml'] is None]
-            if strict and unreadable:
-                self.logger.error(
-                    f"could not read snapshot(s) {', '.join(unreadable)} "
-                    f"of vm {vm_name}; left out of the list")
+            for name, info in graph.items() if strict else ():
+                if info['xml'] is None:
+                    self.logger.error(
+                        f"could not read snapshot {name} of vm {vm_name}: "
+                        f"{info['error']}; left out of the list")
             return [
                 {'name': name, 'description': info.get('description', ''),
                  'disk_only': self._holds_no_memory(info)}
