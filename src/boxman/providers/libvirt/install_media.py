@@ -37,7 +37,6 @@ a medium.
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -46,12 +45,10 @@ from typing import Any
 import invoke
 
 from boxman.exceptions import ProvisionError
+from boxman.images.media import media_path
 
 from .cdrom import CDROMManager
 from .virsh_parse import parse_domblklist
-
-#: the ``cdroms:`` key that marks an entry install-only
-INSTALL_ONLY_KEY = 'install_only'
 
 #: seconds ``virsh guestinfo`` may take. libvirt gives up on an agent that
 #: does not answer its guest-sync within seconds; this only bounds an agent
@@ -64,21 +61,6 @@ _GUESTINFO_LINE = re.compile(r'^\s*([\w.-]+)\s*:\s?(.*?)\s*$')
 
 #: a Windows drive root as the agent reports it (``C:\``)
 _DRIVE_ROOT = re.compile(r'[A-Za-z]:\\?')
-
-
-def is_install_only(entry: Any) -> bool:
-    """Whether a ``cdroms:`` entry is marked ``install_only: true``.
-
-    Only the literal ``true``: anything else is refused by the config
-    validation before it gets here, and a bare-string entry has nowhere to
-    carry the key.
-    """
-    return isinstance(entry, dict) and entry.get(INSTALL_ONLY_KEY) is True
-
-
-def media_path(source: str) -> str:
-    """A medium's path the way the differ compares them."""
-    return os.path.abspath(os.path.expanduser(source))
 
 
 def parse_guestinfo(output: str) -> dict[str, str]:

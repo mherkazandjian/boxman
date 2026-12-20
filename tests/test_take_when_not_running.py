@@ -40,6 +40,7 @@ from boxman.exceptions import SnapshotError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -464,7 +465,7 @@ def _manager(tmp_path: Path, saved: dict) -> BoxmanManager:
                                    "vms": {"node01": {}, "node02": {}}}},
     }
     (tmp_path / "c1").mkdir()
-    mgr.provider = MagicMock()
+    mgr.provider = session_double()
     mgr.provider.has_managed_save.side_effect = (
         lambda vm: saved.get(vm.rsplit("_", 1)[-1], False))
     mgr.provider.snapshot_take.return_value = True
@@ -596,7 +597,7 @@ class TestListAndLogMarkIt:
         mgr = BoxmanManager.__new__(BoxmanManager)
         mgr.config = {"project": "demo", "clusters": {"c": {
             "workdir": "/tmp/ws", "vms": {"node01": {}, "node02": {}}}}}
-        mgr.provider = MagicMock()
+        mgr.provider = session_double()
         mgr.provider.snapshot_log_data.side_effect = lambda vm: {
             "chain": [{"name": "s1", "description": "d", "parent": None,
                        "depth": 0, "creation_time": "2026-11-02 13:00:00",

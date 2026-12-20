@@ -78,13 +78,6 @@ class ComposeRunner:
                 "install it or upgrade Docker."
             )
 
-    def available(self) -> bool:
-        """Whether ``docker`` and the Compose v2 plugin can be invoked."""
-        if shutil.which("docker") is None:
-            return False
-        return run(f"{self._sudo}docker compose version",
-                   hide=True, warn=True).ok
-
     def validate(self, compose_file: str):
         """``docker compose -f <file> config --quiet`` — resolve and check.
 
@@ -169,10 +162,6 @@ class ComposeRunner:
         """``docker compose start`` — start previously-stopped containers."""
         return run(f"{self._base()} start", warn=True)
 
-    def ps(self):
-        """``docker compose ps`` (captured)."""
-        return run(f"{self._base()} ps", hide=True, warn=True)
-
     def ps_json(self):
         """``docker compose ps --format json --all`` (captured).
 
@@ -232,18 +221,20 @@ class ComposeRunner:
     def _svc(services: list[str] | None) -> str:
         return "".join(f" {shlex.quote(s)}" for s in (services or []))
 
-    def _base_argv(self) -> list[str]:
+    def _base_argv(self, compose_file: str | None = None) -> list[str]:
         """The ``docker compose -p <project> …`` prefix as an argv list (for
-        commands run with ``shell=False``)."""
+        commands run with ``shell=False``), optionally against a *different*
+        file (see :meth:`_base_for`, which is this, quoted for a shell)."""
+        compose_file = compose_file or self.compose_file
         argv = (["sudo"] if self._sudo else []) + [
             "env", "COMPOSE_PROJECT_NAME=", "docker", "compose"]
-        if not self.compose_file:
+        if not compose_file:
             # label-only: no file is wanted, and a `.env` COMPOSE_FILE would
             # supply one anyway. `-f` beats `.env`, but here there is no `-f`.
             argv += ["--env-file", os.devnull]
         argv += ["-p", self.project]
-        if self.compose_file:
-            argv += ["-f", self.compose_file]
+        if compose_file:
+            argv += ["-f", compose_file]
         if self.workdir:
             argv += ["--project-directory", self.workdir]
         return argv
@@ -266,18 +257,7 @@ class ComposeRunner:
         resolves containers/networks from ``com.docker.compose.project``),
         so containers can be removed even after the workdir/file is gone.
         """
-        compose_file = compose_file or self.compose_file
-        parts = [f"{self._sudo}env COMPOSE_PROJECT_NAME= docker compose"]
-        if not compose_file:
-            # label-only: a `.env` COMPOSE_FILE would supply a file we did
-            # not ask for, and there is no `-f` here to beat it.
-            parts.append(f"--env-file {os.devnull}")
-        parts.append(f"-p {shlex.quote(self.project)}")
-        if compose_file:
-            parts.append(f"-f {shlex.quote(compose_file)}")
-        if self.workdir:
-            parts.append(f"--project-directory {shlex.quote(self.workdir)}")
-        return " ".join(parts)
+        return shlex.join(self._base_argv(compose_file))
 
     def _base(self) -> str:
         return self._base_for()

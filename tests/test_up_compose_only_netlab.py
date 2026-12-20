@@ -16,26 +16,27 @@ from unittest.mock import MagicMock
 import pytest
 
 from boxman.manager import BoxmanManager
+from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
 
 
 def _compose_only_manager(registered: bool = True) -> BoxmanManager:
     """A manager whose project is compose-only, optionally already known."""
-    mgr = BoxmanManager.__new__(BoxmanManager)
     # a real compose-only project, so ``_compose_clusters`` derives the way
     # it does in production rather than being patched into existence
-    mgr.config = {
+    mgr = make_bare_manager({
         'project': 'lab-project',
         'version': '2.0',
         'clusters': {
             'containers': {
                 'provider': 'docker-compose',
+                # a cluster with no workdir is refused before up does anything
+                'workdir': '/nonexistent/lab-project/containers',
                 'boxes': {'node1': {'image': 'debian:12'}},
             },
         },
-    }
-    mgr.logger = MagicMock()
+    })
 
     # compose-only: no libvirt VMs anywhere
     mgr._get_project_vm_names = MagicMock(return_value=[])

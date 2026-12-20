@@ -63,7 +63,8 @@ are both **outside** boxman:
 
 - libvirt/KVM working (`virsh -c qemu:///system list`), and `sudo` for
   `qemu:///system` (the box uses `use_sudo: true`).
-- `wget` or `curl` on `PATH` (boxman uses them to fetch the ISO).
+- `curl` on `PATH` to fetch the ISO; without it, boxman falls back to
+  Python's urllib, which works but shows no progress bar.
 - **~1.65 GB** of network + disk for the ISO, plus 20 GB for the VM disk.
 - The **local** runtime — ISO boot is rejected under docker-compose, because
   the cached ISO is not visible inside the libvirt container.

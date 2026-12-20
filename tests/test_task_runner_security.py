@@ -12,11 +12,12 @@ VM / host names.
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 
+from boxman.exceptions import ConfigError
 from boxman.task_runner import SAFE_NAME_RE, TaskRunner, _validate_safe_name
+from fakes.shell import FakeShell
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -107,16 +108,16 @@ class TestSshToHostGuard:
         return runner
 
     def test_malicious_vm_name_raises_before_subprocess(self):
+        # a ConfigError, which main() reports in one line (exit 2)
         runner = self._runner()
-        with patch("boxman.task_runner.subprocess.run") as fake_run:
-            with pytest.raises(ValueError, match="unsafe"):
+        with FakeShell() as shell:
+            with pytest.raises(ConfigError, match="unsafe"):
                 runner.ssh_to_host("vm01; rm -rf /")
         # The shell was never invoked
-        fake_run.assert_not_called()
+        assert shell.calls == []
 
     def test_valid_vm_name_allows_subprocess_run(self):
         runner = self._runner()
-        with patch("boxman.task_runner.subprocess.run") as fake_run:
-            fake_run.return_value.returncode = 0
+        with shell_answering("ssh") as shell:
             assert runner.ssh_to_host("vm01") == 0
-        fake_run.assert_called_once()
+        assert len(shell.calls) == 1

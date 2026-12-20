@@ -451,7 +451,8 @@ boxman ps -p
 # 0   cluster_1  node01  running  3         bprj__myproject__bprj_cluster_1_node01
 # 1   cluster_1  node02  running  4         bprj__myproject__bprj_cluster_1_node02
 
-# Output as JSON (combine with -p for full provider info)
+# Output as JSON (combine with -p for full provider info). Every --json mode
+# (ps, list, conf) prints only the JSON on stdout; log lines go to stderr
 boxman ps --json
 boxman ps -p --json
 
@@ -542,12 +543,15 @@ The right ops, in order, for the snapshot lifecycle and disk hygiene:
     (`qemu-img rebase` is offline-only) and restarts it after. Refused
     while a snapshot on another branch (after a restore and a take) is
     built on `<stable-snap>`.
-- **After restores, deletes and collapses** (read-only):
-  - `boxman snapshot prune --dry-run` — lists the files snapshots left
-    behind that no snapshot records and no domain uses (overlays a restore
-    put back, memory images, an interrupted restore's `.preserve`
-    backups), each removable, kept with the reason, or unknown, and what
-    removing them would reclaim. This version only lists.
+- **After restores, deletes and collapses**:
+  - `boxman snapshot prune` — removes the files snapshots left behind that
+    no snapshot records and no domain uses (overlays a restore put back,
+    memory images, an interrupted restore's spare `.preserve` backups, the
+    overlays of CD-ROM images restores left for later), after a prompt
+    that lists them (`-y` skips it; `--dry-run` only lists). Each file is
+    removable, kept with the reason, or unknown; only removable ones go,
+    each only while it is still the file listed. `PATH ...` removes just
+    those, all or nothing.
 
 The "promote stable, drop pre-stable" pattern: take `pre-step-N` and
 `post-step-N` while iterating; once step N is validated, run `snapshot
@@ -637,9 +641,11 @@ boxman storage optimize
 boxman snapshot take --name pre-upgrade --compress-memory
 boxman storage compress-snapshots          # apply retroactively
 
-# List the snapshot files nothing records or uses any more (read-only;
-# --min-age 0 counts files changed in the last hour too)
+# Remove the snapshot files nothing records or uses any more, after a
+# prompt (--dry-run only lists; files changed in the last hour stay,
+# unless --min-age says otherwise)
 boxman snapshot prune --dry-run
+boxman snapshot prune
 ```
 
 `discard='unmap'` is now the default for *new* VMs across all four
@@ -1092,8 +1098,12 @@ boxman update --restart
 ## Tasks
 
 Tasks are named shell commands defined in the `tasks:` section of `conf.yml`.
-They run inside the workspace environment (env vars from `env_file` are loaded
-before execution), with the working directory set to `workspace.path`.
+They run inside the workspace environment (env vars from `env_file`, then from
+each of `workspace.extra_env_files`, your own, are loaded before execution),
+with the working directory set to the task's `workdir:`, else
+`workspace.workdir`, else `workspace.path`. The env file's relative paths
+(`INVENTORY`, `SSH_CONFIG`, `ANSIBLE_CONFIG`) are handed to the task absolute,
+under `workspace.path`, so they hold from any of those.
 
 Placeholders like `{flags}` and `{tags}` are filled from CLI arguments:
 

@@ -15,8 +15,9 @@ cover four seams:
 - :class:`ComposeRunner` — the exact ``docker compose`` command strings and
   the preflight / failure error paths (``boxman.utils.shell.run`` mocked).
 - :class:`DockerComposeSession` — satisfies the ``ProviderSession`` protocol,
-  the coarse per-cluster methods drive the runner correctly, the per-VM
-  protocol methods raise, and the ``runtime: local`` guardrail fires.
+  the coarse per-cluster methods drive the runner correctly, it has none of
+  libvirt's per-VM methods, ``clone_vm`` among them, and the
+  ``runtime: local`` guardrail fires.
 - Manager dispatch — ``_vm_clusters`` / ``_compose_clusters`` partition a
   mixed config and the coarse ``*_compose_clusters`` helpers route each dc
   cluster to its session (libvirt clusters untouched).
@@ -51,6 +52,8 @@ from boxman.providers.docker_compose.session import (
     _sanitize_project_name,
     _snapshot_tag,
 )
+from fakes.sessions import session_double
+from fakes.shell_doubles import shell_answering
 
 pytestmark = pytest.mark.unit
 
@@ -627,36 +630,42 @@ class TestComposeRunner:
     def test_resolved_model_rejects_a_non_object(self):
         """`[]` used to reach the caller and raise AttributeError there."""
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("[]")
-        ):
+        with shell_answering(stdout="[]"):
             with pytest.raises(ProvisionError, match=r"not a project model"):
                 runner.resolved_model("/wd/dc.yml")
 
+    def test_a_file_compose_will_not_resolve_is_for_the_caller_to_read(self):
+        """``validate`` hands the refusal back; ``resolved_model`` makes it
+        a typed error, with what compose said."""
+        runner = self._runner()
+        with shell_answering(code=15, stderr="service web: undefined network"):
+            refused = runner.validate("/wd/dc.yml")
+            with pytest.raises(ProvisionError) as raised:
+                runner.resolved_model("/wd/dc.yml")
+
+        assert (refused.ok, refused.stderr) == (
+            False, "service web: undefined network")
+        assert str(raised.value) == (
+            "could not resolve '/wd/dc.yml' for project 'proj_stack': "
+            "service web: undefined network")
+
     def test_resolved_model_targets_the_file_it_is_given(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}")
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             runner.resolved_model("/wd/.candidate")
 
-        cmd = run.call_args.args[0]
+        cmd = shell.commands[-1]
         assert "-f /wd/.candidate" in cmd
         assert "config --format json" in cmd
 
     def test_validate_and_resolved_model_share_the_deployment_context(self):
         """One builder, so a candidate call cannot drift from deployment."""
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}")
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             runner.validate("/wd/.candidate")
-            validated = run.call_args.args[0]
+            validated = shell.commands[-1]
             runner.resolved_model("/wd/.candidate")
-            resolved = run.call_args.args[0]
+            resolved = shell.commands[-1]
 
         prefix = runner._base_for("/wd/.candidate")
         assert validated.startswith(prefix)
@@ -692,44 +701,32 @@ class TestComposeRunner:
 
     def test_up_command_and_wait_timeout(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.up(45)
-        cmd = run.call_args[0][0]
+        cmd = shell.commands[-1]
         assert "up -d --wait --wait-timeout 45" in cmd
         assert cmd.startswith("env COMPOSE_PROJECT_NAME= docker compose -p proj_stack")
 
     def test_up_default_timeout(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.up()
-        assert f"--wait-timeout {DEFAULT_READINESS_TIMEOUT}" in run.call_args[0][0]
+        assert f"--wait-timeout {DEFAULT_READINESS_TIMEOUT}" in shell.commands[-1]
 
     def test_up_raises_provision_error_on_failure(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_fail(stderr="service unhealthy"),
-        ):
+        with shell_answering(code=1, stderr="service unhealthy"):
             with pytest.raises(ProvisionError, match=r"service unhealthy"):
                 runner.up(10)
 
     def test_down_stop_start_commands(self):
         runner = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             runner.down()
             runner.down_volumes()
             runner.stop()
             runner.start()
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.endswith("down --remove-orphans") for c in cmds)
         assert any("down --volumes --remove-orphans" in c for c in cmds)
         assert any(c.endswith(" stop") for c in cmds)
@@ -759,10 +756,7 @@ class TestComposeRunner:
         with mock.patch(
             "boxman.providers.docker_compose.compose_runner.shutil.which",
             return_value="/usr/bin/docker",
-        ), mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_fail(),
-        ):
+        ), shell_answering(code=1, stderr="boom"):
             with pytest.raises(RuntimeUnavailable, match=r"Compose v2 plugin"):
                 runner.preflight()
 
@@ -771,10 +765,7 @@ class TestComposeRunner:
         with mock.patch(
             "boxman.providers.docker_compose.compose_runner.shutil.which",
             return_value="/usr/bin/docker",
-        ), mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ):
+        ), shell_answering():
             runner.preflight()  # no raise
 
     # -- Phase 6: exec / pause / ps ------------------------------------
@@ -791,48 +782,50 @@ class TestComposeRunner:
 
     def test_pause_unpause_commands(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.pause()
             r.pause(["web"])
             r.unpause()
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.endswith(" pause") for c in cmds)
         assert any(c.endswith(" pause web") for c in cmds)
         assert any(c.endswith(" unpause") for c in cmds)
 
+    def test_a_command_that_fails_is_handed_back_not_raised(self):
+        """Each of these is for its caller to read: a session that pauses,
+        resumes or snapshots a project says which box it failed for."""
+        r = self._runner()
+        with shell_answering(code=1, stderr="no such service: web") as shell:
+            handed_back = [
+                r.pause(), r.unpause(), r.start(),
+                r.commit("proj_stack-web-1", "boxman/proj_stack_web:v1"),
+                r.image_rm("boxman/proj_stack_web:v1")]
+
+        assert [(got.ok, got.stderr) for got in handed_back] == [
+            (False, "no such service: web")] * 5
+        assert len(shell.calls) == 5
+
     def test_ps_json_command(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok("{}"),
-        ) as run:
+        with shell_answering(stdout="{}") as shell:
             r.ps_json()
-        assert "ps --all --format json" in run.call_args_list[0].args[0]
+        assert "ps --all --format json" in shell.commands[0]
 
     # -- Phase 7: snapshot primitives ----------------------------------
     def test_commit_image_rm_commands(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.commit("proj_stack-web-1", "boxman/proj_stack_web:v1")
             r.image_rm("boxman/proj_stack_web:v1")
-        cmds = [c.args[0] for c in run.call_args_list]
+        cmds = shell.commands
         assert any(c.startswith("docker commit proj_stack-web-1 boxman/proj_stack_web:v1") for c in cmds)
         assert any("docker image rm -f boxman/proj_stack_web:v1" in c for c in cmds)
 
     def test_up_force_recreate_flag(self):
         r = self._runner()
-        with mock.patch(
-            "boxman.providers.docker_compose.compose_runner.run",
-            return_value=_ok(),
-        ) as run:
+        with shell_answering() as shell:
             r.up(30, force_recreate=True)
-        assert "up -d --wait --force-recreate --wait-timeout 30" in run.call_args_list[0].args[0]
+        assert "up -d --wait --force-recreate --wait-timeout 30" in shell.commands[0]
 
 
 # --------------------------------------------------------------------------
@@ -1368,22 +1361,16 @@ class TestDockerComposeSession:
         with pytest.raises(ConfigError, match=r"requires runtime 'local'"):
             session.up_cluster("stack", {"workdir": "/wd"})
 
-    @pytest.mark.parametrize("method,args", [
-        ("start_vm", ("vm",)),
-        ("destroy_vm", ("vm",)),
-        ("clone_vm", ("new", "src", {}, "/wd")),
-        ("define_network", ()),
-        ("destroy_network", ()),
-        ("remove_network", ()),
-        ("snapshot_take", ()),
-        ("snapshot_restore", ("vm",)),
-        ("snapshot_delete", ("vm", "snap")),
-        ("snapshot_list", ()),
-    ])
-    def test_per_vm_protocol_methods_raise(self, method, args):
-        session = self._session()
-        with pytest.raises(ProvisionError, match=r"cluster-scoped"):
-            getattr(session, method)(*args)
+    @pytest.mark.parametrize("method", [
+        "clone_vm", "start_vm", "destroy_vm", "define_network", "destroy_network",
+        "remove_network", "snapshot_take", "snapshot_restore",
+        "snapshot_delete", "snapshot_list"])
+    def test_has_no_other_per_vm_method(self, method):
+        """None of libvirt's per-VM, network or snapshot methods: nothing
+        asks a docker-compose session for them. The manager asks a VM
+        cluster's own session, or asks the default session only after a
+        method docker-compose does not have."""
+        assert not hasattr(self._session(), method)
 
     def test_compose_project_name_is_sanitized_and_scoped(self):
         session = DockerComposeSession(
@@ -1468,7 +1455,7 @@ class TestSnapshotDcWiring:
 
     def test_take_routes_to_cluster_session(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", snapshot_descr="d", cluster=None, vms="all")
         with mock.patch.object(BoxmanManager, "_select_vm_targets", lambda self, a: []):
@@ -1477,7 +1464,7 @@ class TestSnapshotDcWiring:
 
     def test_delete_routes_to_cluster_session(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", cluster=None, vms="all")
         with mock.patch.object(BoxmanManager, "_select_vm_targets", lambda self, a: []):
@@ -1486,7 +1473,7 @@ class TestSnapshotDcWiring:
 
     @staticmethod
     def _restore_session(latest="new", valid=True, errors=()):
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.snapshot_resolve_cluster.return_value = latest
         sess.validate_snapshot_cluster.return_value = (valid, list(errors))
         return sess
@@ -1575,7 +1562,7 @@ class TestSnapshotDcWiring:
                 raise ProvisionError("cluster is not up")
             return True
 
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.snapshot_take_cluster.side_effect = _take
         m.session_for_cluster = lambda c: sess
         args = SimpleNamespace(snapshot_name="v1", snapshot_descr="", cluster=None, vms="all")
@@ -1644,12 +1631,10 @@ class TestManagerDispatch:
     def test_all_lifecycle_helpers_route_to_session(self):
         manager, dc = self._mixed_manager()
         manager.stop_compose_clusters()
-        manager.start_compose_clusters()
         manager.deprovision_compose_clusters()
         manager.destroy_compose_clusters()
         assert dc.calls == [
             ("stop", "svc"),
-            ("start", "svc"),
             ("down", "svc"),
             ("destroy", "svc"),
         ]
@@ -1861,22 +1846,24 @@ class TestPhase6CliParity:
     # -- exec verb -----------------------------------------------------
     def test_exec_container_builds_and_runs(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.exec_command_for.return_value = ["docker", "compose", "exec", "web", "sh"]
         m._dc_session = lambda c: sess
         args = SimpleNamespace(target="services.web", cmd=[], shell=None)
-        with mock.patch("subprocess.run",
-                        return_value=SimpleNamespace(returncode=0)) as sp:
+        with shell_answering("docker", "compose", "exec") as shell:
             m.exec_container(args)
         assert sess.exec_command_for.call_args.args[:3] == ("services", m.config["clusters"]["services"], "web")
-        # runs the argv LIST with shell=False (no shell=True kwarg)
-        assert sp.call_args.args[0] == ["docker", "compose", "exec", "web", "sh"]
-        assert sp.call_args.kwargs.get("shell") in (None, False)
+        # runs the argv LIST with shell=False (no shell=True kwarg). The fake
+        # shell reads the call as subprocess does: one string, or a list under
+        # shell=True, would not be these words
+        ran = shell.ran("docker", "compose", "exec")
+        assert ran.argv == ["docker", "compose", "exec", "web", "sh"]
+        assert ran.kwargs.get("shell") in (None, False)
 
     # -- control -------------------------------------------------------
     def test_control_suspend_pauses_dc(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         m.process_vm_list = lambda a: []
         m.suspend_vm(SimpleNamespace())
@@ -1884,7 +1871,7 @@ class TestPhase6CliParity:
 
     def test_control_resume_unpauses_dc(self):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         m.session_for_cluster = lambda c: sess
         m.process_vm_list = lambda a: []
         m.resume_vm(SimpleNamespace())
@@ -1901,7 +1888,7 @@ class TestPhase6CliParity:
         """--cluster scopes the dc control op to that cluster only."""
         m = self._mgr({"other": {"provider": "docker-compose", "boxes": {"z": {}}}})
         paused = []
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         def _record_pause(name, _cfg):
             paused.append(name)
             return True   # the real session is -> bool
@@ -1936,7 +1923,7 @@ class TestPhase6CliParity:
     # -- ps ------------------------------------------------------------
     def test_ps_includes_containers(self, capsys):
         m = self._mgr()
-        sess = mock.Mock()
+        sess = session_double("docker-compose")
         sess.container_status.return_value = [
             {"service": "web", "name": "demo_services-web-1", "state": "running",
              "health": "healthy", "ports": ""},
@@ -2000,7 +1987,6 @@ class TestFlowWiring:
         monkeypatch.setattr(m, "ensure_templates_exist", lambda *a, **k: True)
         monkeypatch.setattr(m, "_find_existing_project_vms", lambda *a, **k: [])
         monkeypatch.setattr(m, "_get_vm_states", lambda *a, **k: {})
-        monkeypatch.setattr(m, "get_connect_info", lambda *a, **k: True)
         # record the ordering-relevant hooks
         monkeypatch.setattr(m, "configure_and_start_vms", lambda: order.append("vms"))
         monkeypatch.setattr(m, "ensure_shared_bridges", lambda: order.append("bridges"))
@@ -2008,8 +1994,7 @@ class TestFlowWiring:
         monkeypatch.setattr(m, "ensure_netlab_up", lambda: order.append("netlab_up"))
         monkeypatch.setattr(m, "destroy_netlab", lambda: order.append("netlab_down"))
         for hook in ["provision_compose_clusters", "stop_compose_clusters",
-                     "start_compose_clusters", "deprovision_compose_clusters",
-                     "destroy_compose_clusters"]:
+                     "deprovision_compose_clusters", "destroy_compose_clusters"]:
             monkeypatch.setattr(m, hook, (lambda h: lambda: order.append(h))(hook))
 
     def test_provision_brings_compose_up_after_vms_before_netlab(self, monkeypatch):

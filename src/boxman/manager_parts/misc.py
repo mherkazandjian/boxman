@@ -2,10 +2,11 @@
 
 import json
 import os
+from typing import Any
 
 import yaml
 
-from boxman.exceptions import ConfigError
+from boxman.exceptions import BoxmanError, ConfigError
 from boxman.task_runner import TaskRunner
 from boxman.utils.hostnames import ssh_alias
 
@@ -140,6 +141,49 @@ class MiscMixin:
 
     ### end control vm functions ####
     ### task runner functions ####
+    def _refuse_a_whole_project_run(self, cluster: str | None) -> str | None:
+        """
+        A ``run`` or ``ssh`` with no cluster covers the whole project (the
+        combined inventory, the workspace's ssh_config); with several
+        clusters it is refused when that cannot reach every host: there is
+        no ``workspace.path`` (so no inventory of the whole project), or the
+        VM clusters write more than one ssh_config file.
+
+        Returns:
+            The whole project's one ssh_config file, absolute, for a run of
+            several clusters to fall back to when its env file names none;
+            None for one cluster, a cluster named, or no VM cluster.
+
+        Raises:
+            ConfigError: naming why, and ``--cluster``.
+        """
+        if cluster or len(self.config.get('clusters') or {}) < 2:
+            return None
+        if not (self.config.get('workspace') or {}).get('path'):
+            raise ConfigError(
+                "the project has no workspace.path, so there is no inventory "
+                "of the whole project: name a cluster with --cluster")
+        groups = self._ssh_config_groups()
+        if len(groups) > 1:
+            files = "; ".join(f"{', '.join(c for c, _, _ in group)}: {path}"
+                              for path, group in groups.items())
+            raise ConfigError(
+                f"the project's clusters write {len(groups)} ssh_config files "
+                f"({files}), so a run over the whole project cannot reach "
+                f"every host: name one with --cluster")
+        return os.path.abspath(next(iter(groups))) if groups else None
+
+    def _cluster_of_ssh_name(self, name: str) -> str | None:
+        """The cluster of the VM ``ssh`` reaches as *name*, its alias or its
+        ``node<N>``, or None."""
+        nodes = self._node_aliases()
+        for cluster_name, cluster in self._vm_clusters.items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                if name in (ssh_alias(cluster_name, vm_name, vm_info or {}),
+                            nodes.get((cluster_name, vm_name))):
+                    return cluster_name
+        return None
+
     def run_task(self, cli_args):
         """
         Run a named task or ad-hoc command with the workspace environment.
@@ -160,6 +204,8 @@ class MiscMixin:
                 print(f"  {task['name']:<{max_name}}  {desc}")
             return
 
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
         extra_args = getattr(cli_args, "extra_args", None) or []
 
         if getattr(cli_args, "cmd", None):
@@ -258,6 +304,25 @@ class MiscMixin:
                 vms.append((cluster_name, vm_name, full_name))
         return vms
 
+    def _sessions_of_vms(self, vm_list) -> list[tuple[Any, list[str]]]:
+        """
+        Each session of the clusters of *vm_list* (:meth:`_get_vm_list`'s
+        rows) that reads its VMs' states, once, with the full names of its
+        VMs, for a verb that only looks (:meth:`_viewer_session`).
+        """
+        groups: list[tuple[Any, list[str]]] = []
+        for cluster_name, _vm_name, full_name in vm_list:
+            if not self.cluster_can(cluster_name, 'units'):
+                continue
+            session = self._viewer_session(cluster_name)
+            for known, names in groups:
+                if known is session:
+                    names.append(full_name)
+                    break
+            else:
+                groups.append((session, [full_name]))
+        return groups
+
     def resolve_vm_name(self, identifier: str) -> str:
         """
         Resolve a VM identifier to the name ``boxman ssh`` hands to ssh: the
@@ -268,13 +333,17 @@ class MiscMixin:
         - A VM name (returned as-is)
 
         Raises:
-            ValueError: If the numeric id is out of range.
+            ConfigError: If the numeric id is out of range, or the project
+                has no VM for it to be one of.
         """
         if identifier.isdigit():
             vm_list = self._get_vm_list()
             idx = int(identifier)
+            if not vm_list:
+                # its range would read (0--1)
+                raise ConfigError(f"VM id {idx}: this project has no VMs")
             if idx < 0 or idx >= len(vm_list):
-                raise ValueError(
+                raise ConfigError(
                     f"VM id {idx} out of range (0-{len(vm_list) - 1})"
                 )
             cluster_name, vm_name, _ = vm_list[idx]
@@ -292,17 +361,10 @@ class MiscMixin:
         as_json = getattr(cli_args, 'json', False)
 
         # The text load_config() rendered, when this manager did the load.
-        # Preferred over the on-disk dump: the dump is best-effort and is
-        # absent on a read-only config dir (#164 CL-C1), and when both
-        # exist the in-memory copy is the one that was actually parsed.
+        # The on-disk dump is not read back: it is best-effort and is absent
+        # on a read-only config dir (#164 CL-C1), and the in-memory copy is
+        # the one that was actually parsed.
         rendered_config = getattr(self, 'rendered_config_text', None)
-        if rendered_config is None and self.config_path:
-            config_dir = os.path.dirname(os.path.abspath(self.config_path))
-            config_basename = os.path.splitext(os.path.basename(self.config_path))[0]
-            rendered_path = os.path.join(config_dir, f"{config_basename}.rendered.yml")
-            if os.path.isfile(rendered_path):
-                with open(rendered_path) as fobj:
-                    rendered_config = fobj.read()
 
         if as_json:
             output = {
@@ -349,20 +411,15 @@ class MiscMixin:
                 print("No VMs or containers defined in configuration")
             return
 
-        # Query virsh for VM states — only when the project has libvirt
-        # clusters (a dc-only project has no libvirt to talk to).
+        # The VMs' Ids and states, from each session that reads them (its
+        # provider has ``units``), once per session. A VM no session lists,
+        # or whose session cannot be asked, is "not created".
         vm_info: dict[str, tuple[str, str]] = {}
-        if vm_list and self._has_libvirt_clusters():
-            result = self._virsh().execute("list", "--all", hide=True, warn=True)
-            if result.ok:
-                for line in result.stdout.strip().splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("---") or line.startswith("Id"):
-                        continue
-                    parts = line.split(None, 2)
-                    if len(parts) >= 3:
-                        virsh_id, virsh_name, state = parts[0], parts[1], parts[2].strip()
-                        vm_info[virsh_name] = (virsh_id, state)
+        for session, names in self._sessions_of_vms(vm_list):
+            try:
+                vm_info.update(session.unit_states(names))
+            except BoxmanError:
+                continue
 
         # Build records: libvirt VMs first (numeric ids), then dc containers.
         records = []
@@ -434,15 +491,17 @@ class MiscMixin:
         Open an interactive SSH session to a VM.
         """
         vm_name = getattr(cli_args, "vm_name", None)
+        cluster = getattr(cli_args, "cluster", None)
 
-        # Resolve numeric id to VM name
+        # Resolve numeric id to VM name; a VM named is reached through its
+        # own cluster's ssh_config, whatever the project's shape
         if vm_name:
             vm_name = self.resolve_vm_name(vm_name)
+            cluster = cluster or self._cluster_of_ssh_name(vm_name)
 
-        runner = TaskRunner(
-            config=self.config,
-            cluster_name=getattr(cli_args, "cluster", None),
-        )
+        runner = TaskRunner(config=self.config, cluster_name=cluster)
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
 
         exit_code = runner.ssh_to_host(vm_name)
 

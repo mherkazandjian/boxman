@@ -24,7 +24,13 @@ from boxman.manager_parts.storage_pools import StoragePoolsMixin
 from boxman.manager_parts.vms import VMsMixin
 from boxman.manager_parts.workspace import WorkspaceMixin
 from boxman.netlab import ContainerlabManager
-from boxman.providers import merge_provider_configs, primary_provider_type
+from boxman.providers import (
+    create_session,
+    effective_provider_config,
+    merge_provider_configs,
+    primary_provider_type,
+    provider_spec,
+)
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import RuntimeBase, create_runtime
 from boxman.utils.jinja_env import create_jinja_env
@@ -204,9 +210,10 @@ class BoxmanManager(
         resolved would run virsh on the local host instead of inside the
         runtime container.
         """
+        # every session has it (SessionConfigMixin); one with no runtime
+        # metadata to take does nothing
         for _session in self._get_sessions().values():
-            if hasattr(_session, 'update_provider_config_with_runtime'):
-                _session.update_provider_config_with_runtime()
+            _session.update_provider_config_with_runtime()
 
     def register_session(self, provider_type: str, session: "ProviderSession") -> None:
         """
@@ -240,6 +247,32 @@ class BoxmanManager(
         """
         cluster = ((self.config or {}).get('clusters') or {}).get(cluster_name) or {}
         return cluster.get('provider') or primary_provider_type(self.config)
+
+    def cluster_can(self, cluster_name: str, capability: str) -> bool:
+        """
+        Whether the provider of *cluster_name* has *capability*
+        (:attr:`boxman.providers.ProviderSpec.capabilities`).
+
+        What a loop over the clusters asks before it hands one to a
+        session method that only some providers have. A fact of the
+        provider's spec, not of the session that was built: never probe
+        a session with ``hasattr`` for it.
+
+        Args:
+            cluster_name: The cluster name as it appears under
+                ``clusters:`` in the project config.
+            capability: One of :data:`boxman.providers.CAPABILITIES`.
+        """
+        spec = provider_spec(self.provider_type_for_cluster(cluster_name))
+        return spec is not None and capability in spec.capabilities
+
+    def _vm_can(self, full_vm_name: str, capability: str) -> bool:
+        """
+        :meth:`cluster_can` for the cluster of *full_vm_name*. A name the
+        config does not have is asked of the project's provider.
+        """
+        return self.cluster_can(
+            self._vm_cluster_map().get(full_vm_name), capability)
 
     def _has_libvirt_clusters(self) -> bool:
         """
@@ -331,44 +364,131 @@ class BoxmanManager(
         try:
             return self.session_for_cluster(cluster_name)
         except ValueError:
-            from boxman.providers import create_session
             session = create_session('docker-compose', self.config)
             session.manager = self
             self._get_sessions()['docker-compose'] = session
             return session
+
+    def _viewer_session(self, cluster_name: str) -> "ProviderSession":
+        """
+        The session of *cluster_name* for a verb that only looks (``ps``),
+        which is given none: the registered one, or one made here and
+        registered, from the config the CLI would give it -- boxman.yml's
+        block for the provider, the runtime's keys, the project's block over
+        both (:func:`boxman.providers.effective_provider_config`).
+
+        Making a session runs no command. Unlike the CLI, this neither
+        refuses a provider under the runtime nor checks the provider's
+        config: a verb that only looks never did either.
+        """
+        try:
+            return self.session_for_cluster(cluster_name)
+        except ValueError:
+            pass
+        provider_type = self.provider_type_for_cluster(cluster_name)
+        config = dict(self.config or {})
+        project_providers = config.get('provider') or {}
+        config['provider'] = {
+            **project_providers,
+            provider_type: effective_provider_config(
+                provider_type, (self.app_config or {}).get('providers', {}),
+                {provider_type: (project_providers.get(provider_type) or {}).copy()},
+                self.get_provider_config_with_runtime),
+        }
+        session = create_session(provider_type, config)
+        session.manager = self
+        self._get_sessions()[provider_type] = session
+        return session
 
     def session_for_vm(self, full_vm_name: str) -> Optional["ProviderSession"]:
         """
         Resolve the provider session that manages *full_vm_name*.
 
         Convenience for flow helpers that only hold a full VM name
-        (``bprj__<project>__bprj_<cluster>_<vm>``). Names that cannot be
-        derived from the current config (e.g. VMs already removed from
-        it) fall back to the default session.
+        (``bprj__<project>__bprj_<cluster>_<vm>``). A name the config does
+        not have -- a VM removed from it, which ``update`` destroys, or a
+        domain named on the command line, as ``pxe-boot --vm`` takes -- is
+        a VM cluster's: it gets the session the project's VM clusters
+        share (:meth:`_shared_session`). Not the default session, which
+        on a project whose ``provider:`` section names docker-compose
+        first is the docker-compose one.
 
         Args:
             full_vm_name: The full (project-prefixed) VM name.
 
         Returns:
-            The provider session managing the VM's cluster, or the
-            default session when the name is not in the config. May be
+            The provider session managing the VM's cluster. For a name the
+            config does not have, the session of the VM clusters, or the
+            default session when they have none or several. May be
             ``None`` when the name is unknown and no default session has
             been registered — the same NoneType behaviour the old
             ``self.provider`` call sites had.
         """
         cluster_name = self._vm_cluster_map().get(full_vm_name)
         if cluster_name is None:
-            return self.provider
+            return self._shared_session(
+                self._vm_clusters if self.config else ())
         return self.session_for_cluster(cluster_name)
+
+    def _shared_session(self, cluster_names) -> Optional["ProviderSession"]:
+        """
+        The one session that every cluster of *cluster_names* resolves to.
+
+        For what belongs to a kind of cluster but to no cluster the config
+        names: a VM removed from the config, a network dropped from it.
+        Each is a VM cluster's, so its session is the one those clusters
+        have. With no such cluster, with clusters of more than one
+        provider, or with one whose provider has no session yet, it is the
+        default session, which is what every such site used before.
+
+        Args:
+            cluster_names: Names of clusters in the project config.
+
+        Returns:
+            The shared session, or the default one (possibly ``None``).
+        """
+        sessions: list = []
+        try:
+            for name in cluster_names:
+                session = self.session_for_cluster(name)
+                if not any(session is seen for seen in sessions):
+                    sessions.append(session)
+        except ValueError:
+            return self.provider
+        return sessions[0] if len(sessions) == 1 else self.provider
 
     def _is_compose_cluster(self, cluster_name: str) -> bool:
         """True if *cluster_name* is provisioned by the docker-compose provider."""
         return self.provider_type_for_cluster(cluster_name) == 'docker-compose'
 
+    #: The clusters this command leaves out: the provider of each lacks the
+    #: capability its sub-command needs, and the CLI has said so
+    #: (``_refuse_what_no_cluster_can_do`` in ``scripts/app.py``). Neither
+    #: :attr:`_vm_clusters` nor ``_select_vm_targets`` hands them on.
+    _clusters_left_out: frozenset[str] = frozenset()
+
+    def leave_out(self, cluster_names) -> None:
+        """
+        Leave *cluster_names* out of this command's work on VMs: the
+        sub-command needs what their provider cannot do, and acts on the
+        other clusters.
+
+        Args:
+            cluster_names: Names of clusters in the project config.
+        """
+        self._clusters_left_out = frozenset(cluster_names)
+
+    def _vm_names_left_out(self) -> set[str]:
+        """The full names of the VMs of the clusters :meth:`leave_out` left
+        out of this command."""
+        return {name for name, cluster in self._vm_cluster_map().items()
+                if cluster in self._clusters_left_out}
+
     @property
     def _vm_clusters(self) -> dict[str, Any]:
         """
-        Clusters handled by a **per-VM** provider (libvirt).
+        Clusters handled by a **per-VM** provider (libvirt), less those this
+        command leaves out (:meth:`leave_out`).
 
         The manager's per-VM / per-network lifecycle helpers iterate this
         instead of ``config['clusters']`` so docker-compose clusters (which
@@ -381,6 +501,7 @@ class BoxmanManager(
             name: cluster
             for name, cluster in (self.config.get('clusters') or {}).items()
             if not self._is_compose_cluster(name)
+            and name not in self._clusters_left_out
         }
 
     @property

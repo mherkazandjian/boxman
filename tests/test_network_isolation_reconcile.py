@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman.manager import BoxmanManager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -31,7 +32,7 @@ def _mgr(tmp_path: Path, mode: str = "route") -> BoxmanManager:
             },
         },
     }
-    m._provider = MagicMock()
+    m._provider = session_double()
     m._provider.provider_config = {}
     m._provider.plan_network.return_value = {"action": "none"}
     return m

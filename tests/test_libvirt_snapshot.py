@@ -28,7 +28,11 @@ from boxman.exceptions import SnapshotError, SnapshotRecoveryError
 from boxman.providers.libvirt import revert_locks
 from boxman.providers.libvirt.cdrom import CDROMManager
 from boxman.providers.libvirt.commands import LibVirtCommandBase, VirshCommand
-from boxman.providers.libvirt.disk_cleanup import FilesInUse
+from boxman.providers.libvirt.disk_cleanup import (
+    FilesInUse,
+    ScanFailure,
+    record_scan_failure,
+)
 from boxman.providers.libvirt.pending_overlays import PendingOverlays
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager, _Backup
@@ -1546,18 +1550,20 @@ class TestOwnershipSurvivesFailures:
         assert any(c.startswith("rm -f") and str(backup) in c for c in calls)
 
     def test_a_cleanup_that_cannot_run_still_names_what_it_left(
-        self, sm: SnapshotManager
+        self, sm: SnapshotManager, tmp_path: Path
     ):
         """This is the function that promises to name what it left behind,
         so it must not be the one that dies quietly."""
         def explode(*_a, **_kw):
             raise OSError(24, "Too many open files")
 
+        left = tmp_path / "a.qcow2.preserve"
+        left.write_bytes(b"QFI\xfb")
         with patch.object(sm.virsh, "execute_shell", side_effect=explode), \
              patch.object(sm, "logger") as logger:
-            sm._reap_preserve_files(["/overlays/a.qcow2.preserve"])
+            sm._reap_preserve_files([str(left)])
 
-        assert any("/overlays/a.qcow2.preserve" in str(call)
+        assert any(str(left) in str(call)
                    for call in logger.warning.call_args_list)
 
     @pytest.mark.skipif(os.geteuid() == 0,
@@ -6938,6 +6944,26 @@ class TestForceClearProtectsFilesInUse:
         assert ok is False and rm == [] and os.path.isfile(mem)
         assert "could not check whether a domain uses" in errors
 
+    def test_a_scan_that_fails_is_named(
+            self, sm: SnapshotManager, tmp_path: Path):
+        """The scan said why it failed: the refusal names it (#294,
+        finding 3)."""
+        mem = self._touch(tmp_path / "vm01_snapshot_snapX.raw")
+        failure = ScanFailure("could not read the backing chain of "
+                              "/u/other/d.qcow2, a disk of domain vm-foreign "
+                              "(Permission denied)", "set use_sudo: true")
+
+        def scan():
+            record_scan_failure(failure)
+            return None
+
+        ok, _rm, errors = self._clear(sm, tmp_path,
+                                      MagicMock(side_effect=scan))
+
+        assert ok is False and os.path.isfile(mem)
+        assert (f"could not check whether a domain uses {mem}: {failure}"
+                in errors)
+
     def test_with_nothing_left_over_nothing_is_asked(
             self, sm: SnapshotManager, tmp_path: Path):
         scan, memory = MagicMock(return_value={}), MagicMock(return_value={})
@@ -7458,7 +7484,8 @@ class TestARestoreLeavesTheIsoOverlayForLater:
             session.remove_pending_iso_overlays("vm01", scan=lambda: in_use,
                                                 gone=True)
         _sm, vm_name, asking = remove.call_args.args
-        assert (vm_name, remove.call_args.kwargs) == ("vm01", {"gone": True})
+        assert (vm_name, remove.call_args.kwargs) == (
+            "vm01", {"gone": True, "only": None})
         assert asking(["/cache/nixos.1", "/cache/nixos.2"]) == {
             "/cache/nixos.1": "domain other01 uses it"}
 
@@ -7608,7 +7635,7 @@ class TestARestoreLeavesTheIsoOverlayForLater:
         assert len(status.call_args_list) == 1
         line = str(status.call_args.args[0])
         assert "2 overlays" in line and "snapshot take" in line
-        assert "snapshot prune --dry-run" in line
+        assert "`boxman snapshot prune`, its next" in line
 
 
 # ---------------------------------------------------------------------------
@@ -8155,6 +8182,12 @@ class TestRevertsOfVmsSharingAnImage:
         assert "stopped during its revert" in said
         assert all(b in said for b in backups)
         assert all(f"mv -fT {b} {b[:-len('.preserve')]}" in said for b in missing)
+        # one whose overlay is there may still be the only copy: another
+        # file can have taken the overlay's name, and prune tells
+        assert ("for one whose overlay is there, run `boxman snapshot prune "
+                "--dry-run --min-age 0` (it changes nothing): it says whether "
+                "it is a redundant copy or the only one") in said
+        assert "remove" not in said
 
     def test_an_interrupted_revert_still_releases_and_stamps_its_turn(
             self, sm, tmp_path):

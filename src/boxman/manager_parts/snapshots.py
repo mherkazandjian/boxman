@@ -8,6 +8,7 @@ import time
 
 from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
+from boxman.providers import provider_spec
 
 
 def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
@@ -445,7 +446,13 @@ class SnapshotsMixin:
             per_vm[full_vm_name] = data
 
         if not any(d.get('chain') for d in per_vm.values()):
-            self.logger.info("no snapshots found")
+            if getattr(cli_args, 'as_json', False):
+                # the list of rows below, with no row in it: still JSON
+                print(json.dumps([], indent=2))
+            else:
+                # printed, as the rows are: the logger is silent for this
+                # verb (app.py), so a logged line never reached anyone
+                print("no snapshots found")
             return
 
         # 2. Aggregate by snapshot name.
@@ -560,7 +567,8 @@ class SnapshotsMixin:
                 f"[{vm_list}]{disk_marker}{cur_marker}"
             )
 
-    def _select_vm_targets(self, cli_args):
+    def _select_vm_targets(self, cli_args, *, with_left_out: bool = False,
+                           refuse_unknown: bool = True):
         """
         Resolve the VMs selected by the ``--cluster`` / ``--vms`` flags.
 
@@ -568,14 +576,22 @@ class SnapshotsMixin:
         tuples, filtered by:
 
         * ``--cluster <name>`` — restrict to a single cluster (raises
-          :class:`ValueError` if the cluster is unknown);
+          :class:`ConfigError` if the cluster is unknown);
         * ``--vms <csv>`` — restrict to specific VMs, each matched against
           either the bare VM name (``node01``) or the cluster-qualified short
           name (``cluster_1_node01``). The default ``'all'`` selects every VM.
+          A name no VM of the project has, in any cluster, selects nothing
+          and is refused (:class:`ConfigError`), unless *refuse_unknown* is
+          false: for a caller that refuses it in its own words.
 
         Both filters compose: ``--cluster cluster_2 --vms node01`` selects
         only ``cluster_2``'s ``node01``. With neither flag the result is every
         VM in every cluster — preserving the previous whole-project behaviour.
+
+        The VMs of a cluster this command leaves out (:meth:`leave_out`: its
+        provider cannot do what the sub-command needs, and the CLI said so)
+        are not selected, unless *with_left_out*: for a caller that asks
+        which VMs the flags name, not which to act on.
         """
         prj_name = f'bprj__{self.config["project"]}__bprj'
 
@@ -594,10 +610,27 @@ class SnapshotsMixin:
 
         clusters = self.config['clusters']
         if cluster_filter is not None and cluster_filter not in clusters:
-            raise ValueError(
+            raise ConfigError(
                 f"cluster '{cluster_filter}' not found in config "
                 f"(available: {', '.join(clusters) or '(none)'})"
             )
+        if vm_filter is not None and refuse_unknown:
+            # the VMs of every cluster whose units are VMs, as its provider's
+            # spec says (scope 'vm'); one whose provider no spec names, as
+            # before, is taken for one
+            specs = {name: provider_spec(self.provider_type_for_cluster(name))
+                     for name in clusters}
+            known = {name
+                     for cluster_name, cluster in clusters.items()
+                     if specs[cluster_name] is None
+                     or specs[cluster_name].scope == 'vm'
+                     for vm_name in (cluster.get('vms') or {})
+                     for name in (vm_name, f"{cluster_name}_{vm_name}")}
+            unknown = sorted(vm_filter - known)
+            if unknown:
+                raise ConfigError(
+                    f"--vms: this project has no VM named "
+                    f"{', '.join(repr(name) for name in unknown)}")
 
         targets = []
         for cluster_name, cluster in clusters.items():
@@ -606,6 +639,8 @@ class SnapshotsMixin:
             if self._is_compose_cluster(cluster_name):
                 # docker-compose clusters carry ``boxes:``, not ``vms:`` —
                 # they are selected via ``_select_dc_clusters`` instead.
+                continue
+            if cluster_name in self._clusters_left_out and not with_left_out:
                 continue
             workdir = os.path.expanduser(cluster['workdir'])
             for vm_name in cluster.get('vms', {}):
@@ -759,10 +794,10 @@ class SnapshotsMixin:
         """
         saved = []
         for full_vm_name in vm_names:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
-            answer = session.has_managed_save(full_vm_name)
+            answer = self.session_for_vm(full_vm_name).has_managed_save(
+                full_vm_name)
             if answer is None:
                 saved.append(
                     f"{full_vm_name}: could not determine whether it holds "
@@ -998,9 +1033,9 @@ class SnapshotsMixin:
         """
         conflicts = []
         for full_vm_name, snapshot_name in vm_targets:
-            session = self.session_for_vm(full_vm_name)
-            if not hasattr(session, 'has_managed_save'):
+            if not self._vm_can(full_vm_name, 'snapshots'):
                 continue
+            session = self.session_for_vm(full_vm_name)
 
             saved = session.has_managed_save(full_vm_name)
             if saved is None:
@@ -1210,7 +1245,7 @@ class SnapshotsMixin:
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            targets.append((full_vm_name, workdir, vm_info))
+            targets.append((cluster_name, full_vm_name, workdir, vm_info))
 
         if not yes and not dry_run:
             self.logger.warning(
@@ -1226,14 +1261,13 @@ class SnapshotsMixin:
                 self.logger.info("aborted")
                 return
 
-        # Phase 1 (#49): snapshot collapse stays on the default session —
-        # it manipulates qcow2 chains via libvirt-specific managers.
-        provider_config = self.provider.provider_config
+        # each VM's chain is collapsed through its own cluster's provider
+        # config (libvirt-specific managers built from it in the worker)
         processes = [
             (full_vm_name, SnapshotsMixin._collapse_one_vm,
-             (provider_config, full_vm_name, workdir, vm_info,
-              target, no_shutdown, dry_run))
-            for full_vm_name, workdir, vm_info in targets
+             (self.session_for_cluster(cluster_name).provider_config,
+              full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
+            for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
             processes, op_label='snapshot collapse')
@@ -1262,11 +1296,13 @@ class SnapshotsMixin:
         """
         from boxman.providers.libvirt.storage import vm_disk_paths
 
-        storage = self.provider.storage  # Phase 1 (#49): storage_df stays on the default session until Phase 3
         rows = []
         snap_mem_total_per_vm: dict[str, int] = {}
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
+            # the VM's own cluster's session, never the default one
+            session = self.session_for_cluster(cluster_name)
+            storage = session.storage
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
             disks = vm_disk_paths(workdir, full_vm_name, vm_info)
             snap_count = storage.count_snapshots(full_vm_name)
@@ -1279,7 +1315,7 @@ class SnapshotsMixin:
             # a hard link).
             images = list(storage.snapshot_memory_files(workdir,
                                                         full_vm_name))
-            recorded = self.provider.snapshot_memory_images(full_vm_name)
+            recorded = session.snapshot_memory_images(full_vm_name)
             if recorded is None:
                 self.logger.warning(
                     f"{full_vm_name}: could not read its snapshots, so its "
@@ -1346,9 +1382,11 @@ class SnapshotsMixin:
         Warns when a VM's disks lack ``discard='unmap'`` — fstrim will succeed
         but nothing will be returned to the host.
         """
-        storage = self.provider.storage  # Phase 1 (#49): storage_trim stays on the default session until Phase 3
         trim_failed: list[str] = []
-        for full_vm_name, _c, _v, _workdir in self._select_vm_targets(cli_args):
+        for full_vm_name, cluster_name, _v, _workdir in (
+                self._select_vm_targets(cli_args)):
+            # the VM's own cluster's session, never the default one
+            storage = self.session_for_cluster(cluster_name).storage
             if not storage.is_running(full_vm_name):
                 self.logger.warning(
                     f"skip trim: vm {full_vm_name} is not running")
@@ -1480,18 +1518,20 @@ class SnapshotsMixin:
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            targets.append((full_vm_name, workdir, vm_info))
+            targets.append((cluster_name, full_vm_name, workdir, vm_info))
         method = getattr(cli_args, 'method', 'auto')
         drop_snapshots = getattr(cli_args, 'drop_snapshots', False)
         no_shutdown = getattr(cli_args, 'no_shutdown', False)
         dry_run = getattr(cli_args, 'dry_run', False)
 
-        provider_config = self.provider.provider_config  # Phase 1 (#49): storage_compact stays on the default session until Phase 3
+        # each VM through its own cluster's provider config, never the
+        # default session's (docker-compose's, when it is named first)
         processes = [
             (full_vm_name, SnapshotsMixin._compact_one_vm,
-             (provider_config, full_vm_name, workdir, vm_info,
+             (self.session_for_cluster(cluster_name).provider_config,
+              full_vm_name, workdir, vm_info,
               method, drop_snapshots, no_shutdown, dry_run))
-            for full_vm_name, workdir, vm_info in targets
+            for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
             processes, op_label='storage compact')

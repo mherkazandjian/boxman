@@ -10,26 +10,16 @@ False instead of raising RuntimeError.
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from lxml import etree
 
 from boxman.exceptions import ConfigError
 from boxman.providers.libvirt.virsh_edit import VirshEdit
+from conftest import _result
 
 pytestmark = pytest.mark.unit
-
-
-def _result(stdout: str = "", ok: bool = True, stderr: str = "",
-            return_code: int = 0) -> MagicMock:
-    r = MagicMock(name="invoke.Result")
-    r.stdout = stdout
-    r.stderr = stderr
-    r.ok = ok
-    r.failed = not ok
-    r.return_code = return_code
-    return r
 
 
 @pytest.fixture

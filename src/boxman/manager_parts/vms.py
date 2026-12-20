@@ -21,15 +21,16 @@ from boxman.exceptions import (
     ProvisionError,
     SSHAccessError,
 )
-from boxman.loggers.logger import suppressed
-from boxman.manager_parts.images import ImagesMixin
-from boxman.providers.libvirt.clone_vm import (
+from boxman.guest_identity import (
     CLONE_DEGRADATIONS_KEY,
     CLONE_GUEST_HOSTNAME_KEY,
     CLONE_WARNINGS_KEY,
     IDENTITY_POLICIES,
     CloneDegradation,
 )
+from boxman.loggers.logger import suppressed
+from boxman.manager_parts.images import ImagesMixin
+from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.disk import disk_path_for
 from boxman.providers.libvirt.disk_cleanup import (
@@ -257,7 +258,7 @@ class VMsMixin:
                     vm_info[CLONE_GUEST_HOSTNAME_KEY] = self.guest_hostname(
                         vm_name, vm_info)
                     new_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
-                    yield cluster, vm_info, new_vm_name
+                    yield cluster_name, cluster, vm_info, new_vm_name
 
         # Pre-define storage pools for all cluster workdirs before parallel
         # cloning. virt-clone tries to auto-define a pool for the target
@@ -286,10 +287,17 @@ class VMsMixin:
                 self.discard_unused_answer_media()
 
     def _clone_all(self, vm_clone_tasks) -> None:
-        """:meth:`clone_vms`'s clone step, raising if any clone failed."""
+        """:meth:`clone_vms`'s clone step, raising if any clone failed.
+
+        Each VM is cloned by its own cluster's session: on a project whose
+        ``provider:`` section names docker-compose first, the default
+        session is the docker-compose one, which clones nothing.
+        """
         clone_tasks = [
-            (cluster, vm_info, new_vm_name)
-            for cluster, vm_info, new_vm_name in vm_clone_tasks()
+            (self.session_for_cluster(cluster_name), cluster, vm_info,
+             new_vm_name)
+            for cluster_name, cluster, vm_info, new_vm_name
+            in vm_clone_tasks()
         ]
         # Abort provision if any clone worker fails. Without this check, the
         # subsequent configure / start / wait-for-IP steps all spam errors
@@ -303,8 +311,8 @@ class VMsMixin:
         # the degradations that came back in hand when provision() reports.
         _results, failures = self._run_parallel(
             [(new_vm_name, _clone_with_retry,
-              (self.provider, cluster, vm_info, new_vm_name))
-             for cluster, vm_info, new_vm_name in clone_tasks],
+              (session, cluster, vm_info, new_vm_name))
+             for session, cluster, vm_info, new_vm_name in clone_tasks],
             op_label='clone vm',
             on_result=self._collect_clone_result)
         if failures:
@@ -445,7 +453,7 @@ class VMsMixin:
             self.logger.warning(f"  {record.summary_line()}")
         self.logger.warning(
             "set the matching clone_* policy to 'required' to fail the clone "
-            "instead of inheriting, or install/repair virt-sysprep on the "
+            "instead of inheriting, or fix what stopped virt-sysprep on the "
             "hypervisor; the cause of each is logged beside its clone above.")
 
     ### end vms define / remove / destroy
@@ -628,11 +636,10 @@ class VMsMixin:
                 if full_vm_names is not None and full not in full_vm_names:
                     continue
                 sources = self._install_only_sources(vm_info or {})
-                if not sources:
+                if not sources or not self.cluster_can(cluster_name,
+                                                       'install-media'):
                     continue
                 session = self.session_for_cluster(cluster_name)
-                if not hasattr(session, 'eject_install_media'):
-                    continue
                 label = f"{cluster_name}/{vm_name}"
                 try:
                     outcome = session.eject_install_media(
@@ -721,12 +728,17 @@ class VMsMixin:
         """
         self._update_sessions_with_runtime()
         dry_run = getattr(cli_args, 'dry_run', False)
-        targets = self._select_vm_targets(cli_args)
+        # a name no VM has is refused below, with the others
+        targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 
         vms_raw = getattr(cli_args, 'vms', None) or 'all'
         named = (set() if str(vms_raw).strip().lower() == 'all' else
                  {v.strip() for v in str(vms_raw).split(',') if v.strip()})
-        found = {name for _full, cluster_name, vm_name, _wd in targets
+        # a VM of a cluster left out of this command is there, and skipped
+        # with the rest of its cluster
+        found = {name for _full, cluster_name, vm_name, _wd
+                 in self._select_vm_targets(cli_args, with_left_out=True,
+                                            refuse_unknown=False)
                  for name in (vm_name, f"{cluster_name}_{vm_name}")}
         problems = [f"there is no VM '{name}'"
                     for name in sorted(named - found)]
@@ -816,10 +828,11 @@ class VMsMixin:
         extra disks: with the config gone there is nothing to name them by.
         """
         self.logger.info(f"removing VM {full_vm_name} (no longer in config)")
-        # Phase 1 (#49): stays on the default session — the VM is gone
-        # from the config, so its cluster (and provider) can no longer be
-        # resolved. Revisited in Phase 3 (#51).
-        self._teardown_vm(self.provider, full_vm_name,
+        # The VM is gone from the config, so its cluster cannot be read
+        # from it; session_for_vm gives it the session of the VM clusters,
+        # whose provider's listing found it -- not the default session,
+        # which may be docker-compose's.
+        self._teardown_vm(self.session_for_vm(full_vm_name), full_vm_name,
                           disk_dirs=None, legacy_disks=None)
         # its cluster may be gone from the config too, and the full name is
         # unique to it, so every workdir is looked in
@@ -937,12 +950,14 @@ class VMsMixin:
         own scan, *paths_in_use*. Housekeeping: a failure is warned about,
         and what is kept stays on record, where ``snapshot prune --dry-run``
         names it.
+
+        Only a session whose provider keeps VM storage gets here, once it
+        has said the domain is gone and what every domain uses, so it is
+        not asked whether it can.
         """
-        remove_pending = getattr(session, 'remove_pending_iso_overlays', None)
-        if remove_pending is None:
-            return
         try:
-            remove_pending(full_vm_name, scan=paths_in_use, gone=True)
+            session.remove_pending_iso_overlays(
+                full_vm_name, scan=paths_in_use, gone=True)
         except Exception as exc:
             self.logger.warning(
                 f"{full_vm_name}: the overlays of its CDROM images left for "
@@ -1087,7 +1102,7 @@ class VMsMixin:
         records, records_state = None, RECORDS_UNKNOWN
         if exists:
             try:
-                records = self._vm_disk_records(full_vm_name)
+                records = self._vm_disk_records(session, full_vm_name)
             except ProvisionError as exc:
                 self.logger.warning(
                     f"{full_vm_name}: {exc}; none of its extra disks will be "
@@ -1644,11 +1659,16 @@ class VMsMixin:
             dirs.update(self.collect_workdirs())
         return sorted(dirs)
 
-    def _vm_disk_records(self, full_vm_name: str) -> list[DiskRecord] | None:
+    def _vm_disk_records(self, session,
+                         full_vm_name: str) -> list[DiskRecord] | None:
         """
         Return boxman's disk ownership records for *full_vm_name* (see
         ``disk_ownership``), or ``None`` when the domain carries none. Must
         run before the domain is undefined.
+
+        Args:
+            session: The session the VM lives on, the teardown's own.
+            full_vm_name: Full name of the VM.
 
         Raises:
             ProvisionError: If the records are present but cannot be read.
@@ -1657,7 +1677,7 @@ class VMsMixin:
                 back to removing declared disks by name.
         """
         virsh = VirshCommand(
-            provider_config=self.provider.provider_config)
+            provider_config=session.provider_config)
         return read_disk_records(virsh, full_vm_name)
 
     def _cluster_workdirs(self) -> list[str]:
@@ -1701,82 +1721,117 @@ class VMsMixin:
                 vm_names.append(f"{prj_name}_{cluster_name}_{vm_name}")
         return vm_names
 
+    def _unit_sessions(self) -> list[tuple[Any, list[str]]]:
+        """
+        Each session that reads which of its clusters' VMs exist (its
+        provider has ``units``), once, with the full names of the VMs of
+        its clusters, in config order. Clusters of one provider share a
+        session, so a project of several asks it once.
+
+        The clusters are those :attr:`_vm_clusters` hands on, so a cluster
+        this command leaves out is not asked. One whose provider cannot
+        read its VMs yet (VirtualBox, which has no capability) is not asked
+        either: its VMs read as not there, as they always have.
+        """
+        prj_name = f'bprj__{self.config["project"]}__bprj'
+        groups: list[tuple[Any, list[str]]] = []
+        for cluster_name, cluster in self._vm_clusters.items():
+            if not self.cluster_can(cluster_name, 'units'):
+                continue
+            session = self.session_for_cluster(cluster_name)
+            names = [f"{prj_name}_{cluster_name}_{vm_name}"
+                     for vm_name in (cluster.get('vms') or {})]
+            for known, known_names in groups:
+                if known is session:
+                    known_names.extend(names)
+                    break
+            else:
+                groups.append((session, names))
+        return groups
+
+    def _sessions_for_every_unit(self) -> list[Any]:
+        """
+        The sessions to ask for every VM of this project, those the config
+        no longer names among them: each one :meth:`_unit_sessions` gives.
+        A VM the config lacks is in no cluster; with no VM cluster left, it
+        is the default session's, as for :meth:`_shared_session`, when the
+        project's provider has ``units``.
+        """
+        sessions = [session for session, _names in self._unit_sessions()]
+        if sessions or self.provider is None:
+            return sessions
+        spec = provider_spec(primary_provider_type(self.config))
+        return ([self.provider]
+                if spec is not None and 'units' in spec.capabilities else [])
+
     def _find_existing_project_vms(self) -> list[str]:
         """
-        Query libvirt and return the subset of project VM names that
-        already exist (in any state).
+        The full names of the project's VMs that already exist (in any
+        state), as each cluster's session lists them.
         """
-        expected = self._get_project_vm_names()
+        groups = self._unit_sessions()
+        expected = [name for _session, names in groups for name in names]
         if not expected:
             return []
-        if not self._has_libvirt_clusters():
-            return []
 
-        result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            self.logger.warning("could not query existing VMs via virsh")
-            return []
-
-        existing = {
-            v.strip() for v in result.stdout.strip().split("\n") if v.strip()
-        }
+        existing: set[str] = set()
+        for session, _names in groups:
+            try:
+                existing.update(session.unit_names())
+            except ProvisionError:
+                self.logger.warning("could not query existing VMs via virsh")
+                return []
         return [vm for vm in expected if vm in existing]
 
     def _find_all_existing_project_vms(self) -> list[str]:
         """
-        Query libvirt and return ALL VM names that belong to this project
-        (match the project prefix), regardless of whether they appear in
-        the current config.
+        Every VM that exists and belongs to this project (carries its
+        prefix), whether or not the current config still names it.
         """
         project = self.config.get("project", "")
         prj_prefix = f"bprj__{project}__bprj_"
 
-        if not self._has_libvirt_clusters():
-            return []
-
-        result = self._virsh().execute("list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            self.logger.warning("could not query existing VMs via virsh")
-            return []
-
-        return [
-            v.strip() for v in result.stdout.strip().split("\n")
-            if v.strip() and v.strip().startswith(prj_prefix)
-        ]
+        found: list[str] = []
+        for session in self._sessions_for_every_unit():
+            try:
+                names = session.unit_names()
+            except ProvisionError:
+                self.logger.warning("could not query existing VMs via virsh")
+                return []
+            found.extend(name for name in names
+                         if name.startswith(prj_prefix) and name not in found)
+        return found
 
     def _confirm_project_torn_down(self) -> tuple[bool, str]:
         """
-        Positively confirm that no libvirt VM of this project is left.
+        Positively confirm that no VM of this project is left.
 
-        Fails closed, and is provider-aware: a docker-compose-only project has
-        no libvirt domains to look for and must not acquire a libvirt
-        dependency, so it confirms immediately. Otherwise the evidence has to
-        be a **successful** ``virsh list --all --name`` with no domain
-        carrying this project's prefix. A query that could not be answered is
-        reported as "not confirmed", never as "nothing left" — the callers use
-        this to decide whether it is safe to delete the workspace and forget
-        the project, and both are unrecoverable if resources actually survived.
+        Fails closed. The evidence has to be a **successful** listing, from
+        each session that can give one (:meth:`_sessions_for_every_unit`),
+        with no VM carrying this project's prefix. A docker-compose-only
+        project has no VMs to look for and must not acquire a libvirt
+        dependency, so it confirms immediately. A listing that could not be
+        had is reported as "not confirmed", never as "nothing left" — the
+        callers use this to decide whether it is safe to delete the
+        workspace and forget the project, and both are unrecoverable if
+        resources actually survived.
 
         Returns:
             ``(True, '')`` when the teardown is confirmed complete, otherwise
             ``(False, reason)``.
         """
-        if not self._has_libvirt_clusters():
-            return True, ''
-
-        result = self._virsh().execute(
-            "list", "--all", "--name", hide=True, warn=True)
-        if not result.ok:
-            return False, ("could not query libvirt to confirm the teardown "
-                           "completed")
-
         prj_prefix = f"bprj__{self.config.get('project', '')}__bprj_"
-        survivors = sorted(
-            v.strip() for v in (result.stdout or "").splitlines()
-            if v.strip() and v.strip().startswith(prj_prefix)
-        )
+        survivors: set[str] = set()
+        for session in self._sessions_for_every_unit():
+            try:
+                names = session.unit_names()
+            except ProvisionError:
+                return False, ("could not query libvirt to confirm the "
+                               "teardown completed")
+            survivors.update(name for name in names
+                             if name.startswith(prj_prefix))
         if survivors:
-            return False, f"VMs are still defined: {', '.join(survivors)}"
+            return False, f"VMs are still defined: {', '.join(sorted(survivors))}"
         return True, ''
 
     #: How libvirt spells a domain that is defined but not running. Both
@@ -1797,68 +1852,34 @@ class VMsMixin:
 
     def _get_vm_states(self) -> dict[str, str]:
         """
-        Query libvirt and return a mapping of project VM name -> state string
-        for all project VMs that exist.
+        A mapping of project VM name -> state string for the project VMs
+        that exist, as each cluster's session reads them
+        (:meth:`_unit_sessions`).
 
         State strings are as returned by ``virsh list --all`` — 'running',
-        'shut off', 'paused', … — with one addition boxman makes itself: a
-        domain libvirt reports as 'shut off' that also holds managed saved
-        state is reported as ``'managedsave'``.
-
-        That addition is the whole point. The State column of
-        ``virsh list --all`` has no 'saved' value to report, so without the
-        second query every saved guest reads as an ordinary cold 'shut off'
-        one, and ``up`` boots it from scratch — silently discarding the
-        memory image ``down`` had just written (#164 FB-3).
+        'shut off', 'paused', … — with one addition: a domain libvirt
+        reports as 'shut off' that also holds managed saved state is
+        reported as ``'managedsave'`` (the session's ``unit_states``, with
+        ``managed_save``). Without it, ``up`` would boot a saved guest from
+        scratch, discarding the memory image ``down`` had just written
+        (#164 FB-3).
 
         Returns:
             Dict mapping full VM name to its state, only for VMs that exist.
 
         Raises:
-            ProvisionError: if libvirt cannot be queried. Returning an empty
+            ProvisionError: if a session cannot be asked. Returning an empty
                 mapping used to read as "no VM exists", which sends ``up``
                 down the full-provision path against a project whose domains
                 are merely unreachable (#164 FB-3).
         """
-        expected = set(self._get_project_vm_names())
-        if not expected:
-            return {}
-        if not self._has_libvirt_clusters():
-            return {}
-
-        # Use the table output to get both name and state
-        result = self._virsh().execute("list", "--all", hide=True, warn=True)
-        if not result.ok:
-            raise ProvisionError(
-                f"could not query VM states via virsh (exit "
-                f"{result.return_code}): "
-                f"{(result.stderr or '').strip() or 'no error output'}")
-
         states: dict[str, str] = {}
-        for line in result.stdout.strip().splitlines():
-            # Skip header and separator lines
-            line = line.strip()
-            if not line or line.startswith('---') or line.startswith('Id'):
+        for session, names in self._unit_sessions():
+            if not names:
                 continue
-            # Format: " Id   Name                 State"
-            # e.g.  " -    my-vm                shut off"
-            #       " 3    my-vm                running"
-            parts = line.split(None, 2)
-            if len(parts) >= 3:
-                vm_name = parts[1]
-                vm_state = parts[2].strip()
-                if vm_name in expected:
-                    states[vm_name] = vm_state
-
-        # Only ask about managed saved state when something is actually shut
-        # off — a running or paused domain cannot have a managed save waiting
-        # for it, so the extra query would be pure cost.
-        if any(state in self._SHUT_OFF_STATES for state in states.values()):
-            saved = self._managed_save_domains()
-            for vm_name, vm_state in states.items():
-                if vm_state in self._SHUT_OFF_STATES and vm_name in saved:
-                    states[vm_name] = 'managedsave'
-
+            for vm_name, (_id, vm_state) in session.unit_states(
+                    names, managed_save=True).items():
+                states[vm_name] = vm_state
         return states
 
     def _vm_states_if_known(self) -> dict[str, str] | None:
@@ -1869,11 +1890,11 @@ class VMsMixin:
         ssh setup, the wait for addresses -- and must not turn a failed
         query into a failed command: None, logged, leaves them treating
         every VM as running, which is how they behaved before they asked.
-        A project without libvirt clusters has no states to ask for, and
-        gets None too rather than an empty mapping, which would read as
-        "no VM exists".
+        A project with no cluster whose VMs' states can be read has no
+        states to ask for, and gets None too rather than an empty mapping,
+        which would read as "no VM exists".
         """
-        if not self._has_libvirt_clusters():
+        if not any(self.cluster_can(name, 'units') for name in self._vm_clusters):
             return None
         try:
             return self._get_vm_states()
@@ -1882,34 +1903,6 @@ class VMsMixin:
                 f"could not read the VMs' states, so every VM is treated as "
                 f"running: {exc}")
             return None
-
-    def _managed_save_domains(self) -> set[str]:
-        """
-        Names of the domains that currently hold managed saved state.
-
-        One bulk query, not one per VM.
-
-        A failed query raises rather than returning an empty set, because an
-        empty set means "nothing is saved" — and acting on that would cold-boot
-        a guest whose memory image is sitting on disk. ``virsh list --all
-        --managed-save`` would fold this into the first query, but its display
-        logic reports a domain whose save-presence probe *failed* as an
-        ordinary shut-off one, which is exactly the fail-open answer this
-        method exists to avoid (#164 FB-3).
-        """
-        result = self._virsh().execute(
-            "list", "--all", "--with-managed-save", "--name",
-            hide=True, warn=True)
-        if not result.ok:
-            raise ProvisionError(
-                f"could not determine which domains hold managed saved state "
-                f"(exit {result.return_code}): "
-                f"{(result.stderr or '').strip() or 'no error output'}\n"
-                f"Refusing to continue: treating this as 'nothing is saved' "
-                f"would cold-boot guests whose memory image is on disk.")
-        return {
-            line.strip() for line in result.stdout.splitlines() if line.strip()
-        }
 
     ### end netlab CLI handlers ####
     ### update (runtime modification) functions ####
@@ -1964,7 +1957,10 @@ class VMsMixin:
                         CLONE_GUEST_HOSTNAME_KEY: self.guest_hostname(
                             vm_name, vm_info),
                     }
-                    clone_tasks.append((cluster, vm_info, full))
+                    # its own cluster's session, as in :meth:`_clone_all`
+                    clone_tasks.append(
+                        (self.session_for_cluster(cluster_name), cluster,
+                         vm_info, full))
 
         # Abort the update if any clone worker fails — same guard as
         # :meth:`clone_vms` to prevent downstream configure/start steps
@@ -1973,8 +1969,8 @@ class VMsMixin:
         # exitcodes.
         _results, failures = self._run_parallel(
             [(new_vm_name, _clone_with_retry,
-              (self.provider, cluster, vm_info, new_vm_name))
-             for cluster, vm_info, new_vm_name in clone_tasks],
+              (session, cluster, vm_info, new_vm_name))
+             for session, cluster, vm_info, new_vm_name in clone_tasks],
             op_label='clone vm',
             on_result=self._collect_clone_result)
         if failures:
@@ -2020,524 +2016,31 @@ class VMsMixin:
         install_done: bool = False,
     ) -> None:
         """
-        Diff and apply updates to a single existing VM. Runs in its own process.
+        Diff and apply updates to a single existing VM through its own
+        cluster's session (``update_vm``). Runs in its own process.
 
         Results are put into result_queue as:
             (vm_name, {'status': 'no_change'|'updated'|'needs_restart'|'failed', 'details': str})
-
-        A VM whose drives still hold an install-only medium is mid-install
-        (G7), and *allow_restart* does not restart it: its changes are
-        applied as without ``--restart`` -- the live ones now, the others
-        written to the persistent config for the next boot -- and the skip
-        is reported, with the two ways past it. *force_restart* restarts it
-        anyway. *install_done*: a dry run's eject pass found the install
-        done, so the real run would eject the media before this diff.
         """
-        from boxman.providers.libvirt.vm_differ import VMStateDiffer
-
         prj_name = f'bprj__{self.config["project"]}__bprj'
         full_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
         workdir = os.path.abspath(os.path.expanduser(cluster.get('workdir', '.')))
 
         try:
-            differ = VMStateDiffer(provider_config=self.provider.provider_config)
-            diff = differ.diff_vm(
-                domain_name=full_vm_name,
-                desired_cpus=vm_info.get('cpus'),
-                desired_memory_mb=vm_info.get('memory'),
-                desired_disks=vm_info.get('disks'),
-                workdir=workdir,
-                disk_prefix=full_vm_name,
-                desired_max_vcpus=vm_info.get('max_vcpus'),
-                desired_max_memory_mb=vm_info.get('max_memory'),
-                desired_shared_folders=vm_info.get('shared_folders'),
-                desired_cdroms=vm_info.get('cdroms'),
-                desired_memballoon=vm_info.get('memballoon'),
-            )
-
-            has_changes = (
-                diff['cpu_changed'] or
-                diff['memory_changed'] or
-                diff['max_vcpus_changed'] or
-                diff['max_memory_changed'] or
-                diff['new_disks'] or
-                diff['resize_disks'] or
-                diff['new_cdroms'] or
-                diff['removed_cdroms'] or
-                diff['changed_cdroms'] or
-                diff['new_shared_folders'] or
-                diff['removed_shared_folders'] or
-                diff['changed_shared_folders'] or
-                diff['memballoon_changed'] or
-                diff['memballoon_restart_pending'] or
-                diff['removed_disks'] or
-                diff['shared_folders_restart_pending'] or
-                diff.get('cdroms_restart_pending')
-            )
-
-            # Mid-install: restarting the guest now could restart its
-            # installer, or cut a first-boot script short, and nothing has
-            # said the install is done. So --restart skips it, and says so.
-            installing = ([] if install_done
-                          else list(diff.get('install_media_held') or []))
-            restart_skipped = bool(allow_restart and installing
-                                   and not force_restart)
-            restart_forced = bool(allow_restart and installing
-                                  and force_restart)
-            if restart_skipped:
-                allow_restart = False
-            skip_reason = (
-                f"{vm_name} is still installing (its install-only media in "
-                f"{', '.join(installing)} are attached), and update does not "
-                f"restart a guest mid-install; re-run with --force-restart to "
-                f"restart it anyway, or declare the install done first: "
-                f"{self.FINISH_INSTALL.format(vm=f'{cluster_name}_{vm_name}')}")
-
-            # A declaration whose target still holds a different disk that
-            # boxman owns is a conflict, not a warning: reconciliation
-            # matches the occupant by target, so it would grow the disk the
-            # operator renamed away from and report success. Refused before
-            # anything is applied -- cpu and memory included (#164 F2
-            # review, finding 4).
-            if diff['disk_conflicts']:
-                # each with why the occupant is not the declaration's disk
-                # seen through its own snapshots' overlays, where there is
-                # more to say than that it is another file (#294, finding 5)
-                detail = '; '.join(
-                    f"'{name}' declares target {target}, which still holds "
-                    f"{source}" + (f" ({why})" if why else "")
-                    for name, target, source, why in diff['disk_conflicts'])
-                result_queue.put((vm_name, {
-                    'status': 'failed',
-                    'details': (
-                        f"{detail}. Detach it first, or give the new disk a "
-                        f"free target -- nothing was changed")
-                }))
-                return
-
-            # Reported, never acted on: boxman recorded attaching these but
-            # what is at the target now is not what it attached, so it has
-            # no basis for detaching it (#164 F2).
-            for record, reason in diff['refused_disk_removals']:
-                self.logger.warning(
-                    f"VM {vm_name}: not detaching '{record.name}' -- {reason}")
-            for stray in diff['unowned_disks']:
-                if diff['has_disk_records']:
-                    self.logger.warning(
-                        f"VM {vm_name}: {stray['target']} ({stray['source']}) "
-                        f"is attached but neither declared nor recorded by "
-                        f"boxman -- leaving it alone")
-                else:
-                    # No record at all: this domain predates the ownership
-                    # metadata. It used to report nothing here, so dropping
-                    # a disk from its config looked like a no-op (#164 F2
-                    # review).
-                    self.logger.warning(
-                        f"VM {vm_name}: {stray['target']} ({stray['source']}) "
-                        f"is attached but not declared. This VM predates "
-                        f"boxman's disk ownership records, so boxman will "
-                        f"not detach anything on it. To remove it by hand: "
-                        f"{self.provider.virsh_invocation('detach-disk', full_vm_name, stray['target'], config=True)} "
-                        f"(the image file is not deleted)")
-
-            if not has_changes:
-                self.logger.info(f"VM {vm_name}: no changes detected")
-                result_queue.put((vm_name, {'status': 'no_change', 'details': ''}))
-                return
-
-            # log the diff
-            changes = []
-            if diff['cpu_changed']:
-                changes.append(
-                    f"CPU: {diff['actual_cpus']} -> {diff['desired_cpus']}")
-            if diff['memory_changed']:
-                changes.append(
-                    f"memory: {diff['actual_memory_mb']}M -> {diff['desired_memory_mb']}M")
-            if diff['max_vcpus_changed']:
-                changes.append(
-                    f"max_vcpus: {diff['actual_max_vcpus']} -> {diff['desired_max_vcpus']}")
-            if diff['max_memory_changed']:
-                changes.append(
-                    f"max_memory: {diff['actual_max_memory_mb']}M -> {diff['desired_max_memory_mb']}M")
-            if diff['new_disks']:
-                names = [d.get('name', '?') for d in diff['new_disks']]
-                changes.append(f"new disks: {', '.join(names)}")
-            if diff['resize_disks']:
-                resizes = [
-                    f"{r['target']} {r['current_size_mb']}M->{r['desired_size_mb']}M"
-                    for r in diff['resize_disks']
-                ]
-                changes.append(f"resize disks: {', '.join(resizes)}")
-            if diff['removed_disks']:
-                names = [f"{r.name} ({r.target})" for r in diff['removed_disks']]
-                changes.append(f"detach disks: {', '.join(names)}")
-            if diff['new_cdroms']:
-                names = [c.get('name', '?') for c in diff['new_cdroms']]
-                changes.append(f"new cdroms: {', '.join(names)}")
-            if diff['removed_cdroms']:
-                targets = [c['target'] for c in diff['removed_cdroms']]
-                changes.append(f"remove cdroms: {', '.join(targets)}")
-            if diff['changed_cdroms']:
-                swaps = [f"{c['target']}->{c['source']}" for c in diff['changed_cdroms']]
-                changes.append(f"change cdroms: {', '.join(swaps)}")
-            # what an earlier update left for the next boot, less the drives
-            # this one changes again
-            touched = {c.get('target') for c in (
-                diff['new_cdroms'] + diff['removed_cdroms']
-                + diff['changed_cdroms'])}
-            waiting = [t for t in diff.get('cdroms_pending_targets', ())
-                       if t not in touched]
-            if waiting:
-                changes.append(
-                    f"cdroms waiting for a restart: {', '.join(waiting)}")
-            if diff['new_shared_folders']:
-                names = [f.get('name', '?') for f in diff['new_shared_folders']]
-                changes.append(f"new shared folders: {', '.join(names)}")
-            if diff['removed_shared_folders']:
-                names = [f['name'] for f in diff['removed_shared_folders']]
-                changes.append(f"remove shared folders: {', '.join(names)}")
-            if diff['changed_shared_folders']:
-                names = [f.get('name', '?') for f in diff['changed_shared_folders']]
-                changes.append(f"change shared folders: {', '.join(names)}")
-            if diff['memballoon_changed']:
-                changes.append(
-                    f"memballoon: {diff['actual_memballoon']} -> "
-                    f"{diff['desired_memballoon']}")
-            elif diff['memballoon_restart_pending']:
-                changes.append(
-                    f"memballoon live state: {diff['live_memballoon']} -> "
-                    f"{diff['desired_memballoon']}")
-            self.logger.info(f"VM {vm_name}: changes detected: {'; '.join(changes)}")
-            if dry_run:
-                details = list(changes)
-                if restart_skipped:
-                    details.append(
-                        f"a restart these changes need would be skipped: "
-                        f"{skip_reason}")
-                elif restart_forced:
-                    details.append(
-                        f"a restart these changes need would go ahead "
-                        f"although {vm_name} is still installing (its "
-                        f"install-only media in {', '.join(installing)} are "
-                        f"attached): --force-restart")
-                result_queue.put((vm_name, {
-                    'status': 'dry_run',
-                    'details': '; '.join(details)
-                }))
-                return
-
-            # apply changes
-            vm_running = diff['vm_state'] == 'running'
-            # A paused guest is active but not running: it cannot be cleanly
-            # shut down and restarted, yet a change that needs a restart is
-            # just as pending for it.
-            vm_active = VMStateDiffer.domain_is_active(diff['vm_state'])
-            restart_needed = False
-            folders_touched = False
-            cdroms_touched = False
-            pending_restart = diff['memballoon_restart_pending']
-
-            # CPU / memory / max ceilings
-            if (diff['cpu_changed'] or diff['memory_changed'] or
-                    diff['max_vcpus_changed'] or diff['max_memory_changed']):
-                cpu_mem_result = self.provider.update_vm_cpu_memory(
-                    vm_name=full_vm_name,
-                    cpus=diff['desired_cpus'] if diff['cpu_changed'] else None,
-                    memory_mb=diff['desired_memory_mb'] if diff['memory_changed'] else None,
-                    vm_state=diff['vm_state'],
-                    actual_cpus=diff['actual_cpus'],
-                    actual_memory_mb=diff['actual_memory_mb'],
-                    max_vcpus=diff.get('desired_max_vcpus'),
-                    max_memory_mb=diff.get('desired_max_memory_mb')
-                )
-                if not cpu_mem_result['success']:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': 'CPU/memory update failed'
-                    }))
-                    return
-                if cpu_mem_result['restart_needed']:
-                    restart_needed = True
-
-            # memballoon (persistent config; the normalized desired state
-            # covers both enabling and reconciling back to defaults)
-            if diff['memballoon_changed']:
-                balloon_ok = self.provider.configure_vm_memballoon(
-                    vm_name=full_vm_name, memballoon=diff['desired_memballoon'])
-                if not balloon_ok:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': 'memballoon update failed'
-                    }))
-                    return
-                if pending_restart:
-                    self.logger.info(
-                        f"VM {vm_name}: memballoon changes need a restart to "
-                        f"take effect")
-
-            # disks
-            #
-            # A detach is only ever applied to an inactive domain, because
-            # `detach-disk --config` edits the persistent definition and a
-            # live guest keeps using the device until it goes down. Three
-            # cases (#164 F2 review, amendment 1):
-            #
-            #   inactive        -> detach now, after the additions succeed
-            #   running + --restart -> detach between the shutdown and the
-            #                          start, when live IS persistent
-            #   paused, or running without --restart -> pending, untouched
-            #
-            # A paused guest is never shut down for this: it did not ask to
-            # be resumed or stopped, and a forced stop is not a clean one.
-            detach_plan = diff['removed_disks']
-            detach_deferred = None
-            detach_offline = bool(detach_plan) and not vm_active
-            detach_after_restart = (
-                bool(detach_plan) and vm_running and allow_restart)
-            if detach_plan and not detach_offline and not detach_after_restart:
-                restart_needed = True
-            if detach_after_restart:
-                restart_needed = True
-
-            if diff['new_disks'] or diff['resize_disks']:
-                disk_ok = self.provider.update_vm_disks(
-                    vm_name=full_vm_name,
-                    new_disks=diff['new_disks'],
-                    resize_disks=diff['resize_disks'],
-                    workdir=workdir,
-                    disk_prefix=full_vm_name,
-                    vm_running=vm_running
-                )
-                if not disk_ok:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': 'disk update failed'
-                    }))
-                    return
-
-            # Detach last of the disk work, and only if what came before
-            # it worked: a removal applied after a failed addition detaches
-            # a disk whose replacement never arrived (#164 F2).
-            if detach_offline:
-                try:
-                    outcome = self.provider.remove_vm_disks(
-                        full_vm_name, detach_plan)
-                except BoxmanError as exc:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': f"disk detach failed: {exc}"
-                    }))
-                    return
-                # A deferral is an ordinary outcome, not a failure: managed
-                # saved state means the detach would not reach the guest
-                # that is resumed (#164 F2 review round 2, finding 3).
-                detach_deferred = (outcome or {}).get('deferred')
-                if detach_deferred:
-                    restart_needed = True
-
-            # cdroms
-            if diff['new_cdroms'] or diff['removed_cdroms'] or diff['changed_cdroms']:
-                # Active, not running: a paused guest is still active, and
-                # a persistent-only edit would report success while leaving
-                # the old media in place until the next boot (#164 FB-5).
-                cdrom_ok = self.provider.update_vm_cdroms(
-                    vm_name=full_vm_name,
-                    new_cdroms=diff['new_cdroms'],
-                    removed_cdroms=diff['removed_cdroms'],
-                    changed_cdroms=diff['changed_cdroms'],
-                    vm_active=vm_active
-                )
-                if not cdrom_ok:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': 'CDROM update failed'
-                    }))
-                    return
-                cdroms_touched = True
-
-            # shared folders
-            if (diff['new_shared_folders'] or diff['removed_shared_folders'] or
-                    diff['changed_shared_folders']):
-                folder_result = self.provider.update_vm_shared_folders(
-                    vm_name=full_vm_name,
-                    new_folders=diff['new_shared_folders'],
-                    removed_folders=diff['removed_shared_folders'],
-                    changed_folders=diff['changed_shared_folders'],
-                    vm_running=vm_running
-                )
-                if not folder_result['success']:
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': 'shared folder update failed'
-                    }))
-                    return
-                # folder_result['restart_needed'] is deliberately not read
-                # here; the post-apply probe below is what decides.
-                folders_touched = True
-
-            # Decided *after* reconciliation, and able to clear as well as
-            # set. The provider's restart_needed describes one operation --
-            # a config-only detach reports it even when live and desired
-            # both end up empty -- and the differ's flag describes the
-            # state before the changes. Neither could say "the live domain
-            # now matches", so a successful hot change or a cancellation
-            # still reported pending, or power-cycled the guest with
-            # --restart (#164 C1 review rounds 2 and 3, findings 5 and 4).
-            if vm_active and (folders_touched
-                              or diff['shared_folders_restart_pending']):
-                if self.provider.shared_folders_pending(
-                        full_vm_name, vm_info.get('shared_folders'),
-                        vm_active):
-                    restart_needed = True
-            elif diff['shared_folders_restart_pending'] and not vm_active:
-                restart_needed = True
-
-            # CDROMs the same way. libvirt cannot hot-plug or hot-unplug an
-            # IDE or SATA drive, so on an active domain a drive is added or
-            # removed in the persistent config alone and the guest sees it at
-            # its next boot (#222). Asked after the changes: a deferred drive
-            # sets the flag, and a pending one dropped from the config again
-            # clears it.
-            if vm_active and (cdroms_touched
-                              or diff.get('cdroms_restart_pending')):
-                if self.provider.cdroms_pending(full_vm_name):
-                    restart_needed = True
-
-            # Every change that cannot reach a live guest, in one place.
-            # memballoon only ever landed in the persistent config, and was
-            # reported through a separate branch that the other restart
-            # sources bypassed (#164 C1).
-            if pending_restart:
-                restart_needed = True
-
-            # handle restart if needed
-            if restart_needed and vm_running and allow_restart:
-                if restart_forced:
-                    self.logger.warning(
-                        f"VM {vm_name}: restarting it although it is still "
-                        f"installing (install-only media in "
-                        f"{', '.join(installing)}): --force-restart")
-                self.logger.info(
-                    f"VM {vm_name}: restarting to apply changes "
-                    f"(live max ceiling cannot be raised)")
-                # Both calls return a bool and both were dropped, so a
-                # guest that never went down was reported "(restarted)"
-                # and `update` exited 0 with the restart-only changes not
-                # in effect (#164 X3). The shutdown has to be checked
-                # first for a second reason: start_vm() on a guest that is
-                # still running returns True, so a lost shutdown would
-                # hide itself behind a successful start.
-                # A detach must never follow a *forced* stop: force_after
-                # runs `virsh destroy` on timeout and still reports success,
-                # so a guest that did not shut down cleanly would go on to
-                # have a disk removed (#164 F2 review, amendment 1).
-                if not self.provider.shutdown_and_wait(
-                        full_vm_name,
-                        force_after=not detach_after_restart):
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': (
-                            '; '.join(changes) +
-                            ' — applied, but the VM could not be shut down, '
-                            'so the changes that need a restart are not in '
-                            'effect')
-                    }))
-                    return
-                if detach_after_restart:
-                    # The guest is down, so live is persistent; remove_vm_disks
-                    # re-verifies both facts before touching anything.
-                    try:
-                        outcome = self.provider.remove_vm_disks(
-                            full_vm_name, detach_plan)
-                        detach_deferred = (outcome or {}).get('deferred')
-                    except BoxmanError as exc:
-                        # start_vm()'s result was discarded and the message
-                        # claimed the guest was running again regardless
-                        # (#164 F2 review round 2, finding 7).
-                        restarted = self.provider.start_vm(full_vm_name)
-                        tail = ('the VM was started again' if restarted else
-                                'and the VM could not be started again — it '
-                                'is still shut off')
-                        result_queue.put((vm_name, {
-                            'status': 'failed',
-                            'details': (
-                                f"disk detach failed after shutdown: {exc} — "
-                                f"{tail}")
-                        }))
-                        return
-                if not self.provider.start_vm(full_vm_name):
-                    result_queue.put((vm_name, {
-                        'status': 'failed',
-                        'details': (
-                            '; '.join(changes) +
-                            ' — applied, but the VM did not come back up '
-                            'after the restart and is still shut off')
-                    }))
-                elif detach_deferred:
-                    # restarted, but some detaches did not happen
-                    result_queue.put((vm_name, {
-                        'status': 'needs_restart',
-                        'details': ('; '.join(changes) +
-                                    f' (restarted) — {detach_deferred}')
-                    }))
-                else:
-                    result_queue.put((vm_name, {
-                        'status': 'updated',
-                        'details': '; '.join(changes) + ' (restarted)'
-                    }))
-            elif restart_needed and (vm_active or detach_deferred):
-                # Deferred, not skipped: the persistent config already has
-                # the change, so it takes effect the next time the guest
-                # boots. `update` used to power-cycle a running guest for
-                # this without being asked (#164 C1).
-                # A deferred *detach* is not a written change waiting for a
-                # boot: no detach command ran, so an ordinary reboot leaves
-                # the disk attached. Saying otherwise sent the operator to
-                # a remedy that does not work (#164 F2 review round 2, 8).
-                pending_detach = bool(detach_plan) and not detach_offline
-                if pending_detach:
-                    if vm_running:
-                        tail = (
-                            ' — the configuration changes are written and a '
-                            'restart applies them, but the disk detach has '
-                            'not been performed: re-run update with '
-                            '--restart, which shuts the guest down cleanly '
-                            'and detaches it')
-                    else:
-                        tail = (
-                            ' — the configuration changes are written, but '
-                            'the disk detach has not been performed: it '
-                            'needs the guest fully shut down (a paused guest '
-                            'is not), then update again')
-                else:
-                    tail = (
-                        ' — written to the persistent config; restart the VM '
-                        'to apply them, or re-run update with --restart')
-                if detach_deferred:
-                    tail = f" — {detach_deferred}"
-                if restart_skipped and vm_running:
-                    tail = (" — written to the persistent config"
-                            + (", but the disk detach has not been performed"
-                               if pending_detach else "")
-                            + f"; the restart was skipped: {skip_reason}")
-                    self.logger.warning(
-                        f"VM {vm_name}: restart skipped: {skip_reason}")
-                result_queue.put((vm_name, {
-                    'status': 'needs_restart',
-                    'details': '; '.join(changes) + tail
-                }))
-            else:
-                result_queue.put((vm_name, {
-                    'status': 'updated',
-                    'details': '; '.join(changes)
-                }))
-
+            # every read and change below is the VM's own cluster's session
+            session = self.session_for_cluster(cluster_name)
         except Exception as exc:
             self.logger.error(f"VM {vm_name}: update failed: {exc}")
             result_queue.put((vm_name, {
                 'status': 'failed',
                 'details': str(exc)
             }))
+            return
+        session.update_vm(
+            vm_name, full_vm_name, vm_info, workdir,
+            self.FINISH_INSTALL.format(vm=f'{cluster_name}_{vm_name}'),
+            result_queue, dry_run=dry_run, allow_restart=allow_restart,
+            force_restart=force_restart, install_done=install_done)
 
     def update(self, cli_args):
         """Apply config changes, then report every clone that degraded.
@@ -2572,6 +2075,10 @@ class VMsMixin:
         # and its network reconciliation runs before the old validation point,
         # so a bad mac was reported only after the networks had changed
         # (#171 A3).
+        self.validate_cluster_workdirs()
+        # update writes no files:, but it makes the VMs a refused key's
+        # provision and up would not have
+        self.validate_files_keys()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
         self.validate_snapshot_dirs()
@@ -2600,10 +2107,8 @@ class VMsMixin:
         # (other VMs, removals, ssh config) from completing.
         update_failures: list[str] = []
 
-        # ensure provider configs reflect runtime settings
-        # Phase 1 (#49): the update/diff flow below stays on the default
-        # session — it is deeply libvirt-shaped (VMStateDiffer, virsh
-        # edits) and only libvirt clusters can exist until Phase 3 (#51).
+        # ensure provider configs reflect runtime settings. Every VM below is
+        # cloned, diffed, changed and removed with its own cluster's session.
         self._update_sessions_with_runtime()
 
         # --- networks first ---
@@ -2623,9 +2128,13 @@ class VMsMixin:
         # --- categorize VMs ---
         expected_vms = set(self._get_project_vm_names())
         all_existing_vms = set(self._find_all_existing_project_vms())
+        # a cluster this command leaves out (its provider cannot update; the
+        # CLI said so): its VMs are neither added nor changed. They are still
+        # expected, so none of them is taken for a VM removed from the config.
+        left_out = self._vm_names_left_out()
 
-        new_vm_names = expected_vms - all_existing_vms
-        update_vm_names = expected_vms & all_existing_vms
+        new_vm_names = expected_vms - all_existing_vms - left_out
+        update_vm_names = (expected_vms & all_existing_vms) - left_out
         removed_vm_names = all_existing_vms - expected_vms
 
         if not new_vm_names and not update_vm_names and not removed_vm_names:
@@ -2690,7 +2199,7 @@ class VMsMixin:
 
                 # eject cdrom on new VMs
                 for vm_name in new_vm_names:
-                    self.provider.eject_cdrom(vm_name)
+                    self.session_for_vm(vm_name).eject_cdrom(vm_name)
 
         # --- handle existing VMs ---
         if update_vm_names:
@@ -2837,7 +2346,8 @@ class VMsMixin:
             # `fresh`: whatever the ssh config says about their aliases
             # belongs to a domain that no longer exists.
             try:
-                self.setup_ssh_access(fresh=new_vm_names)
+                self.setup_ssh_access(fresh=new_vm_names,
+                                      hold_untrusted_pairs=True)
             except SSHAccessError as exc:
                 update_failures.extend(exc.failures)
             self.connect_info()

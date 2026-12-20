@@ -8,7 +8,7 @@ Creates template VMs from cloud images by:
 
 Preset user-data / meta-data / network-config strings and the
 ``hash_password`` helper were moved to
-:mod:`boxman.providers.libvirt.cloudinit_presets` in Phase 2.7 to shrink
+:mod:`boxman.images.cloudinit_presets` in Phase 2.7 to shrink
 this module. They remain importable from here for backwards
 compatibility.
 """
@@ -28,27 +28,35 @@ from typing import Any
 import invoke
 
 from boxman import log
-from boxman.exceptions import ProvisionError
+from boxman.exceptions import ProvisionError, TemplateError
 from boxman.image_cache import ImageCache
-from boxman.loggers.logger import is_verbose
-from boxman.utils.http_download import download_url
-from boxman.utils.jinja_env import substitute_env
-from boxman.utils.shell import run as _shell_run
-
-from .cloudinit_presets import (  # noqa: F401 — re-exported for back-compat
+from boxman.images.cloudinit_presets import (  # noqa: F401 — re-exported for back-compat
     DEFAULT_DONE_MARKER,
     DEFAULT_META_DATA,
     DEFAULT_NETWORK_CONFIG,
     DEFAULT_USER_DATA,
 )
-from .cloudinit_presets import (
+from boxman.images.cloudinit_presets import (
     hash_password as _hash_password,
 )
+from boxman.images.iso_image import build_iso
+from boxman.loggers.logger import is_verbose
+from boxman.utils.http_download import download_url
+from boxman.utils.jinja_env import substitute_env
+from boxman.utils.shell import run as _shell_run
+
 from .commands import VirshCommand, VirtInstallCommand, virt_install_path
 from .destroy_vm import shutdown_and_wait as _shutdown_and_wait
 from .destroy_vm import wait_until_shut_off as _wait_until_shut_off
-from .iso_image import build_iso
 from .virsh_parse import parse_domblklist
+
+#: A guest-exec that does nothing: it succeeds once the guest agent allows
+#: guest-exec, which Rocky/RHEL agents refuse until cloud-init restarts them.
+GUEST_EXEC_PROBE = (
+    '{"execute":"guest-exec","arguments":'
+    '{"path":"/bin/sh","arg":["-c","echo ok"],'
+    '"capture-output":true}}'
+)
 
 
 class CloudInitTemplate:
@@ -556,7 +564,7 @@ class CloudInitTemplate:
         interrupted multi-GB pull can never leave a truncated file that a later
         run would treat as a valid (checksum-less) cache hit.
         """
-        from boxman.providers.libvirt.oci_pull import pull_oci_image
+        from boxman.images.oci_pull import pull_oci_image
 
         self.logger.info(
             f"pulling base image from OCI registry {image_ref} -> {dst_path}")
@@ -725,7 +733,84 @@ class CloudInitTemplate:
             for line in output.splitlines():
                 self.logger.debug(f"  {line}")
 
+    def _marker_window(self) -> int:
+        """
+        How long to poll for the done marker where a template without one
+        waits blind: ``cloudinit_done_timeout``, and never less than the
+        ``cloudinit_fallback_timeout`` that the blind wait gave cloud-init.
+        """
+        return max(self.cloudinit_done_timeout,
+                   self.cloudinit_fallback_timeout)
+
+    def _why_marker_unseen(self) -> str:
+        """What kept the done marker from being seen, as the guest is now."""
+        if not self._agent_command('{"execute":"guest-ping"}').ok:
+            return "the guest agent did not answer"
+        if not self._agent_command(GUEST_EXEC_PROBE).ok:
+            return ("the guest agent still refused guest-exec, which the "
+                    "template's cloud-init has to allow before the marker "
+                    "can be read")
+        return "guest-exec worked, and the file was not there"
+
+    def _await_done_marker(self, window: int, started: float) -> None:
+        """
+        Poll for ``cloudinit_done_marker`` for *window* seconds.
+
+        Args:
+            window: How long to poll, in seconds.
+            started: ``time.monotonic()`` when the verification began.
+
+        Raises:
+            TemplateError: the marker was not seen in *window*. The VM has
+                been shut down.
+        """
+        found = self._poll_done_marker(self.cloudinit_done_marker,
+                                       max_wait=window)
+        # fetched either way: on failure this is the log that says *why*,
+        # and it can be read only while the VM is up
+        self._fetch_cloudinit_log()
+        if found:
+            return
+
+        why = self._why_marker_unseen()
+        self._shutdown_template()
+        waited = int(time.monotonic() - started)
+        raise TemplateError(
+            f"the cloud-init done marker {self.cloudinit_done_marker} was not "
+            f"seen in {waited}s: {why}; raise cloudinit_done_timeout (now "
+            f"{self.cloudinit_done_timeout}s) if this template's cloud-init "
+            f"needs longer")
+
     def verify_and_shutdown(self) -> bool:
+        """
+        Wait for the template's cloud-init to finish, then shut the VM down.
+
+        The wait has three steps: the guest agent answering a ping
+        (``cloudinit_agent_timeout``), its ``guest-exec`` becoming usable
+        (``cloudinit_guest_exec_timeout``), and the done marker appearing in
+        the guest (``cloudinit_done_timeout``).
+
+        With a ``cloudinit_done_marker``, the template is accepted only once
+        the marker has been seen. Where a template without one waits blind
+        for ``cloudinit_fallback_timeout`` because the guest cannot be looked
+        in -- the agent has not answered, or still refuses ``guest-exec``, as
+        Rocky/RHEL agents do until the box's cloud-init restarts them -- a
+        template with one keeps polling for the marker instead, for
+        :meth:`_marker_window`. A blind wait used to end in "created
+        successfully" whatever state cloud-init was in: shut down in the
+        middle of a ``dnf update``, the template had none of its runcmd done.
+
+        Returns:
+            True once the marker was seen, or, without a marker, once the
+            blind wait is over. The VM is shut off.
+
+        Raises:
+            TemplateError: a done marker is configured and was not seen in
+                time. The VM has been shut down, and the message says what
+                was waited for, for how long, and which timeout to raise.
+        """
+        started = time.monotonic()
+        marker = self.cloudinit_done_marker
         self.logger.info("verifying VM health: waiting for QEMU guest agent (this may take a few minutes while cloud-init installs it)...")
         agent_up = False
 
@@ -747,8 +832,13 @@ class CloudInitTemplate:
 
         if not agent_up:
             self.logger.warning("QEMU guest agent did not respond in time. OS might not be healthy or agent is not installed.")
-            # Even without the agent we should give cloud-init a chance
-            self._wait_cloudinit_fallback()
+            if marker:
+                # the agent can still come: a box that installs it from its
+                # cloud-init package list starts it late
+                self._await_done_marker(self._marker_window(), started)
+            else:
+                # Even without the agent we should give cloud-init a chance
+                self._wait_cloudinit_fallback()
         else:
             self.logger.info("QEMU guest agent is responding. OS is healthy.")
 
@@ -771,12 +861,7 @@ class CloudInitTemplate:
             exec_attempts = max(
                 1, self.cloudinit_guest_exec_timeout // exec_poll_interval)
             for attempt in range(exec_attempts):
-                exec_cmd = (
-                    '{"execute":"guest-exec","arguments":'
-                    '{"path":"/bin/sh","arg":["-c","echo ok"],'
-                    '"capture-output":true}}'
-                )
-                res = self._agent_command(exec_cmd)
+                res = self._agent_command(GUEST_EXEC_PROBE)
                 if res.ok:
                     guest_exec_ok = True
                     self.logger.info("guest-exec is available")
@@ -795,18 +880,9 @@ class CloudInitTemplate:
                 # guest-exec availability means cloud-init has already
                 # restarted the agent (via runcmd).  Now wait for the
                 # remaining runcmd entries to finish.
-                if self.cloudinit_done_marker:
-                    found = self._poll_done_marker(self.cloudinit_done_marker)
-                    # fetched either way: on failure this is the log that says
-                    # *why*, guest-exec still works, and the VM is still up --
-                    # exactly when it is both retrievable and wanted
-                    self._fetch_cloudinit_log()
-                    if not found:
-                        self.logger.error(
-                            f"cloud-init done marker '{self.cloudinit_done_marker}' "
-                            f"was not found — cloud-init may have failed")
-                        self._shutdown_template()
-                        return False
+                if marker:
+                    self._await_done_marker(
+                        self.cloudinit_done_timeout, started)
                 else:
                     # without a marker there is nothing to check against, so
                     # fall back to a blind wait rather than failing a template
@@ -818,6 +894,17 @@ class CloudInitTemplate:
                         "verified. Set it to a file path created by the last "
                         "runcmd entry to have boxman check it.")
                     self._wait_cloudinit_fallback()
+            elif marker:
+                # Rocky/RHEL boxes allow guest-exec only from their runcmd,
+                # after the package step: a long update keeps it refused
+                # well past cloudinit_guest_exec_timeout
+                window = self._marker_window()
+                self.logger.info(
+                    f"guest-exec is still refused after "
+                    f"{self.cloudinit_guest_exec_timeout}s: polling for the "
+                    f"done marker for up to {window}s, until cloud-init "
+                    f"allows guest-exec and writes it")
+                self._await_done_marker(window, started)
             else:
                 self.logger.warning(
                     "guest-exec unavailable after retries (some distros "
@@ -907,6 +994,16 @@ class CloudInitTemplate:
     STAGED_SUFFIX = ".boxman-staged"
 
     def create_template(self, force: bool = False) -> bool:
+        """
+        Build the template VM, replacing an existing one when *force* is set.
+
+        Returns:
+            Whether it was built; a failure has been logged.
+
+        Raises:
+            TemplateError: its cloud-init was not seen to finish
+                (:meth:`verify_and_shutdown`).
+        """
         self.logger.status(f"creating cloud-init template: {self.template_name}")
 
         replacing = self._check_vm_exists()
@@ -995,6 +1092,11 @@ class CloudInitTemplate:
             else:
                 installed = self._install_template(
                     dst_image_path, seed_iso_path, bridge_device)
+        except TemplateError:
+            # cloud-init was not seen to finish: the caller reports why
+            if replacing:
+                self._report_removed()
+            raise
         finally:
             # on every way out, what is still staged was not used
             self._discard(pending)
@@ -1049,7 +1151,8 @@ class CloudInitTemplate:
                 f"could not be determined (libvirt did not answer): check "
                 f"with 'virsh list --all' before rebuilding it")
         elif present:
-            # verification failing shuts the new domain down and keeps it
+            # a replacement that failed its cloud-init check and could not
+            # be undefined (_set_aside) is still there, shut off
             self.logger.error(
                 f"the previous template '{self.template_name}' was removed "
                 f"before this step; its replacement is defined but did not "
@@ -1093,9 +1196,41 @@ class CloudInitTemplate:
             f"template VM '{self.template_name}' has been removed")
         return True
 
+    def _set_aside(self, disk_path: str) -> str:
+        """
+        Undefine the template domain whose cloud-init was not seen to finish,
+        keep its disk, and say what is left.
+
+        A defined domain is a built template to ``up``, ``provision`` and
+        ``update``: they skip building it and clone it. Kept for inspection,
+        a half-built template was cloned by the next run, with the ssh
+        refusals that made it worth inspecting. The disk stays at its path
+        for offline inspection (``virt-cat -a``), and the next build of the
+        template replaces it.
+        """
+        undefine = self.virsh.execute(
+            "undefine", self.template_name, hide=True, warn=True)
+        if undefine.ok:
+            return (f"its domain was undefined, so nothing clones it, and its "
+                    f"disk is kept for inspection at {disk_path}")
+        return (f"its domain could not be undefined "
+                f"({(undefine.stderr or '').strip()}): undefine "
+                f"'{self.template_name}' with virsh before the next up, which "
+                f"would clone it")
+
     def _install_template(self, dst_image_path: str, seed_iso_path: str,
                           bridge_device: str | None) -> bool:
-        """Define and boot the template from its disk and seed, then verify it."""
+        """
+        Define and boot the template from its disk and seed, then verify it.
+
+        Returns:
+            Whether the template was built; a failure before the guest booted
+            has been logged.
+
+        Raises:
+            TemplateError: its cloud-init was not seen to finish. The domain
+                has been undefined, its disk kept (:meth:`_set_aside`).
+        """
         self.logger.info("running virt-install to create template VM...")
 
         try:
@@ -1104,7 +1239,7 @@ class CloudInitTemplate:
             # We use build_command + _wrap_for_runtime manually because
             # virt-install needs two --disk flags (not supported by kwargs).
             parts = []
-            if self.virt_install.use_sudo:
+            if self.virt_install.tool_needs_sudo():
                 parts.append("sudo")
             parts.append(self.virt_install.command_path)
             parts.append(f"--connect={shlex.quote(self.virt_install.uri)}")
@@ -1144,10 +1279,11 @@ class CloudInitTemplate:
             return False
 
         # Verify the VM is up and healthy, then shut it down
-        if not self.verify_and_shutdown():
-            self.logger.error(
-                "cloud-init did not complete — template is not usable")
-            return False
+        try:
+            self.verify_and_shutdown()
+        except TemplateError as exc:
+            raise TemplateError(
+                f"{exc}; {self._set_aside(dst_image_path)}") from exc
 
         # Eject the seed ISO from the template's persistent config.
         # The VM is now shut off, so cloud-init has finished and the cdrom
@@ -1177,7 +1313,7 @@ class CloudInitTemplate:
     def hash_password(plain_password: str) -> str:
         """Hash a plain-text password using SHA-512 for use in cloud-init passwd field.
 
-        Delegates to :func:`boxman.providers.libvirt.cloudinit_presets.hash_password`
+        Delegates to :func:`boxman.images.cloudinit_presets.hash_password`
         so the ``crypt`` dependency lives in one place (see Phase 2.7).
         """
         return _hash_password(plain_password)

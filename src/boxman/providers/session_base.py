@@ -5,7 +5,10 @@ Every provider session (``LibVirtSession``, ``VirtualBoxSession``,
 ``DockerComposeSession``) carries the same small config-resolution
 surface: a constructor that extracts its own block from the project
 config, a mutable ``provider_config``, ``uri`` / ``use_sudo``
-properties, and ``update_provider_config``.
+properties, ``update_provider_config``, and two hooks the manager calls
+on every session, ``update_provider_config_with_runtime`` and
+``validate_provider_config``, which do nothing unless a provider has
+something to do there.
 
 The semantics are uniform across providers:
 
@@ -110,5 +113,19 @@ class SessionConfigMixin:
         have no runtime metadata to inject. ``LibVirtSession`` overrides
         this with the real enrichment; present here so the manager can
         call it uniformly across providers.
+        """
+        return None
+
+    def validate_provider_config(self) -> None:
+        """
+        Refuse a value of this provider's configuration that no command
+        could use, before any command runs: the CLI calls it on every
+        session it builds.
+
+        Default no-op: a provider with nothing of its own to check has
+        nothing to refuse. ``LibVirtSession`` overrides it.
+
+        Raises:
+            ConfigError: naming each value refused.
         """
         return None

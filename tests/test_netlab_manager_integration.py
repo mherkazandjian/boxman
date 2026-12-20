@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
+from boxman.exceptions import ConfigError
 from conftest import make_bare_manager
 
 pytestmark = pytest.mark.unit
@@ -161,14 +162,16 @@ class TestNetlabCliHandlers:
     """Unit-test the four static CLI handlers without argparse plumbing."""
 
     def test_netlab_deploy_logs_error_when_absent(self):
+        # a ConfigError, which main() logs in one line, exit 2
         mgr = make_bare_manager({"clusters": {}})
-        mgr.netlab_deploy(MagicMock())
-        mgr.logger.error.assert_called_once()
+        with pytest.raises(ConfigError, match="no 'containerlab:' block"):
+            mgr.netlab_deploy(MagicMock())
 
     def test_netlab_destroy_logs_error_when_absent(self):
+        # a ConfigError, which main() logs in one line, exit 2
         mgr = make_bare_manager({"clusters": {}})
-        mgr.netlab_destroy(MagicMock())
-        mgr.logger.error.assert_called_once()
+        with pytest.raises(ConfigError, match="no 'containerlab:' block"):
+            mgr.netlab_destroy(MagicMock())
 
     def test_netlab_inspect_prints_json(self, tmp_path, capsys):
         mgr = make_bare_manager({
@@ -223,8 +226,9 @@ class TestNetlabCliHandlers:
         })
         args = MagicMock()
         args.node = None
-        mgr.netlab_ssh(args)
-        mgr.logger.error.assert_called_once()
+        # a ConfigError, which main() logs in one line, exit 2
+        with pytest.raises(ConfigError, match="missing required argument"):
+            mgr.netlab_ssh(args)
 
 
 class TestNetlabStartupConfigSourceRoot:

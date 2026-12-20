@@ -32,105 +32,18 @@ import shutil
 import subprocess
 import types
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
-from tests.conftest import make_bare_manager
 
 from boxman.exceptions import BoxmanError, ProvisionError
 from boxman.manager import BoxmanManager
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
+from fakes.shell_doubles import answered_by, shell_answering
+from fakes.ssh_lab import Lab, _block_in, full
 
 pytestmark = pytest.mark.unit
-
-
-def full(vm: str) -> str:
-    """The libvirt name of *vm* in the test project."""
-    return f"bprj__demo__bprj_cluster_1_{vm}"
-
-
-class Lab:
-    """
-    A bare manager with one cluster and a mocked session.
-
-    ``states`` is what the state query reports and ``addresses`` what the
-    session gives a *running* VM -- one address, or a list of them, one per
-    interface; a VM that is not running has no address, as with the real
-    session.
-    """
-
-    def __init__(self, tmp_path, vms=("vm01", "vm02"), admin_pass="secret",
-                 key_pair=True, app_config=None):
-        cluster = {
-            "workdir": str(tmp_path / "c1"),
-            "admin_user": "admin",
-            "admin_key_name": "id_ed25519_boxman",
-            "ssh_config": "ssh_config",
-            "vms": {vm: {"hostname": vm} for vm in vms},
-        }
-        if admin_pass is not None:
-            cluster["admin_pass"] = admin_pass
-        self.mgr = make_bare_manager({
-            "project": "demo",
-            "workspace": {"path": str(tmp_path)},
-            "clusters": {"cluster_1": cluster},
-        })
-        # boxman.yml; its ssh.authorized_keys are the global keys
-        self.mgr.app_config = app_config
-        self.states = {full(vm): "running" for vm in vms}
-        self.addresses: dict[str, str | list[str]] = {}
-        self.session = MagicMock()
-        self.session.get_vm_ip_addresses.side_effect = self._addresses_of
-        self.mgr.provider = self.session
-        self.mgr._docker_ssh_jump_stanza = lambda: None
-        self.mgr._get_vm_states = lambda: dict(self.states)
-        # sshpass, ssh-copy-id and the backoff between attempts stay out
-        self.mgr._try_add_ssh_key = MagicMock(return_value=True)
-        self.ssh_config = tmp_path / "ssh_config"
-        if key_pair:
-            (tmp_path / "id_ed25519_boxman").write_text("private\n")
-            (tmp_path / "id_ed25519_boxman.pub").write_text(
-                "ssh-ed25519 AAAA test\n")
-
-    def _addresses_of(self, name):
-        if self.states.get(name) != "running" or name not in self.addresses:
-            return {}
-        found = self.addresses[name]
-        if isinstance(found, str):
-            found = [found]
-        return {f"vnet{i}": address for i, address in enumerate(found)}
-
-    def asked_for_address(self, vm) -> int:
-        return sum(1 for c in self.session.get_vm_ip_addresses.call_args_list
-                   if c.args[0] == full(vm))
-
-    def logged(self, level) -> list[str]:
-        calls = getattr(self.mgr.logger, level).call_args_list
-        return [c.args[0] for c in calls if c.args]
-
-    def pushed(self) -> list[str]:
-        return [c.kwargs["hostname"]
-                for c in self.mgr._try_add_ssh_key.call_args_list]
-
-    def block(self, alias: str) -> str | None:
-        """The ssh_config block whose first Host alias is *alias*."""
-        return _block_in(self.ssh_config, alias)
-
-
-def _block_in(path, alias: str) -> str | None:
-    """The block of the ssh_config at *path* whose first alias is *alias*.
-
-    Lines end at LF and words at a space, as OpenSSH has them: splitlines()
-    and split() would also break at U+2028, U+00A0 and the like, which a
-    path or an alias may hold."""
-    if not path.is_file():
-        return None
-    for chunk in path.read_text().split("\n\n\n"):
-        lines = chunk.strip("\n").split("\n")
-        if lines and lines[0].split(" ")[:2] == ["Host", alias]:
-            return "\n".join(lines)
-    return None
 
 
 def _sync_run_parallel(self, tasks, op_label="parallel task",
@@ -916,10 +829,10 @@ class TestTheOtherKeyProblemsAreClassified:
         assert "cluster_1/vm01" in message
 
     def test_a_key_pair_that_cannot_be_generated_fails_the_update(
-            self, tmp_path, monkeypatch, update_flow):
+            self, tmp_path, monkeypatch, update_flow, fake_shell):
         lab = Lab(tmp_path, key_pair=False)
         # ssh-keygen "runs" and makes nothing
-        monkeypatch.setattr("boxman.manager_parts.ssh.run", MagicMock())
+        fake_shell.on("ssh-keygen")
         lab.addresses = {full("vm01"): "192.168.10.5",
                          full("vm02"): "192.168.10.6"}
 
@@ -929,6 +842,11 @@ class TestTheOtherKeyProblemsAreClassified:
         assert "key pair could not be generated" in message
         # the ssh config is still written: it used to be skipped outright
         assert lab.block("cluster_1_vm01") is not None
+        # what ssh-keygen was asked for: the kind of key, how many rounds
+        # protect it, where it goes, and no passphrase
+        assert {tuple(call.argv) for call in fake_shell.runs("ssh-keygen")} == {
+            ("ssh-keygen", "-t", "ed25519", "-a", "100",
+             "-f", str(tmp_path / "id_ed25519_boxman"), "-q", "-N", "")}
 
     def test_an_ssh_config_that_cannot_be_written_fails_the_update(
             self, tmp_path, monkeypatch, update_flow):
@@ -1303,7 +1221,7 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
 
     @pytest.mark.parametrize("runtime", ["local", "docker-compose"])
     def test_the_key_check_hands_ssh_the_config_path_whole(
-            self, tmp_path, monkeypatch, runtime):
+            self, tmp_path, fake_shell, runtime):
         """A blank in the workspace split the -F path for the shell, so the
         check after each key copy failed, and so did the update."""
         lab = Lab(tmp_path)
@@ -1317,7 +1235,7 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
             commands.append(command)
             return types.SimpleNamespace(ok=True, stdout="vm01\n", stderr="")
 
-        monkeypatch.setattr("boxman.manager_parts.ssh.run", _run)
+        answered_by(fake_shell, _run)
         config_path = str(tmp_path / "work space" / "ssh config")
 
         assert lab.mgr._verify_ssh_connection("cluster_1_vm01", config_path)
@@ -1328,6 +1246,21 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
             argv = shlex.split(argv[-1])   # what bash -c runs in the container
         at = argv.index("-F")
         assert argv[at + 1:at + 3] == [config_path, "cluster_1_vm01"]
+
+    def test_a_key_ssh_does_not_accept_fails_the_check(
+            self, tmp_path, fake_shell):
+        """ssh exits 255: the check is answered, and says what ssh said."""
+        lab = Lab(tmp_path)
+        lab.mgr._runtime_name = "local"
+        lab.mgr._runtime_instance = LocalRuntime()
+        fake_shell.on("ssh", code=255, stderr="Permission denied (publickey).\n")
+
+        assert lab.mgr._verify_ssh_connection(
+            "cluster_1_vm01", str(tmp_path / "ssh_config")) is False
+
+        assert lab.logged("error") == [
+            "ssh connection failed for cluster_1_vm01: "
+            "Permission denied (publickey)."]
 
     def test_boxman_ssh_hands_ssh_the_config_path_whole(self, tmp_path):
         """`boxman ssh` ran `ssh -F <SSH_CONFIG> -t <host>` through a shell,
@@ -1343,19 +1276,40 @@ class TestPathsAreWrittenSoOpenSSHReadsThemBack:
         runner._env = {"SSH_CONFIG": config_path}
         runner._workspace_vars = {}
 
-        with patch("boxman.task_runner.subprocess.run") as ssh:
-            ssh.return_value.returncode = 0
+        with shell_answering("ssh") as shell:
             assert runner.ssh_to_host("cluster_1_vm01") == 0
 
-        command = ssh.call_args.args[0]
-        # what ssh is handed, whether through a shell or not
-        argv = shlex.split(command) if isinstance(command, str) else command
-        at = argv.index("-F")
-        assert argv[at + 1:at + 4] == [config_path, "-t", "cluster_1_vm01"]
-        # and no shell runs the list: under shell=True the list's first item
-        # is the whole command and the rest go to the shell, not to ssh
-        assert isinstance(command, list)
-        assert ssh.call_args.kwargs.get("shell", False) is False
+        # what ssh is handed. The fake shell reads the call as subprocess
+        # does: a list under shell=True has only its first item for the
+        # command and the rest go to the shell, not to ssh, and a string
+        # with no shell is the name of one program. Neither is `ssh` with
+        # these words after it.
+        ran = shell.ran("ssh")
+        at = ran.argv.index("-F")
+        assert ran.argv[at + 1:at + 4] == [config_path, "-t", "cluster_1_vm01"]
+        assert ran.kwargs.get("shell", False) is False
+        # from the workspace, with its environment
+        assert ran.kwargs["cwd"] == str(tmp_path)
+        assert ran.kwargs["env"] == {"SSH_CONFIG": config_path}
+
+    def test_boxman_ssh_with_no_ssh_config_is_ssh_t_and_the_host(
+            self, tmp_path):
+        """A workspace whose environment names no SSH_CONFIG: ssh's own
+        configuration, and still a terminal and the host."""
+        from boxman.task_runner import TaskRunner
+
+        runner = TaskRunner({
+            "workspace": {"workdir": str(tmp_path)},
+            "clusters": {"cluster_1": {"workdir": str(tmp_path),
+                                       "vms": {"vm01": {}}}},
+        }, cluster_name="cluster_1")
+        runner._env = {}
+        runner._workspace_vars = {}
+
+        with shell_answering("ssh") as shell:
+            assert runner.ssh_to_host("cluster_1_vm01") == 0
+
+        assert shell.ran("ssh").argv == ["ssh", "-t", "cluster_1_vm01"]
 
 
 class TestTheContainersOwnSshConfig:

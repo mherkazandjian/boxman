@@ -15,8 +15,8 @@ printed an error and exited **0**. A unit test alone would not have caught
 that, because the unit was never the broken part.
 """
 
+import contextlib
 import json
-import shlex
 import shutil as _shutil
 import sys
 from pathlib import Path
@@ -27,6 +27,7 @@ import pytest
 from boxman.exceptions import ImageImportError
 from boxman.providers.libvirt.import_image import ImageImporter
 from boxman.scripts.app import main
+from fakes.shell import FakeShell
 
 SAMPLE_VM_XML = """<?xml version='1.0' encoding='utf-8'?>
 <domain type='kvm'>
@@ -40,17 +41,6 @@ SAMPLE_VM_XML = """<?xml version='1.0' encoding='utf-8'?>
   </devices>
 </domain>
 """
-
-
-class _Result:
-    """Minimal stand-in for an invoke Result."""
-
-    def __init__(self, stdout: str = "", stderr: str = "", ok: bool = True):
-        self.stdout = stdout
-        self.stderr = stderr
-        self.ok = ok
-        self.failed = not ok
-        self.return_code = 0 if ok else 1
 
 
 def _build_package(root: Path, xml_body: str = SAMPLE_VM_XML,
@@ -74,33 +64,32 @@ def _build_package(root: Path, xml_body: str = SAMPLE_VM_XML,
     return root / "manifest.json"
 
 
+@contextlib.contextmanager
 def _fake_run(existing_vms: str = "other-vm\n", define_ok: bool = True,
               src_hash: str = "dead", dst_hash: str = "dead",
               truncate_copy: bool = False):
-    """Build a ``run`` double that dispatches on the command shape."""
+    """Stand a fake shell in for the block, with the commands of an import
+    answered by their shape. Any other command fails the test."""
 
-    def run(cmd, *args, **kwargs):
-        if cmd.startswith("virsh") and "list --all --name" in cmd:
-            return _Result(stdout=existing_vms, ok=True)
-        if cmd.startswith("rsync"):
-            parts = shlex.split(cmd)
-            _shutil.copyfile(parts[3], parts[4])
-            if truncate_copy:
-                with open(parts[4], "r+b") as fobj:
-                    fobj.truncate(16)
-            return _Result(ok=True)
-        if cmd.startswith("sha256sum"):
-            parts = shlex.split(cmd)
-            # the source is read first; key off the path so a mismatch can
-            # be simulated without depending on call order
-            which = src_hash if "/vm/" in parts[1] else dst_hash
-            return _Result(stdout=f"{which}  {parts[1]}\n", ok=True)
-        if cmd.startswith("virsh") and "define" in cmd:
-            return _Result(stderr="" if define_ok else "error: bad xml",
-                           ok=define_ok)
-        raise AssertionError(f"unexpected command: {cmd}")
+    def rsync(call):
+        _shutil.copyfile(call.argv[3], call.argv[4])
+        if truncate_copy:
+            with open(call.argv[4], "r+b") as fobj:
+                fobj.truncate(16)
 
-    return run
+    def sha256sum(call):
+        # the source is read first; key off the path so a mismatch can
+        # be simulated without depending on call order
+        which = src_hash if "/vm/" in call.argv[1] else dst_hash
+        return f"{which}  {call.argv[1]}\n"
+
+    with FakeShell() as shell:
+        shell.on("virsh", "list", "--all", "--name", stdout=existing_vms)
+        shell.on("rsync", does=rsync)
+        shell.on("sha256sum", does=sha256sum)
+        shell.on("virsh", "define", stderr="" if define_ok else "error: bad xml",
+                 code=0 if define_ok else 1)
+        yield shell
 
 
 @pytest.mark.unit
@@ -137,8 +126,7 @@ class TestImporterRaises:
         manifest = _build_package(tmp_path / "pkg", write_xml=False)
         dst = tmp_path / "dst"
         importer = self._importer(manifest, dst, vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             with pytest.raises(ImageImportError):
                 importer.import_image()
         assert not (dst / "vm1").exists()
@@ -161,8 +149,7 @@ class TestImporterRaises:
     def test_existing_vm_without_force_raises(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg")
         importer = self._importer(manifest, tmp_path / "dst", vm_name="dup")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(existing_vms="dup\nother\n")):
+        with _fake_run(existing_vms="dup\nother\n"):
             with pytest.raises(ImageImportError, match="already exists"):
                 importer.import_image()
         assert not (tmp_path / "dst" / "dup").exists()
@@ -172,40 +159,35 @@ class TestImporterRaises:
         dst = tmp_path / "dst"
         (dst / "vm1").mkdir(parents=True)
         importer = self._importer(manifest, dst, vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             with pytest.raises(ImageImportError, match="already exists"):
                 importer.import_image()
 
     def test_missing_disk_image_raises(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg", write_image=False)
         importer = self._importer(manifest, tmp_path / "dst", vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             with pytest.raises(ImageImportError, match="image_path not found"):
                 importer.import_image()
 
     def test_size_mismatch_raises(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg")
         importer = self._importer(manifest, tmp_path / "dst", vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(truncate_copy=True)):
+        with _fake_run(truncate_copy=True):
             with pytest.raises(ImageImportError, match="size mismatch"):
                 importer.import_image()
 
     def test_checksum_mismatch_raises(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg")
         importer = self._importer(manifest, tmp_path / "dst", vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(src_hash="aaaa", dst_hash="bbbb")):
+        with _fake_run(src_hash="aaaa", dst_hash="bbbb"):
             with pytest.raises(ImageImportError, match="checksum mismatch"):
                 importer.import_image()
 
     def test_failed_define_raises(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg")
         importer = self._importer(manifest, tmp_path / "dst", vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(define_ok=False)):
+        with _fake_run(define_ok=False):
             with pytest.raises(ImageImportError, match="refused to define"):
                 importer.import_image()
 
@@ -213,8 +195,7 @@ class TestImporterRaises:
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
         importer = self._importer(manifest, dst, vm_name="vm1")
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             assert importer.import_image() is None
         assert (dst / "vm1" / "disk.qcow2").exists()
         assert (dst / "vm1" / "vm1.xml").exists()
@@ -261,8 +242,7 @@ class TestImportImageExitsTwo:
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
         (dst / "vm1").mkdir(parents=True)
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         assert code == 2
 
@@ -270,8 +250,7 @@ class TestImportImageExitsTwo:
         """The last step fails after everything else succeeded."""
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(define_ok=False)):
+        with _fake_run(define_ok=False):
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         assert code == 2
 
@@ -279,8 +258,7 @@ class TestImportImageExitsTwo:
         """``--provider libvirt`` skips the manifest pre-fetch: same result."""
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(define_ok=False)):
+        with _fake_run(define_ok=False):
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst,
                                        provider="libvirt"))
         assert code == 2
@@ -288,8 +266,7 @@ class TestImportImageExitsTwo:
     def test_checksum_mismatch_exits_2(self, tmp_path: Path):
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run(src_hash="aaaa", dst_hash="bbbb")):
+        with _fake_run(src_hash="aaaa", dst_hash="bbbb"):
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         assert code == 2
 
@@ -297,8 +274,7 @@ class TestImportImageExitsTwo:
         """The other half of the contract: success is still success."""
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         assert code == 0
         assert (dst / "vm1" / "disk.qcow2").exists()
@@ -328,8 +304,7 @@ class TestProviderLookupIsSafe:
     def test_manifest_provider_case_is_normalised(self, tmp_path: Path, spelling: str):
         manifest = _build_package(tmp_path / "pkg", provider=spelling)
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         assert code == 0
         assert (dst / "vm1" / "disk.qcow2").exists()
@@ -339,8 +314,7 @@ class TestProviderLookupIsSafe:
         conf = _boxman_conf(tmp_path, body="runtime: local\n")
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             code = _run_cli(self._argv(manifest, conf, dst))
         assert code == 0
 
@@ -352,12 +326,10 @@ class TestProviderLookupIsSafe:
         conf = _boxman_conf(tmp_path, body="providers:\n  libvirt:\n    use_sudo: false\n")
         manifest = _build_package(tmp_path / "pkg")
         dst = tmp_path / "dst"
-        fake = _fake_run()
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=fake) as run_fn:
+        with _fake_run() as shell:
             code = _run_cli(self._argv(manifest, conf, dst))
         assert code == 0
-        issued = [c.args[0] for c in run_fn.call_args_list]
+        issued = shell.commands
         assert any("virsh -c qemu:///system" in c for c in issued)
 
 
@@ -416,8 +388,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             importer.import_image()
         vm_dir = tmp_path / "dst" / "packaged-vm"
         assert (vm_dir / "disk.qcow2").read_bytes() == b"y" * 2048
@@ -434,8 +405,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             importer.import_image()
         vm_dir = tmp_path / "dst" / "packaged-vm"
         assert sorted(p.name for p in vm_dir.iterdir()) == [
@@ -446,8 +416,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             importer.import_image()
         vm_dir = tmp_path / "dst" / "packaged-vm"
         xml = (vm_dir / "packaged-vm.xml").read_text()
@@ -467,8 +436,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="absolute"):
                 importer.import_image()
 
@@ -483,8 +451,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="scheme"):
                 importer.import_image()
 
@@ -494,8 +461,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="failed to download"):
                 importer.import_image()
 
@@ -506,8 +472,7 @@ class TestRemoteManifestImport:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError):
                 importer.import_image()
         dst = tmp_path / "dst"
@@ -545,8 +510,7 @@ class TestVmNameValidation:
         importer = self._importer(tmp_path, manifest)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="vm name"):
                 importer.import_image()
         assert not (tmp_path / "dst" / "escape").exists()
@@ -558,8 +522,7 @@ class TestVmNameValidation:
         importer = self._importer(tmp_path, manifest, vm_name=bad)
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="vm name"):
                 importer.import_image()
 
@@ -589,8 +552,7 @@ class TestRemoteImportThroughTheCli:
         ]
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             code = _run_cli(argv)
         assert code == 0
         assert (dst / "packaged-vm" / "disk.qcow2").read_bytes() == b"y" * 2048
@@ -609,8 +571,7 @@ class TestRemoteImportThroughTheCli:
         ]
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             code = _run_cli(argv)
         assert code == 2
         assert not (dst / "packaged-vm").exists()
@@ -643,8 +604,7 @@ class TestBoundaryFailuresStillExitTwo:
         blocker = tmp_path / "not-a-dir"
         blocker.write_text("")
 
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), blocker))
 
         assert code == 2
@@ -657,8 +617,7 @@ class TestBoundaryFailuresStillExitTwo:
         dst.mkdir()
         dst.chmod(0o500)
         try:
-            with patch("boxman.providers.libvirt.import_image.run",
-                       side_effect=_fake_run()):
+            with _fake_run():
                 code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path), dst))
         finally:
             dst.chmod(0o700)
@@ -683,15 +642,9 @@ class TestBoundaryFailuresStillExitTwo:
 
     def test_a_failing_checksum_command_exits_2(self, tmp_path: Path, capsys):
         manifest = _build_package(tmp_path / "pkg")
-        base = _fake_run()
 
-        def failing_sha(cmd, *args, **kwargs):
-            if cmd.startswith("sha256sum"):
-                return _Result(stdout="", stderr="sha256sum: boom", ok=False)
-            return base(cmd, *args, **kwargs)
-
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=failing_sha):
+        with _fake_run() as shell:
+            shell.on("sha256sum", stderr="sha256sum: boom", code=1)
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path),
                                        tmp_path / "dst"))
 
@@ -701,15 +654,9 @@ class TestBoundaryFailuresStillExitTwo:
     def test_a_silent_checksum_command_exits_2(self, tmp_path: Path, capsys):
         """Empty output used to raise IndexError off split()[0]."""
         manifest = _build_package(tmp_path / "pkg")
-        base = _fake_run()
 
-        def silent_sha(cmd, *args, **kwargs):
-            if cmd.startswith("sha256sum"):
-                return _Result(stdout="", stderr="", ok=True)
-            return base(cmd, *args, **kwargs)
-
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=silent_sha):
+        with _fake_run() as shell:
+            shell.on("sha256sum")
             code = _run_cli(self._argv(manifest, _boxman_conf(tmp_path),
                                        tmp_path / "dst"))
 
@@ -735,8 +682,7 @@ class TestReadOnlyXmlStillExitsTwo:
             "--name", "vm1", "--directory", str(dst),
         ]
         try:
-            with patch("boxman.providers.libvirt.import_image.run",
-                       side_effect=_fake_run()):
+            with _fake_run():
                 code = _run_cli(argv)
         finally:
             (tmp_path / "pkg" / "vm" / "vm-definition.xml").chmod(0o644)
@@ -806,8 +752,7 @@ class TestTheImageIsNeverOverwrittenByTheDefinition:
             manifest_path=str(manifest), uri="qemu:///system",
             disk_dir=str(dst), vm_name="node")
 
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             with pytest.raises(ImageImportError, match="would overwrite"):
                 importer.import_image()
 
@@ -833,8 +778,7 @@ class TestTheImageIsNeverOverwrittenByTheDefinition:
 
         with patch("boxman.providers.libvirt.import_image.download_url",
                    side_effect=_remote_package(served)), \
-             patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+             _fake_run():
             with pytest.raises(ImageImportError, match="would overwrite"):
                 importer.import_image()
 
@@ -851,8 +795,7 @@ class TestTheImageIsNeverOverwrittenByTheDefinition:
             manifest_path=str(manifest), uri="qemu:///system",
             disk_dir=str(dst), vm_name="node")
 
-        with patch("boxman.providers.libvirt.import_image.run",
-                   side_effect=_fake_run()):
+        with _fake_run():
             importer.import_image()
 
         imported = dst / "node" / image_name

@@ -50,6 +50,8 @@ class TestReadProjectsCache:
 
     def test_returns_empty_when_file_missing(self, cache: BoxmanCache):
         assert cache.read_projects_cache() == {}
+        # what the callers read: they iterate it
+        assert cache.projects == {}
 
     def test_reads_existing_json(self, cache: BoxmanCache):
         payload = {"p1": {"conf": "/tmp/p1.yml", "runtime": "local"}}

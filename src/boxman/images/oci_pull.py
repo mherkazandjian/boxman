@@ -1,6 +1,6 @@
 """Pull and inspect VM disk images from an OCI registry via the ``oras`` CLI.
 
-Counterpart to :mod:`boxman.providers.libvirt.oci_push`. A VM image is stored as
+Counterpart to :mod:`boxman.images.oci_push`. A VM image is stored as
 a plain OCI artifact: a qcow2 blob, optionally accompanied by a ``vmimage.json``
 metadata sidecar.
 
@@ -110,8 +110,12 @@ def _find_qcow2(out_dir: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def _run_oras(cmd: list, action: str, ref: str) -> subprocess.CompletedProcess:
+def _run_oras(cmd: list, action: str, ref: str,
+              cwd: str | None = None) -> subprocess.CompletedProcess:
     """Run an oras command, normalizing missing-CLI and non-zero-exit errors.
+
+    *cwd* is the directory to run it from, for the one caller (the push)
+    that does not run it from where boxman is.
 
     Raises:
         RuntimeError: If the oras CLI is not on PATH or the command fails.
@@ -119,6 +123,7 @@ def _run_oras(cmd: list, action: str, ref: str) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
             cmd,
+            **({} if cwd is None else {"cwd": cwd}),
             check=False,
             capture_output=True,
             text=True,

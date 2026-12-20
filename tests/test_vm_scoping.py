@@ -5,18 +5,18 @@ these verbs silently operated on every VM in the project.
 """
 
 import types
-from unittest.mock import MagicMock
 
 import pytest
 
 from boxman.manager import BoxmanManager
+from conftest import make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
 
 def _manager():
-    mgr = BoxmanManager.__new__(BoxmanManager)
-    mgr.config = {
+    mgr = make_bare_manager({
         "project": "demo",
         "clusters": {
             "cluster_1": {
@@ -28,9 +28,7 @@ def _manager():
                 "vms": {"service01": {}, "node01": {}},
             },
         },
-    }
-    mgr.provider = MagicMock()
-    mgr.logger = MagicMock()
+    }, session=session_double())
     return mgr
 
 
