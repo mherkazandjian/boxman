@@ -16,6 +16,7 @@ not slept: the waits below are what boxman asked for.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import queue
@@ -229,7 +230,7 @@ class Lab:
     """The project, its host, and boxman run on it through ``main()``."""
 
     def __init__(self, tmp_path: Path, fake_shell, captured_logs) -> None:
-        self.tmp, self.logs = tmp_path, captured_logs
+        self.tmp, self.logs, self.shell = tmp_path, captured_logs, fake_shell
         self.ws = tmp_path / "ws"
         self.host = Host(self.ws)
         self.conf = tmp_path / "conf.yml"
@@ -544,3 +545,42 @@ class TestAKeyAnIsolatedNetworkDoesNotTake:
         assert lab.boxman("up") == 0, lab.said(logging.ERROR)
 
         assert TEST in lab.host.networks
+
+
+GONE = f"{PRJ}__clstr__lab__clstr__gone"
+#: gone as it is live: no <forward>, with a host address or without one
+GONE_XML = (f"<network><name>{GONE}</name>"
+            "<bridge name='virbr3' stp='on' delay='0'/>{ip}</network>")
+
+
+class TestAForwardLessNetworkDroppedFromTheConfig:
+    """It is in the projects cache and no longer in the config. #199
+    refused to prune it, as one whose live definition "names no forward
+    mode". It reads as ``isolated`` now, which never carries boxman's route
+    rules, so ``--prune-networks`` removes it, and runs no ``iptables``.
+    The project's own networks are ``nat`` here, as on ``main``."""
+
+    @pytest.mark.parametrize("ip", [
+        "", "<ip address='192.168.103.1' netmask='255.255.255.0'/>"],
+        ids=["no-ip", "with-ip"])
+    def test_is_removed_by_prune_networks(self, lab, monkeypatch, ip):
+        _with(lab, (TEST_BLOCK, "      test:\n        mode: nat\n"
+                                "        ip: { address: 192.168.101.1 }\n"),
+              (OUTSIDE_BLOCK, "      outside:\n        mode: nat\n"
+                              "        ip: { address: 192.168.102.1 }\n"))
+        lab.host.domains = {TX: "running", RX: "running"}
+        lab.host.networks[GONE] = GONE_XML.format(ip=ip)
+        cache = lab.tmp / "cache" / "projects.json"
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({"iso": {"runtime": "local", "networks": {
+            GONE: {"bridge_name": "virbr3"}}}}))
+        monkeypatch.setattr("boxman.config_cache.DEFAULT_CACHE_DIR",
+                            str(cache.parent))
+
+        assert lab.boxman("up", "--prune-networks") == 0, \
+            lab.said(logging.ERROR)
+
+        assert GONE not in lab.host.networks
+        assert GONE not in json.loads(cache.read_text())["iso"]["networks"]
+        assert not [call for call in lab.shell.calls
+                    if "iptables" in call.command]

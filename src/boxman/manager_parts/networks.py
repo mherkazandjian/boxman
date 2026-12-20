@@ -565,10 +565,9 @@ class NetworksMixin:
             return None
 
         if actual is not None:
+            # a live definition always names a mode: one without <forward>
+            # is 'isolated', which never carries boxman's route rules
             mode, bridge = actual.get('mode'), actual.get('bridge_name')
-            if not mode:
-                refuse("its live definition names no forward mode")
-                return None
             if mode == 'route' and not bridge:
                 refuse("it is a routed network with no bridge in its live "
                        "definition, so its isolation rules cannot be found")

@@ -261,14 +261,6 @@ class TestTheModeComesFromTheLiveNetwork:
             f"{PREFIX}gone": "failed"}
         mgr.provider.remove_network.assert_not_called()
 
-    def test_a_definition_without_a_forward_mode_stops_the_removal(self):
-        mgr = self._orphaned()
-        mgr.provider.live_network_state.return_value = {
-            "mode": None, "bridge_name": "virbr2"}
-        results = mgr._prune_orphaned_networks(prune=True)
-        assert results == {f"{PREFIX}gone": "failed"}
-        mgr.provider.remove_network.assert_not_called()
-
     def test_a_routed_definition_without_a_bridge_stops_the_removal(self):
         """Its isolation chains are named after the bridge; without one the
         teardown would find nothing and report success."""
