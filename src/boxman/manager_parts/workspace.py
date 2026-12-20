@@ -140,13 +140,18 @@ class WorkspaceMixin:
                     found.append(old_dir)
         return found
 
-    def _adopt_files_left_by_split(self) -> None:
+    def adopt_files_left_by_split(self) -> None:
         """
         Copy each file :meth:`_split_files` names into the directory boxman
         now uses, where it is missing there, for a project made before the
         fix -- that directory, or the workspace, exists: its running VMs
         trust that key pair, and a compose cluster is torn down by that
         file. A symlink there is read through, as boxman used it.
+
+        Asked by the CLI for a verb that uses those files
+        (``Verb.uses_workspace_files``), once nothing has refused it: not at
+        load, so ``conf``, ``ps`` and a verb refused leave the workspace as
+        it is, and the notice is printed by the verb that makes the copy.
 
         Copied, never moved: the original, outside the workspace, may be in
         use; it stays, and is named at teardown
@@ -275,9 +280,6 @@ class WorkspaceMixin:
                         f"cluster '{cluster_name}' has no workdir and "
                         f"workspace.path is not set"
                     )
-        # a project made before #294's fix keeps its key pair and compose
-        # files, which went where the kernel resolves the spelling as written
-        self._adopt_files_left_by_split()
 
         # --- inventory generation ---
         # Project-wide host ordering, once, so a host's boxman_alias is

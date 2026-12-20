@@ -19,7 +19,9 @@ writer and the teardown use that spelling.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +31,7 @@ from boxman.providers.libvirt import disk_cleanup
 from boxman.utils.env_loader import workspace_file_path
 from conftest import make_bare_manager
 from test_vm_teardown_storage import VM, _file, _inventory, _record, _Teardown
+from test_workspace_user_files import CONF_VARS, Host, Project
 
 pytestmark = [pytest.mark.unit, pytest.mark.regression]
 
@@ -61,6 +64,14 @@ def _loaded(config):
     mgr = make_bare_manager(config)
     mgr._runtime_name = 'local'
     mgr.resolve_workspace_defaults()
+    return mgr
+
+
+def _adopted(config):
+    """Loaded, then the upgrade copy made, as the CLI makes it for a verb
+    that uses the files it copies."""
+    mgr = _loaded(config)
+    mgr.adopt_files_left_by_split()
     return mgr
 
 
@@ -321,8 +332,8 @@ class TestABootDiskNoRuleDecided:
 class TestAWorkspaceSplitByAnEarlierBoxman:
     """A workspace made before the fix has its key pair and ssh_config (a
     compose cluster: its docker-compose.yml and snapshots.json) where the
-    kernel resolves the spelling as written. Loading the config copies each
-    missing one into the directory boxman now uses, if that exists; the
+    kernel resolves the spelling as written. A verb that uses them copies
+    each missing one into the directory boxman now uses, if that exists; the
     originals stay, and are named at teardown, not removed: that directory
     is outside the workspace, and may be another project's."""
 
@@ -341,10 +352,10 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
     def _warnings(mgr):
         return [str(c.args[0]) for c in mgr.logger.warning.call_args_list]
 
-    def test_loading_copies_the_key_pair_and_ssh_config(self, tmp_path):
+    def test_the_key_pair_and_ssh_config_are_copied(self, tmp_path):
         written, lexical, kernel, old = self._made_before_the_fix(tmp_path)
 
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
 
         for path in old:
             new = lexical / path.name
@@ -361,7 +372,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         """``up`` on running VMs only rewrites ssh_config: the IdentityFile
         it names is the key the VMs trust, not a missing one."""
         written, lexical, _kernel, old = self._made_before_the_fix(tmp_path)
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
 
         with patch('boxman.manager_parts.ssh.run') as keygen:
             assert mgr.generate_ssh_keys()
@@ -373,7 +384,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         written, lexical, _kernel, _old = self._made_before_the_fix(tmp_path)
         _file(lexical / 'id_ed25519_boxman', b'mine')
 
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
 
         assert (lexical / 'id_ed25519_boxman').read_bytes() == b'mine'
         assert not any('id_ed25519_boxman ' in w or
@@ -384,7 +395,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
         written, lexical, _kernel, _old = self._made_before_the_fix(
             tmp_path, new_dir=False)
 
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
 
         assert not lexical.exists()
         assert self._warnings(mgr) == []
@@ -398,7 +409,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
                   'clusters': {'dc1': {'provider': 'docker-compose',
                                        'boxes': {'web': {'image': 'nginx'}}}}}
 
-        _loaded(config)
+        _adopted(config)
 
         assert config['clusters']['dc1']['workdir'] == str(lexical / 'dc1')
         for path in old:
@@ -408,7 +419,7 @@ class TestAWorkspaceSplitByAnEarlierBoxman:
 
     def test_teardown_names_the_originals_once_and_keeps_them(self, tmp_path):
         written, lexical, kernel, old = self._made_before_the_fix(tmp_path)
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
         mgr.logger.reset_mock()
 
         mgr.deprovision_files()
@@ -456,7 +467,7 @@ class TestTheUpgradeCopyIsCareful:
         (kernel / 'id_ed25519_boxman').symlink_to(real_key)
         _file(lexical / 'cluster_1' / f'{VM}.qcow2')
 
-        _loaded(_config(written))
+        _adopted(_config(written))
 
         copy = lexical / 'id_ed25519_boxman'
         assert not copy.is_symlink()
@@ -473,7 +484,7 @@ class TestTheUpgradeCopyIsCareful:
                   'clusters': {'dc1': {'provider': 'docker-compose',
                                        'boxes': {'web': {'image': 'nginx'}}}}}
 
-        _loaded(config)
+        _adopted(config)
 
         assert (lexical / 'dc1' / 'docker-compose.yml').read_bytes() == (
             manifest.read_bytes())
@@ -488,14 +499,14 @@ class TestTheUpgradeCopyIsCareful:
             raise OSError(28, 'No space left on device')
 
         monkeypatch.setattr(os, 'fsync', full)
-        mgr = _loaded(_config(written))
+        mgr = _adopted(_config(written))
 
         assert sorted(p.name for p in lexical.iterdir()) == ['cluster_1']
         assert any(str(c.args[0]).startswith('could not copy')
                    for c in mgr.logger.warning.call_args_list)
 
         monkeypatch.undo()
-        _loaded(_config(written))
+        _adopted(_config(written))
 
         assert (lexical / 'id_ed25519_boxman').read_bytes() == (
             b'the trusted key')
@@ -510,7 +521,7 @@ class TestTheUpgradeCopyIsCareful:
         other = _file(lexical / f'.boxman-copy.{os.getpid()}.id_ed25519_boxman',
                       b'not ours')
 
-        _loaded(_config(written))
+        _adopted(_config(written))
 
         assert other.read_bytes() == b'not ours'
         assert (lexical / 'id_ed25519_boxman').read_bytes() == (
@@ -552,3 +563,114 @@ class TestMemoryImagesOfASplitWorkspace:
         # named, but absent: a teardown finds nothing there and says nothing
         assert mgr._split_workdirs() == [f"{written}/cluster_1"]
 
+
+
+# ---------------------------------------------------------------------------
+# through main(): a project an earlier boxman split, and the verbs on it
+# ---------------------------------------------------------------------------
+
+SSH = ('id_ed25519_boxman', 'id_ed25519_boxman.pub', 'ssh_config')
+
+COMPOSE = """\
+version: '2.0'
+project: ufc
+workspace:
+  path: {ws}
+clusters:
+  web:
+    provider: docker-compose
+    boxes:
+      app:
+        image: alpine:3
+"""
+
+
+@pytest.fixture
+def split_project(tmp_path, monkeypatch, fake_shell):
+    """test_workspace_user_files' one-VM project (``c1``, ``vm01``) as a
+    boxman before #294's fix left it: ``workspace.path:
+    <r>/ws/link/../vms``, the project made in ``<r>/ws/vms`` (its runtime
+    markers there), its key pair and ``ssh_config`` in ``<r>/other/vms``,
+    where the kernel resolves that spelling."""
+    for name in CONF_VARS:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    monkeypatch.chdir(tmp_path)
+    written, lexical, kernel = _split(tmp_path)
+    host = Host(tmp_path / "host.json", lexical / "id_ed25519_boxman")
+    fake_shell.on(when=lambda call: True, does=host.answer)
+    (tmp_path / "boxman.yml").write_text("runtime: local\n")
+    project = Project(tmp_path, host, fake_shell)
+    project.ws = Path(written)
+    project.write()
+    for name in SSH:
+        _file(kernel / name, f"old {name}".encode())
+    os.chmod(kernel / SSH[0], 0o600)
+    for directory in (lexical, lexical / "c1"):
+        _file(directory / ".boxman-runtime", b"local\n")
+    project.lexical, project.kernel = lexical, kernel
+    return project
+
+
+def _logged(captured_logs, level=logging.WARNING) -> list[str]:
+    return [r.getMessage() for r in captured_logs.records
+            if r.levelno == level]
+
+
+def _copied(captured_logs) -> list[str]:
+    return [m for m in _logged(captured_logs) if m.startswith("copied ")]
+
+
+class TestTheCopyIsMadeForAVerbThatUsesIt:
+    """Review finding 1: the copy was made at load, for every verb. Only a
+    verb that uses the files makes it now, once nothing has refused it:
+    ``conf``, ``ps`` and a refused verb leave the workspace as it is."""
+
+    @pytest.mark.parametrize("argv", [
+        ("conf",), ("conf", "--json"), ("ps",), ("ps", "--json")],
+        ids=["conf", "conf --json", "ps", "ps --json"])
+    def test_a_verb_that_only_shows_copies_nothing(
+            self, split_project, captured_logs, capsys, argv):
+        assert split_project.cli(*argv) == 0
+
+        if "--json" in argv:
+            json.loads(capsys.readouterr().out)
+        assert not any((split_project.lexical / name).exists()
+                       for name in SSH)
+        assert _copied(captured_logs) == []
+
+    def test_a_verb_refused_copies_nothing(self, split_project,
+                                           captured_logs):
+        """A compose-only project: storage df ends at the capability
+        check, nothing run."""
+        project = split_project
+        project.conf.write_text(COMPOSE.format(ws=project.ws))
+        old = _file(project.kernel / "web" / "docker-compose.yml",
+                    b"services: {}\n")
+
+        assert project.cli("storage", "df") == 2
+
+        assert _logged(captured_logs, logging.ERROR) == [
+            "'storage df' needs storage, which no selected cluster has "
+            "(web: docker-compose)"]
+        assert not (project.lexical / "web").exists()
+        assert old.exists() and _copied(captured_logs) == []
+
+    @pytest.mark.parametrize("argv", [
+        ("run", "--cmd", "true"), ("ssh", "c1_vm01")], ids=["run", "ssh"])
+    def test_a_verb_that_uses_them_copies_them_once(
+            self, split_project, captured_logs, argv):
+        project = split_project
+
+        assert project.cli(*argv) == 0
+
+        for name in SSH:
+            assert (project.lexical / name).read_bytes() == (
+                project.kernel / name).read_bytes()
+        assert [m.split(" (")[0] for m in _copied(captured_logs)] == [
+            f"copied {project.ws}/{name}" for name in SSH]
+
+        captured_logs.clear()
+        assert project.cli(*argv) == 0
+        assert _copied(captured_logs) == []

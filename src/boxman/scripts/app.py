@@ -345,6 +345,14 @@ class Verb:
             to work on it, one of :data:`boxman.providers.CAPABILITIES`;
             None for a handler that needs none. What follows from it is in
             :func:`_refuse_what_no_cluster_can_do`.
+        uses_workspace_files: The handler uses the files boxman keeps for
+            the project's VMs and containers: the ssh key pair,
+            ``ssh_config``, a compose cluster's ``docker-compose.yml`` and
+            ``snapshots.json``. Those a boxman before #294's fix left
+            elsewhere are copied where boxman now looks
+            (``adopt_files_left_by_split``) just before it runs, once
+            nothing has refused it; a handler that only shows things leaves
+            the workspace as it is.
     """
     needs: Needs
     project: str = 'required'
@@ -354,6 +362,7 @@ class Verb:
     extra: Callable | None = None
     providers: Callable = _providers_of_the_project
     capability: str | None = None
+    uses_workspace_files: bool = False
 
 
 #: What each handler the CLI dispatches to is given, by the name the parser
@@ -366,11 +375,13 @@ VERBS: dict[str, Verb] = {
     'inspect_image': Verb(Needs.NOTHING),
 
     # the project, with no runtime and no provider session
-    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True),
+    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True,
+                        uses_workspace_files=True),
     # (the docker-compose session it uses is created on demand)
-    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True),
+    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True,
+                           uses_workspace_files=True),
     'run_task': Verb(Needs.PROJECT, refuses_empty_project=True,
-                     precheck=_require_tasks),
+                     precheck=_require_tasks, uses_workspace_files=True),
 
     'show_conf': Verb(Needs.APP, refuses_empty_project=True,
                       extra=_merged_primary_provider),
@@ -390,19 +401,26 @@ VERBS: dict[str, Verb] = {
     # as it can, so that it still works when the runtime is broken or
     # unreachable.
     'destroy': Verb(Needs.SESSIONS,
-                    skip=frozenset({'reconcile', 'ensure_ready'})),
+                    skip=frozenset({'reconcile', 'ensure_ready'}),
+                    uses_workspace_files=True),
     'import_image': Verb(Needs.SESSIONS, project='none',
                          providers=_provider_of_the_image),
-    'provision': Verb(Needs.SESSIONS),
-    'up': Verb(Needs.SESSIONS),
-    'update': Verb(Needs.SESSIONS, capability='update'),
-    'down': Verb(Needs.SESSIONS),
-    'deprovision': Verb(Needs.SESSIONS),
-    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots'),
+    'provision': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'up': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'update': Verb(Needs.SESSIONS, capability='update',
+                   uses_workspace_files=True),
+    'down': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'deprovision': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    # a compose cluster's snapshots are recorded in its snapshots.json
+    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots',
+                          uses_workspace_files=True),
+    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots',
+                          uses_workspace_files=True),
     'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots'),
+    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots',
+                             uses_workspace_files=True),
+    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots',
+                            uses_workspace_files=True),
     'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains'),
     'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains'),
     'storage_df': Verb(Needs.SESSIONS, capability='storage'),
@@ -411,10 +429,11 @@ VERBS: dict[str, Verb] = {
     'storage_optimize': Verb(Needs.SESSIONS, capability='storage'),
     'storage_compress_snapshots': Verb(Needs.SESSIONS,
                                        capability='storage'),
-    'suspend_vm': Verb(Needs.SESSIONS),
-    'resume_vm': Verb(Needs.SESSIONS),
-    'save_vm': Verb(Needs.SESSIONS),
-    'start_vm': Verb(Needs.SESSIONS),
+    # a compose cluster is paused and started by its docker-compose.yml
+    'suspend_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'resume_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'save_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    'start_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
     'finish_install': Verb(Needs.SESSIONS, capability='install-media'),
     'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
     'netlab_deploy': Verb(Needs.SESSIONS),
@@ -612,6 +631,11 @@ def _run(args, verbosity: int) -> None:
 
     if verb.capability is not None:
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
+    if verb.uses_workspace_files and manager.config:
+        # nothing refused it: a project an earlier boxman laid out
+        # elsewhere gets its key pair and compose files where this one looks
+        manager.adopt_files_left_by_split()
 
     getattr(manager, args.handler)(args, **extra)
 
