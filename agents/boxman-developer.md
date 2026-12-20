@@ -535,6 +535,17 @@ first address the session reports. Do not take the first value of
 `get_vm_ip_addresses(vm)` yourself: a NIC with a fixed address is up before
 the management NIC's lease exists, and that address is then the only one.
 
+A `mode: isolated` network has no host address, so the host reaches no guest
+on it. A VM whose every adapter is on one (`_no_route_from_the_host()`, beside
+`_hands_out_addresses()`) has no address: `vm_ssh_address()` answers None
+without asking, `wait_for_vm_ips()` leaves it out of every wait,
+`write_ssh_config()` writes no block, `_push_ssh_keys()` passes it over (not a
+failure) and `connect_info()` says why, once. For a VM with an isolated adapter
+and another, `vm_ssh_address()` passes `skip_networks=` to
+`get_vm_ip_addresses()`, so an isolated NIC's address never counts; any other
+VM is asked as before. A new step that waits for, keys or connects to a VM asks
+the same helper.
+
 ### Destructive operations
 
 Anything irreversible acts only on positive evidence; an observation that
@@ -810,7 +821,8 @@ python -m pytest tests
 - Does a command that needs root use `privileged=True`, not `use_sudo`?
 - Does it use `_select_vm_targets()` for `--vms` / `--cluster`?
 - Does it take a VM's address from `vm_ssh_address()`, not from the first
-  value of `get_vm_ip_addresses()`?
+  value of `get_vm_ip_addresses()`, and leave out a VM the host has no route to
+  (`_no_route_from_the_host()`)?
 - Does it raise a typed `BoxmanError` with an actionable message, chained from
   the original — never `return False` from a verb or drop a provider bool?
 - Does every delete or overwrite go through the fail-closed gates under

@@ -262,12 +262,14 @@ runs inside one of the guests. **boxman installs no firewall rules** for this
 mode. Whatever libvirt itself does for a network without `<forward>` still
 applies.
 
-Accepted keys: `bridge.name`, `bridge.stp`, `bridge.delay`, `mac` and `enable`,
-with the same meaning as for `nat`. Their values are checked before anything is
-written or defined: `bridge.name` must be a valid Linux bridge name (at most 15
-of `A-Z a-z 0-9 _ . -`), `bridge.delay` a non-negative integer and `mac` six
-colon-separated hex groups. These keys are **rejected**, because they contradict
-an address-free network:
+Accepted keys: `bridge.name`, `bridge.stp`, `bridge.delay` and `mac`, with the
+same meaning as for `nat`. Their values are checked before anything is written
+or defined: `bridge.name` must be a valid Linux bridge name (at most 15 of
+`A-Z a-z 0-9 _ . -`), `bridge.delay` a non-negative integer and `mac` six
+colon-separated hex groups. Any other key (`netmask`, `forward`, `dns`, a
+misspelt `bridge.stpp`) is refused in the same one error, where the other modes
+ignore it. These keys are **rejected** for a reason of their own, because they
+contradict an address-free network:
 
 | Key | Why |
 |---|---|
@@ -282,26 +284,41 @@ live forward-less network that does hold an `<ip>` is drift from the
 address-free configuration, and so is one whose root carries
 `<network ipv6='yes'>` (a missing attribute and `ipv6='no'` both match). So is
 a change between `isolated` and any other mode. All of these are structural,
-so they need `--recreate-networks`. One exception: a live network whose `<ip>`
-uses an IPv6 `prefix` cannot be read back yet, so its plan fails instead of
-proposing a recreate.
+so they need `--recreate-networks`. A host address of either family counts: an
+IPv6 `<ip>` is drift too.
 
 Consequences worth knowing before you choose this mode:
 
 - **The host cannot reach the guests over this network.** `boxman ssh` and the
-  generated `ssh_config` need another route in: a second adapter on a `nat`
-  network, or console access.
-- **`provision` and `up` still wait for every VM's address.** boxman looks for
-  it in DHCP leases, then the host's ARP table, then the qemu guest agent. On an
-  address-free network only the guest agent can answer, and only for a NIC in
-  the guest's root network namespace. Without the agent, the wait ends with a
-  warning when it times out (up to ten minutes on a first provision), and the
-  inventory and `ssh_config` stay incomplete.
+  generated `ssh_config` need another route in: a second adapter on a network
+  the host has an address on (`nat`, say), or console access (`virsh console`).
+  With `ip.dhcp` (a `range` or `hosts`) on that network, boxman reaches the VM
+  through that NIC, by its MAC. Without it (a static plan), boxman takes the
+  first address a lease, the ARP table or the guest agent reports, passing over
+  the NICs on isolated networks: an address there is never the one it uses.
+- **A VM whose every adapter is on an isolated network is not reached at all.**
+  boxman knows from the config that the host has no route to it, so it does not
+  wait for its address, adds no ssh key to it (with or without an `admin_pass`,
+  and not as a failure), and writes no `ssh_config` entry for it, whatever
+  address its guest agent reports. The inventory still lists it. The connection
+  summary at the end of `provision`, `up` and `update` says so in place of its
+  ssh lines: `connect via ssh: not from this host, every adapter is on a mode:
+  isolated network, which the host has no address on`. `env.sh`'s
+  `GATEWAYHOST`, where `boxman ssh` with no name goes, is the first VM the host
+  can reach (the first VM when it can reach none).
 - **An address-free bridge is not, by itself, a containment boundary.** Linux
   can still accept a frame that arrives on the bridge and is addressed to one
   of the host's *other* addresses. If the lab depends on guests not reaching the
   host, check the host's own settings (reverse-path filtering, routes, IPv6 on
-  the bridge) before relying on it.
+  the bridge) before relying on it. libvirt still installs its own rules for a
+  network without `<forward>` (it rejects forwarding into and out of the bridge
+  and lets guests talk to each other), and on a firewalld host it puts the
+  bridge in its `libvirt` zone. Under the docker runtime the bridge lives in the
+  runtime container's network namespace: "the host" is then that container,
+  which runs the jump host's sshd and has iptables and nftables but no
+  firewalld, so the zone does not apply; the machine itself does not see the
+  bridge. boxman runs the same virsh commands under both runtimes and no
+  firewall command under either.
 
 #### Example: a two-VM lab on two address-free networks
 
@@ -310,6 +327,11 @@ segment, `outside`. Neither network has a host address or libvirt DHCP. The
 guests' addresses come from the image or from cloud-init, not from boxman.
 Credentials and the image source belong in the usual `templates:` section and
 are omitted here.
+
+Neither VM has an adapter the host can reach, so `boxman up` does not wait for
+their addresses, adds no key, and leaves them out of `ssh_config`; `boxman ssh`
+has nowhere to go. To manage them from the host, give one of them a first
+adapter on a small `nat` network with `ip.dhcp`, and reach the other from it.
 
 ```yaml
 clusters:
@@ -559,7 +581,7 @@ flowchart TD
 | `ip.dhcp.range` | same, as delete + add (libvirt refuses `modify` on a range) | no |
 | network defined but stopped | started | no |
 | network absent | defined and started | no |
-| `mode`, `ip.address`, `ip.netmask`, `mac`, `bridge.name`, `bridge.stp`, `bridge.delay`, DHCP option suppression; for `mode: isolated`, a host address on the live network | destroy + define again | **yes**, needs `--recreate-networks` |
+| `mode`, `ip.address`, `ip.netmask`, `mac`, `bridge.name`, `bridge.stp`, `bridge.delay`, DHCP option suppression; for `mode: isolated`, a host address (`<ip>` of either family) or `<network ipv6='yes'>` on the live network | destroy + define again | **yes**, needs `--recreate-networks` |
 
 `bridge.name` is only compared when the config pinned one; otherwise boxman
 assigned it and libvirt is authoritative.
