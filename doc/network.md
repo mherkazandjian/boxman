@@ -242,7 +242,7 @@ element and no `<ip>` element:
 networks:
   test:
     mode: isolated
-    bridge: { stp: 'off', delay: '0' }   # name optional, as for nat/route
+    bridge: { stp: 'off', delay: '0' }   # all optional; stp is off unless set
 ```
 
 ```xml
@@ -263,13 +263,15 @@ mode. Whatever libvirt itself does for a network without `<forward>` still
 applies.
 
 Accepted keys: `bridge.name`, `bridge.stp`, `bridge.delay` and `mac`, with the
-same meaning as for `nat`. Their values are checked before anything is written
-or defined: `bridge.name` must be a valid Linux bridge name (at most 15 of
-`A-Z a-z 0-9 _ . -`), `bridge.delay` a non-negative integer and `mac` six
-colon-separated hex groups. Any other key (`netmask`, `forward`, `dns`, a
-misspelt `bridge.stpp`) is refused in the same one error, where the other modes
-ignore it. These keys are **rejected** for a reason of their own, because they
-contradict an address-free network:
+same meaning as for `nat`, except that `bridge.stp` is `off` unless the config
+sets it (`on` for `nat` and `route`): the host holds no address on this bridge,
+so it has no reason to take part in the guests' spanning tree. Their values are
+checked before anything is written or defined: `bridge.name` must be a valid
+Linux bridge name (at most 15 of `A-Z a-z 0-9 _ . -`), `bridge.delay` a
+non-negative integer and `mac` six colon-separated hex groups. Any other key
+(`netmask`, `forward`, `dns`, a misspelt `bridge.stpp`) is refused in the same
+one error, where the other modes ignore it. These keys are **rejected** for a
+reason of their own, because they contradict an address-free network:
 
 | Key | Why |
 |---|---|

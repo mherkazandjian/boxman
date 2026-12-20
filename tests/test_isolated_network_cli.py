@@ -518,6 +518,96 @@ class TestALiveNetworkWithAnIpv6Address:
         assert "<ip" not in lab.host.networks[TEST]
 
 
+#: test with nothing under it but its mode: stp is the mode's default
+TEST_BARE = "      test:\n        mode: isolated\n"
+#: test as a config that does not set stp defined it before stp defaulted to
+#: off for this mode: stp on, as for nat
+TEST_STP_ON = (f"<network><name>{TEST}</name>"
+               "<bridge name='virbr5' stp='on' delay='0'/>"
+               "<mac address='52:54:00:0a:0b:0c'/></network>")
+
+
+def _stp(xml: str) -> str:
+    return ET.fromstring(xml).find("bridge").get("stp")
+
+
+class TestTheStpOfANetworkAFirstUpDefines:
+    """An isolated network's bridge is off spanning tree unless the config
+    says otherwise: the host holds no address on it, so it has no reason to
+    take part in the guests' spanning tree. It was on, as for ``nat`` and
+    ``route``, which keep libvirt's on."""
+
+    def test_is_off_for_an_isolated_network_that_does_not_set_it(self, lab):
+        _with(lab, (TEST_BLOCK, TEST_BARE))
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert _stp(lab.host.networks[TEST]) == "off"
+
+    @pytest.mark.parametrize("stp,rendered", [
+        ("'on'", "on"), ("true", "on"), ("'off'", "off")])
+    def test_is_what_an_isolated_network_sets(self, lab, stp, rendered):
+        _with(lab, (TEST_BLOCK, f"      test:\n        mode: isolated\n"
+                                f"        bridge: {{ stp: {stp} }}\n"))
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert _stp(lab.host.networks[TEST]) == rendered
+
+    @pytest.mark.parametrize("mode", ["nat", "route"])
+    def test_stays_on_for_nat_and_route(self, lab, mode):
+        lab.write(more_networks=NAT_DHCP.replace("mode: nat", f"mode: {mode}"))
+
+        assert lab.boxman("up") == 0, lab.said(logging.ERROR)
+
+        assert _stp(lab.host.networks[MGMT]) == "on"
+
+
+class TestAnIsolatedNetworkDefinedWithStpOn:
+    """One whose config does not set ``stp``, defined while the default was
+    on. The next ``up`` plans the change as drift, structural like any
+    ``bridge.stp`` change: it says so, leaves the network as it is and exits
+    0. ``--recreate-networks`` applies it."""
+
+    @pytest.fixture
+    def lab(self, lab):
+        _with(lab, (TEST_BLOCK, TEST_BARE))
+        lab.host.domains = {TX: "running", RX: "running"}
+        lab.host.networks[TEST] = TEST_STP_ON
+        return lab
+
+    def test_is_planned_as_a_recreate(self, lab):
+        assert lab.boxman("-v", "up") == 0, lab.said(logging.ERROR)
+
+        assert [line for line in lab.said(logging.INFO)
+                if line.startswith("network lab/test:")] == [
+            "network lab/test: bridge stp 'on' -> 'off' (needs recreate)"]
+        assert [line for line in lab.said(logging.WARNING)
+                if line.startswith("network lab/test:")] == [
+            "network lab/test: the changes above need the network to be "
+            "destroyed and defined again, which libvirt cannot do in place. "
+            "Re-run with --recreate-networks to apply them (attached VMs "
+            f"that would be restarted: {RX}, {TX})"]
+        assert lab.host.networks[TEST] == TEST_STP_ON
+
+    def test_is_recreated_with_recreate_networks(self, lab):
+        assert lab.boxman("up", "--recreate-networks", "-y") == 0, \
+            lab.said(logging.ERROR)
+
+        assert _stp(lab.host.networks[TEST]) == "off"
+
+    def test_is_left_as_it_is_when_the_config_sets_stp_on(self, lab):
+        _with(lab, (TEST_BARE, "      test:\n        mode: isolated\n"
+                               "        bridge: { stp: 'on' }\n"))
+
+        assert lab.boxman("-v", "up") == 0, lab.said(logging.ERROR)
+
+        assert not [line for line in lab.said(logging.INFO)
+                    + lab.said(logging.WARNING)
+                    if line.startswith("network lab/test:")]
+        assert lab.host.networks[TEST] == TEST_STP_ON
+
+
 class TestAKeyAnIsolatedNetworkDoesNotTake:
     """``netmask``, ``forward``, ``dns`` and the like were silently ignored:
     the network was defined, exit 0. In a mode where nothing else is

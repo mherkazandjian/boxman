@@ -222,8 +222,9 @@ clusters:
         bridge: { name: virbr9, stp: 'on', delay: '0' }   # name optional -> first free virbrX
                                         # under mode: bridge, name is REQUIRED and
                                         # stp/delay (and ip/mac) are rejected
-                                        # under mode: isolated, only bridge and mac:
-                                        # ip/dhcp/ipv6 and any other key are rejected
+                                        # under mode: isolated, only bridge and mac
+                                        # (stp off unless set): ip/dhcp/ipv6 and
+                                        # any other key are rejected
         mac: '52:54:00:...'
         ip:
           address: '192.168.X.1'
@@ -700,10 +701,12 @@ each other and address themselves (static, or a DHCP server in a guest).
 networks:
   test:
     mode: isolated
-    bridge: { stp: 'off', delay: '0' }   # name optional
+    bridge: { stp: 'off', delay: '0' }   # all optional; stp is off unless set
 ```
 
 - It takes `bridge.name`, `bridge.stp`, `bridge.delay` and `mac`, nothing else.
+  `bridge.stp` is `off` unless set (`on` for `nat` and `route`): the host holds
+  no address on the bridge, so it has no part in the guests' spanning tree.
   `ip` (even an empty `ip:`), `dhcp`, `ipv6` and any other key (`netmask`,
   `forward`, `dns`, a misspelt `bridge.*`) are **rejected**, all named in one
   error, before anything is made. `bridge.name` must be a valid bridge name,

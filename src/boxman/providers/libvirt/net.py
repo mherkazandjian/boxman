@@ -133,9 +133,16 @@ class Network:
         #: str: the name of the bridge interface
         self.bridge_name = bridge_name
 
-        #: str: use stp on/off for the bridge
+        #: str: use stp on/off for the bridge. Unless the config sets it, off
+        #: for an isolated network: the host holds no address on it, so its
+        #: bridge has no reason to take part in the guests' spanning tree, and
+        #: every boxman network shares one default mac, so two segments a
+        #: guest bridges would show one bridge id. nat and route keep
+        #: libvirt's on
+        default_stp = 'off' if self.forward_mode == 'isolated' else 'on'
         self.bridge_stp = (None if self.forward_mode == 'bridge' else
-                           self._normalise_stp(bridge_info.get('stp', 'on')))
+                           self._normalise_stp(
+                               bridge_info.get('stp', default_stp)))
         #: str: the delay for the stp
         self.bridge_delay = (None if self.forward_mode == 'bridge' else
                              str(bridge_info.get('delay', '0')))

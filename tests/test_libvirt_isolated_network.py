@@ -50,7 +50,7 @@ ISOLATED_DEFAULT_XML = (
     '<?xml version="1.0" encoding="UTF-8"?><network>\n'
     '  <name>lab-test</name>\n'
     f'  <uuid>{ZERO_UUID}</uuid>\n'
-    "  <bridge name='virbr9' stp='on' delay='0'/>\n"
+    "  <bridge name='virbr9' stp='off' delay='0'/>\n"
     "  <mac address='52:54:00:0a:0b:0c'/>\n"
     '</network>'
 )
@@ -373,7 +373,7 @@ LIVE_ISOLATED_XML = """
 <network>
   <name>lab-test</name>
   <uuid>9f8e7d6c-0000-0000-0000-000000000000</uuid>
-  <bridge name='virbr9' stp='on' delay='0'/>
+  <bridge name='virbr9' stp='off' delay='0'/>
   <mac address='52:54:00:0A:0B:0C'/>
 </network>
 """
@@ -383,7 +383,7 @@ LIVE_ISOLATED_XML = """
 LIVE_HOST_ONLY_XML = """
 <network>
   <name>lab-test</name>
-  <bridge name='virbr9' stp='on' delay='0'/>
+  <bridge name='virbr9' stp='off' delay='0'/>
   <mac address='52:54:00:0a:0b:0c'/>
   <ip address='192.0.2.1' netmask='255.255.255.0'/>
 </network>
@@ -443,7 +443,7 @@ class TestIsolatedReconcile:
     def test_desired_state(self):
         assert nr.desired_state(_network({"mode": "isolated"})) == {
             "mode": "isolated", "bridge_name": "virbr9",
-            "bridge_stp": "on", "bridge_delay": "0",
+            "bridge_stp": "off", "bridge_delay": "0",
             "mac": "52:54:00:0a:0b:0c",
             "ip_address": None, "netmask": None, "dhcp_range": None,
             "dhcp_hosts": [], "dhcp_options_trimmed": False, "has_ip": False,
