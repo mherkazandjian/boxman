@@ -17,6 +17,11 @@ no command run, no cache entry, no template. What needs the host to answer (a
 bridge or an address another network of the host's, or of another project,
 holds) is still found where the network is defined.
 
+A network's name, a key of a cluster's ``networks:`` or of
+``shared_networks:``, is a string, and YAML reads ``1:``, ``yes:`` or ``~:``
+as none. That is the file's structure, not a network's value: it is refused as
+the config is loaded, so every verb refuses it, having run nothing.
+
 The host is the fake of ``test_workspace_user_files``. The template is one it
 does not have, so a first ``up`` builds it: the build is recorded here, and
 the template is the host's from then on.
@@ -238,6 +243,103 @@ def test_on_a_project_that_is_there_nothing_is_asked(lab, verb, case):
     assert lab.errors() == [BAD[case][1]]
     assert lab.shell.calls == []
     assert lab.host.state()["networks"] == networks
+
+
+#: a network's name YAML reads as no string: as written, and as the line says
+KEYS = {
+    "a-number": ("1", "a number (1)"),
+    "a-fraction": ("1.5", "a number (1.5)"),
+    "yes": ("yes", "a boolean (true)"),
+    "off": ("off", "a boolean (false)"),
+    "null": ("~", "nothing (null)"),
+}
+#: the block a network's name is a key of
+BLOCKS = {"networks": "clusters.c1.networks", "shared": "shared_networks"}
+
+
+def write_keyed(lab: Lab, block: str, key: str) -> None:
+    """The config, with one more network in *block*, named by *key*."""
+    if block == "networks":
+        lab.write(GOOD + f"      {key}:\n        mode: route\n"
+                  "        ip: {address: 10.78.0.1}\n")
+        return
+    lab.write(GOOD)
+    lab.conf.write_text(lab.conf.read_text().replace(
+        "clusters:\n",
+        f"shared_networks:\n  {key}:\n    bridge: br-lab\nclusters:\n", 1))
+
+
+def keyed_refusal(block: str, key: str) -> str:
+    return (f"{BLOCKS[block]} has a key that is {KEYS[key][1]}; a network's "
+            f"name must be a string: put it in quotes")
+
+
+@pytest.mark.parametrize("key", sorted(KEYS))
+@pytest.mark.parametrize("block", sorted(BLOCKS))
+def test_a_name_that_is_no_string_on_a_first_up(lab, block, key):
+    """A cluster's ended in an AttributeError traceback, once the project
+    was registered and its template built; a shared network's bridge was
+    made, with nothing able to name it."""
+    write_keyed(lab, block, KEYS[key][0])
+
+    assert lab.boxman("up") == 2
+
+    assert lab.errors() == [keyed_refusal(block, key)]
+    assert lab.shell.calls == []
+    assert lab.built == []
+    assert not lab.registered()
+
+
+#: the argv of verbs that load the project config, by a name for each
+ARGV = {"conf": ["conf"], "ps": ["ps"], "provision": ["provision"],
+        "update": ["update", "-y"], "deprovision": ["deprovision"],
+        "destroy": ["destroy", "-y"], "snapshot-list": ["snapshot", "list"],
+        "control-start": ["control", "start"], "ssh": ["ssh", "vm01"]}
+
+
+@pytest.mark.parametrize("verb", sorted(ARGV))
+@pytest.mark.parametrize("block", sorted(BLOCKS))
+def test_a_name_that_is_no_string_on_each_verb(lab, block, verb):
+    """Refused as the config is loaded: by the verbs that only look too."""
+    write_keyed(lab, block, "1")
+
+    assert lab.boxman(*ARGV[verb]) == 2
+
+    assert lab.errors() == [keyed_refusal(block, "a-number")]
+    assert lab.shell.calls == []
+
+
+@pytest.mark.parametrize("verb", [["up"], ["update", "-y"], ["destroy", "-y"]],
+                         ids=["up", "update", "destroy"])
+@pytest.mark.parametrize("block", sorted(BLOCKS))
+def test_a_name_that_is_no_string_on_a_project_that_is_there(lab, block, verb):
+    """A cluster's ended up and update in a traceback, and destroy at its
+    networks, the project left registered."""
+    lab.write(GOOD)
+    assert lab.boxman("up") == 0, lab.errors()
+    networks = lab.host.state()["networks"]
+    write_keyed(lab, block, "1")
+
+    assert lab.boxman(*verb) == 2
+
+    assert lab.errors() == [keyed_refusal(block, "a-number")]
+    assert lab.shell.calls == []
+    assert lab.host.state()["networks"] == networks
+    assert lab.registered()
+
+
+@pytest.mark.parametrize("block", sorted(BLOCKS))
+def test_a_name_in_quotes_is_a_name(lab, block):
+    write_keyed(lab, block, "'1'")
+
+    assert lab.boxman("up") == 0, lab.errors()
+
+    assert lab.built == [["base"]]
+    if block == "networks":
+        assert (f"bprj__{PROJECT}__bprj__clstr__c1__clstr__1"
+                in lab.host.state()["networks"])
+    else:
+        assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "up")
 
 
 class TestWhatTheCheckLetsThrough:

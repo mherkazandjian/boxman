@@ -158,6 +158,8 @@ class ConfigMixin:
         # before returning, so every downstream consumer sees the internal
         # (v1.0-shaped) config regardless of the on-disk schema version.
         conf = self._apply_config_version(conf)
+        # for every verb, before anything runs: a network's name is a string
+        self._check_network_keys(conf)
 
         return conf
 
@@ -414,6 +416,47 @@ class ConfigMixin:
                     f"supported (ADR-001); declare 'provider:' on the "
                     f"cluster instead."
                 )
+
+    @staticmethod
+    def _check_network_keys(conf: Any) -> None:
+        """
+        A cluster's ``networks:`` and the top-level ``shared_networks:`` are
+        keyed by each network's name, a string; YAML reads ``1:``, ``1.5:``,
+        ``yes:`` or ``null:`` as no string. Named so in a cluster, a network
+        ended ``up`` and ``update`` in an ``AttributeError`` traceback (a
+        first ``up`` once the project was registered and its templates
+        built), and stopped ``deprovision`` and ``destroy`` at their
+        networks. A shared network's bridge was made, but nothing could
+        attach to it by that name: an adapter's ``network_source`` is a
+        string. Every cluster's, whatever its provider: a docker-compose
+        cluster's network so named was written to its compose file, where
+        no box could name it.
+
+        A block that is no mapping is left to its readers.
+
+        Raises:
+            ConfigError: naming the block by its path, and the key.
+        """
+        if not isinstance(conf, dict):
+            return
+        clusters = conf.get('clusters')
+        blocks = [('shared_networks', conf.get('shared_networks'))] + [
+            (f'clusters.{name}.networks', cluster.get('networks'))
+            for name, cluster in (clusters.items()
+                                  if isinstance(clusters, dict) else ())
+            if isinstance(cluster, dict)]
+        for where, networks in blocks:
+            for key in networks if isinstance(networks, dict) else ():
+                if isinstance(key, str):
+                    continue
+                what = ('nothing (null)' if key is None
+                        else f"a boolean ({str(key).lower()})"
+                        if isinstance(key, bool)
+                        else f"a number ({key})" if isinstance(key, int | float)
+                        else f"a {type(key).__name__} ({key})")
+                raise ConfigError(
+                    f"{where} has a key that is {what}; a network's name "
+                    f"must be a string: put it in quotes")
 
     @staticmethod
     def _render_inventory(host_aliases, cluster_groups, host_extra_vars=None) -> str:
