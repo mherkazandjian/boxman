@@ -564,20 +564,19 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
                 *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *guards, *mounts, "ensure_ready", *sessions, "handler"]
+                *guards, *sessions, *mounts, "ensure_ready", "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *guards, *mounts, *sessions,
+        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *mounts,
                 "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)
     manifest = [] if "--provider" in case.argv else ["load manifest"]
     return [*NO_PROJECT, *app_config, make, "reconcile workdirs", bind,
-            *manifest, *guards_of("libvirt"),
-            *(["collect workdirs"] if docker else []), "ensure_ready",
-            *sessions_of("libvirt"), "handler"]
+            *manifest, *guards_of("libvirt"), *sessions_of("libvirt"),
+            *(["collect workdirs"] if docker else []), "ensure_ready", "handler"]
 
 
 def until(steps: list[str], step: str) -> list[str] | None:
@@ -1322,8 +1321,8 @@ class TestWhichProvidersAreGivenASession:
             *PROJECT, "read app config", "load_app_config", "runtime = local",
             "create runtime local", "reconcile workdirs",
             "bind project (allow_recreate=False)",
-            *guards_of("libvirt", "virtualbox"), "ensure_ready",
-            *sessions_of("libvirt", "virtualbox"), "handler"]
+            *guards_of("libvirt", "virtualbox"),
+            *sessions_of("libvirt", "virtualbox"), "ensure_ready", "handler"]
         assert list(run.at_handler.sessions) == ["libvirt", "virtualbox"]
 
     def test_and_the_provider_of_a_cluster_that_names_its_own(self, tmp_path):

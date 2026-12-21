@@ -628,21 +628,19 @@ def _run(args, verbosity: int) -> None:
         # there is none: the handler asks this host's libvirt.
         manager.runtime_instance.bind_project(args.conf, manager.config)
 
-    provider_types = []
     if verb.needs >= Needs.SESSIONS:
         # Before the runtime is given the workdirs or started: a provider
         # that does not run under it (the docker-compose provider and
-        # virtualbox need 'local') is refused before anything is made or
+        # virtualbox need 'local'), one boxman does not know and a session
+        # that refuses its config are refused before anything is made or
         # started there. A ConfigError, which main() says.
         provider_types = verb.providers(manager, args, boxman_config)
         for provider_type in provider_types:
             ensure_provider_runs_under(provider_type, manager.runtime)
+        _build_sessions(manager, boxman_config, provider_types)
 
     if verb.needs >= Needs.READY:
         _start_runtime(manager, verb)
-
-    if verb.needs >= Needs.SESSIONS:
-        _build_sessions(manager, boxman_config, provider_types)
 
     if verb.capability is not None:
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
@@ -850,7 +848,9 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
                     provider_types: list[str]) -> None:
     """SESSIONS: build a session for each of *provider_types* via the
     registry, and register it with the manager. Each runs under the
-    runtime: :func:`_run` has refused one that does not."""
+    runtime: :func:`_run` has refused one that does not. Building one makes
+    nothing and runs nothing, so the runtime is bound and not yet started:
+    the container it injects is the project's."""
     for _ptype in provider_types:
         # Enrich the project config with runtime-aware provider
         # settings — for EVERY provider type, so app-level

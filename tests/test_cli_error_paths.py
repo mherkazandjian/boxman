@@ -67,6 +67,9 @@ and exit 1, and it does not log an error and exit 0.
 * ``storage pools`` with no project under the docker runtime read
   ``boxman.yml``, or made it, before it was refused; only ``--runtime``
   decides it. It is refused before.
+* A provider boxman does not know, and a session that refuses its own
+  config (``guest_clock_wait``), were refused once the docker runtime had
+  been given the workdirs and started. They are refused before.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1144,3 +1147,54 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert fake_shell.calls == []
         assert not (Path(os.environ["HOME"]) / ".config" / "boxman"
                     / "boxman.yml").exists()
+
+    @pytest.mark.parametrize("argv", [
+        argv for argv in SUB_COMMANDS_GIVEN_SESSIONS if argv[0] != "import-image"],
+        ids=lambda argv: " ".join(
+            word for word in argv if word[0].isalpha() and word != "value"))
+    def test_a_provider_boxman_does_not_know_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, argv):
+        """Its session was built, and the registry's refusal met, once the
+        runtime had been given the workdirs and started."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER)
+                        .replace("  libvirt:\n", "  warpdrive:\n"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "unknown provider type: 'warpdrive' (supported: docker-compose, "
+            "libvirt, virtualbox)"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=[
+        " ".join(word for word in argv if word[0].isalpha() and word != "value")
+        for argv in SUB_COMMANDS_GIVEN_SESSIONS])
+    def test_a_session_that_refuses_its_config_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, argv):
+        """libvirt's session refuses a guest_clock_wait no command could
+        use, before any command runs: it did so once the runtime had been
+        given the workdirs and started."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+        app_config = tmp_path / "boxman.yml"
+        app_config.write_text(
+            "providers:\n  libvirt:\n    guest_clock_wait: -5\n")
+
+        code, error = _main_ends([
+            "--conf", str(conf), "--boxman-conf", str(app_config),
+            "--runtime", "docker",
+            *(word.format(kind="libvirt") for word in argv)])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "guest_clock_wait in provider.libvirt (conf.yml) or "
+            "providers.libvirt (boxman.yml) must be a number of seconds, 0 or "
+            "more (0 asks the guest agent once, without waiting), not -5"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
