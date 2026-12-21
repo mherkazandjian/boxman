@@ -15,7 +15,12 @@ import yaml
 
 import boxman
 from boxman import log
-from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
+from boxman.exceptions import (
+    BoxmanError,
+    CapabilityError,
+    ConfigError,
+    ImageImportError,
+)
 from boxman.loggers.logger import (
     set_quiet,
     set_verbosity,
@@ -307,8 +312,8 @@ def _provider_of_the_image(manager: BoxmanManager, args,
             manifest, manifest_local_path = ImageImporter.load_manifest_from_uri(
                 args.manifest_uri)
         except ValueError as exc:
-            log.error(str(exc))
-            sys.exit(2)
+            # as the session says it, when --provider saves this look
+            raise ImageImportError(str(exc)) from exc
         provider_type = manifest['provider']
         # Stash the resolved local path so the session reuses it.
         args.manifest_local_path = manifest_local_path

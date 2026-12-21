@@ -54,8 +54,9 @@ and exit 1, and it does not log an error and exit 0.
   refused. Each is refused naming the file.
 * Steps of the setup that cannot be taken logged their line and called
   ``sys.exit(2)`` where they were met, outside ``main()``: ``storage
-  pools`` with no project under the docker runtime. Each raises a
-  ``BoxmanError`` now, which ``main()`` reports.
+  pools`` with no project under the docker runtime, and ``import-image``
+  of a manifest it cannot read. Each raises a ``BoxmanError`` now, which
+  ``main()`` reports.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -74,7 +75,7 @@ from unittest.mock import patch
 
 import pytest
 
-from boxman.exceptions import ConfigError
+from boxman.exceptions import ConfigError, ImageImportError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -949,5 +950,28 @@ class TestARefusalOfTheSetupIsRaised:
             f"no project config found ({conf}): under the '{runtime}' "
             f"runtime libvirt runs in a project's container, so run this "
             f"beside that project's conf.yml"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("provider", [[], ["--provider", "libvirt"]],
+                             ids=["read-for-its-provider", "with-a-provider"])
+    @pytest.mark.parametrize("uri, said", [
+        ("file:///nowhere/manifest.json",
+         "manifest file not found: /nowhere/manifest.json"),
+        ("gopher://host/manifest.json",
+         "unsupported manifest URI scheme: 'gopher://host/manifest.json' "
+         "(supported: file://, http://, https://)"),
+    ], ids=["not-there", "a-scheme-it-cannot-fetch"])
+    def test_import_image_of_a_manifest_it_cannot_read(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, uri, said,
+            provider):
+        """Read to learn its provider, or by the session with --provider:
+        the same refusal either way."""
+        monkeypatch.chdir(tmp_path)
+
+        code, error = _main_ends(["import-image", "--uri", uri, *provider])
+
+        assert (code, type(error)) == (2, ImageImportError)
+        assert type(error.__cause__) is ValueError
+        assert _errors(captured_logs) == [said]
         assert fake_shell.calls == []
 
