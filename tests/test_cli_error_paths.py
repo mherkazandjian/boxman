@@ -52,6 +52,10 @@ and exit 1, and it does not log an error and exit 0.
   default ``boxman.yml`` belongs. A ``--conf`` that is a directory, may not
   be read or is not text did the same; one that is not there was already
   refused. Each is refused naming the file.
+* Steps of the setup that cannot be taken logged their line and called
+  ``sys.exit(2)`` where they were met, outside ``main()``: ``storage
+  pools`` with no project under the docker runtime. Each raises a
+  ``BoxmanError`` now, which ``main()`` reports.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -63,11 +67,14 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from boxman.exceptions import ConfigError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -901,4 +908,46 @@ class TestAConfigFileThatCannotBeRead:
                          "run", "--cmd", "true"]) == 0
 
         assert _errors(captured_logs) == []
+
+
+# ---------------------------------------------------------------------------
+# A step of the setup that cannot be taken
+# ---------------------------------------------------------------------------
+
+def _main_ends(argv: list[str]) -> tuple[object, BaseException | None]:
+    """Run ``main()`` with *argv*: its exit status, and the exception the
+    ``SystemExit`` was raised while handling. ``main()`` says a
+    ``BoxmanError`` and exits from its ``except``, so that is the error; a
+    ``sys.exit()`` met anywhere else has none, or the exception it was
+    handling there."""
+    from boxman.scripts.app import main
+
+    with patch.object(sys, "argv", ["boxman", *argv]):
+        with pytest.raises(SystemExit) as ended:
+            main()
+    return ended.value.code, ended.value.__context__
+
+
+class TestARefusalOfTheSetupIsRaised:
+    """A step of the setup that cannot be taken raises a ``BoxmanError``,
+    which ``main()`` reports in one line, exit 2, as it does any other."""
+
+    @pytest.mark.parametrize("runtime", ["docker", "docker-compose"])
+    def test_storage_pools_with_no_project_under_the_docker_runtime(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, runtime):
+        """It needs the project whose container libvirt runs in: the
+        conf.yml that is not there is the error, as for every verb that
+        needs one."""
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  "storage", "pools"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            f"no project config found ({conf}): under the '{runtime}' "
+            f"runtime libvirt runs in a project's container, so run this "
+            f"beside that project's conf.yml"]
+        assert fake_shell.calls == []
 
