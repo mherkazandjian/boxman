@@ -222,7 +222,8 @@ class Needs(enum.IntEnum):
     """
     #: a manager, with no project config
     NOTHING = 0
-    #: the project's ``conf.yml``, rendered and loaded
+    #: the project's ``conf.yml``, rendered and loaded; it must name its
+    #: project (``project:``)
     PROJECT = 1
     #: boxman.yml as well, and from it the name of the runtime
     APP = 2
@@ -329,8 +330,6 @@ class Verb:
             and asks this host's libvirt when it is not; ``'none'`` for one
             that has no project although it needs more than
             :attr:`Needs.NOTHING`.
-        refuses_empty_project: A project config with nothing in it ends the
-            command, exit 1.
         skip: The steps of :attr:`Needs.READY` the handler does without:
             ``'reconcile'``, the question about a workdir another runtime
             used, and ``'ensure_ready'``, starting the runtime.
@@ -348,7 +347,6 @@ class Verb:
     """
     needs: Needs
     project: str = 'required'
-    refuses_empty_project: bool = False
     skip: frozenset[str] = frozenset()
     precheck: Callable | None = None
     extra: Callable | None = None
@@ -366,18 +364,16 @@ VERBS: dict[str, Verb] = {
     'inspect_image': Verb(Needs.NOTHING),
 
     # the project, with no runtime and no provider session
-    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True),
+    'ssh_session': Verb(Needs.PROJECT),
     # (the docker-compose session it uses is created on demand)
-    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True),
-    'run_task': Verb(Needs.PROJECT, refuses_empty_project=True,
-                     precheck=_require_tasks),
+    'exec_container': Verb(Needs.PROJECT),
+    'run_task': Verb(Needs.PROJECT, precheck=_require_tasks),
 
-    'show_conf': Verb(Needs.APP, refuses_empty_project=True,
-                      extra=_merged_primary_provider),
+    'show_conf': Verb(Needs.APP, extra=_merged_primary_provider),
 
     # viewers: the same app config and runtime as the working verbs, so
     # that they look where those work
-    'ps': Verb(Needs.RUNTIME, refuses_empty_project=True),
+    'ps': Verb(Needs.RUNTIME),
     # libvirt's storage pools, with or without a project (#277)
     'storage_pools': Verb(Needs.RUNTIME, project='optional'),
 
@@ -577,9 +573,14 @@ def _run(args, verbosity: int) -> None:
     # looked for, or created.
     conf = _project_conf(args, verb)
     manager = BoxmanManager(config=conf)
-    if verb.refuses_empty_project and not manager.config:
-        log.error("no project config found (conf.yml)")
-        sys.exit(1)
+    if conf is not None and manager.config.get('project') in (None, ''):
+        # The name of every VM, network and cache entry of the project
+        # starts with it. Without one the verbs ended in a KeyError
+        # traceback, or named them for None; an empty file, [] or {} was
+        # "no project config found", exit 1, on five of them.
+        raise ConfigError(
+            f"{os.path.abspath(conf)} names no project: add a line "
+            f"'project: <name>'")
     if verb.precheck is not None:
         verb.precheck(manager, args)
 

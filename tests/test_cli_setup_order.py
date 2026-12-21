@@ -97,6 +97,8 @@ TWO_PROVIDERS = LIBVIRT.replace(
 A_CLUSTERS_OWN_PROVIDER = LIBVIRT.replace(
     "  c1:\n", "  c1:\n    provider: virtualbox\n")
 NO_PROVIDER_SECTION = LIBVIRT.replace("provider:\n" + _BLOCK, "")
+#: a project config that does not name its project
+NO_PROJECT_NAME = LIBVIRT.replace("project: pairs\n", "")
 #: ``libvirt:`` with nothing under it
 AN_EMPTY_BLOCK = LIBVIRT.replace(_BLOCK, "  libvirt:\n")
 #: ``provider:`` with nothing under it
@@ -117,7 +119,6 @@ UNKNOWN_PROVIDER = (
     "virtualbox)")
 UNKNOWN_RUNTIME = (
     "unknown runtime 'podman', supported: local, docker, docker-compose")
-NO_PROJECT_CONFIG = "no project config found (conf.yml)"
 NO_TASKS_SECTION = ("no 'tasks' section found in conf.yml. Define tasks or "
                     "use --cmd for ad-hoc commands.")
 #: the keys every merged provider block ends with
@@ -498,9 +499,12 @@ SHAPE = {
 
 #: shapes that need no conf.yml
 WITHOUT_A_PROJECT = ("nothing", "import-image")
-#: the handlers that refuse a project config with nothing in it
-REFUSE_AN_EMPTY_PROJECT = ("run_task", "ssh_session", "exec_container", "ps",
-                           "show_conf")
+
+
+def names_no_project(run) -> str:
+    """What every verb that loads the project config says of one that does
+    not name its project."""
+    return f"{run.conf} names no project: add a line 'project: <name>'"
 
 PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache dir"]
 NO_PROJECT = ["manager()", "cache dir"]
@@ -641,12 +645,16 @@ def an_empty_conf(case, run):
 
 
 def a_conf_that_is_an_empty_mapping(case, run):
-    if case.handler in REFUSE_AN_EMPTY_PROJECT:
-        # ODDITY 2: `ps --json` is told nothing
-        return Outcome(PROJECT, 1, [] if case.name == "ps --json"
-                       else [NO_PROJECT_CONFIG])
-    # ODDITY 5: every other verb goes on
-    return _ok(case, run)
+    # it names no project (ODDITIES 2 and 5, fixed)
+    return a_conf_that_names_no_project(case, run)
+
+
+def a_conf_that_names_no_project(case, run):
+    if SHAPE[case.handler] in WITHOUT_A_PROJECT:
+        return _ok(case, run)
+    # refused once it is loaded, before boxman.yml is looked at; `storage
+    # pools` too, which loads the conf.yml beside it
+    return Outcome(PROJECT, 2, [names_no_project(run)])
 
 
 def an_invalid_conf(case, run):
@@ -746,6 +754,8 @@ SCENARIOS = {
     "an empty conf.yml": ({"conf": ""}, an_empty_conf),
     "a conf.yml that is an empty mapping": (
         {"conf": "{}\n"}, a_conf_that_is_an_empty_mapping),
+    "a conf.yml that names no project": (
+        {"conf": NO_PROJECT_NAME}, a_conf_that_names_no_project),
     "an invalid conf.yml": ({"conf": "project: [unclosed\n"}, an_invalid_conf),
     "a conf.yml without tasks": ({"conf": NO_TASKS}, a_conf_without_tasks),
     "no app config at the path given": (
@@ -1122,8 +1132,8 @@ class TestViewersThatQuietTheLog:
 
     @pytest.mark.parametrize("name", ["snapshot log", "ps --json"])
     def test_a_failure_that_is_raised_is_still_said(self, tmp_path, name):
-        """Unlike the failures of oddities 1 and 2, which are logged where
-        they are met."""
+        """Unlike the failures of oddity 1, which are logged where they are
+        met."""
         run = _run(tmp_path, name, conf=None)
         assert (run.status, run.errors) == (
             2, [f"project config not found: {run.conf}"])
@@ -1139,11 +1149,11 @@ class TestRunWithoutTasks:
         assert (run.ending, run.errors) == ("exit 0", [])
         assert run.steps == [*PROJECT, "handler"]
 
-    def test_is_refused_after_the_empty_project_check(self, tmp_path):
-        """An empty mapping has no tasks either; it is the project that is
-        said to be missing."""
+    def test_is_refused_after_the_project_name_check(self, tmp_path):
+        """An empty mapping has no tasks either; it is the project's name
+        that is said to be missing."""
         run = _run(tmp_path, "run", conf="{}\n")
-        assert (run.status, run.errors) == (1, [NO_PROJECT_CONFIG])
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
 
 
 class TestStoragePoolsWithoutAProject:
@@ -1182,11 +1192,12 @@ class TestStoragePoolsWithoutAProject:
         assert run.at_handler.runtime == "docker"
         assert "bind project" in run.steps
 
-    def test_with_a_project_that_is_an_empty_mapping_it_goes_on(self, tmp_path):
-        """It is not one of the five verbs of oddity 5."""
+    def test_with_a_project_that_is_an_empty_mapping_it_is_refused(self, tmp_path):
+        """It went on, as it was not one of the five verbs of oddity 5. It
+        loads the conf.yml beside it, which names no project."""
         run = _run(tmp_path, "storage pools", conf="{}\n")
-        assert (run.status, run.errors) == (0, [])
-        assert "bind project" in run.steps
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
+        assert run.steps == PROJECT
 
 
 class TestImportImage:
@@ -1441,16 +1452,16 @@ class TestOddities:
         assert told.errors == [
             VIRTUALBOX_REFUSED if conf is VIRTUALBOX else UNKNOWN_PROVIDER]
 
-    def test_oddity_2_ps_json_fails_without_a_word_on_an_empty_mapping(
+    def test_oddity_2_fixed_ps_json_says_that_an_empty_mapping_names_no_project(
             self, tmp_path):
-        """`ps --json` silences the log around all of its work, the check
-        for an empty project included: exit 1, nothing said. Plain `ps`
-        says it."""
+        """`ps --json` silences the log around all of its work, and the
+        check for an empty project logged its refusal there: exit 1, nothing
+        said. The refusal is raised now, and said as plain `ps` says it."""
         silent = _run(tmp_path / "json", "ps --json", conf="{}\n")
-        assert (silent.status, silent.errors) == (1, [])
+        assert (silent.status, silent.errors) == (2, [names_no_project(silent)])
 
         told = _run(tmp_path / "plain", "ps", conf="{}\n")
-        assert (told.status, told.errors) == (1, [NO_PROJECT_CONFIG])
+        assert (told.status, told.errors) == (2, [names_no_project(told)])
 
     @pytest.mark.parametrize("name", ["up", "ps", "conf", "storage pools"])
     def test_oddity_3_an_app_config_missing_where_it_was_named_is_a_traceback(
@@ -1467,27 +1478,27 @@ class TestOddities:
     def test_oddity_4_fixed_an_empty_conf_is_an_empty_mapping(self, tmp_path, conf):
         """It was an AttributeError out of main(), after the rendered copy
         had been written. The load takes it for the empty mapping now, which
-        goes as oddity 5 says: `up` carries on to its handler."""
+        goes as oddity 5 says: it names no project, and `up` refuses it."""
         run = _run(tmp_path, "up", conf=conf)
-        assert (run.status, run.errors) == (0, [])
-        assert run.at_handler is not None
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
+        assert run.at_handler is None
         assert run.rendered.is_file()
 
     @every_case()
-    def test_oddity_5_an_empty_mapping_is_refused_by_five_verbs_and_taken_by_the_rest(
+    def test_oddity_5_fixed_every_verb_that_loads_a_project_refuses_an_empty_mapping(
             self, tmp_path, case):
-        """`run`, `ssh`, `exec`, `ps` and `conf` say there is no project
-        config, naming conf.yml whatever the file is called, and exit 1.
-        Every other verb carries on to its handler with an empty project."""
+        """`run`, `ssh`, `exec`, `ps` and `conf` said there was no project
+        config, naming conf.yml whatever the file was called, and exited 1;
+        every other verb carried on to its handler with an empty project.
+        Every verb that loads the project config now refuses it, naming the
+        file and the key it lacks, exit 2."""
         run = Run(tmp_path, list(case.argv), case.handler, conf="{}\n")
-        if case.handler in REFUSE_AN_EMPTY_PROJECT:
-            # oddity 2 is why `ps --json` does not say it
-            assert (run.status, run.errors) == (
-                1, [] if case.name == "ps --json" else [NO_PROJECT_CONFIG])
-            assert run.at_handler is None
-        else:
+        if SHAPE[case.handler] in WITHOUT_A_PROJECT:
             assert (run.status, run.errors) == (0, [])
             assert run.at_handler is not None
+        else:
+            assert (run.status, run.errors) == (2, [names_no_project(run)])
+            assert run.at_handler is None
 
     def test_oddity_6_conf_shows_a_container_no_session_is_given(
             self, tmp_path):

@@ -181,7 +181,7 @@ class TestJsonModes:
 
     @pytest.mark.parametrize("project, code, error", [
         (None, 2, "project config not found: "),
-        ("{}\n", 1, "no project config found (conf.yml)"),
+        ("{}\n", 2, "conf.yml names no project: add a line 'project: <name>'"),
     ], ids=["typed-error", "empty-project"])
     def test_an_error_is_told_on_stderr(self, tmp_path, monkeypatch, printed,
                                         project, code, error):

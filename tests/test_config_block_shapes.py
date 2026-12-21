@@ -238,9 +238,10 @@ class TestTheProjectFile:
                                         text, verb):
         (here / 'conf.yml').write_text(text)
 
-        assert _run_cli(['--conf', str(here / 'conf.yml'), *verb]) == 1
+        assert _run_cli(['--conf', str(here / 'conf.yml'), *verb]) == 2
 
-        assert _errors(captured_logs) == ["no project config found (conf.yml)"]
+        assert _errors(captured_logs) == [
+            f"{here / 'conf.yml'} names no project: add a line 'project: <name>'"]
         assert fake_shell.calls == []
 
 
