@@ -308,17 +308,10 @@ class Run:
         # the projects cache's handler, which makes nothing
         spy(BoxmanCache, "__init__", "cache")
 
-        # the app config
-        load = app.load_boxman_config
-
-        def read_app_config(path):
-            self.steps.append("read app config")
-            existed = os.path.isfile(os.path.expanduser(path))
-            config = load(path)
-            if not existed:
-                self.steps.append("app config created")
-            return config
-        self._patch.setattr(app, "load_boxman_config", read_app_config)
+        # the app config: read, and the default written when nothing is
+        # where it belongs, once the checks the config decides are passed
+        spy(app, "read_boxman_config", "read app config")
+        spy(app, "make_default_boxman_config", "app config created")
         spy(BoxmanManager, "load_app_config", "load_app_config")
 
         # the runtime
@@ -540,16 +533,17 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
         return [*NO_PROJECT, "handler"]
     if shape == "project":
         return [*PROJECT, "handler"]
-    app_config = ["read app config", *(["app config created"] if created else []),
-                  "load_app_config", f"runtime = {runtime}"]
+    app_config = ["read app config", "load_app_config", f"runtime = {runtime}"]
+    # written once the steps that refuse what the config decides are passed
+    made = ["app config created"] if created else []
     make = f"create runtime {runtime}"
     if shape == "conf":
         # the runtime is made by asking it for the provider config, and is
         # never bound to the project
-        return [*PROJECT, *app_config, "provider config", make,
+        return [*PROJECT, *app_config, "provider config", make, *made,
                 "handler(merged_provider)"]
     if shape == "viewer":
-        return [*PROJECT, *app_config, make, "bind project", "handler"]
+        return [*PROJECT, *app_config, make, "bind project", *made, "handler"]
 
     # the working path: bound for work, its workdirs brought to where
     # commands run
@@ -559,24 +553,24 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     guards, sessions = guards_of(provider), sessions_of(provider)
     if shape == "destroy-runtime":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "handler"]
+                *made, *mounts, "handler"]
     if shape == "create-templates":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", "handler"]
+                *made, *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *guards, *sessions, *mounts, "ensure_ready", "handler"]
+                *guards, *sessions, *made, *mounts, "ensure_ready", "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *mounts,
-                "handler"]
+        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *made,
+                *mounts, "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)
     manifest = [] if "--provider" in case.argv else ["load manifest"]
     return [*NO_PROJECT, *app_config, make, "reconcile workdirs", bind,
-            *manifest, *guards_of("libvirt"), *sessions_of("libvirt"),
+            *manifest, *guards_of("libvirt"), *sessions_of("libvirt"), *made,
             *(["collect workdirs"] if docker else []), "ensure_ready", "handler"]
 
 
@@ -1632,7 +1626,8 @@ class TestNothingOfTheUsersIsTouched:
     def test_a_run_puts_back_what_it_replaced(self, tmp_path):
         def state():
             return (BoxmanManager.up, app.create_session,
-                    app.load_boxman_config, os.getcwd(), list(sys.argv),
+                    app.read_boxman_config, app.make_default_boxman_config,
+                    os.getcwd(), list(sys.argv),
                     {name: os.environ.get(name) for name in CONF_ENVIRONMENT})
         before = state()
         _run(tmp_path, "up")

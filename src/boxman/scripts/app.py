@@ -158,7 +158,9 @@ def load_boxman_config(path: str) -> dict:
     If *path* points to the default location
     (``~/.config/boxman/boxman.yml``) and the file does not exist, a new
     file is created with sensible defaults (system paths for libvirt
-    tools, ``verbose: False``, ``use_sudo: False``).
+    tools, ``verbose: False``, ``use_sudo: False``). The CLI reads it with
+    :func:`read_boxman_config` instead, and writes the default once what the
+    config alone refuses has been refused.
 
     Each block read as a mapping is checked, and an empty file or block
     made ``{}``, by :func:`~boxman.manager_parts.config.checked_app_config`:
@@ -178,14 +180,7 @@ def load_boxman_config(path: str) -> dict:
     if not os.path.exists(expanded):
         # Only auto-create when using the default location
         if os.path.abspath(expanded) == os.path.abspath(default_path):
-            os.makedirs(os.path.dirname(default_path), exist_ok=True)
-            config = _default_boxman_config()
-            with open(default_path, "w") as fobj:
-                yaml.dump(config, fobj, default_flow_style=False)
-            log.info(
-                f"created default boxman config at {default_path}"
-            )
-            return config
+            return make_default_boxman_config()
         raise ConfigError(f"boxman config not found: {expanded}")
     if not os.path.isfile(expanded):
         # a directory where it belongs, the default location included
@@ -215,6 +210,36 @@ def load_boxman_config(path: str) -> dict:
     except yaml.YAMLError as exc:
         raise yaml_config_error(exc, expanded) from exc
     return checked_app_config(config, expanded)
+
+
+def read_boxman_config(path: str) -> tuple[dict, bool]:
+    """
+    boxman.yml at *path*, as :func:`load_boxman_config` loads it, with
+    nothing written: when nothing is at the default location, the default
+    config and True, for the caller to write once it knows the command goes
+    on (:func:`make_default_boxman_config`); otherwise the file's, and
+    False.
+
+    :raises ConfigError: as :func:`load_boxman_config` does.
+    """
+    expanded = os.path.expanduser(path)
+    default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
+    if (not os.path.exists(expanded)
+            and os.path.abspath(expanded) == os.path.abspath(default_path)):
+        return _default_boxman_config(), True
+    return load_boxman_config(expanded), False
+
+
+def make_default_boxman_config() -> dict:
+    """Write the default boxman.yml at its default location,
+    ``~/.config/boxman/boxman.yml``, and return it."""
+    default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
+    os.makedirs(os.path.dirname(default_path), exist_ok=True)
+    config = _default_boxman_config()
+    with open(default_path, "w") as fobj:
+        yaml.dump(config, fobj, default_flow_style=False)
+    log.info(f"created default boxman config at {default_path}")
+    return config
 
 
 #: Handlers whose ``--force`` already means "destroy the VMs that are there
@@ -609,9 +634,12 @@ def _run(args, verbosity: int) -> None:
     # working verbs do.
     boxman_config = None
     extra = {}
+    make_default = False
     if verb.needs >= Needs.APP:
         _refuse_a_runtime_with_no_project(args, verb, conf)
-        boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
+        # Nothing at the default location is the default config, which is
+        # written once the steps below have refused what they refuse.
+        boxman_config, make_default = read_boxman_config(args.boxman_conf)
         if verb.needs >= Needs.READY and verbosity >= 3:
             _echo_provider_commands(boxman_config)
         # make the app-level (boxman.yml) available to the manager
@@ -642,6 +670,10 @@ def _run(args, verbosity: int) -> None:
     if verb.capability is not None:
         # the providers' specs and the arguments decide: before the start
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
+    # Nothing the config alone refuses is left: the command goes on.
+    if make_default:
+        make_default_boxman_config()
 
     if verb.needs >= Needs.READY:
         _start_runtime(manager, verb)

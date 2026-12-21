@@ -73,7 +73,9 @@ and exit 1, and it does not log an error and exit 0.
   a sub-command that needs a capability no selected cluster's provider has.
 * The projects cache's directory was made as the setup began, so every
   refusal of the setup left one behind. It is made when the cache is
-  written.
+  written. With no ``boxman.yml`` at its default place, the default was
+  written there as the app config was read, before a provider, a session
+  or a capability was refused: it is written once they have been.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1293,3 +1295,53 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert _errors(captured_logs) == [said.format(conf=conf, app=app)]
         assert fake_shell.calls == []
         assert not Path(config_cache.DEFAULT_CACHE_DIR).expanduser().exists()
+
+    @pytest.mark.parametrize("conf_text, argv, said", [
+        (COMPOSE_ONLY, ["--runtime", "docker", "up"],
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+        (PROJECT.replace("  libvirt:\n", "  warpdrive:\n"), ["up"],
+         "unknown provider type: 'warpdrive' (supported: docker-compose, "
+         "libvirt, virtualbox)"),
+        (PROJECT.replace("    use_sudo: false\n",
+                         "    use_sudo: false\n    guest_clock_wait: -5\n"),
+         ["up"],
+         "guest_clock_wait in provider.libvirt (conf.yml) or "
+         "providers.libvirt (boxman.yml) must be a number of seconds, 0 or "
+         "more (0 asks the guest agent once, without waiting), not -5"),
+        (COMPOSE_ONLY, ["update"],
+         "'update' needs update, which no selected cluster has "
+         "(c1: docker-compose)"),
+        (None, ["import-image", "--uri", "file:///nowhere/manifest.json"],
+         "manifest file not found: /nowhere/manifest.json"),
+        (None, ["--runtime", "docker", "storage", "pools"],
+         "no project config found ({conf}): under the 'docker' runtime "
+         "libvirt runs in a project's container, so run this beside that "
+         "project's conf.yml"),
+    ], ids=["a-provider-the-runtime-does-not-run", "an-unknown-provider",
+            "a-session-that-refuses-its-config", "a-capability-no-cluster-has",
+            "a-manifest-that-is-not-there", "storage-pools-under-docker"])
+    def test_a_refusal_with_no_boxman_yml_makes_none(
+            self, tmp_path, fake_shell, captured_logs, starts, conf_text, argv,
+            said):
+        """With nothing at ~/.config/boxman/boxman.yml the default was
+        written there as the app config was read, before any of these.
+        It is written once they have been made: a command refused leaves
+        nothing in HOME, and beside the conf.yml only its rendered copy,
+        which a YAML error points into."""
+        conf = tmp_path / "conf.yml"
+        if conf_text is not None:
+            conf.write_text(conf_text.format(ws=tmp_path / "ws",
+                                             adapters=ADAPTER))
+
+        code, _error = _main_ends(["--conf", str(conf), *argv])
+
+        assert code == 2
+        assert _errors(captured_logs) == [said.format(conf=conf)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert list(Path(os.environ["HOME"]).iterdir()) == []
+        assert sorted(path.name for path in tmp_path.iterdir()) == (
+            ["conf.rendered.yml", "conf.yml"] if conf_text is not None else [])
