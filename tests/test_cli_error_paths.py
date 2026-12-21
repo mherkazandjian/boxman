@@ -55,10 +55,11 @@ and exit 1, and it does not log an error and exit 0.
 * Steps of the setup that cannot be taken logged their line and called
   ``sys.exit(2)`` where they were met, outside ``main()``: ``storage
   pools`` with no project under the docker runtime, ``import-image`` of a
-  manifest it cannot read, and a provider that does not run under the
-  runtime. ``snapshot log`` silences the log for its whole run, so it
-  said nothing of the last one. Each raises a ``BoxmanError`` now, which
-  ``main()`` reports, ``snapshot log`` included.
+  manifest it cannot read, a provider that does not run under the runtime
+  and one boxman does not know. ``snapshot log`` silences the log for its
+  whole run, so it said nothing of the last two. Each raises a
+  ``BoxmanError`` now, which ``main()`` reports, ``snapshot log``
+  included.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1004,6 +1005,24 @@ class TestARefusalOfTheSetupIsRaised:
 
         assert (code, type(error)) == (2, ConfigError)
         assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["snapshot", "log"], ["snapshot", "list"],
+                                      ["up"], ["destroy", "-y"]], ids=" ".join)
+    def test_a_provider_boxman_does_not_know(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, verb):
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER)
+                        .replace("  libvirt:\n", "  warpdrive:\n"))
+
+        code, error = _main_ends(["--conf", str(conf), *verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert type(error.__cause__) is ValueError
+        assert _errors(captured_logs) == [
+            "unknown provider type: 'warpdrive' (supported: docker-compose, "
+            "libvirt, virtualbox)"]
         assert fake_shell.calls == []
 
 

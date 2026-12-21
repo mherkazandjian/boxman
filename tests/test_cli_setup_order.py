@@ -704,7 +704,7 @@ def a_provider_that_is_refused(case, run):
     stopped = until(steps_of(case, "docker", "virtualbox"), "guard virtualbox")
     if stopped is None:
         return _ok(case, run, "docker", provider="virtualbox")
-    # `snapshot log` is told too (ODDITY 1, fixed for it)
+    # `snapshot log` is told too (ODDITY 1, fixed)
     return Outcome(stopped, 2, [VIRTUALBOX_REFUSED])
 
 
@@ -713,9 +713,8 @@ def a_provider_nothing_registers(case, run):
                     "create session warpdrive")
     if stopped is None:
         return _ok(case, run, provider="warpdrive")
-    # ODDITY 1: `snapshot log` is told nothing
-    return Outcome(stopped, 2, [] if case.handler == "snapshot_log"
-                   else [UNKNOWN_PROVIDER])
+    # `snapshot log` is told too (ODDITY 1, fixed)
+    return Outcome(stopped, 2, [UNKNOWN_PROVIDER])
 
 
 def a_session_that_refuses_its_config(case, run):
@@ -1131,8 +1130,8 @@ class TestViewersThatQuietTheLog:
 
     @pytest.mark.parametrize("name", ["snapshot log", "ps --json"])
     def test_a_failure_that_is_raised_is_still_said(self, tmp_path, name):
-        """Unlike the failures of oddity 1, which are logged where they are
-        met."""
+        """As the failures of oddity 1 are, now that they are raised rather
+        than logged where they are met."""
         run = _run(tmp_path, name, conf=None)
         assert (run.status, run.errors) == (
             2, [f"project config not found: {run.conf}"])
@@ -1431,33 +1430,24 @@ class TestOddities:
     the change that fixes one flips its test.
     """
 
-    def test_oddity_1_snapshot_log_fails_without_a_word(self, tmp_path):
-        """`snapshot log` silences the log before its setup, and this
-        failure is logged and exited on the spot: exit 2, nothing said.
-        `snapshot list` on the same project is told why."""
-        silent = _run(tmp_path / "log", "snapshot log", conf=WARPDRIVE)
-        assert (silent.status, silent.errors) == (2, [])
-        assert silent.steps[-1] == "create session warpdrive"
-        assert silent.level_after == logging.CRITICAL + 1
+    @pytest.mark.parametrize("conf, where, said", [
+        (VIRTUALBOX, "guard virtualbox", VIRTUALBOX_REFUSED),
+        (WARPDRIVE, "create session warpdrive", UNKNOWN_PROVIDER)],
+        ids=["a-refused-provider", "an-unknown-provider"])
+    def test_oddity_1_fixed_snapshot_log_says_why_it_builds_no_session(
+            self, tmp_path, conf, where, said):
+        """`snapshot log` silences the log before its setup, and these two
+        failures were logged and exited on the spot: exit 2, nothing said.
+        They are raised now, and main() says them, as `snapshot list` on
+        the same project is told."""
+        flags = ("--runtime", "docker") if conf is VIRTUALBOX else ()
+        told = _run(tmp_path / "log", "snapshot log", conf=conf, flags=flags)
+        assert (told.status, told.errors) == (2, [said])
+        assert told.steps[-1] == where
 
-        told = _run(tmp_path / "list", "snapshot list", conf=WARPDRIVE)
-        assert told.status == 2
-        assert told.errors == [UNKNOWN_PROVIDER]
-
-    def test_oddity_1_fixed_snapshot_log_says_a_provider_the_runtime_refuses(
-            self, tmp_path):
-        """It was logged and exited on where it was met, with the log
-        silenced: exit 2, nothing said. It is raised now, and main() says
-        it, as `snapshot list` on the same project is told."""
-        flags = ("--runtime", "docker")
-        told = _run(tmp_path / "log", "snapshot log", conf=VIRTUALBOX,
-                    flags=flags)
-        assert (told.status, told.errors) == (2, [VIRTUALBOX_REFUSED])
-        assert told.steps[-1] == "guard virtualbox"
-
-        listed = _run(tmp_path / "list", "snapshot list", conf=VIRTUALBOX,
+        listed = _run(tmp_path / "list", "snapshot list", conf=conf,
                       flags=flags)
-        assert (listed.status, listed.errors) == (2, [VIRTUALBOX_REFUSED])
+        assert (listed.status, listed.errors) == (2, [said])
 
     def test_oddity_2_fixed_ps_json_says_that_an_empty_mapping_names_no_project(
             self, tmp_path):

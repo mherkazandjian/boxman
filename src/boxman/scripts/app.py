@@ -572,8 +572,10 @@ def _run(args, verbosity: int) -> None:
     level after another, and call it.
 
     A step that cannot be taken ends the command: it raises a
-    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports, or
-    logs the reason and exits there and then.
+    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports.
+    None logs its reason and exits where it is met: ``snapshot log``
+    silences the log for its whole run, and only :func:`main` lets the
+    error through again.
 
     After a handler that is given no sessions the command ends here, with
     ``SystemExit(0)``. A handler given sessions returns, and :func:`main`
@@ -849,9 +851,8 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
             session = create_session(_ptype, session_config)
         except ValueError as exc:
             # a provider the registry does not know, named with the ones
-            # it does
-            log.error(str(exc))
-            sys.exit(2)
+            # it does: the project config names it
+            raise ConfigError(str(exc)) from exc
         session.manager = manager
         # before any command runs: a bad guest_clock_wait met after a
         # revert could only be ignored (#275). Every session has the
