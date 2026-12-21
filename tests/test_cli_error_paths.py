@@ -69,7 +69,8 @@ and exit 1, and it does not log an error and exit 0.
   decides it. It is refused before.
 * A provider boxman does not know, and a session that refuses its own
   config (``guest_clock_wait``), were refused once the docker runtime had
-  been given the workdirs and started. They are refused before.
+  been given the workdirs and started. They are refused before, and so is
+  a sub-command that needs a capability no selected cluster's provider has.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -88,7 +89,7 @@ from unittest.mock import patch
 
 import pytest
 
-from boxman.exceptions import ConfigError, ImageImportError
+from boxman.exceptions import CapabilityError, ConfigError, ImageImportError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -1069,6 +1070,23 @@ def _sub_commands_given_sessions() -> list[tuple[str, ...]]:
 SUB_COMMANDS_GIVEN_SESSIONS = _sub_commands_given_sessions()
 
 
+def _sub_commands_needing_a_capability() -> list[tuple[tuple[str, ...], str]]:
+    """Each sub-command whose row of ``VERBS`` names a capability, as typed
+    with the arguments it requires, and the capability."""
+    from boxman.scripts.app import VERBS
+    from test_cli_setup_order import _every_sub_command
+
+    return [(case.argv, VERBS[case.handler].capability)
+            for case in _every_sub_command()
+            if VERBS[case.handler].capability is not None]
+
+
+def _typed(argv) -> str:
+    """The words a sub-command was typed in: ``snapshot collapse``."""
+    return " ".join(word for word in argv
+                    if word[0].isalpha() and word != "value")
+
+
 @pytest.fixture
 def starts(tmp_path, monkeypatch):
     """The docker runtime's start, recorded and never done."""
@@ -1086,9 +1104,7 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
     acts: the runtime is neither given the workdirs nor started, and no
     command runs."""
 
-    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=[
-        " ".join(word for word in argv if word[0].isalpha() and word != "value")
-        for argv in SUB_COMMANDS_GIVEN_SESSIONS])
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=_typed)
     @pytest.mark.parametrize("kind, said", [
         ("virtualbox",
          "the 'virtualbox' provider only supports the 'local' runtime, but "
@@ -1150,8 +1166,7 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
 
     @pytest.mark.parametrize("argv", [
         argv for argv in SUB_COMMANDS_GIVEN_SESSIONS if argv[0] != "import-image"],
-        ids=lambda argv: " ".join(
-            word for word in argv if word[0].isalpha() and word != "value"))
+        ids=_typed)
     def test_a_provider_boxman_does_not_know_starts_nothing(
             self, tmp_path, fake_shell, captured_logs, starts, argv):
         """Its session was built, and the registry's refusal met, once the
@@ -1171,9 +1186,7 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not (tmp_path / "ws").exists()
 
-    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=[
-        " ".join(word for word in argv if word[0].isalpha() and word != "value")
-        for argv in SUB_COMMANDS_GIVEN_SESSIONS])
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=_typed)
     def test_a_session_that_refuses_its_config_starts_nothing(
             self, tmp_path, fake_shell, captured_logs, starts, argv):
         """libvirt's session refuses a guest_clock_wait no command could
@@ -1195,6 +1208,38 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
             "guest_clock_wait in provider.libvirt (conf.yml) or "
             "providers.libvirt (boxman.yml) must be a number of seconds, 0 or "
             "more (0 asks the guest agent once, without waiting), not -5"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("argv, needed", _sub_commands_needing_a_capability(),
+                             ids=lambda value: value if isinstance(value, str)
+                             else _typed(value))
+    def test_a_capability_no_selected_cluster_has_starts_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            argv, needed):
+        """No provider registered today both runs under the docker runtime
+        and lacks a capability: libvirt, the one that runs there, has them
+        all. Here it lacks the one the sub-command needs. The refusal is
+        the specs' and the arguments' to make, and was made once the
+        runtime had been given the workdirs and started."""
+        import dataclasses
+
+        from boxman.providers import PROVIDERS
+
+        spec = PROVIDERS["libvirt"]
+        monkeypatch.setitem(PROVIDERS, "libvirt", dataclasses.replace(
+            spec, capabilities=spec.capabilities - {needed}))
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *argv])
+
+        assert (code, type(error)) == (2, CapabilityError)
+        assert _errors(captured_logs) == [
+            f"'{_typed(argv)}' needs {needed}, which no selected cluster has "
+            f"(c1: libvirt)"]
         assert fake_shell.calls == []
         assert starts == []
         assert not (tmp_path / "ws").exists()

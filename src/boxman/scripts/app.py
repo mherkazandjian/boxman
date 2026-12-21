@@ -639,11 +639,12 @@ def _run(args, verbosity: int) -> None:
             ensure_provider_runs_under(provider_type, manager.runtime)
         _build_sessions(manager, boxman_config, provider_types)
 
+    if verb.capability is not None:
+        # the providers' specs and the arguments decide: before the start
+        _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
     if verb.needs >= Needs.READY:
         _start_runtime(manager, verb)
-
-    if verb.capability is not None:
-        _refuse_what_no_cluster_can_do(manager, args, verb.capability)
 
     getattr(manager, args.handler)(args, **extra)
 
