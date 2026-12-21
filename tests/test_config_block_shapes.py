@@ -635,3 +635,39 @@ class TestALabsTopology:
         assert _run_cli(['--conf', conf, *verb]) == 0
 
         assert _errors(captured_logs) == []
+
+
+class TestTheShippedBoxmanYml:
+    """``data/templates/boxman.yml``, the app config users copy. Its help
+    text, a comment, showed ``{{ env_required("VAR") }}``, which the
+    rendering ran: with ``VAR`` unset every verb that reads boxman.yml
+    stopped on "required environment variable 'VAR' is not set"."""
+
+    @pytest.fixture
+    def shipped(self, here, monkeypatch) -> Path:
+        for name in ('VAR', 'BOXMAN_SSH_PUBKEY'):
+            monkeypatch.delenv(name, raising=False)
+        copy_of_it = here / 'boxman.yml'
+        copy_of_it.write_text(
+            (Path(__file__).resolve().parents[1] / 'data' / 'templates'
+             / 'boxman.yml').read_text())
+        return copy_of_it
+
+    def test_it_loads_with_each_block_a_mapping(self, shipped):
+        from boxman.scripts.app import load_boxman_config
+
+        loaded = load_boxman_config(str(shipped))
+
+        for path in APP_BLOCKS:
+            block = loaded
+            for name in path.split('.'):
+                block = block[name]
+            assert isinstance(block, dict), path
+
+    def test_conf_runs_with_it(self, here, shipped, fake_shell, captured_logs):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(shipped),
+                         'conf']) == 0
+
+        assert _errors(captured_logs) == []

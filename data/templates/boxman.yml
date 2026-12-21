@@ -33,15 +33,16 @@ runtime_config:
 # Global SSH configuration applied across all providers (libvirt, docker, etc.)
 # Keys listed here are injected into all managed guests/containers.
 #
-# Config files (conf.yml, boxman.yml) are rendered as Jinja2 templates.
-# The following helper functions are available:
-#
+# Config files (conf.yml, boxman.yml) are rendered as Jinja2 templates,
+# comments included: the examples below are between raw tags, so that
+# they are shown and not run. The following helper functions are available:
+# {% raw %}
 #   {{ env("VAR") }}                            - value of $VAR, empty string if unset
 #   {{ env("VAR", default="fallback") }}        - value of $VAR, "fallback" if unset
 #   {{ env_required("VAR") }}                   - value of $VAR, error if unset
 #   {{ env_required("VAR", "custom message") }} - value of $VAR, custom error if unset
 #   {{ env_is_set("VAR") }}                     - True/False
-#
+# {% endraw %}
 # Legacy format (resolved at runtime, not at template render time):
 #   ${env:VAR}         - resolved by BoxmanManager.fetch_value()
 #   file://path        - resolved by BoxmanManager.fetch_value()
