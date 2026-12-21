@@ -21,11 +21,12 @@ from boxman.utils.config_diagnostics import (
 from boxman.utils.jinja_env import create_jinja_env
 
 
-def _not_a_mapping(where: str, value: Any) -> ConfigError:
-    """The one line for *where*, which is *value* where a mapping is read."""
+def _not_a_mapping(where: str, value: Any, must: str = 'a mapping') -> ConfigError:
+    """The one line for *where*, which is *value* where a mapping is read;
+    *must* says what is read there."""
     if isinstance(value, list):
         return ConfigError(
-            f"{where} is a list; it must be a mapping: write what is under "
+            f"{where} is a list; it must be {must}: write what is under "
             f"it as 'name: ...' lines, with no '- ' before them")
     if isinstance(value, bool):
         what = f"a boolean ({str(value).lower()})"
@@ -36,7 +37,7 @@ def _not_a_mapping(where: str, value: Any) -> ConfigError:
         what = f"a string ({shown!r})"
     else:
         what = f"a {type(value).__name__} ({value})"
-    return ConfigError(f"{where} is {what}; it must be a mapping")
+    return ConfigError(f"{where} is {what}; it must be {must}")
 
 
 def _block(parent: dict, key: Any, where: str, empty: str = 'mapping') -> dict:
@@ -66,6 +67,33 @@ def _block(parent: dict, key: Any, where: str, empty: str = 'mapping') -> dict:
     if not isinstance(value, dict):
         raise _not_a_mapping(where, value)
     return value
+
+
+#: what a docker-compose box's ``build:`` is
+_BUILD_IS = "a string (the build context) or a mapping"
+
+
+def _check_build(box: dict, where: str) -> None:
+    """
+    A docker-compose box's ``build:``, as the compose generator takes it: a
+    string, the build context, or what ``dict()`` makes a mapping of --
+    compose's long form (``context:``, ``dockerfile:``, ...), and ``[]`` or
+    ``{}``, the conf.yml's folder.
+
+    Raises:
+        ConfigError: naming *where*, for one the generator cannot take
+            (nothing, a number, a list that is no list of pairs). It ended
+            the cluster's bring-up, a command after it began, in the
+            error of ``dict()`` ("'NoneType' object is not iterable").
+    """
+    if 'build' not in box or isinstance(box['build'], str):
+        return
+    try:
+        dict(box['build'])
+    except (TypeError, ValueError) as exc:
+        if box['build'] is None:
+            raise ConfigError(f"{where} is empty; it must be {_BUILD_IS}") from exc
+        raise _not_a_mapping(where, box['build'], _BUILD_IS) from exc
 
 
 def checked_app_config(config: Any, path: str) -> dict:
@@ -332,11 +360,16 @@ class ConfigMixin:
         - refused, for a named entry: a cluster, a VM or box, a template, a
           shared network, a task.
 
+        A docker-compose box's ``build:``, a string or a mapping, is checked
+        as the compose generator takes it (:func:`_check_build`).
+
         An absent key stays absent, so "no such block" keeps its meaning for
         the readers that test for it. Not checked here: ``isos:``, which is
         refused where it is read; a network's own block, which is the
-        network's to check; and what may be a mapping or something else
-        (``unattend``, a box's ``build``).
+        network's to check; ``unattend``, which ``true`` or a mapping is;
+        and the lab's ``topology:``, which
+        :meth:`~boxman.manager_parts.netlab.NetlabMixin.validate_netlab_config`
+        checks.
         """
         workspace = _block(conf, 'workspace', 'workspace', 'out')
         _block(workspace, 'files', 'workspace.files')
@@ -370,6 +403,8 @@ class ConfigMixin:
                                 else ('cpus', 'memballoon')):
                         _block(unit, sub, f'{where}.{key}.{name}.{sub}',
                                'nothing')
+                    if compose:
+                        _check_build(unit, f'{where}.{key}.{name}.build')
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """

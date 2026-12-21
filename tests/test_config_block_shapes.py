@@ -25,6 +25,7 @@ import copy
 import logging
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -475,3 +476,162 @@ class TestAnEmptyBlockOfBoxmanYml:
 
         assert run([], 'a') == run(None, 'b') == run({}, 'c')
 
+
+# ---------------------------------------------------------------------------
+# Inside other schemas: a compose box's build:, a lab's topology
+# ---------------------------------------------------------------------------
+
+#: what a docker-compose box's build: is
+BUILD_IS = "a string (the build context) or a mapping"
+#: a compose box's build: written as what the generator cannot take
+#: (dict() of it fails): the error of dict() ended the cluster's bring-up
+BUILDS_REFUSED = [
+    (['.'], A_LIST.replace('a mapping', BUILD_IS)),
+    ([{'context': '.'}, {'dockerfile': 'Containerfile'}],
+     A_LIST.replace('a mapping', BUILD_IS)),
+    (3, f"is a number (3); it must be {BUILD_IS}"),
+    (True, f"is a boolean (true); it must be {BUILD_IS}"),
+    (None, f"is empty; it must be {BUILD_IS}"),
+]
+
+
+class TestAComposeBoxsBuild:
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('value, what', BUILDS_REFUSED,
+                             ids=['list', 'list-of-mappings', 'number', 'boolean',
+                                  'nothing'])
+    def test_one_the_generator_cannot_take_is_refused_at_load(
+            self, here, fake_shell, captured_logs, value, what, verb):
+        conf = _write(here, 'compose', 'clusters.web.boxes.app.build', value)
+
+        assert _run_cli(['--conf', conf, *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"clusters.web.boxes.app.build {what}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('value, built', [
+        ('./app', 'app'),
+        ('https://github.com/x/y.git#main', 'https://github.com/x/y.git#main'),
+        ({'context': './app', 'dockerfile': 'Containerfile'},
+         {'context': 'app', 'dockerfile': 'Containerfile'}),
+        ({}, {'context': '.'}),
+        ([], {'context': '.'}),
+        ([['context', './app']], {'context': 'app'}),
+    ], ids=['context', 'remote-context', 'mapping', 'empty-mapping',
+            'empty-list', 'pairs'])
+    def test_every_form_it_takes_is_built_as_before(
+            self, here, fake_shell, captured_logs, value, built):
+        """A string is the context (a local one made absolute against the
+        conf.yml's folder); a mapping, or what ``dict()`` makes one of, is
+        compose's long form."""
+        fake_shell.on(when=lambda call: True)
+        conf = _write(here, 'compose', 'clusters.web.boxes.app.build', value)
+
+        assert _run_cli(['--conf', conf, 'up']) == 0
+
+        compose = yaml.safe_load(
+            (here / 'ws' / 'web' / 'docker-compose.yml').read_text())
+
+        def local(path):
+            return os.path.abspath(os.path.join(here, path))
+        if isinstance(built, str):
+            built = built if '://' in built else local(built)
+        else:
+            built = {key: local(value) if key == 'context' else value
+                     for key, value in built.items()}
+        assert compose['services']['app']['build'] == built
+
+
+#: a lab's topology: nodes r1 and r2 linked
+LAB = {'lab_name': 'lab', 'topology': {
+    'nodes': {'r1': {'kind': 'linux', 'image': 'alpine:3'},
+              'r2': {'kind': 'linux', 'image': 'alpine:3'}},
+    'links': [{'endpoints': ['r1:eth1', 'r2:eth1']}]}}
+
+#: what reads the topology: up, provision and `netlab deploy` render it,
+#: `netlab ssh` looks the node up in it
+READS_IT = [['up'], ['provision'], ['netlab', 'deploy'], ['netlab', 'ssh', 'r1']]
+
+
+def _lab(here: Path, path: str, value) -> str:
+    """The libvirt project with :data:`LAB`, *value* at *path* in it."""
+    conf = libvirt(str(here / 'ws'))
+    conf['containerlab'] = copy.deepcopy(LAB)
+    _put(conf, path, value)
+    (here / 'conf.yml').write_text(yaml.safe_dump(conf, sort_keys=False))
+    return str(here / 'conf.yml')
+
+
+@pytest.fixture
+def on_path(monkeypatch):
+    """containerlab and docker are installed; every command is answered."""
+    monkeypatch.setattr(shutil, 'which', lambda name, *a, **k: f'/usr/bin/{name}')
+
+
+class TestALabsTopology:
+
+    @pytest.mark.parametrize('verb', READS_IT, ids=[' '.join(v) for v in READS_IT])
+    @pytest.mark.parametrize('path, value, what', [
+        ('containerlab.topology', ['r1'], A_LIST),
+        ('containerlab.topology', 'r1', "is a string ('r1'); it must be a mapping"),
+        ('containerlab.topology.nodes', [{'r1': {'kind': 'linux'}}], A_LIST),
+        ('containerlab.topology.nodes', 2, "is a number (2); it must be a mapping"),
+        ('containerlab.topology.nodes.r1', ['kind: linux'], A_LIST),
+        ('containerlab.topology.nodes.r1', 'linux',
+         "is a string ('linux'); it must be a mapping"),
+        ('containerlab.topology.nodes.r1', None, "is empty; it must be a mapping"),
+        ('containerlab.topology.nodes.r1', [], "is empty; it must be a mapping"),
+    ], ids=['topology-list', 'topology-string', 'nodes-list', 'nodes-number',
+            'node-list', 'node-string', 'node-nothing', 'node-empty-list'])
+    def test_one_the_lab_cannot_read_is_refused_before_anything_runs(
+            self, here, on_path, fake_shell, captured_logs, path, value, what,
+            verb):
+        conf = _lab(here, path, value)
+
+        assert _run_cli(['--conf', conf, *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{path} {what}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('path', ['containerlab.topology',
+                                      'containerlab.topology.nodes'])
+    @pytest.mark.parametrize('empty', [None, []], ids=['nothing', 'empty-list'])
+    def test_one_with_nothing_under_it_has_no_node(
+            self, here, on_path, fake_shell, captured_logs, path, empty):
+        """`netlab ssh` read it as a mapping, and ended in an
+        AttributeError; the lab has no node, and says so."""
+        conf = _lab(here, path, empty)
+
+        assert _run_cli(['--conf', conf, 'netlab', 'ssh', 'r1']) == 2
+
+        assert _errors(captured_logs) == ["node 'r1' not declared in lab 'lab'"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('path', ['containerlab.topology',
+                                      'containerlab.topology.nodes'])
+    @pytest.mark.parametrize('empty', [None, []], ids=['nothing', 'empty-list'])
+    def test_one_with_nothing_under_it_is_rendered_with_no_node(
+            self, here, on_path, fake_shell, captured_logs, path, empty):
+        fake_shell.on(when=lambda call: True)
+        conf = _lab(here, path, empty)
+
+        assert _run_cli(['--conf', conf, 'netlab', 'deploy']) == 0
+
+        rendered = yaml.safe_load(
+            (here / 'ws' / 'netlab' / 'lab.clab.yml').read_text())
+        assert rendered['topology']['nodes'] == {}
+
+    @pytest.mark.parametrize('verb', [['netlab', 'destroy'], ['netlab', 'inspect']],
+                             ids=lambda verb: ' '.join(verb))
+    def test_what_does_not_read_it_is_not_refused(
+            self, here, on_path, fake_shell, captured_logs, verb):
+        """`netlab destroy` and `inspect` go by the lab's name: a topology
+        they never read does not keep a lab from being torn down."""
+        fake_shell.on(when=lambda call: True)
+        conf = _lab(here, 'containerlab.topology', ['r1'])
+
+        assert _run_cli(['--conf', conf, *verb]) == 0
+
+        assert _errors(captured_logs) == []
