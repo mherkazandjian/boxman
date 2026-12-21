@@ -638,7 +638,8 @@ def no_conf(case, run):
 
 def no_conf_under_the_docker_runtime(case, run):
     if case.handler == "storage_pools":
-        return Outcome([*NO_PROJECT, "read app config", "load_app_config"], 2, [
+        # before boxman.yml is read, or made: only --runtime decides it
+        return Outcome(NO_PROJECT, 2, [
             f"no project config found ({run.conf}): under the 'docker' "
             f"runtime libvirt runs in a project's container, so run this "
             f"beside that project's conf.yml"])

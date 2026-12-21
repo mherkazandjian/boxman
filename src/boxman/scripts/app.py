@@ -610,6 +610,7 @@ def _run(args, verbosity: int) -> None:
     boxman_config = None
     extra = {}
     if verb.needs >= Needs.APP:
+        _refuse_a_runtime_with_no_project(args, verb, conf)
         boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
         if verb.needs >= Needs.READY and verbosity >= 3:
             _echo_provider_commands(boxman_config)
@@ -673,21 +674,32 @@ def _echo_provider_commands(boxman_config: dict) -> None:
             _pcfg['verbose'] = True
 
 
+def _refuse_a_runtime_with_no_project(args, verb: Verb, conf: str | None) -> None:
+    """
+    A handler that works with or without a project, run without one, asks
+    boxman.yml's libvirt provider on the local runtime; under the docker
+    runtime libvirt is a project's container, so it needs that project's
+    conf.yml (#277). Only the command line names another runtime for it,
+    so this is decided before boxman.yml is read, or made.
+
+    Raises:
+        ConfigError: The conf.yml that is not there is the error, as it is
+            for every verb that needs one (load_config): no runtime is
+            unreachable and no provider lacks a capability.
+    """
+    if (verb.project == 'optional' and conf is None
+            and args.runtime not in (None, 'local')):
+        raise ConfigError(
+            f"no project config found ({args.conf}): under the "
+            f"'{args.runtime}' runtime libvirt runs in a project's "
+            f"container, so run this beside that project's conf.yml")
+
+
 def _runtime_name(args, verb: Verb, conf: str | None, boxman_config: dict) -> str:
     """The runtime's name as it was given: the CLI flag overrides
-    boxman.yml's default."""
+    boxman.yml's default. A handler run without the project it may have
+    is on the local runtime (:func:`_refuse_a_runtime_with_no_project`)."""
     if verb.project == 'optional' and conf is None:
-        # Without a conf.yml the handler asks boxman.yml's libvirt provider
-        # on the local runtime; under the docker runtime libvirt is a
-        # project's container, so it needs that project's conf.yml (#277).
-        # The conf.yml that is not there is the error, as it is for every
-        # verb that needs one (load_config): no runtime is unreachable and
-        # no provider lacks a capability.
-        if args.runtime not in (None, 'local'):
-            raise ConfigError(
-                f"no project config found ({args.conf}): under the "
-                f"'{args.runtime}' runtime libvirt runs in a project's "
-                f"container, so run this beside that project's conf.yml")
         return 'local'
     return args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
 

@@ -64,6 +64,9 @@ and exit 1, and it does not log an error and exit 0.
   was refused once the runtime had been given the project's workdirs, which
   were made, and started: the libvirt container ran for a project that
   could not use it. It is refused before either.
+* ``storage pools`` with no project under the docker runtime read
+  ``boxman.yml``, or made it, before it was refused; only ``--runtime``
+  decides it. It is refused before.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1115,3 +1118,29 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not (tmp_path / "ws").exists()
         assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("app_config", [
+        [], ["--boxman-conf", "{tmp}/nowhere/boxman.yml"]],
+        ids=["the-default-path", "a-path-with-nothing-there"])
+    @pytest.mark.parametrize("runtime", ["docker", "docker-compose"])
+    def test_storage_pools_with_no_project_reads_no_boxman_yml(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime,
+            app_config):
+        """Only the command line names its runtime: boxman.yml was read
+        first, and made at its default path when nothing was there; one
+        named that is not there was said instead."""
+        conf = tmp_path / "conf.yml"
+
+        code, error = _main_ends([
+            "--conf", str(conf), "--runtime", runtime,
+            *(word.format(tmp=tmp_path) for word in app_config),
+            "storage", "pools"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            f"no project config found ({conf}): under the '{runtime}' "
+            f"runtime libvirt runs in a project's container, so run this "
+            f"beside that project's conf.yml"]
+        assert fake_shell.calls == []
+        assert not (Path(os.environ["HOME"]) / ".config" / "boxman"
+                    / "boxman.yml").exists()
