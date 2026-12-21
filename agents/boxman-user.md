@@ -80,10 +80,16 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
 
 - `--conf` — project config filename (default `conf.yml`).
 - `--boxman-conf` — app config (default `~/.config/boxman/boxman.yml`);
-  auto-created with defaults on first run, at the default path only. A
-  path given that is not there, a directory, or a file that cannot be read
-  stops every command that reads it, in one line naming it, exit 2; so
-  does a `--conf` that cannot be read, for every command that loads it.
+  auto-created with defaults at the default path only, by the first
+  command that gets past its config checks. A path given that is not
+  there, a directory, or a file that cannot be read stops every command
+  that reads it, in one line naming it, exit 2; so does a `--conf` that
+  cannot be read, for every command that loads it.
+- A command refused for its config alone (a block of the wrong shape, a
+  provider the runtime does not run, a capability no cluster has, …) does
+  nothing first: no runtime container is started, no workdir is made, and
+  no `boxman.yml` or cache directory is written. It leaves only
+  `conf.rendered.yml` beside the conf, which a YAML error points into.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
@@ -1349,7 +1355,7 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 
 | Symptom | Cause |
 |---|---|
-| `requires runtime 'local'` | The provider was used under the `docker` **runtime**. |
+| `requires runtime 'local'` | The provider was used under the `docker` **runtime**; refused before the runtime container is started. |
 | `'docker compose' … not available` | Compose v2 plugin missing, or docker needs `use_sudo: true`. |
 | `snapshot 'x' already exists` | Names are single-use; delete first. Names differing only by punctuation collide too. |
 | `No python interpreters found` | Ansible module against a minimal image. |
@@ -1646,6 +1652,14 @@ The same goes for:
   mapping, name each network by a string. A key YAML reads as a number or
   a boolean (`1:`, `yes:`) is refused; put the name in quotes:
   `clusters.web.boxes.app.networks has a key that is a number (1); a network's name must be a string: put it in quotes`.
+- A docker-compose box's `networks:` is a name, a list of names, or a
+  mapping of each name to nothing or its options (`ipv4_address:`).
+  Anything else (`networks: 3`, `true`) is refused, and so is a network
+  given a list, a string or a number: write `backend: {ipv4_address: 10.10.0.5}`,
+  not `backend: 10.10.0.5`, which is
+  `clusters.web.boxes.app.networks.backend is a string ('10.10.0.5'); it must be nothing or a mapping of its options (ipv4_address: ...)`.
+  Each of a cluster's `networks:` is a mapping (`subnet:`, `driver:`, …) or
+  nothing.
 - A docker-compose box's `build:`, which is a string (the build context) or
   compose's long form (`context:`, `dockerfile:`, …), as in
   `clusters.web.boxes.app.build is a number (3); it must be a string (the build context) or a mapping`.
@@ -1904,7 +1918,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | `<project_dir>/conf.rendered.yml` | Jinja-rendered conf, written by `conf` / config load. Every `env()` is resolved in it (passwords included), so it is written mode 0600. Gitignored, safe to delete. |
 | `<project_dir>/.boxman/runtime/docker/data/` | Docker runtime only: the container's libvirt image dir, ssh keys, and libvirt's own state (`etc-libvirt/`, `var-lib-libvirt-qemu/`). Removed by `destroy-runtime`. |
 | `~/.config/boxman/boxman.yml` | App-level config: defaults, runtime, ssh keys, image cache. |
-| `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. |
+| `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. The directory is made when the first project is registered. |
 | `~/.cache/boxman/images/` | Image and ISO cache. |
 | `<workspace.path>/env.sh` | Sourced by `boxman ssh` / `boxman run`. |
 | `<workspace.path>/ssh_config` | OpenSSH config with `<cluster>_<hostname>` Host blocks. |

@@ -179,8 +179,18 @@ to `manager_parts/vms.py` and the function name instead.
    | `PROJECT` | the project's `conf.yml`, rendered and loaded; one that names no project (`project:`) is refused here |
    | `APP` | `boxman.yml` as well, and the name of the runtime |
    | `RUNTIME` | the runtime bound to the project, for a command that only looks |
-   | `READY` | the runtime prepared for work: bound, given its workdirs, started |
+   | `READY` | the runtime prepared for work: bound, then given its workdirs and started |
    | `SESSIONS` | a session for every provider the project uses |
+
+   **What the config alone refuses comes before anything is made.** `_run`
+   binds the runtime (which makes nothing), names the providers and asks
+   each whether it runs under the runtime, builds and checks the sessions,
+   and checks the verb's capability; only then does it write the default
+   `boxman.yml` (when nothing is at its path) and give the runtime its
+   workdirs and start it (`_start_runtime()`). A new check of the setup
+   goes before that point; a step that makes, writes or starts something
+   goes after it. `BoxmanCache` makes its directory only when it writes the
+   projects cache.
 
    The level also decides how the command ends: once a handler below
    `SESSIONS` returns, `main()` raises `SystemExit(0)`; after one at `SESSIONS`
@@ -200,7 +210,8 @@ to `manager_parts/vms.py` and the function name instead.
    `Verb(Needs.SESSIONS, capability='storage')`. The names are `CAPABILITIES`
    in `providers/__init__.py`, and each provider's spec says which it has
    (`ProviderSpec.capabilities`). One check, `_refuse_what_no_cluster_can_do`
-   in `app.py`, runs after the sessions are built and before the handler:
+   in `app.py`, runs after the sessions are built and before the runtime is
+   given its workdirs or started:
 
    - when no selected cluster's provider has the capability it raises
      `CapabilityError`: one line naming the sub-command, the capability and
@@ -403,9 +414,10 @@ one on an argv, where `ps` and `/proc` show it.
   read, below. A block of `boxman.yml` goes into `checked_app_config()`,
   beside it, which `load_boxman_config()` calls; its `ssh.authorized_keys`,
   a list of strings, by `_checked_keys()`. A compose box's `build:` is
-  checked there too, as the generator takes it (`_check_build()`), and the
-  network names of a compose cluster's and box's `networks:`
-  (`_check_network_names()`); a lab's `topology:`, `nodes:` and nodes by
+  checked there too, as the generator takes it (`_check_build()`), and so
+  is its `networks:` (`_check_box_networks()`); a compose cluster's
+  `networks:` names each network by a string (`_check_network_names()`)
+  and gives it a mapping or nothing; a lab's `topology:`, `nodes:` and nodes by
   `validate_netlab_config()`, for the verbs that read them.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
