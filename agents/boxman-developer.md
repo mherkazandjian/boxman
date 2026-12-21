@@ -176,7 +176,7 @@ to `manager_parts/vms.py` and the function name instead.
    | `Needs` | What the handler is given |
    |---|---|
    | `NOTHING` | a manager with no project config |
-   | `PROJECT` | the project's `conf.yml`, rendered and loaded |
+   | `PROJECT` | the project's `conf.yml`, rendered and loaded; one that names no project (`project:`) is refused here |
    | `APP` | `boxman.yml` as well, and the name of the runtime |
    | `RUNTIME` | the runtime bound to the project, for a command that only looks |
    | `READY` | the runtime prepared for work: bound, given its workdirs, started |
@@ -188,7 +188,7 @@ to `manager_parts/vms.py` and the function name instead.
    `tests/conftest.py` hides the difference from a test.
 
    A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
-   of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
+   of a row (`project`, `skip`, `precheck`, `extra`,
    `providers`, `capability`) are for a handler that differs from its level,
    and `Verb`'s docstring says what each does: a new difference between verbs
    belongs in the row, not in a branch on the handler's name. Then add the
@@ -400,7 +400,11 @@ one on an argv, where `ps` and `/proc` show it.
   verb: a list, a string or a number there is then one line naming its path
   (`clusters.c1.vms is a list; …`), exit 2, and `[]` or nothing under it is
   the empty block. What is inside the block is checked where it is first
-  read, below.
+  read, below. A block of `boxman.yml` goes into `checked_app_config()`,
+  beside it, which `load_boxman_config()` calls. A compose box's `build:`
+  is checked there too, as the generator takes it (`_check_build()`); a
+  lab's `topology:`, `nodes:` and nodes by `validate_netlab_config()`, for
+  the verbs that read them.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,

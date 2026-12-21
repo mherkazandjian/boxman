@@ -131,7 +131,7 @@ The file is rendered as a Jinja2 template, then parsed as YAML.
 ```yaml
 version: '1.0'                # '1.0' = classic libvirt-only (the value is a label).
                               # '2.0' = per-cluster providers; required for container clusters.
-project: <slug>
+project: <slug>               # required: every command that reads conf.yml refuses one without it
 
 provider:
   libvirt:
@@ -1625,8 +1625,29 @@ and `threads:`, not a number. A block with nothing under it, or `[]`, is an
 empty block (`vms: []` is no VM, as `vms:` alone is), but a named entry with
 nothing under it (a cluster, a VM or box, a template, a shared network, a
 task) is refused as `is empty`: give it its settings or remove it. An empty
-`conf.yml`, or one that is only `[]`, is a project with nothing in it:
-`conf` and `ps` say `no project config found (conf.yml)`.
+`conf.yml`, or one that is only `[]`, is a project with nothing in it, which
+names no project (below).
+
+The same goes for:
+- `boxman.yml`'s blocks: `providers:` and a provider's block in it, `ssh:`,
+  `cache:` and `runtime_config:`. The line names the file too:
+  `providers.libvirt in /home/you/.config/boxman/boxman.yml is a list; …`.
+- A docker-compose box's `build:`, which is a string (the build context) or
+  compose's long form (`context:`, `dockerfile:`, …), as in
+  `clusters.web.boxes.app.build is a number (3); it must be a string (the build context) or a mapping`.
+- A lab's `containerlab.topology`, its `nodes:` and each node, on the
+  commands that read them (`up`, `provision`, `netlab deploy`,
+  `netlab ssh`); `netlab destroy` and `inspect` go by the lab's name and
+  do not.
+
+### `<conf.yml> names no project: add a line 'project: <name>'`
+
+Every command that reads the project config stops here, before it does
+anything (exit 2): the file has no `project:`, or nothing after it. The
+project's name starts every name boxman gives its VMs, networks and cache
+entry (`bprj__<project>__bprj_…`). An empty `conf.yml`, or one that is only
+`[]` or `{}`, names no project either. Commands that need no project
+(`list`, `image`, `import-image`) do not read it.
 
 ### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
 
