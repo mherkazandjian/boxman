@@ -54,9 +54,11 @@ and exit 1, and it does not log an error and exit 0.
   refused. Each is refused naming the file.
 * Steps of the setup that cannot be taken logged their line and called
   ``sys.exit(2)`` where they were met, outside ``main()``: ``storage
-  pools`` with no project under the docker runtime, and ``import-image``
-  of a manifest it cannot read. Each raises a ``BoxmanError`` now, which
-  ``main()`` reports.
+  pools`` with no project under the docker runtime, ``import-image`` of a
+  manifest it cannot read, and a provider that does not run under the
+  runtime. ``snapshot log`` silences the log for its whole run, so it
+  said nothing of the last one. Each raises a ``BoxmanError`` now, which
+  ``main()`` reports, ``snapshot log`` included.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -974,4 +976,45 @@ class TestARefusalOfTheSetupIsRaised:
         assert type(error.__cause__) is ValueError
         assert _errors(captured_logs) == [said]
         assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["snapshot", "log"], ["snapshot", "list"],
+                                      ["up"]], ids=" ".join)
+    @pytest.mark.parametrize("kind, said", [
+        ("virtualbox",
+         "the 'virtualbox' provider only supports the 'local' runtime, but "
+         "the resolved runtime is 'docker'. Remove the --runtime flag / the "
+         "'runtime:' setting in boxman.yml, or set it to 'local'."),
+        ("docker-compose",
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+    ], ids=["virtualbox", "docker-compose"])
+    def test_a_provider_that_does_not_run_under_the_runtime(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, under_docker,
+            kind, said, verb):
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER).replace(
+                "  libvirt:\n", "  virtualbox:\n") if kind == "virtualbox"
+            else COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+
+
+@pytest.fixture
+def under_docker(tmp_path, monkeypatch):
+    """The docker runtime, which is never started: its container is the
+    runtime's own business, not these tests'."""
+    from boxman.runtime.docker_compose import DockerComposeRuntime
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(DockerComposeRuntime, "ensure_ready", lambda self: None)
+    monkeypatch.setattr(BoxmanManager, "prepare_runtime_workdirs",
+                        lambda self, workdirs: None)
 

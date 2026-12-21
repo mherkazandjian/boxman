@@ -819,12 +819,10 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
     for _ptype in provider_types:
         # A provider that does not run under the resolved runtime (the
         # docker-compose provider and virtualbox need 'local') is refused
-        # before its session is built. Fail fast with a clean message.
-        try:
-            ensure_provider_runs_under(_ptype, manager.runtime)
-        except ConfigError as exc:
-            log.error(str(exc))
-            sys.exit(2)
+        # before its session is built: a ConfigError, which main() says.
+        # Logged here and exited on, it was not said at all under `snapshot
+        # log`, which silences the log for its whole run (oddity 1).
+        ensure_provider_runs_under(_ptype, manager.runtime)
         # Enrich the project config with runtime-aware provider
         # settings — for EVERY provider type, so app-level
         # (boxman.yml) settings serve as DEFAULTS and project-level
