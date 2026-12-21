@@ -60,6 +60,10 @@ and exit 1, and it does not log an error and exit 0.
   whole run, so it said nothing of the last two. Each raises a
   ``BoxmanError`` now, which ``main()`` reports, ``snapshot log``
   included.
+* A provider the docker runtime does not run (docker-compose, virtualbox)
+  was refused once the runtime had been given the project's workdirs, which
+  were made, and started: the libvirt container ran for a project that
+  could not use it. It is refused before either.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1037,3 +1041,77 @@ def under_docker(tmp_path, monkeypatch):
     monkeypatch.setattr(BoxmanManager, "prepare_runtime_workdirs",
                         lambda self, workdirs: None)
 
+
+
+def _sub_commands_given_sessions() -> list[tuple[str, ...]]:
+    """Each sub-command whose handler is given a session for each provider
+    (its row of ``VERBS`` needs ``SESSIONS``), as typed, with the arguments
+    it requires; import-image with the provider named, so that the provider
+    and not the manifest decides."""
+    from boxman.scripts.app import VERBS, Needs
+    from test_cli_setup_order import _every_sub_command
+
+    typed = []
+    for case in _every_sub_command():
+        if VERBS[case.handler].needs < Needs.SESSIONS:
+            continue
+        typed.append(case.argv + (("--provider", "{kind}")
+                                  if case.handler == "import_image" else ()))
+    return typed
+
+
+SUB_COMMANDS_GIVEN_SESSIONS = _sub_commands_given_sessions()
+
+
+@pytest.fixture
+def starts(tmp_path, monkeypatch):
+    """The docker runtime's start, recorded and never done."""
+    from boxman.runtime.docker_compose import DockerComposeRuntime
+
+    monkeypatch.chdir(tmp_path)
+    started = []
+    monkeypatch.setattr(DockerComposeRuntime, "ensure_ready",
+                        lambda self: started.append(self.container_name))
+    return started
+
+
+class TestWhatTheConfigRefusesIsRefusedFirst:
+    """A refusal that the config alone decides is made before the setup
+    acts: the runtime is neither given the workdirs nor started, and no
+    command runs."""
+
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=[
+        " ".join(word for word in argv if word[0].isalpha() and word != "value")
+        for argv in SUB_COMMANDS_GIVEN_SESSIONS])
+    @pytest.mark.parametrize("kind, said", [
+        ("virtualbox",
+         "the 'virtualbox' provider only supports the 'local' runtime, but "
+         "the resolved runtime is 'docker'. Remove the --runtime flag / the "
+         "'runtime:' setting in boxman.yml, or set it to 'local'."),
+        ("docker-compose",
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+    ], ids=["virtualbox", "docker-compose"])
+    def test_a_provider_the_runtime_does_not_run_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, kind, said,
+            argv):
+        """Under the docker runtime the libvirt container was started, and
+        the project's workdirs made for it, before the provider was
+        refused."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER).replace(
+                "  libvirt:\n", "  virtualbox:\n") if kind == "virtualbox"
+            else COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *(word.format(kind=kind) for word in argv)])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+        assert not (tmp_path / ".boxman").exists()

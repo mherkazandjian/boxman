@@ -510,10 +510,17 @@ PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache dir"]
 NO_PROJECT = ["manager()", "cache dir"]
 
 
+def guards_of(*providers: str) -> list[str]:
+    """The steps that ask whether each of *providers* runs under the
+    runtime: all of them, before the runtime is given the workdirs or
+    started."""
+    return [f"guard {provider}" for provider in providers]
+
+
 def sessions_of(*providers: str) -> list[str]:
     """The steps that build one session for each of *providers*."""
     return [step for provider in providers for step in (
-        f"guard {provider}", "provider config", f"create session {provider}",
+        "provider config", f"create session {provider}",
         "validate session", f"register session {provider}")]
 
 
@@ -548,7 +555,7 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     recreate = case.handler in ("provision", "up") and "--force" in case.argv
     bind = f"bind project (allow_recreate={recreate})"
     mounts = ["collect workdirs", "prepare workdirs"] if docker else []
-    sessions = sessions_of(provider)
+    guards, sessions = guards_of(provider), sessions_of(provider)
     if shape == "destroy-runtime":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
                 *mounts, "handler"]
@@ -557,18 +564,20 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
                 *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", *sessions, "handler"]
+                *guards, *mounts, "ensure_ready", *sessions, "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *mounts, *sessions, "handler"]
+        return [*PROJECT, *app_config, make, bind, *guards, *mounts, *sessions,
+                "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)
     manifest = [] if "--provider" in case.argv else ["load manifest"]
     return [*NO_PROJECT, *app_config, make, "reconcile workdirs", bind,
+            *manifest, *guards_of("libvirt"),
             *(["collect workdirs"] if docker else []), "ensure_ready",
-            *manifest, *sessions_of("libvirt"), "handler"]
+            *sessions_of("libvirt"), "handler"]
 
 
 def until(steps: list[str], step: str) -> list[str] | None:
@@ -1200,10 +1209,13 @@ class TestStoragePoolsWithoutAProject:
 
 class TestImportImage:
 
-    def test_the_manifest_is_read_once_the_runtime_is_started(self, tmp_path):
+    def test_the_manifest_is_read_before_the_runtime_is_started(self, tmp_path):
+        """Its provider is asked whether it runs under the runtime, and a
+        manifest that cannot be read is refused, before the runtime is
+        started."""
         run = _run(tmp_path, "import-image")
-        assert run.steps.index("ensure_ready") < run.steps.index("load manifest")
         assert run.steps.index("load manifest") < run.steps.index("guard libvirt")
+        assert run.steps.index("guard libvirt") < run.steps.index("ensure_ready")
 
     def test_where_the_manifest_was_fetched_to_is_handed_on(self, tmp_path):
         """So the session does not fetch it a second time."""
@@ -1308,7 +1320,8 @@ class TestWhichProvidersAreGivenASession:
         assert run.steps == [
             *PROJECT, "read app config", "load_app_config", "runtime = local",
             "create runtime local", "reconcile workdirs",
-            "bind project (allow_recreate=False)", "ensure_ready",
+            "bind project (allow_recreate=False)",
+            *guards_of("libvirt", "virtualbox"), "ensure_ready",
             *sessions_of("libvirt", "virtualbox"), "handler"]
         assert list(run.at_handler.sessions) == ["libvirt", "virtualbox"]
 
@@ -1320,12 +1333,14 @@ class TestWhichProvidersAreGivenASession:
         run = _run(tmp_path, "up", conf=NO_PROVIDER_SECTION)
         assert run.built == [("libvirt", {"runtime": "local", **SUDO_LISTS})]
 
-    def test_the_first_one_refused_stops_the_rest(self, tmp_path):
+    def test_one_refused_stops_them_all(self, tmp_path):
+        """Each is asked whether it runs under the runtime before any
+        session is built."""
         run = _run(tmp_path, "up", conf=TWO_PROVIDERS,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        assert [provider for provider, _block in run.built] == ["libvirt"]
-        assert run.steps[-1] == "guard virtualbox"
+        assert run.built == []
+        assert run.steps[-2:] == ["guard libvirt", "guard virtualbox"]
 
     def test_a_session_with_no_check_of_its_config_is_registered_unchecked(
             self, tmp_path):
@@ -1511,17 +1526,19 @@ class TestOddities:
         assert block["runtime_container"] == "boxman-libvirt-pairs"
 
     @pytest.mark.parametrize("name", ["up", "snapshot list", "destroy"])
-    def test_oddity_7_a_provider_is_refused_only_after_the_runtime_is_readied(
+    def test_oddity_7_fixed_a_provider_is_refused_before_the_runtime_is_readied(
             self, tmp_path, name):
-        """The docker runtime has been made, bound, given its workdirs and,
-        for all but `destroy`, started, by the time virtualbox is told it
-        does not run under it."""
+        """The docker runtime had been made, bound, given its workdirs and,
+        for all but `destroy`, started, by the time virtualbox was told it
+        does not run under it. It is made and bound, which does nothing,
+        and virtualbox is refused there."""
         run = _run(tmp_path, name, conf=VIRTUALBOX,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        before = run.steps[:run.steps.index("guard virtualbox")]
-        assert "prepare workdirs" in before
-        assert ("ensure_ready" in before) is (name != "destroy")
+        assert run.steps[-1] == "guard virtualbox"
+        assert run.steps[-2].startswith("bind project")
+        assert "prepare workdirs" not in run.steps
+        assert "ensure_ready" not in run.steps
         assert run.built == []
 
     def test_oddity_8_fixed_a_provider_block_left_empty_is_an_empty_block(

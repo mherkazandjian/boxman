@@ -247,7 +247,8 @@ class Needs(enum.IntEnum):
     #: the runtime bound to the project, for a command that only looks
     RUNTIME = 3
     #: the runtime prepared for work: a workdir another runtime used is
-    #: asked about, the runtime is bound, given the workdirs, and started
+    #: asked about, the runtime is bound, given the workdirs, and started.
+    #: What the config alone can refuse is refused before the last two.
     READY = 4
     #: a session for every provider the project uses
     SESSIONS = 5
@@ -355,8 +356,8 @@ class Verb:
         extra: Called with the manager and the app config once the runtime
             is named. Returns keyword arguments for the handler.
         providers: Called with the manager, the arguments and the app config
-            once the runtime is ready. Returns the providers to build a
-            session for.
+            once the runtime is bound, before it is given the workdirs or
+            started. Returns the providers to build a session for.
         capability: What the provider of a cluster must have for the handler
             to work on it, one of :data:`boxman.providers.CAPABILITIES`;
             None for a handler that needs none. What follows from it is in
@@ -619,16 +620,28 @@ def _run(args, verbosity: int) -> None:
             extra = verb.extra(manager, boxman_config)
 
     if verb.needs >= Needs.READY:
-        _ready_runtime(manager, args, verb)
+        _bind_runtime(manager, args, verb)
     elif verb.needs >= Needs.RUNTIME and conf is not None:
         # RUNTIME: scope the runtime to this project, as the working verbs
         # do, so a viewer targets the right container. Without a project
         # there is none: the handler asks this host's libvirt.
         manager.runtime_instance.bind_project(args.conf, manager.config)
 
+    provider_types = []
     if verb.needs >= Needs.SESSIONS:
-        _build_sessions(manager, boxman_config,
-                        verb.providers(manager, args, boxman_config))
+        # Before the runtime is given the workdirs or started: a provider
+        # that does not run under it (the docker-compose provider and
+        # virtualbox need 'local') is refused before anything is made or
+        # started there. A ConfigError, which main() says.
+        provider_types = verb.providers(manager, args, boxman_config)
+        for provider_type in provider_types:
+            ensure_provider_runs_under(provider_type, manager.runtime)
+
+    if verb.needs >= Needs.READY:
+        _start_runtime(manager, verb)
+
+    if verb.needs >= Needs.SESSIONS:
+        _build_sessions(manager, boxman_config, provider_types)
 
     if verb.capability is not None:
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
@@ -679,8 +692,10 @@ def _runtime_name(args, verb: Verb, conf: str | None, boxman_config: dict) -> st
     return args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
 
 
-def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
-    """READY: prepare the runtime for a handler that works in it."""
+def _bind_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
+    """READY, its first half: a workdir another runtime used is asked
+    about, and the runtime is bound to the project, for a handler that works
+    in it. Nothing is made, written or started."""
     # If any workdir on disk was previously owned by a different
     # runtime, prompt the user to switch to a runtime-specific path
     # before we lock it into the bind-mount list.
@@ -706,12 +721,17 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
     # neither of those asks to destroy a running guest, so reading
     # the flag alone would let a snapshot overwrite authorise it
     # (#164 FB-2 review).
-    runtime_instance = manager.runtime_instance
-    runtime_instance.bind_project(
+    manager.runtime_instance.bind_project(
         args.conf, manager.config,
         allow_recreate=(args.handler in FORCE_AUTHORISES_RECREATE
                         and bool(getattr(args, 'force', False))))
 
+
+def _start_runtime(manager: BoxmanManager, verb: Verb) -> None:
+    """READY, its second half, once what the config alone can refuse has
+    been: the workdirs brought to where commands run, and the runtime
+    started."""
+    runtime_instance = manager.runtime_instance
     if not runtime_instance.shares_host_filesystem:
         # Collect every workdir from the project config (clusters and
         # templates) and pass them to the runtime so they can be
@@ -725,7 +745,7 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
 
     if 'ensure_ready' not in verb.skip:
         # ensure the runtime environment is up and ready before proceeding
-        manager.runtime_instance.ensure_ready()
+        runtime_instance.ensure_ready()
 
 
 def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | None:
@@ -817,14 +837,9 @@ def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
 def _build_sessions(manager: BoxmanManager, boxman_config: dict,
                     provider_types: list[str]) -> None:
     """SESSIONS: build a session for each of *provider_types* via the
-    registry, and register it with the manager."""
+    registry, and register it with the manager. Each runs under the
+    runtime: :func:`_run` has refused one that does not."""
     for _ptype in provider_types:
-        # A provider that does not run under the resolved runtime (the
-        # docker-compose provider and virtualbox need 'local') is refused
-        # before its session is built: a ConfigError, which main() says.
-        # Logged here and exited on, it was not said at all under `snapshot
-        # log`, which silences the log for its whole run (oddity 1).
-        ensure_provider_runs_under(_ptype, manager.runtime)
         # Enrich the project config with runtime-aware provider
         # settings — for EVERY provider type, so app-level
         # (boxman.yml) settings serve as DEFAULTS and project-level
