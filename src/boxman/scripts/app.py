@@ -24,6 +24,7 @@ from boxman.loggers.logger import (
     to_stderr,
 )
 from boxman.manager import BoxmanManager
+from boxman.manager_parts.config import checked_app_config
 from boxman.providers import (
     PROVIDERS,
     create_session,
@@ -157,6 +158,11 @@ def load_boxman_config(path: str) -> dict:
     For any other path a :class:`FileNotFoundError` is raised when the
     file is missing.
 
+    Each block read as a mapping is checked, and an empty file or block
+    made ``{}``, by :func:`~boxman.manager_parts.config.checked_app_config`:
+    one that is something else is a :class:`ConfigError` naming *path* and
+    the block.
+
     :param path: The path to the configuration file
     :return: The configuration dictionary
     """
@@ -197,7 +203,7 @@ def load_boxman_config(path: str) -> dict:
         config = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:
         raise yaml_config_error(exc, expanded) from exc
-    return config
+    return checked_app_config(config, expanded)
 
 
 #: Handlers whose ``--force`` already means "destroy the VMs that are there

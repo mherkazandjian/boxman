@@ -1564,23 +1564,23 @@ class TestOddities:
         run = _run(tmp_path, name, conf=conf, app_config="runtime: podman\n")
         assert (run.status, run.errors) == (2, [UNKNOWN_RUNTIME])
 
-    @pytest.mark.parametrize("name, flags, lacks, last", [
-        ("up", (), "get", "guard libvirt"),
-        ("up", ("-vvv",), "items", "read app config"),
-        ("import-image --provider", (), "get", "guard libvirt"),
-        ("conf", (), "get", "runtime = local")],
+    @pytest.mark.parametrize("name, flags", [
+        ("up", ()), ("up", ("-vvv",)), ("import-image --provider", ()),
+        ("conf", ())],
         ids=["up", "up-vvv", "import-image", "conf"])
-    def test_oddity_10_an_app_config_with_providers_left_empty_is_a_traceback(
-            self, tmp_path, name, flags, lacks, last):
-        """``providers:`` with nothing under it in boxman.yml, where leaving
-        it out altogether means no provider has settings there."""
+    def test_oddity_10_fixed_an_app_config_with_providers_left_empty_has_none(
+            self, tmp_path, name, flags):
+        """``providers:`` with nothing under it in boxman.yml was an
+        AttributeError out of main(), where leaving it out altogether means
+        no provider has settings there. The app config's load makes it the
+        empty section now, which goes as leaving it out does."""
         run = _run(tmp_path, name, flags=flags,
                    app_config="runtime: local\nproviders:\n")
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == (
-            f"'NoneType' object has no attribute '{lacks}'")
-        assert run.steps[-1] == last
+        assert (run.status, run.raised, run.errors) == (0, None, [])
+        left_out = _run(tmp_path / "left-out", name, flags=flags,
+                        app_config="runtime: local\n")
+        assert (run.steps, run.built) == (left_out.steps, left_out.built)
+        assert run.at_handler.app_config == {"runtime": "local", "providers": {}}
 
     @pytest.mark.parametrize("name", ["ps", "storage pools", "create-templates"])
     def test_which_the_verbs_that_build_no_session_never_meet(
@@ -1589,12 +1589,12 @@ class TestOddities:
         run = _run(tmp_path, name, app_config="runtime: local\nproviders:\n")
         assert (run.status, run.raised) == (0, None)
 
-    def test_and_for_conf_it_is_met_before_an_unknown_runtime_is(
-            self, tmp_path):
-        """Of oddity 10: the section is read before the runtime is made."""
+    def test_and_conf_then_says_an_unknown_runtime(self, tmp_path):
+        """Of oddity 10: `conf` reads the section before the runtime is
+        made, and failed there, saying nothing of the runtime. With it
+        fixed, the runtime is the one fault left, and it is said."""
         run = _run(tmp_path, "conf", app_config="runtime: podman\nproviders:\n")
-        assert type(run.raised) is AttributeError
-        assert run.errors == []
+        assert (run.status, run.raised, run.errors) == (2, None, [UNKNOWN_RUNTIME])
 
 
 # ---------------------------------------------------------------------------

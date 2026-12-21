@@ -323,3 +323,155 @@ class TestWhatTheLoadLeavesAlone:
         for name in parents:
             conf = conf[name]
         assert conf[key] == value
+
+
+# ---------------------------------------------------------------------------
+# boxman.yml
+# ---------------------------------------------------------------------------
+
+def app_config(here: Path) -> dict:
+    return {
+        'runtime': 'local',
+        'runtime_config': {'runtime_container': 'boxman-libvirt-default'},
+        'ssh': {'authorized_keys': []},
+        'cache': {'enabled': True, 'cache_dir': str(here / 'cache')},
+        'providers': {'libvirt': {'use_sudo': False},
+                      'virtualbox': {'use_sudo': False}},
+    }
+
+
+#: every block of boxman.yml read as a mapping
+APP_BLOCKS = ['providers', 'providers.libvirt', 'providers.virtualbox', 'ssh',
+              'cache', 'runtime_config']
+
+
+def _write_app(where: Path, path: str, value) -> Path:
+    """boxman.yml in *where*, with *value* at *path*; *value* is the whole
+    file when *path* is empty, and nothing at all when it is None."""
+    where.mkdir(parents=True, exist_ok=True)
+    if path:
+        config = app_config(where)
+        _put(config, path, value)
+    else:
+        config = value
+    app = where / 'boxman.yml'
+    app.write_text('' if config is None else yaml.safe_dump(config, sort_keys=False))
+    return app
+
+
+class TestTheBlocksOfBoxmanYml:
+    """boxman.yml's blocks, read as mappings, as the project config's are:
+    ``providers`` (left empty it was oddity 10, a traceback on every verb
+    that builds a session) and each provider's block, ``ssh``, ``cache``,
+    ``runtime_config``, and the file itself."""
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('path', APP_BLOCKS)
+    def test_a_list_is_refused_naming_the_file_and_the_block(
+            self, here, fake_shell, captured_logs, path, verb):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, path, ['x'])
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{path} in {app} {A_LIST}"]
+        assert fake_shell.calls == []
+        assert not (here / 'ws').exists()
+
+    @pytest.mark.parametrize('path, value, what', [
+        ('providers', 'libvirt', "a string ('libvirt')"),
+        ('providers.libvirt', 3, "a number (3)"),
+        ('ssh', True, "a boolean (true)"),
+        ('cache', '~/.cache', "a string ('~/.cache')"),
+    ], ids=lambda value: str(value))
+    def test_a_string_or_a_number_is_said_to_be_one(
+            self, here, fake_shell, captured_logs, path, value, what):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, path, value)
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), 'up']) == 2
+
+        assert _errors(captured_logs) == [
+            f"{path} in {app} is {what}; it must be a mapping"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('value, what', [
+        (['runtime: local'], A_LIST),
+        ('local', "is a string ('local'); it must be a mapping"),
+        (2, "is a number (2); it must be a mapping"),
+    ], ids=['list', 'string', 'number'])
+    def test_the_file_itself_is_refused_when_it_is_no_mapping(
+            self, here, fake_shell, captured_logs, value, what, verb):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, '', value)
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{app} {what}"]
+        assert fake_shell.calls == []
+
+    def test_a_verb_that_does_not_read_it_is_not_refused(
+            self, here, fake_shell, captured_logs):
+        """`run` needs the project and no more: boxman.yml is not read."""
+        fake_shell.on(when=lambda call: True)
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, 'providers', ['x'])
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app),
+                         'run', '--cmd', 'true']) == 0
+
+        assert _errors(captured_logs) == []
+
+
+class TestAnEmptyBlockOfBoxmanYml:
+
+    @pytest.mark.parametrize('path', ['', *APP_BLOCKS], ids=['file', *APP_BLOCKS])
+    @pytest.mark.parametrize('empty', [None, []], ids=['nothing', 'empty-list'])
+    def test_it_loads_as_the_empty_mapping(self, here, path, empty):
+        from boxman.scripts.app import load_boxman_config
+
+        loaded = load_boxman_config(str(_write_app(here, path, empty)))
+
+        if not path:
+            assert loaded == {}
+            return
+        *parents, key = path.split('.')
+        for name in parents:
+            loaded = loaded[name]
+        assert loaded[key] == {}
+
+    @pytest.mark.parametrize('verb', [['conf'], ['up'], ['-vvv', 'up'],
+                                      ['import-image', '--uri',
+                                       'file:///nowhere/manifest.json',
+                                       '--provider', 'libvirt']],
+                             ids=lambda verb: ' '.join(verb))
+    @pytest.mark.parametrize('path', ['', *APP_BLOCKS], ids=['file', *APP_BLOCKS])
+    def test_every_verb_does_what_it_does_with_the_empty_mapping(
+            self, here, monkeypatch, fake_shell, captured_logs, path, verb):
+        """``[]`` and nothing under it go as ``{}`` does: the same exit,
+        error lines and commands, each run in a folder, a ``HOME`` and a
+        projects cache of its own."""
+        fake_shell.on(when=lambda call: True)
+
+        def run(value, where):
+            home = here / f'home-{where}'
+            home.mkdir()
+            monkeypatch.setenv('HOME', str(home))
+            monkeypatch.setenv('XDG_CONFIG_HOME', str(home / '.config'))
+            monkeypatch.setattr('boxman.config_cache.DEFAULT_CACHE_DIR',
+                                str(here / f'cache-{where}'))
+            conf = _write(here / where, 'libvirt', 'project', 'shapes')
+            app = _write_app(here / where, path, value)
+            first_call, first_record = len(fake_shell.calls), len(captured_logs.records)
+            code = _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb])
+            same = re.compile(re.escape(str(here)) + r'/(home-)?' + where)
+            return (code,
+                    [same.sub('<here>', r.getMessage())
+                     for r in captured_logs.records[first_record:]
+                     if r.levelno >= logging.ERROR],
+                    [same.sub('<here>', call.command)
+                     for call in fake_shell.calls[first_call:]])
+
+        assert run([], 'a') == run(None, 'b') == run({}, 'c')
+

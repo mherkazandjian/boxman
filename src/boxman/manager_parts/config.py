@@ -68,6 +68,37 @@ def _block(parent: dict, key: Any, where: str, empty: str = 'mapping') -> dict:
     return value
 
 
+def checked_app_config(config: Any, path: str) -> dict:
+    """
+    The app config (boxman.yml) *config*, read from *path*, with each block
+    boxman reads as a mapping checked as the project config's are
+    (:func:`_block`): ``providers`` and a registered provider's block in
+    it, ``ssh``, ``cache`` and ``runtime_config``. The file empty, or only
+    ``[]``, is ``{}``; so is a block with nothing under it, or ``[]``.
+
+    Their readers, written for a mapping, ended in an ``AttributeError`` or
+    ``TypeError`` traceback: on every verb that reads boxman.yml for the
+    file itself, ``providers`` (left empty too) and a provider's block; on
+    ``create-templates`` for ``cache``; under the docker runtime for
+    ``runtime_config``; once the global ssh keys are read for ``ssh``.
+
+    Raises:
+        ConfigError: naming *path*, and the block by its path, for one that
+            is no mapping.
+    """
+    if config is None or config == []:
+        return {}
+    if not isinstance(config, dict):
+        raise _not_a_mapping(path, config)
+    for key in ('ssh', 'cache', 'runtime_config'):
+        _block(config, key, f'{key} in {path}')
+    providers = _block(config, 'providers', f'providers in {path}')
+    for name in list(providers):
+        if name in PROVIDERS:
+            _block(providers, name, f'providers.{name} in {path}')
+    return config
+
+
 class ConfigMixin:
 
     def load_app_config(self, config: dict[str, Any]) -> None:
