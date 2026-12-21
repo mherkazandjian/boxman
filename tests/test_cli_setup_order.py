@@ -305,7 +305,8 @@ class Run:
             "manager()" if config is None else "manager(conf)")
         spy(BoxmanManager, "load_config", "render conf")
         spy(BoxmanManager, "resolve_workspace_defaults", "workspace defaults")
-        spy(BoxmanCache, "__init__", "cache dir")
+        # the projects cache's handler, which makes nothing
+        spy(BoxmanCache, "__init__", "cache")
 
         # the app config
         load = app.load_boxman_config
@@ -506,8 +507,8 @@ def names_no_project(run) -> str:
     not name its project."""
     return f"{run.conf} names no project: add a line 'project: <name>'"
 
-PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache dir"]
-NO_PROJECT = ["manager()", "cache dir"]
+PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache"]
+NO_PROJECT = ["manager()", "cache"]
 
 
 def guards_of(*providers: str) -> list[str]:
@@ -838,13 +839,14 @@ class TestEverySubCommandInEveryScenario:
     @every_case()
     def test_what_is_left_on_disk(self, tmp_path, case, scenario):
         """Each file appears at a step of its own: the rendered copy when the
-        conf is rendered, the cache directory when the manager is built, the
-        default app config when it is asked for and is not there."""
+        conf is rendered, the default app config when it is asked for and is
+        not there. The cache directory is made by no step: only when the
+        projects cache is written, which the setup never does."""
         setup, _ending = SCENARIOS[scenario]
         run = Run(tmp_path, list(case.argv), case.handler, **setup)
         cache = run.home / ".config" / "boxman" / "cache"
 
-        assert cache.is_dir() is ("cache dir" in run.steps)
+        assert not cache.exists()
         assert run.rendered.is_file() is (
             "render conf" in run.steps and run.conf.is_file())
         assert run.default_app_config.is_file() is (

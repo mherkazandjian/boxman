@@ -71,6 +71,9 @@ and exit 1, and it does not log an error and exit 0.
   config (``guest_clock_wait``), were refused once the docker runtime had
   been given the workdirs and started. They are refused before, and so is
   a sub-command that needs a capability no selected cluster's provider has.
+* The projects cache's directory was made as the setup began, so every
+  refusal of the setup left one behind. It is made when the cache is
+  written.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1243,3 +1246,50 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert fake_shell.calls == []
         assert starts == []
         assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("conf_text, app_text, argv, said", [
+        (PROJECT.replace("project: pairs\n", ""), "runtime: local\n", ["up"],
+         "{conf} names no project: add a line 'project: <name>'"),
+        (PROJECT, "runtime: local\n", ["run", "hello"],
+         "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
+         "for ad-hoc commands."),
+        (PROJECT, "runtime: [unclosed\n", ["up"],
+         "invalid YAML in {app}: expected ',' or ']', but got '<stream end>' "
+         "at line 1, column 19"),
+        (PROJECT, "runtime: podman\n", ["ps"],
+         "unknown runtime 'podman', supported: local, docker, docker-compose"),
+        (COMPOSE_ONLY, "runtime: docker\n", ["up"],
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+        (COMPOSE_ONLY, "runtime: local\n", ["update"],
+         "'update' needs update, which no selected cluster has "
+         "(c1: docker-compose)"),
+        (None, "runtime: local\n", ["--runtime", "docker", "storage", "pools"],
+         "no project config found ({conf}): under the 'docker' runtime "
+         "libvirt runs in a project's container, so run this beside that "
+         "project's conf.yml"),
+    ], ids=["no-project-name", "no-tasks", "boxman-yml-invalid",
+            "an-unknown-runtime", "a-provider-the-runtime-does-not-run",
+            "a-capability-no-cluster-has", "storage-pools-under-docker"])
+    def test_a_refusal_leaves_no_cache_directory(
+            self, tmp_path, fake_shell, captured_logs, starts, conf_text,
+            app_text, argv, said):
+        """The projects cache's directory was made as the manager was
+        built, before any of these: it is made when the cache is written."""
+        from boxman import config_cache
+
+        conf, app = tmp_path / "conf.yml", tmp_path / "boxman.yml"
+        if conf_text is not None:
+            conf.write_text(conf_text.format(ws=tmp_path / "ws",
+                                             adapters=ADAPTER))
+        app.write_text(app_text)
+
+        code, _error = _main_ends(["--conf", str(conf), "--boxman-conf",
+                                   str(app), *argv])
+
+        assert code == 2
+        assert _errors(captured_logs) == [said.format(conf=conf, app=app)]
+        assert fake_shell.calls == []
+        assert not Path(config_cache.DEFAULT_CACHE_DIR).expanduser().exists()
