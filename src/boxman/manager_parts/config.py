@@ -21,6 +21,25 @@ from boxman.utils.config_diagnostics import (
 from boxman.utils.jinja_env import create_jinja_env
 
 
+def _what(value: Any) -> str:
+    """What *value*, met where something else is read, is, as a line says
+    it: ``a number (4)``, ``a string ('x')``, ``a mapping``."""
+    if isinstance(value, list):
+        return 'a list'
+    if isinstance(value, dict):
+        return 'a mapping'
+    if value is None:
+        return 'nothing (null)'
+    if isinstance(value, bool):
+        return f"a boolean ({str(value).lower()})"
+    if isinstance(value, int | float):
+        return f"a number ({value})"
+    if isinstance(value, str):
+        shown = value if len(value) <= 40 else value[:37] + '...'
+        return f"a string ({shown!r})"
+    return f"a {type(value).__name__} ({value})"
+
+
 def _not_a_mapping(where: str, value: Any, must: str = 'a mapping') -> ConfigError:
     """The one line for *where*, which is *value* where a mapping is read;
     *must* says what is read there."""
@@ -28,16 +47,7 @@ def _not_a_mapping(where: str, value: Any, must: str = 'a mapping') -> ConfigErr
         return ConfigError(
             f"{where} is a list; it must be {must}: write what is under "
             f"it as 'name: ...' lines, with no '- ' before them")
-    if isinstance(value, bool):
-        what = f"a boolean ({str(value).lower()})"
-    elif isinstance(value, int | float):
-        what = f"a number ({value})"
-    elif isinstance(value, str):
-        shown = value if len(value) <= 40 else value[:37] + '...'
-        what = f"a string ({shown!r})"
-    else:
-        what = f"a {type(value).__name__} ({value})"
-    return ConfigError(f"{where} is {what}; it must be {must}")
+    return ConfigError(f"{where} is {_what(value)}; it must be {must}")
 
 
 def _block(parent: dict, key: Any, where: str, empty: str = 'mapping') -> dict:
@@ -96,6 +106,48 @@ def _check_build(box: dict, where: str) -> None:
         raise _not_a_mapping(where, box['build'], _BUILD_IS) from exc
 
 
+#: what an entry of boxman.yml's ``ssh.authorized_keys`` is
+_KEY_IS = "a string: a public key, 'file://<path>' or '${env:VAR}'"
+
+
+def _checked_keys(ssh: dict, path: str) -> None:
+    """
+    boxman.yml's ``ssh.authorized_keys``, in *ssh*, read from *path*, as
+    the global key reader takes it: a list, each entry a public key,
+    ``file://<path>`` or ``${env:VAR}``. With nothing under it, or ``{}``,
+    it is ``[]``, as a mapping block with nothing under it, or ``[]``, is
+    ``{}``. An entry with nothing after its ``- `` is no key, and is taken
+    out: the shipped boxman.yml's ``- {{ env("BOXMAN_SSH_PUBKEY") }}``, with
+    the variable unset.
+
+    The reader iterated what it was given: a string, one key written
+    without its ``- ``, a character at a time, each written as a key; a
+    mapping by its keys. Nothing under it, a number, or an entry that is
+    no string (one with nothing in it included) ended the key writer in a
+    ``TypeError`` traceback, once the VMs had been made.
+
+    Raises:
+        ConfigError: naming *path*, for one that is no list, or an entry
+            that is no string.
+    """
+    if 'authorized_keys' not in ssh:
+        return
+    keys = ssh['authorized_keys']
+    if keys is None or keys == {}:
+        ssh['authorized_keys'] = []
+        return
+    if not isinstance(keys, list):
+        raise ConfigError(
+            f"ssh.authorized_keys in {path} is {_what(keys)}; it must be a "
+            f"list: write each key on a line of its own, with '- ' before it")
+    for index, key in enumerate(keys):
+        if key is not None and not isinstance(key, str):
+            raise ConfigError(
+                f"ssh.authorized_keys[{index}] in {path} is {_what(key)}; "
+                f"it must be {_KEY_IS}")
+    ssh['authorized_keys'] = [key for key in keys if key is not None]
+
+
 def checked_app_config(config: Any, path: str) -> dict:
     """
     The app config (boxman.yml) *config*, read from *path*, with each block
@@ -103,6 +155,8 @@ def checked_app_config(config: Any, path: str) -> dict:
     (:func:`_block`): ``providers`` and a registered provider's block in
     it, ``ssh``, ``cache`` and ``runtime_config``. The file empty, or only
     ``[]``, is ``{}``; so is a block with nothing under it, or ``[]``.
+    ``ssh.authorized_keys``, a list of keys, is checked by
+    :func:`_checked_keys`.
 
     Their readers, written for a mapping, ended in an ``AttributeError`` or
     ``TypeError`` traceback: on every verb that reads boxman.yml for the
@@ -112,13 +166,15 @@ def checked_app_config(config: Any, path: str) -> dict:
 
     Raises:
         ConfigError: naming *path*, and the block by its path, for one that
-            is no mapping.
+            is no mapping, or an ``ssh.authorized_keys`` that is no list of
+            keys.
     """
     if config is None or config == []:
         return {}
     if not isinstance(config, dict):
         raise _not_a_mapping(path, config)
-    for key in ('ssh', 'cache', 'runtime_config'):
+    _checked_keys(_block(config, 'ssh', f'ssh in {path}'), path)
+    for key in ('cache', 'runtime_config'):
         _block(config, key, f'{key} in {path}')
     providers = _block(config, 'providers', f'providers in {path}')
     for name in list(providers):

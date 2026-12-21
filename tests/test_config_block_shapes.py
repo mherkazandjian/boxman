@@ -477,6 +477,135 @@ class TestAnEmptyBlockOfBoxmanYml:
         assert run([], 'a') == run(None, 'b') == run({}, 'c')
 
 
+#: boxman.yml's global ssh keys, by their path
+KEYS = 'ssh.authorized_keys'
+A_KEY = ('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9o'
+         'kWi0dh2l9GKJl you@host')
+#: what is said after the path of one that is no list
+NO_LIST = "it must be a list: write each key on a line of its own, with '- ' before it"
+#: what an entry of it is
+AN_ENTRY_IS = "a string: a public key, 'file://<path>' or '${env:VAR}'"
+
+
+def _keys_read_from(app: Path, out: Path) -> tuple[list, str | None]:
+    """The keys of the boxman.yml *app* as the global key reader takes
+    them, and what the key writer writes of them to *out* (None for no
+    file)."""
+    from boxman.scripts.app import load_boxman_config
+
+    manager = BoxmanManager()
+    manager.load_app_config(load_boxman_config(str(app)))
+    keys = manager.get_global_authorized_keys()
+    manager.write_global_authorized_keys_file(str(out))
+    return keys, (out.read_text() if out.exists() else None)
+
+
+class TestTheGlobalSshKeys:
+    """boxman.yml's ``ssh.authorized_keys``: a list, each entry a public
+    key, ``file://<path>`` or ``${env:VAR}``. The reader iterated what it
+    was given: one key written as a string was read a character at a time,
+    and each character written to the guests as a key; a mapping by its
+    keys. Nothing under it, a number, or an entry that is no string ended
+    the key writer in a ``TypeError`` traceback, once the VMs were made."""
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('value, what', [
+        (A_KEY, f"a string ({A_KEY[:37] + '...'!r})"),
+        ('file://~/.ssh/id_ed25519.pub',
+         "a string ('file://~/.ssh/id_ed25519.pub')"),
+        ({'key': A_KEY}, 'a mapping'),
+        (3, 'a number (3)'),
+        (True, 'a boolean (true)'),
+    ], ids=['a-key', 'a-file', 'mapping', 'number', 'boolean'])
+    def test_one_that_is_no_list_is_refused_before_anything_runs(
+            self, here, fake_shell, captured_logs, value, what, verb):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, KEYS, value)
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb]) == 2
+
+        assert _errors(captured_logs) == [f"{KEYS} in {app} is {what}; {NO_LIST}"]
+        assert fake_shell.calls == []
+        assert not (here / 'ws').exists()
+
+    @pytest.mark.parametrize('verb', [['conf'], ['up']], ids=' '.join)
+    @pytest.mark.parametrize('entry, what', [
+        (42, 'a number (42)'), ({'key': A_KEY}, 'a mapping'),
+        ([A_KEY], 'a list'), (True, 'a boolean (true)'),
+    ], ids=['number', 'mapping', 'list', 'boolean'])
+    def test_an_entry_that_is_no_string_is_refused_naming_it(
+            self, here, fake_shell, captured_logs, entry, what, verb):
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+        app = _write_app(here, KEYS, [A_KEY, entry])
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"{KEYS}[1] in {app} is {what}; it must be {AN_ENTRY_IS}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('value', [None, [], {}, [None], [None, None]],
+                             ids=['nothing', 'empty-list', 'empty-mapping',
+                                  'an-empty-entry', 'two-empty-entries'])
+    def test_with_no_key_in_it_it_is_the_empty_list(self, here, value):
+        """An entry with nothing after its ``- `` is no key: the shipped
+        boxman.yml's ``{{ env("BOXMAN_SSH_PUBKEY") }}`` with it unset."""
+        keys, written = _keys_read_from(_write_app(here, KEYS, value),
+                                        here / 'out' / 'keys')
+
+        assert (keys, written) == ([], None)
+
+    def test_an_empty_entry_beside_a_key_is_left_out(self, here):
+        keys, written = _keys_read_from(_write_app(here, KEYS, [None, A_KEY]),
+                                        here / 'out' / 'keys')
+
+        assert (keys, written) == ([A_KEY], f'{A_KEY}\n')
+
+    def test_its_three_entry_formats_are_read_as_before(
+            self, here, monkeypatch, fake_shell, captured_logs):
+        monkeypatch.setenv('BOXMAN_TEST_PUBKEY', 'ssh-ed25519 CCCC env@host')
+        (here / 'k.pub').write_text('ssh-rsa BBBB file@host\n')
+        app = _write_app(here, KEYS, [A_KEY, f'file://{here}/k.pub',
+                                      '${env:BOXMAN_TEST_PUBKEY}'])
+        conf = _write(here, 'libvirt', 'project', 'shapes')
+
+        assert _run_cli(['--conf', conf, '--boxman-conf', str(app), 'conf']) == 0
+
+        keys = [A_KEY, 'ssh-rsa BBBB file@host', 'ssh-ed25519 CCCC env@host']
+        assert _keys_read_from(app, here / 'out' / 'keys') == (
+            keys, ''.join(f'{key}\n' for key in keys))
+        assert _errors(captured_logs) == []
+
+    @pytest.mark.parametrize('verb', [['conf'], ['up']], ids=' '.join)
+    def test_every_verb_does_with_nothing_under_it_what_it_does_with_none(
+            self, here, monkeypatch, fake_shell, captured_logs, verb):
+        """``[]``, nothing under it, ``{}`` and an empty entry go as no
+        key does: the same exit, error lines and commands, each run in a
+        folder, a ``HOME`` and a projects cache of its own."""
+        fake_shell.on(when=lambda call: True)
+
+        def run(value, where):
+            home = here / f'home-{where}'
+            home.mkdir()
+            monkeypatch.setenv('HOME', str(home))
+            monkeypatch.setenv('XDG_CONFIG_HOME', str(home / '.config'))
+            monkeypatch.setattr('boxman.config_cache.DEFAULT_CACHE_DIR',
+                                str(here / f'cache-{where}'))
+            conf = _write(here / where, 'libvirt', 'project', 'shapes')
+            app = _write_app(here / where, KEYS, value)
+            first_call, first_record = len(fake_shell.calls), len(captured_logs.records)
+            code = _run_cli(['--conf', conf, '--boxman-conf', str(app), *verb])
+            same = re.compile(re.escape(str(here)) + r'/(home-)?' + where)
+            return (code,
+                    [same.sub('<here>', r.getMessage())
+                     for r in captured_logs.records[first_record:]
+                     if r.levelno >= logging.ERROR],
+                    [same.sub('<here>', call.command)
+                     for call in fake_shell.calls[first_call:]])
+
+        assert run([], 'a') == run(None, 'b') == run({}, 'c') == run([None], 'd')
+
+
 # ---------------------------------------------------------------------------
 # Inside other schemas: a compose box's build:, a lab's topology
 # ---------------------------------------------------------------------------
@@ -671,3 +800,14 @@ class TestTheShippedBoxmanYml:
                          'conf']) == 0
 
         assert _errors(captured_logs) == []
+
+    def test_its_key_left_unset_is_no_key(self, here, shipped):
+        """``- {{ env("BOXMAN_SSH_PUBKEY") }}`` renders as an entry with
+        nothing in it, which the key writer ended in a ``TypeError`` on."""
+        assert _keys_read_from(shipped, here / 'out' / 'keys') == ([], None)
+
+    def test_its_key_set_is_the_one_key(self, here, shipped, monkeypatch):
+        monkeypatch.setenv('BOXMAN_SSH_PUBKEY', A_KEY)
+
+        assert _keys_read_from(shipped, here / 'out' / 'keys') == (
+            [A_KEY], f'{A_KEY}\n')
