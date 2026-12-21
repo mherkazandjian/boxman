@@ -407,6 +407,12 @@ one on an argv, where `ps` and `/proc` show it.
   `validate_network_config()` asks it through the session
   (`validate_networks()`, behind `networks`). A check that needs the host
   (a bridge another network holds) stays in `define_network()`.
+- A network's name, a key of any cluster's `networks:` or of
+  `shared_networks:`, is a string: `_check_network_keys()`
+  (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean
+  or nothing (`1:`, `yes:`, `~:`) as the config is loaded, for every verb.
+  It is the file's structure, and `validate_network_config()` cannot see
+  it: it names a network `cluster/network`, the same for `1:` and `'1':`.
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
   One VM's plan and its application are in `providers/libvirt/vm_update.py`.

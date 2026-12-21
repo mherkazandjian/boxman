@@ -599,6 +599,11 @@ L2-isolated across clusters *and* projects — `nat1` in `cluster_1` cannot reac
 `nat1` in `cluster_2`, even in one file. If `bridge.name` is omitted, boxman
 picks the first free `virbrX`.
 
+A network's name, its key under a cluster's `networks:` or under
+`shared_networks:`, is a string. YAML reads an unquoted `1:`, `1.5:`, `yes:`,
+`off:` or `~:` as a number, a boolean or nothing, and every command refuses
+that as the config is loaded: write `'1':`, and `network_source: '1'`.
+
 Adapter `network_source` resolves in this order: (1) it names a
 `shared_networks:` key → rewritten to that host bridge with `source_type:
 bridge` set for you; (2) `is_global: true` → left verbatim; (3) otherwise
@@ -1749,6 +1754,15 @@ per network. The same with `address <ip> … is network …'s too` for one
 `ip.address`; `(the default: it sets no ip.address)` says it is 192.168.254.1,
 what every network without one gets, so a project with two networks gives each
 an `ip.address`. Nothing was made.
+
+### `<block> has a key that is a number (1); a network's name must be a string: put it in quotes`
+
+Every command that loads the project config, `conf` and `ps` included, stops
+here before it does anything (exit 2). `<block>` is `clusters.<cluster>.networks`
+or `shared_networks`, and YAML read a network's name in it as a number, a
+boolean (`yes:`, `off:`: `… is a boolean (true)`) or nothing (`~:`, `null:`:
+`… is nothing (null)`). Put the name in quotes (`'1':`), and the
+`network_source` that names it too.
 
 ### ISO-boot VM keeps booting the installer
 
