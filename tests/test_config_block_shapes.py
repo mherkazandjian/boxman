@@ -22,6 +22,7 @@ cluster, a VM or box, a template, a shared network, a task) is refused.
 from __future__ import annotations
 
 import copy
+import datetime
 import logging
 import os
 import re
@@ -743,10 +744,22 @@ class TestAComposeNetworksName:
         ([1], {'1': {}}, ['1']),
         # a name that looks like a number, in quotes
         ({'1': None}, {'1': {}}, ['1']),
+        # anything else YAML reads as false is no network either
+        (0, None, None),
+        ('', None, None),
+        # an address on a cluster network is dropped, with a warning
+        ({'backend': {'ipv4_address': '10.20.0.5'}}, None, ['backend']),
+        # options other than an address are not read
+        ({'backend': {'aliases': ['web']}}, None, ['backend']),
+        # the implicit network, in either form
+        (['default'], None, None),
+        ({'default': None}, None, None),
     ], ids=['nothing', 'empty-list', 'empty-mapping', 'false', 'a-name',
             'a-list', 'a-mapping-to-nothing', 'a-mapping-to-empty',
             'an-address-on-a-shared-bridge', 'a-number-in-a-list',
-            'a-quoted-number'])
+            'a-quoted-number', 'zero', 'an-empty-string',
+            'an-address-on-a-cluster-network', 'other-options',
+            'the-default-network', 'the-default-network-in-a-mapping'])
     def test_every_form_it_takes_is_attached_as_before(
             self, here, fake_shell, captured_logs, box, cluster, attached):
         fake_shell.on(when=lambda call: True)
@@ -757,6 +770,81 @@ class TestAComposeNetworksName:
         compose_file = yaml.safe_load(
             (here / 'ws' / 'web' / 'docker-compose.yml').read_text())
         assert compose_file['services']['app'].get('networks') == attached
+        assert _errors(captured_logs) == []
+
+
+#: what a box's networks: is, and a network's options in it, as a line says
+NETWORKS_ARE = ("it must be a list of network names, or a mapping of each to "
+                "nothing or its options")
+OPTIONS_ARE = "it must be nothing or a mapping of its options (ipv4_address: ...)"
+
+
+class TestAComposeNetworksShape:
+    """A docker-compose box's ``networks:`` the compose generator refuses (a
+    number, ``true``, a network given a list, a string or a number), and a
+    cluster's network given no mapping, ended ``up`` once it had begun, a
+    few commands in: the box's in the generator's own line, the cluster's
+    in an AttributeError ("'str' object has no attribute 'get'"). Each is
+    refused as the config is loaded."""
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('where, box, cluster, said', [
+        ('boxes.app.networks', 3, None, f"is a number (3); {NETWORKS_ARE}"),
+        ('boxes.app.networks', 1.5, None, f"is a number (1.5); {NETWORKS_ARE}"),
+        ('boxes.app.networks', True, None, f"is a boolean (true); {NETWORKS_ARE}"),
+        ('boxes.app.networks', datetime.date(2024, 1, 1), None,
+         f"is a date (2024-01-01); {NETWORKS_ARE}"),
+        ('boxes.app.networks.backend', {'backend': ['ipv4_address: 10.20.0.5']},
+         None, f"is a list; {OPTIONS_ARE}: write what is under it as "
+               f"'name: ...' lines, with no '- ' before them"),
+        ('boxes.app.networks.backend', {'backend': '10.20.0.5'}, None,
+         f"is a string ('10.20.0.5'); {OPTIONS_ARE}"),
+        ('boxes.app.networks.backend', {'backend': 3}, None,
+         f"is a number (3); {OPTIONS_ARE}"),
+        ('boxes.app.networks.backend', {'backend': False}, None,
+         f"is a boolean (false); {OPTIONS_ARE}"),
+        ('boxes.app.networks.shared1', {'backend': None, 'shared1': 'x'}, None,
+         f"is a string ('x'); {OPTIONS_ARE}"),
+        ('networks.backend', NO_KEY, {'backend': 'bridge'},
+         "is a string ('bridge'); it must be a mapping"),
+        ('networks.backend', NO_KEY, {'backend': ['driver: bridge']}, A_LIST),
+        ('networks.backend', NO_KEY, {'backend': 3},
+         "is a number (3); it must be a mapping"),
+        ('networks.backend', NO_KEY, {'backend': True},
+         "is a boolean (true); it must be a mapping"),
+    ], ids=['box-number', 'box-float', 'box-true', 'box-date',
+            'box-network-a-list', 'box-network-a-string', 'box-network-a-number',
+            'box-network-false', 'box-one-of-two', 'cluster-network-a-string',
+            'cluster-network-a-list', 'cluster-network-a-number',
+            'cluster-network-true'])
+    def test_one_the_generator_refuses_is_refused_before_anything_runs(
+            self, here, fake_shell, captured_logs, where, box, cluster, said,
+            verb):
+        conf = _compose_networks(here, box, cluster)
+
+        assert _run_cli(['--conf', conf, *verb]) == 2
+
+        assert _errors(captured_logs) == [f"clusters.web.{where} {said}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('network', [None, {}, [], False, 0, '',
+                                         {'subnet': '10.30.0.0/24'}],
+                             ids=['nothing', 'empty-mapping', 'empty-list',
+                                  'false', 'zero', 'an-empty-string',
+                                  'a-subnet'])
+    def test_every_cluster_network_it_takes_is_written_as_before(
+            self, here, fake_shell, captured_logs, network):
+        """Anything YAML reads as false is a bridge with nothing set."""
+        fake_shell.on(when=lambda call: True)
+        conf = _compose_networks(here, cluster={'backend': network})
+
+        assert _run_cli(['--conf', conf, 'up']) == 0
+
+        compose_file = yaml.safe_load(
+            (here / 'ws' / 'web' / 'docker-compose.yml').read_text())
+        assert compose_file['networks']['backend'] == (
+            {'driver': 'bridge', 'ipam': {'config': [{'subnet': '10.30.0.0/24'}]}}
+            if network else {'driver': 'bridge'})
         assert _errors(captured_logs) == []
 
 

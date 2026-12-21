@@ -127,6 +127,37 @@ def _check_network_names(networks: dict, where: str) -> None:
                 f"must be a string: put it in quotes")
 
 
+#: what a docker-compose box's ``networks:`` is
+_NETWORKS_ARE = ("a list of network names, or a mapping of each to nothing "
+                 "or its options")
+#: what a network's options in a box's ``networks:`` mapping are
+_OPTIONS_ARE = "nothing or a mapping of its options (ipv4_address: ...)"
+
+
+def _check_box_networks(networks: Any, where: str) -> None:
+    """
+    A docker-compose box's ``networks:``, as the compose generator takes it
+    (``_normalize_box_networks``): nothing, ``[]``, ``{}`` or anything else
+    YAML reads as false is no network; a string is one name; a list is
+    names, each made a string; a mapping is keyed by each name
+    (:func:`_check_network_names`), to nothing or a mapping of its options.
+
+    Raises:
+        ConfigError: naming *where*, for one the generator refuses: a value
+            that is none of those (a number, ``true``), or a mapping whose
+            network is given something else (a list, a string, a number).
+            It ended the cluster's bring-up, a command after it began.
+    """
+    if not networks or isinstance(networks, str | list):
+        return
+    if not isinstance(networks, dict):
+        raise ConfigError(f"{where} is {_what(networks)}; it must be {_NETWORKS_ARE}")
+    _check_network_names(networks, where)
+    for name, options in networks.items():
+        if options is not None and not isinstance(options, dict):
+            raise _not_a_mapping(f"{where}.{name}", options, _OPTIONS_ARE)
+
+
 #: what an entry of boxman.yml's ``ssh.authorized_keys`` is
 _KEY_IS = "a string: a public key, 'file://<path>' or '${env:VAR}'"
 
@@ -446,10 +477,11 @@ class ConfigMixin:
         - refused, for a named entry: a cluster, a VM or box, a template, a
           shared network, a task.
 
-        A docker-compose box's ``build:``, a string or a mapping, is checked
-        as the compose generator takes it (:func:`_check_build`); a
-        docker-compose cluster's ``networks:``, and a box's written as a
-        mapping, name each network by a string (:func:`_check_network_names`).
+        A docker-compose box's ``build:``, a string or a mapping, and its
+        ``networks:`` are checked as the compose generator takes them
+        (:func:`_check_build`, :func:`_check_box_networks`); a docker-compose
+        cluster's ``networks:`` names each network by a string
+        (:func:`_check_network_names`), and gives it a mapping, or nothing.
 
         An absent key stays absent, so "no such block" keeps its meaning for
         the readers that test for it. Not checked here: ``isos:``, which is
@@ -483,6 +515,11 @@ class ConfigMixin:
                 _block(cluster, 'compose_extra', f'{where}.compose_extra',
                        'nothing')
                 _check_network_names(networks, f'{where}.networks')
+                # the generator reads each as a mapping; one YAML reads as
+                # false is a bridge with nothing set
+                for name, network in networks.items():
+                    if network and not isinstance(network, dict):
+                        raise _not_a_mapping(f'{where}.networks.{name}', network)
             for key in ('vms', 'boxes') if v2 else ('vms',):
                 units = _block(cluster, key, f'{where}.{key}')
                 for name in list(units):
@@ -494,10 +531,8 @@ class ConfigMixin:
                                'nothing')
                     if compose:
                         _check_build(unit, f'{where}.{key}.{name}.build')
-                        if isinstance(unit.get('networks'), dict):
-                            _check_network_names(
-                                unit['networks'],
-                                f'{where}.{key}.{name}.networks')
+                        _check_box_networks(unit.get('networks'),
+                                            f'{where}.{key}.{name}.networks')
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """
