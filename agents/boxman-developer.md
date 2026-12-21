@@ -401,10 +401,12 @@ one on an argv, where `ps` and `/proc` show it.
   (`clusters.c1.vms is a list; …`), exit 2, and `[]` or nothing under it is
   the empty block. What is inside the block is checked where it is first
   read, below. A block of `boxman.yml` goes into `checked_app_config()`,
-  beside it, which `load_boxman_config()` calls. A compose box's `build:`
-  is checked there too, as the generator takes it (`_check_build()`); a
-  lab's `topology:`, `nodes:` and nodes by `validate_netlab_config()`, for
-  the verbs that read them.
+  beside it, which `load_boxman_config()` calls; its `ssh.authorized_keys`,
+  a list of strings, by `_checked_keys()`. A compose box's `build:` is
+  checked there too, as the generator takes it (`_check_build()`), and the
+  network names of a compose cluster's and box's `networks:`
+  (`_check_network_names()`); a lab's `topology:`, `nodes:` and nodes by
+  `validate_netlab_config()`, for the verbs that read them.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,
@@ -497,6 +499,10 @@ Do not exit 0 on a failure path. Aborts on config/restore/update were
 deliberately converted from `exit 0` to raises; do not reintroduce the pattern.
 Dispatch calls `getattr(manager, handler)(args)` and discards the return value,
 so a verb that reports failure with `return False` exits 0 — raise instead.
+Nor log the error and `sys.exit(2)` where it is met, outside `main()`: raise,
+and let `main()` say it. `snapshot log` silences the log for its whole run,
+and only `main()` lets an error through again, so a step of `_run`'s setup
+that logged its refusal there ended in exit 2 and no word.
 Provider session methods return a bool for success; check every one you call
 rather than letting it drop.
 
