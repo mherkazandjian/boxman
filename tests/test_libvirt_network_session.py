@@ -12,10 +12,12 @@ and what it answers.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
 from boxman.providers.libvirt.session import LibVirtSession
+from fakes.shell import Answer
 
 pytestmark = pytest.mark.usefixtures("private_tempdir")
 
@@ -66,12 +68,14 @@ class TestPlanningADefinedNetwork:
             [], [], [])
 
 
-def _virsh(fake_shell) -> list[list[str]]:
+def _virsh(fake_shell, files: dict[str, str] | None = None
+           ) -> list[list[str]]:
     """Each command that ran, a ``virsh -c qemu:///system`` call, as the
-    subcommand and its words."""
+    subcommand and its words; a file named in *files* as what it held."""
     assert all(call.argv[:3] == ["virsh", "-c", "qemu:///system"]
                for call in fake_shell.calls), fake_shell.commands
-    return [call.argv[3:] for call in fake_shell.calls]
+    return [[(files or {}).get(word, word) for word in call.argv[3:]]
+            for call in fake_shell.calls]
 
 
 #: what the session asks before it acts: which bridge the network is on
@@ -130,3 +134,112 @@ class TestStartingANetwork:
             message.startswith(
                 f"network {NAME}: started, but could not be set to autostart")
             for message in _logged(captured_logs, logging.WARNING))
+
+
+#: a live plan: the DHCP range moved, and one reservation for another
+PLAN = {
+    "action": "live",
+    "range_ops": [
+        ("delete", {"start": "10.5.3.50", "end": "10.5.3.99"}),
+        ("add-last", {"start": "10.5.3.100", "end": "10.5.3.199"})],
+    "host_ops": [
+        ("delete", {"mac": "52:54:00:17:17:01", "ip": "10.5.3.10",
+                    "name": "old01"}),
+        ("add-last", {"mac": "52:54:00:17:17:02", "ip": "10.5.3.11",
+                      "name": "node02"})],
+}
+
+
+def _plan_updates(live: bool) -> list[list[str]]:
+    """The ``net-update`` of each operation of PLAN, in order, each with
+    the element it hands libvirt in place of its file: a reservation to
+    delete is matched by its mac alone."""
+    flags = ["--config", "--live"] if live else ["--config"]
+    return [
+        ["net-update", NAME, "delete", "ip-dhcp-range",
+         "<range start='10.5.3.50' end='10.5.3.99'/>", *flags],
+        ["net-update", NAME, "add-last", "ip-dhcp-range",
+         "<range start='10.5.3.100' end='10.5.3.199'/>", *flags],
+        ["net-update", NAME, "delete", "ip-dhcp-host",
+         "<host mac='52:54:00:17:17:01'/>", *flags],
+        ["net-update", NAME, "add-last", "ip-dhcp-host",
+         "<host mac='52:54:00:17:17:02' name='node02' ip='10.5.3.11'/>",
+         *flags]]
+
+
+def _answer_updates(fake_shell, failing: frozenset = frozenset()
+                    ) -> dict[str, str]:
+    """Answer each ``virsh net-update`` of NAME; one whose ``(command,
+    section)`` is in *failing* exits 1. Returns what each file it was
+    handed held, by the file's name, read as it ran: the file is gone
+    after."""
+    files: dict[str, str] = {}
+
+    def update(call):
+        _update, _name, command, section, path, *_flags = call.argv[3:]
+        files[path] = Path(path).read_text()
+        if (command, section) in failing:
+            return Answer(stderr=f"error: Failed to update network {NAME}\n"
+                                 "error: Requested operation is not valid\n",
+                          code=1)
+        return None
+
+    fake_shell.on("virsh", "net-update", NAME, does=update)
+    return files
+
+
+#: what the session asks before the updates: whether the network runs
+RUNNING_READ = [["net-list", "--name"]]
+
+
+class TestApplyingALivePlan:
+    """``apply_network_live_plan``: one ``net-update`` per operation of the
+    plan, the ranges before the reservations, each with ``--config`` and,
+    on a running network, ``--live``. A failed one raises nothing: the
+    session answers False."""
+
+    @pytest.mark.parametrize("running", [True, False],
+                             ids=["running", "stopped"])
+    def test_each_range_then_each_reservation_is_updated(
+            self, fake_shell, running):
+        _defined(fake_shell, running=running)
+        files = _answer_updates(fake_shell)
+
+        assert _session().apply_network_live_plan(
+            name=NAME, info=INFO, plan=PLAN) is True
+
+        assert _virsh(fake_shell, files) == (
+            BRIDGE_READS + RUNNING_READ + _plan_updates(live=running))
+
+    def test_a_failed_range_update_stops_the_rest(
+            self, fake_shell, captured_logs):
+        """Adding the new range after the old one could not be deleted
+        would leave the network two."""
+        _defined(fake_shell, running=True)
+        files = _answer_updates(
+            fake_shell, failing=frozenset({("delete", "ip-dhcp-range")}))
+
+        assert _session().apply_network_live_plan(
+            name=NAME, info=INFO, plan=PLAN) is False
+
+        assert _virsh(fake_shell, files) == (
+            BRIDGE_READS + RUNNING_READ + _plan_updates(live=True)[:1])
+        assert any(
+            message.startswith(
+                f"network {NAME}: stopping after a failed range delete")
+            for message in _logged(captured_logs, logging.ERROR))
+
+    def test_a_failed_reservation_update_leaves_the_others_applied(
+            self, fake_shell, captured_logs):
+        _defined(fake_shell, running=True)
+        files = _answer_updates(
+            fake_shell, failing=frozenset({("delete", "ip-dhcp-host")}))
+
+        assert _session().apply_network_live_plan(
+            name=NAME, info=INFO, plan=PLAN) is False
+
+        assert _virsh(fake_shell, files) == (
+            BRIDGE_READS + RUNNING_READ + _plan_updates(live=True))
+        assert any(
+            message.startswith(f"network {NAME}: delete ip-dhcp-host failed")
+            for message in _logged(captured_logs, logging.ERROR))
