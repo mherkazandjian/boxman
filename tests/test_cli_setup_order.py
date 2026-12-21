@@ -676,8 +676,8 @@ def no_app_config_at_the_path_given(case, run):
     stopped = until(steps_of(case), "read app config")
     if stopped is None:
         return _ok(case, run)
-    # ODDITY 3: a traceback
-    return Outcome(stopped, None, raised=FileNotFoundError)
+    # ODDITY 3, a traceback, fixed
+    return Outcome(stopped, 2, [f"boxman config not found: {run.app_config}"])
 
 
 def no_app_config_at_the_default_path(case, run):
@@ -1464,14 +1464,13 @@ class TestOddities:
         assert (told.status, told.errors) == (2, [names_no_project(told)])
 
     @pytest.mark.parametrize("name", ["up", "ps", "conf", "storage pools"])
-    def test_oddity_3_an_app_config_missing_where_it_was_named_is_a_traceback(
+    def test_oddity_3_fixed_an_app_config_missing_where_it_was_named_is_one_line(
             self, tmp_path, name):
-        """Not one line and exit 2: a FileNotFoundError out of main()."""
+        """It was a FileNotFoundError out of main(), exit 1. It is a
+        ConfigError now: one line naming the path, exit 2."""
         run = _run(tmp_path, name, app_config=None)
-        assert run.status is None
-        assert type(run.raised) is FileNotFoundError
-        assert str(run.raised) == f"boxman config not found: {run.app_config}"
-        assert run.errors == []
+        assert (run.status, run.raised) == (2, None)
+        assert run.errors == [f"boxman config not found: {run.app_config}"]
 
     @pytest.mark.parametrize("conf", ["", "# nothing but a comment\n"],
                              ids=["empty", "only-a-comment"])

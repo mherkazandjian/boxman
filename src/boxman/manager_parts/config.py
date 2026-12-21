@@ -152,7 +152,8 @@ class ConfigMixin:
             Dict containing the configuration
 
         Raises:
-            ConfigError: If the configuration file does not exist.
+            ConfigError: If the configuration file does not exist, is not a
+                file or cannot be read.
         """
         # get the directory and filename for jinja template loading
         config_dir = os.path.dirname(os.path.abspath(config_path))
@@ -191,6 +192,14 @@ class ConfigMixin:
         except FileNotFoundError as exc:
             raise ConfigError(
                 f"project config not found: {raw_path}") from exc
+        except IsADirectoryError as exc:
+            raise ConfigError(f"project config {raw_path} is not a file") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            # a file this user may not read, or one that is not text: they
+            # were tracebacks, exit 1
+            raise ConfigError(
+                f"project config {raw_path} cannot be read: "
+                f"{getattr(exc, 'strerror', None) or exc}") from exc
 
         # collect all variable names introduced by jinja2 control flow
         jinja_ctrl_vars: set = set()

@@ -155,9 +155,6 @@ def load_boxman_config(path: str) -> dict:
     file is created with sensible defaults (system paths for libvirt
     tools, ``verbose: False``, ``use_sudo: False``).
 
-    For any other path a :class:`FileNotFoundError` is raised when the
-    file is missing.
-
     Each block read as a mapping is checked, and an empty file or block
     made ``{}``, by :func:`~boxman.manager_parts.config.checked_app_config`:
     one that is something else is a :class:`ConfigError` naming *path* and
@@ -165,11 +162,15 @@ def load_boxman_config(path: str) -> dict:
 
     :param path: The path to the configuration file
     :return: The configuration dictionary
+    :raises ConfigError: naming the file, for one that is not there (at any
+        other path), is not a file, or cannot be read. They were a
+        ``FileNotFoundError``, ``PermissionError`` or ``UnicodeDecodeError``
+        traceback, exit 1.
     """
     expanded = os.path.expanduser(path)
     default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
 
-    if not os.path.isfile(expanded):
+    if not os.path.exists(expanded):
         # Only auto-create when using the default location
         if os.path.abspath(expanded) == os.path.abspath(default_path):
             os.makedirs(os.path.dirname(default_path), exist_ok=True)
@@ -180,10 +181,10 @@ def load_boxman_config(path: str) -> dict:
                 f"created default boxman config at {default_path}"
             )
             return config
-        else:
-            raise FileNotFoundError(
-                f"boxman config not found: {expanded}"
-            )
+        raise ConfigError(f"boxman config not found: {expanded}")
+    if not os.path.isfile(expanded):
+        # a directory where it belongs, the default location included
+        raise ConfigError(f"boxman config {expanded} is not a file")
 
     # Render as Jinja2 template to resolve {{ env() }} etc.
     config_dir = os.path.dirname(os.path.abspath(expanded))
@@ -198,6 +199,11 @@ def load_boxman_config(path: str) -> dict:
         raise
     except jinja2.TemplateError as exc:
         raise template_config_error(exc, expanded) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # a file this user may not read, or one that is not text
+        raise ConfigError(
+            f"boxman config {expanded} cannot be read: "
+            f"{getattr(exc, 'strerror', None) or exc}") from exc
 
     try:
         config = yaml.safe_load(rendered)

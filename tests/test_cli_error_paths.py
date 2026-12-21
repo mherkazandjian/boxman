@@ -45,6 +45,13 @@ and exit 1, and it does not log an error and exit 0.
   to it under ``workspace.path``: from anywhere else, it was not found,
   even after ``up``. It is read where it is written, and a file boxman
   writes that is not there yet says when it is written.
+* A ``--boxman-conf`` naming a file that is not there, a directory, a file
+  this user may not read or one that is not text ended every verb that
+  reads it in a ``FileNotFoundError``, ``PermissionError`` or
+  ``UnicodeDecodeError`` traceback, and so did a directory where the
+  default ``boxman.yml`` belongs. A ``--conf`` that is a directory, may not
+  be read or is not text did the same; one that is not there was already
+  refused. Each is refused naming the file.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -54,6 +61,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -777,4 +785,120 @@ def test_run_without_tasks(project, fake_shell, captured_logs):
         "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
         "for ad-hoc commands."]
     assert fake_shell.calls == []
+
+
+# ---------------------------------------------------------------------------
+# A config file that cannot be read
+# ---------------------------------------------------------------------------
+
+#: the ways a config file named on the command line cannot be read
+CANNOT_BE_READ = ["missing", "directory", "mode-000", "binary"]
+#: what is said of each, for the project config or the app config (kind)
+SAID = {
+    "missing": "{kind} config not found: {path}",
+    "directory": "{kind} config {path} is not a file",
+    "mode-000": "{kind} config {path} cannot be read: Permission denied",
+    # then the codec's own words
+    "binary": "{kind} config {path} cannot be read: ",
+}
+#: verbs that read boxman.yml
+READ_THE_APP_CONFIG = [
+    ["conf"], ["ps"], ["up"], ["destroy", "-y"], ["create-templates"],
+    ["storage", "pools"],
+    ["import-image", "--uri", "file:///nowhere/manifest.json", "--provider",
+     "libvirt"]]
+#: verbs that read the project config
+READ_THE_PROJECT_CONFIG = [
+    ["conf"], ["ps"], ["up"], ["destroy", "-y"], ["create-templates"],
+    ["ssh", "vm01"], ["run", "--cmd", "true"]]
+
+
+def _cannot_be_read(path: Path, how: str) -> None:
+    """Leave at *path* a config file that cannot be read *how*: nothing
+    there, a directory, a file this user may not read (skipped where mode
+    000 does not stop this user, as root) or one that is not text."""
+    if how == "directory":
+        path.mkdir()
+    elif how == "mode-000":
+        path.write_text("runtime: local\n")
+        path.chmod(0)
+        if os.access(path, os.R_OK):
+            path.chmod(0o600)
+            pytest.skip("mode 000 does not stop this user reading a file")
+    elif how == "binary":
+        path.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x00")
+
+
+def _is_said(error: str, kind: str, path, how: str) -> bool:
+    said = SAID[how].format(kind=kind, path=path)
+    if how == "binary":
+        return error.startswith(said) and "can't decode byte 0x89" in error
+    return error == said
+
+
+def _default_app_config() -> Path:
+    return Path(os.environ["HOME"]) / ".config" / "boxman" / "boxman.yml"
+
+
+class TestAConfigFileThatCannotBeRead:
+
+    @pytest.mark.parametrize("verb", READ_THE_APP_CONFIG, ids=" ".join)
+    @pytest.mark.parametrize("how", CANNOT_BE_READ)
+    def test_the_app_config_named_is_refused_naming_it(
+            self, project, tmp_path, fake_shell, captured_logs, how, verb):
+        conf = project()
+        app = tmp_path / "boxman.yml"
+        _cannot_be_read(app, how)
+
+        assert _run_cli(["--conf", str(conf), "--boxman-conf", str(app),
+                         *verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert _is_said(error, "boxman", app, how), error
+        assert fake_shell.calls == []
+        # no other app config was made in its place, and nothing of the
+        # project
+        assert not _default_app_config().exists()
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("verb", READ_THE_PROJECT_CONFIG, ids=" ".join)
+    @pytest.mark.parametrize("how", CANNOT_BE_READ)
+    def test_the_project_config_named_is_refused_naming_it(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, how, verb):
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+        _cannot_be_read(conf, how)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert _is_said(error, "project", conf, how), error
+        assert fake_shell.calls == []
+        # before boxman.yml is looked for
+        assert not _default_app_config().exists()
+
+    @pytest.mark.parametrize("verb", [["conf"], ["up"], ["storage", "pools"]],
+                             ids=" ".join)
+    def test_a_directory_where_the_app_config_belongs_is_refused(
+            self, project, fake_shell, captured_logs, verb):
+        """It was taken for no app config at all, and writing the default
+        one over it ended in an ``IsADirectoryError`` traceback."""
+        conf = project()
+        _default_app_config().mkdir(parents=True)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"boxman config {_default_app_config()} is not a file"]
+        assert fake_shell.calls == []
+
+    def test_a_verb_that_does_not_read_the_app_config_is_not_refused(
+            self, project, tmp_path, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "--boxman-conf",
+                         str(tmp_path / "nowhere.yml"),
+                         "run", "--cmd", "true"]) == 0
+
+        assert _errors(captured_logs) == []
 
