@@ -673,6 +673,93 @@ class TestAComposeBoxsBuild:
         assert compose['services']['app']['build'] == built
 
 
+#: what is said after the path of a compose networks: with a key that is no
+#: string
+NO_NAME = "a network's name must be a string: put it in quotes"
+
+
+#: a box with no networks: key
+NO_KEY = object()
+
+
+def _compose_networks(here: Path, box=NO_KEY, cluster=None) -> str:
+    """The compose project with a cluster network ``backend`` (or
+    *cluster*), a shared bridge ``shared1``, and *box* as the box's
+    ``networks:`` unless it is :data:`NO_KEY`."""
+    conf = compose(str(here / 'ws'))
+    conf['shared_networks'] = {'shared1': {'bridge': 'br0',
+                                           'subnet': '10.10.0.0/24'}}
+    web = conf['clusters']['web']
+    web['networks'] = copy.deepcopy(cluster if cluster is not None
+                                    else {'backend': {}})
+    if box is not NO_KEY:
+        web['boxes']['app']['networks'] = copy.deepcopy(box)
+    (here / 'conf.yml').write_text(yaml.safe_dump(conf, sort_keys=False))
+    return str(here / 'conf.yml')
+
+
+class TestAComposeNetworksName:
+    """A docker-compose cluster's ``networks:``, and a box's written as a
+    mapping, are keyed by each network's name. YAML reads ``1:`` as a
+    number: in a box's mapping it ended ``up``, a command after it began,
+    in "argument of type 'int' is not iterable"; a cluster's network named
+    so was written out, and no box could name it."""
+
+    @pytest.mark.parametrize('verb', VERBS, ids=[' '.join(v) for v in VERBS])
+    @pytest.mark.parametrize('where, box, cluster, what', [
+        ('boxes.app.networks', {1: None}, None, 'a number (1)'),
+        ('boxes.app.networks', {1: {'ipv4_address': '10.10.0.5'}}, None,
+         'a number (1)'),
+        ('boxes.app.networks', {'backend': None, 2.5: None}, None,
+         'a number (2.5)'),
+        ('boxes.app.networks', {True: None}, None, 'a boolean (true)'),
+        ('networks', NO_KEY, {1: {}}, 'a number (1)'),
+        ('networks', NO_KEY, {'backend': {}, 7: None}, 'a number (7)'),
+    ], ids=['box-number', 'box-number-with-address', 'box-one-of-two',
+            'box-boolean', 'cluster-number', 'cluster-one-of-two'])
+    def test_a_key_that_is_no_string_is_refused_before_anything_runs(
+            self, here, fake_shell, captured_logs, where, box, cluster, what,
+            verb):
+        conf = _compose_networks(here, box, cluster)
+
+        assert _run_cli(['--conf', conf, *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"clusters.web.{where} has a key that is {what}; {NO_NAME}"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize('box, cluster, attached', [
+        (None, None, None),
+        ([], None, None),
+        ({}, None, None),
+        (False, None, None),
+        ('backend', None, ['backend']),
+        (['backend', 'shared1'], None, ['backend', 'shared1']),
+        ({'backend': None}, None, ['backend']),
+        ({'backend': {}}, None, ['backend']),
+        ({'shared1': {'ipv4_address': '10.10.0.5'}}, None,
+         {'shared1': {'ipv4_address': '10.10.0.5'}}),
+        # a number in a list is its name as a string
+        ([1], {'1': {}}, ['1']),
+        # a name that looks like a number, in quotes
+        ({'1': None}, {'1': {}}, ['1']),
+    ], ids=['nothing', 'empty-list', 'empty-mapping', 'false', 'a-name',
+            'a-list', 'a-mapping-to-nothing', 'a-mapping-to-empty',
+            'an-address-on-a-shared-bridge', 'a-number-in-a-list',
+            'a-quoted-number'])
+    def test_every_form_it_takes_is_attached_as_before(
+            self, here, fake_shell, captured_logs, box, cluster, attached):
+        fake_shell.on(when=lambda call: True)
+        conf = _compose_networks(here, box, cluster)
+
+        assert _run_cli(['--conf', conf, 'up']) == 0
+
+        compose_file = yaml.safe_load(
+            (here / 'ws' / 'web' / 'docker-compose.yml').read_text())
+        assert compose_file['services']['app'].get('networks') == attached
+        assert _errors(captured_logs) == []
+
+
 #: a lab's topology: nodes r1 and r2 linked
 LAB = {'lab_name': 'lab', 'topology': {
     'nodes': {'r1': {'kind': 'linux', 'image': 'alpine:3'},

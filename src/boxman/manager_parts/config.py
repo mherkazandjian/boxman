@@ -106,6 +106,27 @@ def _check_build(box: dict, where: str) -> None:
         raise _not_a_mapping(where, box['build'], _BUILD_IS) from exc
 
 
+def _check_network_names(networks: dict, where: str) -> None:
+    """
+    The networks a docker-compose cluster declares, or a box attaches to
+    with a mapping (``name: {ipv4_address: ...}``), each keyed by its name.
+    The compose generator looks a box's names up among the cluster's and
+    the shared networks, and tests them as strings; YAML reads ``1:`` as a
+    number. In a box's mapping one ended the cluster's bring-up, a command
+    after it began, in "argument of type 'int' is not iterable"; a
+    cluster's network so named was written to the compose file, and no
+    box could name it.
+
+    Raises:
+        ConfigError: naming *where* and the key, for one that is no string.
+    """
+    for name in networks:
+        if not isinstance(name, str):
+            raise ConfigError(
+                f"{where} has a key that is {_what(name)}; a network's name "
+                f"must be a string: put it in quotes")
+
+
 #: what an entry of boxman.yml's ``ssh.authorized_keys`` is
 _KEY_IS = "a string: a public key, 'file://<path>' or '${env:VAR}'"
 
@@ -426,7 +447,9 @@ class ConfigMixin:
           shared network, a task.
 
         A docker-compose box's ``build:``, a string or a mapping, is checked
-        as the compose generator takes it (:func:`_check_build`).
+        as the compose generator takes it (:func:`_check_build`); a
+        docker-compose cluster's ``networks:``, and a box's written as a
+        mapping, name each network by a string (:func:`_check_network_names`).
 
         An absent key stays absent, so "no such block" keeps its meaning for
         the readers that test for it. Not checked here: ``isos:``, which is
@@ -454,11 +477,12 @@ class ConfigMixin:
             spec = provider_spec(
                 cluster.get('provider') or primary_provider_type(conf))
             compose = spec is not None and spec.unit_key != 'vms'
-            for key in ('networks', 'files'):
-                _block(cluster, key, f'{where}.{key}')
+            networks = _block(cluster, 'networks', f'{where}.networks')
+            _block(cluster, 'files', f'{where}.files')
             if compose:
                 _block(cluster, 'compose_extra', f'{where}.compose_extra',
                        'nothing')
+                _check_network_names(networks, f'{where}.networks')
             for key in ('vms', 'boxes') if v2 else ('vms',):
                 units = _block(cluster, key, f'{where}.{key}')
                 for name in list(units):
@@ -470,6 +494,10 @@ class ConfigMixin:
                                'nothing')
                     if compose:
                         _check_build(unit, f'{where}.{key}.{name}.build')
+                        if isinstance(unit.get('networks'), dict):
+                            _check_network_names(
+                                unit['networks'],
+                                f'{where}.{key}.{name}.networks')
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """
