@@ -86,10 +86,13 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   that reads it, in one line naming it, exit 2; so does a `--conf` that
   cannot be read, for every command that loads it.
 - A command refused for its config alone (a block of the wrong shape, a
-  provider the runtime does not run, a capability no cluster has, …) does
-  nothing first: no runtime container is started, no workdir is made, and
-  no `boxman.yml` or cache directory is written. It leaves only
-  `conf.rendered.yml` beside the conf, which a YAML error points into.
+  name YAML reads as no string, a provider the runtime does not run, a
+  capability no cluster has, a `--vms` or `--cluster` the project does not
+  have, a check `provision`, `up` or `update` makes of the config, a compose
+  file the generator refuses, …) does nothing first: no runtime container
+  is started, no workdir is made, and no `boxman.yml` or cache directory is
+  written. It leaves only `conf.rendered.yml` beside the conf, which a YAML
+  error points into.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
@@ -1291,7 +1294,12 @@ Each box becomes a compose *service*. boxman writes a real
 `docker-compose.yml` into the cluster `workdir` — a **generated artifact**:
 edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 --wait`, so the command returns only once every service is `running`, or
-`healthy` when the box declares a `healthcheck:`.
+`healthy` when the box declares a `healthcheck:`. What boxman refuses in the
+file it would write (a box with no `image:` or `build:`, a network the
+cluster does not define, a volume at a relative path, a shared network with
+no `subnet:`) is refused before `provision` or `up` does anything: on a
+first `up` the project is not registered, so the corrected `up` needs no
+`--force`. Whether Compose itself takes the file is asked as it is written.
 
 | Verb | Docker equivalent | Named volumes |
 |---|---|---|
@@ -1619,8 +1627,10 @@ the file to a cluster's `files:`.
 ### `clusters.<name> has no workdir: set its workdir, or workspace.path for one under it`
 
 A cluster's disks, files and generated files go in its `workdir`, which
-defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
-and `update` stop here, before doing anything.
+defaults to `<workspace.path>/<cluster>`. With neither, every command that
+acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, and the
+`snapshot`, `restore`, `storage` and `control` commands) stops here, before
+doing anything.
 
 ### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
 
@@ -1667,6 +1677,20 @@ The same goes for:
   commands that read them (`up`, `provision`, `netlab deploy`,
   `netlab ssh`); `netlab destroy` and `inspect` go by the lab's name and
   do not.
+
+### `<block> has a key that is a number (1); a VM's name must be a string: put it in quotes`
+
+Every command stops as the config is loaded, before it does anything (exit
+2). YAML reads a name written `1`, `1.5`, `yes`, `off`, `~` or a date as a
+number, a boolean, nothing or a date, and boxman names what it makes with
+it; put it in quotes (`'1':`, `'yes':`), and it is a name like any other.
+The same goes for every name the config gives: a cluster's, a VM's or a
+box's (`clusters:`, `vms:`, `boxes:`), a template's (its key, or its
+`name:`), a task's, an ISO's (`isos:`), a provider's (`provider:`), a lab
+node's (`containerlab.topology.nodes`), a file's path (a key of
+`workspace.files` or of a cluster's `files:`), a network's (above), and the
+project's: `project: 1` is
+`project is a number (1); a project's name must be a string: put it in quotes`.
 
 ### `<conf.yml> names no project: add a line 'project: <name>'`
 
