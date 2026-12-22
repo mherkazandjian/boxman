@@ -407,13 +407,16 @@ one on an argv, where `ps` and `/proc` show it.
   `validate_network_config()` asks it through the session
   (`validate_networks()`, behind `networks`). A check that needs the host
   (a bridge another network holds) stays in `define_network()`.
-- A `shared_networks:` entry's value checks live in
+- A `shared_networks:` entry's key and value checks live in
   `netlab/shared_bridges.py`: `validate()` is what `ensure()` refuses from
   the config alone, and `ensure()` reads every entry before it touches a
-  bridge. `validate_network_config()` runs it first, for any project,
-  through `validate_shared_networks()` (`manager_parts/netlab.py`), which
-  also refuses the block under the docker runtime. What the host answers
-  (the bridge made, an `mtu` the kernel refuses) stays in `ensure()`.
+  bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
+  compose generator reads for a box's macvlan: a reader that starts to read
+  another key adds it there. `validate_network_config()` runs it first, for
+  any project, through `validate_shared_networks()`
+  (`manager_parts/netlab.py`), which also refuses the block under the docker
+  runtime. What the host answers (the bridge made, an `mtu` over the
+  kernel's most) stays in `ensure()`.
 - A network's name, a key of any cluster's `networks:` or of
   `shared_networks:`, is a string: `_check_network_keys()`
   (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean

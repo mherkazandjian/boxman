@@ -169,9 +169,11 @@ workspace:
 shared_networks:
   <name>:
     bridge: <linux-bridge-name>
-    mtu: 9500                 # optional; containerlab veths default 9500, bridges 1500
+    mtu: 9500                 # optional, 68 or more; containerlab veths default 9500, bridges 1500
     stp: false                # optional — declared vs omitted matters, see networking
     disable_netfilter: true   # discouraged host-global switch; the default is a scoped rule
+    subnet: 10.10.0.0/24      # for a docker-compose box on it (macvlan), with gateway,
+                              # ip_range, compose_extra; any other key is refused
 
 # ISO registry — downloadable install/live ISOs referenced by ISO-boot VMs
 isos:
@@ -717,16 +719,18 @@ under `--runtime docker` a `shared_networks:` block is a config error, because
 the bridge would be made on the host while the VMs live in the container's
 network namespace.
 
-That refusal and an entry's own values are checked before anything is made,
-by `provision` (so a first `up`), `up` and `update`: no `bridge:`, a bridge
-name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a number
-or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no positive
-integer, an `stp` or `disable_netfilter` neither on nor off. One line naming
-the entry, exit 2, nothing run
-(`shared_networks['lab1']: 'mtu' must be a positive integer, got -1`); on a
-first `up` no cache entry and no template, so the `up` after the fix needs
-no `--force`. What only the host answers (making the bridge, an `mtu` the
-kernel will not take) is found when the bridge is made.
+That refusal and an entry's own keys and values are checked before anything
+is made, by `provision` (so a first `up`), `up` and `update`: a key the entry
+does not take (`stpp:`, `brdige:`; it takes the eight above), no `bridge:`, a
+bridge name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a
+number or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no
+integer of at least 68 (the least a Linux bridge takes), an `stp` or
+`disable_netfilter` neither on nor off. One line naming the entry, exit 2,
+nothing run
+(`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
+on a first `up` no cache entry and no template, so the `up` after the fix
+needs no `--force`. What only the host answers (making the bridge, an `mtu`
+over the kernel's most, 65535) is found when the bridge is made.
 
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the
@@ -870,7 +874,7 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   off, a `mode:` boxman has not, what `mode: bridge` rejects, a `dhcp.hosts`
   reservation outside the network, a block that is no mapping), and two
   networks of the project with one `bridge.name`, or one address; so is a
-  `shared_networks:` entry's value (see *`shared_networks:`*). Two
+  `shared_networks:` entry's key or value (see *`shared_networks:`*). Two
   `mode: bridge` networks may name one host bridge. What only the host can
   answer is found when the network is defined: a bridge another network of
   the host's, or of another project, holds.
