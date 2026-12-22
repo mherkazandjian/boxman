@@ -717,6 +717,17 @@ under `--runtime docker` a `shared_networks:` block is a config error, because
 the bridge would be made on the host while the VMs live in the container's
 network namespace.
 
+That refusal and an entry's own values are checked before anything is made,
+by `provision` (so a first `up`), `up` and `update`: no `bridge:`, a bridge
+name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a number
+or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no positive
+integer, an `stp` or `disable_netfilter` neither on nor off. One line naming
+the entry, exit 2, nothing run
+(`shared_networks['lab1']: 'mtu' must be a positive integer, got -1`); on a
+first `up` no cache entry and no template, so the `up` after the fix needs
+no `--force`. What only the host answers (making the bridge, an `mtu` the
+kernel will not take) is found when the bridge is made.
+
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the
 settings it declares onto whatever bridge the name resolves to →
@@ -858,7 +869,8 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   Refused so: a value the network does not take (`bridge.stp` neither on nor
   off, a `mode:` boxman has not, what `mode: bridge` rejects, a `dhcp.hosts`
   reservation outside the network, a block that is no mapping), and two
-  networks of the project with one `bridge.name`, or one address. Two
+  networks of the project with one `bridge.name`, or one address; so is a
+  `shared_networks:` entry's value (see *`shared_networks:`*). Two
   `mode: bridge` networks may name one host bridge. What only the host can
   answer is found when the network is defined: a bridge another network of
   the host's, or of another project, holds.
