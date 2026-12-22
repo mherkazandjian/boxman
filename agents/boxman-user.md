@@ -1110,7 +1110,9 @@ clusters:
   `update` check those shapes before doing anything (no forced deprovision,
   template build or network change).
 - **Local runtime only** — under `--runtime docker`, a VM whose `cdroms:`
-  names an `isos:` entry is rejected, by `provision` before anything is built
+  names an `isos:` entry is rejected, by `provision` and `update` (a dry run
+  too, and a VM already there) before anything runs, and by a first `up`
+  before anything is built
   (*ISO boot ('isos:') is not yet supported under the '<runtime>' runtime*;
   exit 2), because the host image cache is not visible
   to the in-container `virt-install`. ⚠ The guard fires only for referenced
