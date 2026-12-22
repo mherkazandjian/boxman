@@ -480,10 +480,15 @@ VERBS: dict[str, Verb] = {
     'finish_install': Verb(Needs.SESSIONS, capability='install-media',
                            precheck=BoxmanManager.finish_install_targets),
     'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
-    'netlab_deploy': Verb(Needs.SESSIONS),
-    'netlab_destroy': Verb(Needs.SESSIONS),
-    'netlab_inspect': Verb(Needs.SESSIONS),
-    'netlab_ssh': Verb(Needs.SESSIONS),
+    # the lab the project has, checked before the start
+    'netlab_deploy': Verb(Needs.SESSIONS,
+                          precheck=BoxmanManager.netlab_deploy_checks),
+    'netlab_destroy': Verb(Needs.SESSIONS,
+                           precheck=BoxmanManager.netlab_checks),
+    'netlab_inspect': Verb(Needs.SESSIONS,
+                           precheck=BoxmanManager.netlab_checks),
+    'netlab_ssh': Verb(Needs.SESSIONS,
+                       precheck=BoxmanManager.netlab_ssh_command),
 }
 
 #: Names of the :class:`BoxmanManager` methods the CLI may dispatch to: the

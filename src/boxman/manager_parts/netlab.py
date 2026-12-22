@@ -228,6 +228,35 @@ class NetlabMixin:
 
     def netlab_ssh(self, cli_args):
         """``boxman netlab ssh <node>`` — print ssh command for a lab node."""
+        print(self.netlab_ssh_command(cli_args))
+
+    def netlab_checks(self, cli_args=None) -> None:
+        """
+        What ``netlab destroy`` and ``netlab inspect`` refuse from the
+        config alone (:meth:`_lab`): no lab to act on, or one with no name.
+        The CLI makes the check before it starts the runtime
+        (``Verb.precheck``); the verb makes it again.
+        """
+        self._lab()
+
+    def netlab_deploy_checks(self, cli_args=None) -> None:
+        """
+        What ``netlab deploy`` refuses from the config alone: as
+        :meth:`netlab_checks`, and a ``startup-config`` template that is not
+        there (:meth:`_lab` with its templates).
+        """
+        self._lab(templates=True)
+
+    def netlab_ssh_command(self, cli_args) -> str:
+        """
+        The command ``netlab ssh`` prints: the config and the arguments
+        alone decide it, so the CLI asks for it before it starts the runtime
+        (``Verb.precheck``).
+
+        Raises:
+            ConfigError: no lab to act on (:meth:`_lab`), or no node of it
+                named.
+        """
         lab = self._lab()
         # the node is looked up in the topology
         self._lab_nodes(lab.lab_config)
@@ -236,8 +265,7 @@ class NetlabMixin:
             raise ConfigError("missing required argument: node name")
         user = getattr(cli_args, "user", None)
         try:
-            command = lab.ssh_command(node_name, user=user)
+            return lab.ssh_command(node_name, user=user)
         except KeyError as exc:
             # the lab's own message: the node is not one of its nodes
             raise ConfigError(exc.args[0]) from exc
-        print(command)

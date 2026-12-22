@@ -66,6 +66,14 @@ tasks:
   hello:
     description: say hello
     command: echo hello
+# a lab for the netlab verbs' own checks; netlab ssh is given "value" for the
+# node it requires
+containerlab:
+  lab_name: lab1
+  topology:
+    nodes:
+      value:
+        kind: linux
 clusters:
   c1:
     workdir: {ws}/c1

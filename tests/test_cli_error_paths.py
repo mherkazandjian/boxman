@@ -96,6 +96,9 @@ and exit 1, and it does not log an error and exit 0.
   the project was registered and its files written, on a mixed project once
   its VMs were made, on a project that is there once the files and bridges
   were. It is checked with ``provision``'s and ``up``'s other checks.
+* The ``netlab`` verbs refused a project with no lab, a lab with no name, a
+  ``startup-config`` template that is not there and a node the lab has not
+  once the docker runtime had been started. They refuse them before.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1568,6 +1571,41 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
             "c1.vms.vm_01 has no hostname:, and its key 'vm_01' has the label "
             "'vm_01'; labels use letters, digits and inner hyphens only, so the "
             "guest keeps its template's name; declare hostname: to name it"]
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("lab, argv, said", [
+        *(("", ["netlab", *verb], NO_LAB)
+          for verb in (["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"])),
+        *((NAMELESS, ["netlab", *verb], "containerlab.lab_name is required")
+          for verb in (["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"])),
+        (TEMPLATED, ["netlab", "deploy"],
+         "containerlab.topology.nodes.sw1.startup-config: template not "
+         "found: {box}/configs/sw1.cfg.j2"),
+        (LAB.format(enabled="true"), ["netlab", "ssh", "nope"],
+         "node 'nope' not declared in lab 'lab1'"),
+    ], ids=[*(f"no-lab-{verb}" for verb in ("deploy", "destroy", "inspect", "ssh")),
+            *(f"no-lab-name-{verb}"
+              for verb in ("deploy", "destroy", "inspect", "ssh")),
+            "a-template-that-is-not-there-deploy", "a-node-it-has-not-ssh"])
+    def test_a_lab_the_netlab_verbs_cannot_act_on_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, lab,
+            argv, said):
+        """The verb refused it from the config and its arguments: under the
+        docker runtime once the container had been started, and the workdirs
+        made for it."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=ws, adapters=ADAPTER) + lab)
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(box=tmp_path)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
 
     @pytest.mark.parametrize("verb", ["up", "provision"])
     @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))
