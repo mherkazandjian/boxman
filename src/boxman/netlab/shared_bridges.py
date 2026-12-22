@@ -44,6 +44,12 @@ BRIDGE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
 ENTRY_KEYS = ("bridge", "mtu", "stp", "disable_netfilter",
               "subnet", "gateway", "ip_range", "compose_extra")
 
+#: The least ``mtu`` a Linux bridge takes: ``ETH_MIN_MTU`` of
+#: ``linux/if_ether.h`` (68, RFC 791's least IPv4 MTU), the ``min_mtu`` of
+#: an Ethernet device, a bridge among them (``ip -d link``: ``minmtu 68``).
+#: Its most (``maxmtu 65535``) is left to the kernel to refuse.
+BRIDGE_MIN_MTU = 68
+
 
 def _validate_bridge_name(name: Any, entry_name: str) -> None:
     """Raise :class:`ConfigError` unless *name* is a usable bridge name.
@@ -244,6 +250,12 @@ def _settings(entry_name: str,
             f"shared_networks[{entry_name!r}]: 'mtu' must be a positive "
             f"integer, got {mtu!r}"
         )
+    # The kernel refused 1-67 only once the bridge was made: on a first up,
+    # after the project was registered and its templates built.
+    if mtu is not None and mtu < BRIDGE_MIN_MTU:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: 'mtu' must be at least "
+            f"{BRIDGE_MIN_MTU}, the least a Linux bridge takes, got {mtu}")
 
     # Normalised before anything is touched, so a typo cannot leave a
     # freshly created, half-configured bridge behind.
@@ -312,7 +324,8 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     - ``bridge`` (str, required): the Linux bridge name on the host. Must
       match ``^[a-zA-Z0-9_.-]{1,15}$`` (kernel IFNAMSIZ limit);
       :class:`ConfigError` is raised otherwise.
-    - ``mtu`` (int, optional): MTU applied to the bridge at ensure time
+    - ``mtu`` (int, at least :data:`BRIDGE_MIN_MTU`, optional): MTU applied
+      to the bridge at ensure time
       (``ip link set dev <br> mtu <n>``). Bridges default to 1500 while
       containerlab veth links default to 9500, so set this (e.g. 9500) on
       bridges that carry jumbo lab traffic to avoid a silent blackhole.

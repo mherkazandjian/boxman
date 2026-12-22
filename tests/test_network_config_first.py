@@ -27,11 +27,13 @@ A ``shared_networks:`` entry's values (``bridge``, ``mtu``, ``stp``,
 where the bridges are made: on a first ``up`` once the project was registered
 and its template built. They are now refused with the networks', in the same
 words, before anything is made. So is a key of an entry that no reader reads
-(``stpp:``), which was ignored.
+(``stpp:``), which was ignored, and an ``mtu`` under 68, which the kernel
+refused for a bridge once it was made.
 
-The host is the fake of ``test_workspace_user_files``. The template is one it
-does not have, so a first ``up`` builds it: the build is recorded here, and
-the template is the host's from then on.
+The host is the fake of ``test_workspace_user_files``, and it sets a bridge's
+``mtu`` as the kernel does. The template is one it does not have, so a first
+``up`` builds it: the build is recorded here, and the template is the host's
+from then on.
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ from boxman.netlab import shared_bridges
 from boxman.providers.libvirt.net import Network
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _run_cli
+from fakes.shell import Answer
 from test_workspace_user_files import CONF_VARS, DOMAIN, PROJECT, Host
 
 pytestmark = pytest.mark.unit
@@ -143,6 +146,18 @@ BAD = {
 }
 
 
+def bridge_mtu(call) -> Answer | None:
+    """``ip link set dev <br> mtu <n>`` as the kernel answers it for a bridge
+    (``ip -d link``: minmtu 68, maxmtu 65535)."""
+    mtu = int(call.argv[call.argv.index("mtu") + 1])
+    if mtu < 68:
+        return Answer(stderr="Error: mtu less than device minimum.\n", code=2)
+    if mtu > 65535:
+        return Answer(stderr="Error: mtu greater than device maximum.\n",
+                      code=2)
+    return None
+
+
 class Lab:
     """The project, the fake host, and boxman run on them through
     ``main()``; the templates it built, and the projects it registered."""
@@ -153,6 +168,7 @@ class Lab:
         self.conf = tmp_path / "conf.yml"
         self.host = Host(tmp_path / "host.json", self.ws / "id_ed25519_boxman")
         fake_shell.on(when=lambda call: True, does=self.host.answer)
+        fake_shell.on("ip", "link", "set", "mtu", does=bridge_mtu)
         (tmp_path / "boxman.yml").write_text("runtime: local\n")
         #: the templates each build was asked for
         self.built: list[list[str]] = []
@@ -395,6 +411,10 @@ SHARED_BAD = {
     "a-misspelt-bridge": (
         "  lab1:\n    brdige: br-lab\n",
         f"shared_networks['lab1']: unknown key 'brdige' {TAKES}"),
+    "an-mtu-a-bridge-does-not-take": (
+        "  lab1:\n    bridge: br-lab\n    mtu: 67\n",
+        "shared_networks['lab1']: 'mtu' must be at least 68, the least a "
+        "Linux bridge takes, got 67"),
 }
 #: the shared network as the fix leaves it
 SHARED_GOOD = "  lab1:\n    bridge: br-lab\n"
@@ -566,8 +586,11 @@ class TestWhatTheSharedCheckLetsThrough:
                  "disable_netfilter": False, "subnet": "10.9.0.0/24",
                  "gateway": "10.9.0.1", "ip_range": "10.9.0.128/25",
                  "compose_extra": {"labels": {"lab": "one"}}}},
+        # what the kernel takes for a bridge: minmtu 68, maxmtu 65535
+        {"lab": {"bridge": "br-lab", "mtu": 68},
+         "lab2": {"bridge": "br-lab2", "mtu": 65535}},
     ], ids=["none", "empty", "empty-list", "a-bridge", "every-key",
-            "the-eight-keys"])
+            "the-eight-keys", "the-least-and-the-most-mtu"])
     def test_the_forms_ensure_takes(self, fake_shell, shared):
         shared_bridges.validate(shared)
 
