@@ -82,6 +82,13 @@ and exit 1, and it does not log an error and exit 0.
   ``snapshot delete`` with no ``--name``, ``control finish-install`` with no
   install to finish, ``snapshot take`` into a directory the container does
   not see. They come before either (``Verb.precheck``).
+* ``provision``, ``up`` and ``update`` check the config before they make
+  anything (a cluster's workdir, an adapter's network, clone identity, the
+  guest OS, a snapshot directory, a ``files:`` key, the lab's name): under
+  the docker runtime that was once the container had been started and the
+  workdirs made for it. Each is checked before, once, so what one of them
+  warns of is said once. Whether a file ``provision`` writes can be written
+  is still asked after the start, which makes the workdirs, or repairs them.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -104,6 +111,7 @@ from boxman.exceptions import (
     CapabilityError,
     ConfigError,
     ImageImportError,
+    ProvisionError,
     SnapshotError,
 )
 from boxman.manager import BoxmanManager
@@ -1129,6 +1137,85 @@ def _no_such(argv, flag: str) -> str:
     return "--vms: this project has no VM named 'nope'"
 
 
+def _vm01(extra: str) -> str:
+    """vm01's lines of :data:`PROJECT`, *extra* after its hostname."""
+    return "        hostname: vm01\n" + extra
+
+
+#: name -> what it changes in PROJECT (each old text, its new text), the
+#: line provision, up or update says of it, and the verbs that say it
+CONFIG_CHECKS = {
+    "a-cluster-with-no-workdir": (
+        [("workspace:\n  path: {ws}\n", ""), ("    workdir: {ws}/c1\n", "")],
+        "clusters.c1 has no workdir: set its workdir, or workspace.path for "
+        "one under it", ("provision", "up", "update")),
+    "an-adapter-with-no-network": (
+        [("            network_source: mgmt\n", "")],
+        "invalid network adapter configuration: "
+        "c1.vms.vm01.network_adapters[0] ('adapter_1') has no "
+        "network_source, the network it attaches to",
+        ("provision", "update")),
+    "a-clone-identity-policy-there-is-not": (
+        [("        hostname: vm01\n", _vm01("        clone_hostname: bogus\n"))],
+        "invalid clone identity configuration: c1.vms.vm01.clone_hostname "
+        "must be one of auto, off, required, got 'bogus'",
+        ("provision", "update")),
+    "an-os-there-is-not": (
+        [("        hostname: vm01\n", _vm01("        os: plan9\n"))],
+        "invalid guest os configuration: c1.vms.vm01.os must be one of "
+        "linux, windows, got 'plan9'", ("provision", "update")),
+    "a-files-key-out-of-its-root": (
+        [("  path: {ws}\n", "  path: {ws}\n  files:\n    ../escape.txt: x\n")],
+        "workspace.files: '../escape.txt' is not a path under workspace.path "
+        "({ws}): a files: key is relative to it, with no ~, $ or .. out of "
+        "it", ("provision", "up", "update")),
+    "a-lab-with-no-name": (
+        [("clusters:\n", "containerlab:\n  enabled: true\nclusters:\n")],
+        "containerlab.lab_name is required", ("provision", "up")),
+}
+#: the same, refused for the docker runtime only
+DOCKER_CONFIG_CHECKS = {
+    "a-memory-snapshot-dir-the-container-does-not-see": (
+        [("    workdir: {ws}/c1\n",
+          "    workdir: {ws}/c1\n    memory_snapshot_dir: /snapshots/mem\n")],
+        "clusters.c1.memory_snapshot_dir is not supported under the 'docker' "
+        "runtime, whose libvirt container does not see that directory; use "
+        "the local runtime, or leave it unset so the memory images go to "
+        "the cluster workdir", ("provision", "up", "update")),
+    "an-iso-boot": (
+        [("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
+          "x.iso\nclusters:\n"),
+         ("        hostname: vm01\n", _vm01(
+             "        boot_order: [cdrom, hd]\n        cdroms: [inst]\n"))],
+        "ISO boot ('isos:') is not yet supported under the 'docker' runtime; "
+        "use the local runtime (the downloaded ISO is not visible inside the "
+        "libvirt container).", ("provision",)),
+    "an-unattended-install": (
+        [("        hostname: vm01\n", _vm01(
+            "        os: windows\n        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/win.iso\n"
+            "        unattend: true\n"))],
+        "invalid guest os configuration: c1.vms.vm01: an unattended install "
+        "needs the local runtime (the answer ISO is built on this host)",
+        ("provision", "update")),
+}
+
+
+def _config_check_cases(checks: dict, runtimes) -> list:
+    return [pytest.param(runtime, verb, name, id=f"{verb}-{name}-{runtime}")
+            for runtime in runtimes for name, (_c, _s, verbs) in checks.items()
+            for verb in verbs]
+
+
+def _with(changes, ws: Path) -> str:
+    """:data:`PROJECT` with *changes* made, under the workspace *ws*."""
+    text = PROJECT.replace("{adapters}", ADAPTER)
+    for old, new in changes:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text.replace("{ws}", str(ws))
+
+
 def _typed(argv) -> str:
     """The words a sub-command was typed in: ``snapshot collapse``."""
     return " ".join(word for word in argv
@@ -1354,6 +1441,70 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not ws.exists()
         assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize(
+        "runtime, verb, check",
+        _config_check_cases(CONFIG_CHECKS, ("docker", "local"))
+        + _config_check_cases(DOCKER_CONFIG_CHECKS, ("docker",)))
+    def test_a_check_of_provision_up_or_update_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, verb,
+            check):
+        """provision, up and update check the config before they make
+        anything: under the docker runtime that was once the container had
+        been started and the workdirs made for it. Under the local runtime
+        each is refused as before, with no command run."""
+        changes, said, _verbs = {**CONFIG_CHECKS, **DOCKER_CONFIG_CHECKS}[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  verb, *(["-y"] if verb == "update" else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(ws=ws)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    def test_a_file_provision_cannot_write_is_found_once_the_workdirs_are_made(
+            self, tmp_path, fake_shell, captured_logs, starts):
+        """Whether a file can be written where it goes is the host's to say,
+        and under the docker runtime the start makes the workdirs, or
+        repairs one a container left root's: provision asks once it has."""
+        fake_shell.on(when=lambda call: True)
+        ws = tmp_path / "ws"
+        (ws / "adir").mkdir(parents=True)
+        # this runtime's: no question about the workdir
+        (ws / ".boxman-runtime").write_text("docker-compose\n")
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(
+            [("  path: {ws}\n", "  path: {ws}\n  files:\n    adir: x\n")], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "provision"])
+
+        assert (code, type(error)) == (2, ProvisionError)
+        assert _errors(captured_logs) == [
+            f"workspace.files: cannot write {ws}/adir: Is a directory"]
+        assert starts == ["boxman-libvirt-pairs"]
+
+    def test_a_check_made_before_the_start_is_not_made_again(
+            self, project, fake_shell, captured_logs):
+        """provision's checks are made once: what one of them warns of is
+        said once, not again when provision itself comes to them."""
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            "      vm01:\n        hostname: vm01\n", "      vm_01:\n"))
+
+        _run_cli(["--conf", str(conf), "provision"])
+
+        assert [record.getMessage() for record in captured_logs.records
+                if "has no hostname:" in record.getMessage()] == [
+            "c1.vms.vm_01 has no hostname:, and its key 'vm_01' has the label "
+            "'vm_01'; labels use letters, digits and inner hyphens only, so the "
+            "guest keeps its template's name; declare hostname: to name it"]
 
     @pytest.mark.parametrize("conf_text, app_text, argv, said", [
         (PROJECT.replace("project: pairs\n", ""), "runtime: local\n", ["up"],

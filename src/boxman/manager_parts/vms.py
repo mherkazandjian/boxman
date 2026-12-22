@@ -2055,6 +2055,28 @@ class VMsMixin:
             result_queue, dry_run=dry_run, allow_restart=allow_restart,
             force_restart=force_restart, install_done=install_done)
 
+    def update_checks(self, cli_args=None) -> None:
+        """
+        What ``update`` refuses from the config alone, before anything is
+        reconciled: it can create direct-boot VMs, and its network
+        reconciliation runs before the old validation point, so a bad mac
+        was reported only after the networks had changed (#171 A3). The
+        CLI makes them before it starts the runtime (``Verb.precheck``);
+        ``update`` makes them when the CLI has not, once on a manager
+        (:meth:`_first_checks`). The answer media of the VMs it adds are
+        not among them: which VMs those are, the host says.
+        """
+        if not self._first_checks('update'):
+            return
+        self.validate_cluster_workdirs()
+        # update writes no files:, but it makes the VMs a refused key's
+        # provision and up would not have
+        self.validate_files_keys()
+        self.validate_direct_boot_config()
+        self.validate_clone_identity_config()
+        self.validate_snapshot_dirs()
+        self.validate_guest_os_config()
+
     def update(self, cli_args):
         """Apply config changes, then report every clone that degraded.
 
@@ -2084,18 +2106,7 @@ class VMsMixin:
         """
         config = self.config
 
-        # Before anything is reconciled: `update` can create direct-boot VMs,
-        # and its network reconciliation runs before the old validation point,
-        # so a bad mac was reported only after the networks had changed
-        # (#171 A3).
-        self.validate_cluster_workdirs()
-        # update writes no files:, but it makes the VMs a refused key's
-        # provision and up would not have
-        self.validate_files_keys()
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_snapshot_dirs()
-        self.validate_guest_os_config()
+        self.update_checks(cli_args)
         # A new VM installed unattended needs its password, its computer
         # name and its answer file now. Checked where it is built, that came
         # after the network reconcile, the template builds and the download

@@ -441,9 +441,11 @@ VERBS: dict[str, Verb] = {
                     skip=frozenset({'reconcile', 'ensure_ready'})),
     'import_image': Verb(Needs.SESSIONS, project='none',
                          providers=_provider_of_the_image),
-    'provision': Verb(Needs.SESSIONS),
-    'up': Verb(Needs.SESSIONS),
-    'update': Verb(Needs.SESSIONS, capability='update'),
+    # their checks of the config alone, made before the start
+    'provision': Verb(Needs.SESSIONS, precheck=BoxmanManager.provision_checks),
+    'up': Verb(Needs.SESSIONS, precheck=BoxmanManager.up_checks),
+    'update': Verb(Needs.SESSIONS, capability='update',
+                   precheck=BoxmanManager.update_checks),
     'down': Verb(Needs.SESSIONS),
     'deprovision': Verb(Needs.SESSIONS),
     # the VMs --cluster and --vms select, checked before the start

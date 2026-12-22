@@ -81,7 +81,7 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
       # an install to declare done, for finish-install's own check
       vm02:
         boot_order: [cdrom, hd]
@@ -1348,7 +1348,8 @@ class TestWhichProvidersAreGivenASession:
             "create runtime local", "reconcile workdirs",
             "bind project (allow_recreate=False)",
             *guards_of("libvirt", "virtualbox"),
-            *sessions_of("libvirt", "virtualbox"), "ensure_ready", "handler"]
+            *sessions_of("libvirt", "virtualbox"), "precheck", "ensure_ready",
+            "handler"]
         assert list(run.at_handler.sessions) == ["libvirt", "virtualbox"]
 
     def test_and_the_provider_of_a_cluster_that_names_its_own(self, tmp_path):
