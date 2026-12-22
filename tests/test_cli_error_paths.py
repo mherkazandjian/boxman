@@ -76,6 +76,12 @@ and exit 1, and it does not log an error and exit 0.
   written. With no ``boxman.yml`` at its default place, the default was
   written there as the app config was read, before a provider, a session
   or a capability was refused: it is written once they have been.
+* A sub-command's own refusals of its arguments came, under the docker
+  runtime, once the container had been started and the workdirs made for
+  it: ``--vms`` or ``--cluster`` naming what the project has not,
+  ``snapshot delete`` with no ``--name``, ``control finish-install`` with no
+  install to finish, ``snapshot take`` into a directory the container does
+  not see. They come before either (``Verb.precheck``).
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -94,7 +100,12 @@ from unittest.mock import patch
 
 import pytest
 
-from boxman.exceptions import CapabilityError, ConfigError, ImageImportError
+from boxman.exceptions import (
+    CapabilityError,
+    ConfigError,
+    ImageImportError,
+    SnapshotError,
+)
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -1086,6 +1097,38 @@ def _sub_commands_needing_a_capability() -> list[tuple[tuple[str, ...], str]]:
             if VERBS[case.handler].capability is not None]
 
 
+def _sub_commands_that_take(flag: str) -> list[tuple[str, ...]]:
+    """Each sub-command given sessions whose parser takes *flag*, as typed
+    with the arguments it requires."""
+    from boxman.scripts import cli_parser
+
+    argv, sys.argv = sys.argv, ["boxman"]
+    try:
+        parser = cli_parser.parse_args()
+    finally:
+        sys.argv = argv
+    return [typed for typed in SUB_COMMANDS_GIVEN_SESSIONS
+            if typed[0] != "import-image"
+            and not parser.parse_known_args([*typed, flag, "nope"])[1]]
+
+
+#: each sub-command given sessions that selects VMs, and the flag it selects
+#: them by
+NAMING = [(typed, flag) for flag in ("--vms", "--cluster")
+          for typed in _sub_commands_that_take(flag)]
+
+
+def _no_such(argv, flag: str) -> str:
+    """What *argv* says of ``<flag> nope``."""
+    if flag == "--cluster":
+        return "cluster 'nope' not found in config (available: c1)"
+    if argv[:2] == ("control", "finish-install"):
+        # in its own words (TestVmsNamingNoVm)
+        return ("control finish-install: there is no VM 'nope' -- nothing "
+                "was ejected")
+    return "--vms: this project has no VM named 'nope'"
+
+
 def _typed(argv) -> str:
     """The words a sub-command was typed in: ``snapshot collapse``."""
     return " ".join(word for word in argv
@@ -1248,6 +1291,69 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert fake_shell.calls == []
         assert starts == []
         assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("argv, flag", NAMING,
+                             ids=[f"{_typed(argv)} {flag}" for argv, flag in NAMING])
+    def test_a_vm_or_cluster_the_project_has_not_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv,
+            flag):
+        """The handler refused it: under the docker runtime once the
+        container had been started, and the workdirs made for it. Under the
+        local runtime it is refused as before."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv, flag, "nope"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [_no_such(argv, flag)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime, argv, extra, refused, said", [
+        *((runtime, ["snapshot", "delete"], "", SnapshotError,
+           "snapshot name is required for delete")
+          for runtime in ("docker", "local")),
+        *((runtime, ["control", "finish-install"], "", ConfigError,
+           "control finish-install: no selected VM has install-only media -- "
+           "nothing was ejected")
+          for runtime in ("docker", "local")),
+        # under the local runtime this directory is one it can use
+        ("docker", ["snapshot", "take", "--name", "s1"],
+         "    memory_snapshot_dir: /snapshots/mem\n", ConfigError,
+         "clusters.c1.memory_snapshot_dir is not supported under the 'docker' "
+         "runtime, whose libvirt container does not see that directory; use "
+         "the local runtime, or leave it unset so the memory images go to "
+         "the cluster workdir"),
+    ], ids=["snapshot-delete-with-no-name-docker",
+            "snapshot-delete-with-no-name-local",
+            "finish-install-of-no-install-docker",
+            "finish-install-of-no-install-local",
+            "snapshot-take-into-a-directory-it-cannot-use-docker"])
+    def test_a_handlers_own_refusal_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv,
+            extra, refused, said):
+        """The handler refused these from the config and its arguments, as
+        it does: under the docker runtime once the container had been
+        started, and the workdirs made for it."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=ws, adapters=ADAPTER).replace(
+            f"    workdir: {ws}/c1\n", f"    workdir: {ws}/c1\n{extra}"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, refused)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
 
     @pytest.mark.parametrize("conf_text, app_text, argv, said", [
         (PROJECT.replace("project: pairs\n", ""), "runtime: local\n", ["up"],

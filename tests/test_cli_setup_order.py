@@ -26,6 +26,7 @@ replaced.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import inspect
 import logging
 import os
@@ -81,6 +82,12 @@ clusters:
         hostname: vm01
         network_adapters:
           - network: mgmt
+      # an install to declare done, for finish-install's own check
+      vm02:
+        boot_order: [cdrom, hd]
+        cdroms:
+          - source: /nowhere/install.iso
+            install_only: true
 """
 _BLOCK = "  libvirt:\n    use_sudo: false\n"
 NO_TASKS = LIBVIRT.replace(
@@ -297,6 +304,13 @@ class Run:
         self._patch.setattr(
             owner, name, staticmethod(entered) if static else entered)
 
+    def _recorded(self, label: str, check):
+        """*check*, recording *label* when it is entered."""
+        def entered(*args, **kwargs):
+            self.steps.append(label)
+            return check(*args, **kwargs)
+        return entered
+
     def _spies(self, handler: str) -> None:
         spy, how = self._spy, self._how
         # building the manager
@@ -377,6 +391,13 @@ class Run:
         spy(BoxmanManager, "register_session",
             lambda manager, provider, session: f"register session {provider}")
 
+        # the handler's own checks of the config and the arguments, made
+        # where they are recorded
+        for name, row in app.VERBS.items():
+            if row.precheck is not None:
+                self._patch.setitem(app.VERBS, name, dataclasses.replace(
+                    row, precheck=self._recorded("precheck", row.precheck)))
+
         # the verb
         def verb(manager, *args, **kwargs):
             self.at_handler = types.SimpleNamespace(
@@ -410,8 +431,13 @@ class Case:
     argv: tuple[str, ...]
 
 
+#: what a handler refuses to go without that the parser does not require
+NEEDS = {"snapshot_delete": ("--name", "value")}
+
+
 def _every_sub_command() -> list[Case]:
-    """Each leaf of the parser, with the arguments it requires."""
+    """Each leaf of the parser, with the arguments it requires, and those
+    its handler does (:data:`NEEDS`)."""
     argv, sys.argv = sys.argv, ["boxman"]
     try:
         parser = cli_parser.parse_args()
@@ -433,8 +459,9 @@ def _every_sub_command() -> list[Case]:
                              if action.dest == "manifest_uri" else "value")
                     required += ([action.option_strings[0], value]
                                  if action.option_strings else [value])
-            cases.append(Case(" ".join(path), sub._defaults["handler"],
-                              (*path, *required)))
+            handler = sub._defaults["handler"]
+            cases.append(Case(" ".join(path), handler,
+                              (*path, *required, *NEEDS.get(handler, ()))))
             return
         seen = set()
         for action in groups:
@@ -529,10 +556,12 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     """
     shape = SHAPE[case.handler]
     docker = runtime != "local"
+    # the handler's own checks, once every other check is made
+    pre = ["precheck"] if app.VERBS[case.handler].precheck is not None else []
     if shape == "nothing":
         return [*NO_PROJECT, "handler"]
     if shape == "project":
-        return [*PROJECT, "handler"]
+        return [*PROJECT, *pre, "handler"]
     app_config = ["read app config", "load_app_config", f"runtime = {runtime}"]
     # written once the steps that refuse what the config decides are passed
     made = ["app config created"] if created else []
@@ -559,7 +588,8 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
                 *made, *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *guards, *sessions, *made, *mounts, "ensure_ready", "handler"]
+                *guards, *sessions, *pre, *made, *mounts, "ensure_ready",
+                "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
@@ -672,7 +702,7 @@ def an_invalid_conf(case, run):
 
 def a_conf_without_tasks(case, run):
     if case.handler == "run_task":
-        return Outcome(PROJECT, 2, [NO_TASKS_SECTION])
+        return Outcome([*PROJECT, "precheck"], 2, [NO_TASKS_SECTION])
     return _ok(case, run)
 
 
@@ -1150,7 +1180,7 @@ class TestRunWithoutTasks:
         case = Case("run", "run_task", ("run", *more))
         run = Run(tmp_path, list(case.argv), case.handler, conf=NO_TASKS)
         assert (run.ending, run.errors) == ("exit 0", [])
-        assert run.steps == [*PROJECT, "handler"]
+        assert run.steps == [*PROJECT, "precheck", "handler"]
 
     def test_is_refused_after_the_project_name_check(self, tmp_path):
         """An empty mapping has no tasks either; it is the project's name

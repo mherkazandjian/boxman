@@ -645,6 +645,42 @@ class SnapshotsMixin:
                 targets.append((full_vm_name, cluster_name, vm_name, workdir))
         return targets
 
+    def vm_selection_checks(self, cli_args) -> None:
+        """
+        What a verb that acts on the VMs ``--cluster`` / ``--vms`` select
+        refuses from its arguments alone (:meth:`_select_vm_targets`): a
+        cluster or a VM the project does not have. The CLI makes the check
+        before it starts the runtime (``Verb.precheck``); the verb selects
+        again, with the same answer.
+        """
+        self._select_vm_targets(cli_args)
+
+    def snapshot_take_checks(self, cli_args) -> None:
+        """
+        ``snapshot take``'s refusals of the config and its arguments alone,
+        made by the CLI before it starts the runtime: a snapshot directory
+        it cannot use (:meth:`validate_snapshot_dirs`), and the VMs it
+        selects (:meth:`vm_selection_checks`). The take makes them again,
+        first.
+        """
+        self.validate_snapshot_dirs()
+        self.vm_selection_checks(cli_args)
+
+    def snapshot_delete_checks(self, cli_args) -> None:
+        """
+        ``snapshot delete``'s refusals of its arguments alone, made by the
+        CLI before it starts the runtime, and by the delete before it
+        deletes anything: no ``--name``, and the VMs it selects
+        (:meth:`vm_selection_checks`).
+
+        Raises:
+            SnapshotError: no snapshot is named.
+            ConfigError: a cluster or VM the project does not have.
+        """
+        if not cli_args.snapshot_name:
+            raise SnapshotError("snapshot name is required for delete")
+        self.vm_selection_checks(cli_args)
+
     def snapshot_take(self, cli_args):
         """
         Take a snapshot of the selected VMs (parallel), then verify each one.
@@ -1074,8 +1110,7 @@ class SnapshotsMixin:
         # Ensure provider configs reflect runtime settings
         self._update_sessions_with_runtime()
 
-        if not cli_args.snapshot_name:
-            raise SnapshotError("snapshot name is required for delete")
+        self.snapshot_delete_checks(cli_args)
 
         # docker-compose clusters (cluster-scoped, D3), failures isolated so
         # one cluster can't strand the others or the VMs.

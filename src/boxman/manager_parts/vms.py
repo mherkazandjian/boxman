@@ -728,6 +728,23 @@ class VMsMixin:
         """
         self._update_sessions_with_runtime()
         dry_run = getattr(cli_args, 'dry_run', False)
+        chosen = self.finish_install_targets(cli_args)
+
+        # logged where they happen; raised here, together
+        failed = self.eject_install_media(chosen, dry_run=dry_run,
+                                          declared_done=True)
+        self._raise_for_control_failures(failed, 'finish-install')
+
+    def finish_install_targets(self, cli_args) -> list[str]:
+        """
+        The VMs ``control finish-install`` declares done: the selected ones
+        with install-only media. The CLI asks before it starts the runtime
+        (``Verb.precheck``): the config and the arguments alone decide.
+
+        Raises:
+            ConfigError: a named VM is unknown or has no install-only media,
+                or no selected VM has any (see :meth:`finish_install`).
+        """
         # a name no VM has is refused below, with the others
         targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 
@@ -759,11 +776,7 @@ class VMsMixin:
             raise ConfigError(
                 "control finish-install: " + "; ".join(problems)
                 + " -- nothing was ejected")
-
-        # logged where they happen; raised here, together
-        failed = self.eject_install_media(chosen, dry_run=dry_run,
-                                          declared_done=True)
-        self._raise_for_control_failures(failed, 'finish-install')
+        return chosen
 
     def _forget_answer_iso(self, cluster: dict[str, Any],
                            vm_info: dict[str, Any], full_vm_name: str,

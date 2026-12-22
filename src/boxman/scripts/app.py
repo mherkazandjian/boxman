@@ -376,8 +376,13 @@ class Verb:
         skip: The steps of :attr:`Needs.READY` the handler does without:
             ``'reconcile'``, the question about a workdir another runtime
             used, and ``'ensure_ready'``, starting the runtime.
-        precheck: Called with the manager and the arguments once the
-            project is loaded. Ends the command when the handler cannot run.
+        precheck: The handler's own refusals of the config and the
+            arguments: called with the manager and the arguments once every
+            step before the start has been taken (the sessions built, the
+            capability checked), before the default boxman.yml is written
+            and the runtime started. It makes, writes and runs nothing, so
+            a command it ends has acted on nothing. The handler may make the
+            same checks again; they give the same answer.
         extra: Called with the manager and the app config once the runtime
             is named. Returns keyword arguments for the handler.
         providers: Called with the manager, the arguments and the app config
@@ -396,6 +401,10 @@ class Verb:
     providers: Callable = _providers_of_the_project
     capability: str | None = None
 
+
+#: The precheck of a verb that acts on the VMs ``--cluster`` and ``--vms``
+#: select: a name the project does not have is refused.
+_SELECTED = BoxmanManager.vm_selection_checks
 
 #: What each handler the CLI dispatches to is given, by the name the parser
 #: sets with ``set_defaults(handler='<name>')``: one row per handler. A
@@ -437,24 +446,37 @@ VERBS: dict[str, Verb] = {
     'update': Verb(Needs.SESSIONS, capability='update'),
     'down': Verb(Needs.SESSIONS),
     'deprovision': Verb(Needs.SESSIONS),
-    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots'),
-    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'storage_df': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_trim': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_compact': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_optimize': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_compress_snapshots': Verb(Needs.SESSIONS,
-                                       capability='storage'),
-    'suspend_vm': Verb(Needs.SESSIONS),
-    'resume_vm': Verb(Needs.SESSIONS),
-    'save_vm': Verb(Needs.SESSIONS),
-    'start_vm': Verb(Needs.SESSIONS),
-    'finish_install': Verb(Needs.SESSIONS, capability='install-media'),
+    # the VMs --cluster and --vms select, checked before the start
+    'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots',
+                          precheck=BoxmanManager.snapshot_take_checks),
+    'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots',
+                          precheck=_SELECTED),
+    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                         precheck=_SELECTED),
+    'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots',
+                             precheck=_SELECTED),
+    'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots',
+                            precheck=BoxmanManager.snapshot_delete_checks),
+    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                              precheck=_SELECTED),
+    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                           precheck=_SELECTED),
+    'storage_df': Verb(Needs.SESSIONS, capability='storage',
+                       precheck=_SELECTED),
+    'storage_trim': Verb(Needs.SESSIONS, capability='storage',
+                         precheck=_SELECTED),
+    'storage_compact': Verb(Needs.SESSIONS, capability='storage',
+                            precheck=_SELECTED),
+    'storage_optimize': Verb(Needs.SESSIONS, capability='storage',
+                             precheck=_SELECTED),
+    'storage_compress_snapshots': Verb(Needs.SESSIONS, capability='storage',
+                                       precheck=_SELECTED),
+    'suspend_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    'resume_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    'save_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    'start_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    'finish_install': Verb(Needs.SESSIONS, capability='install-media',
+                           precheck=BoxmanManager.finish_install_targets),
     'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
     'netlab_deploy': Verb(Needs.SESSIONS),
     'netlab_destroy': Verb(Needs.SESSIONS),
@@ -626,8 +648,6 @@ def _run(args, verbosity: int) -> None:
         raise ConfigError(
             f"{os.path.abspath(conf)} names no project: add a line "
             f"'project: <name>'")
-    if verb.precheck is not None:
-        verb.precheck(manager, args)
 
     # APP: the same load/merge/inject path for every verb, so that a viewer
     # honors boxman.yml (uri, sudo lists) and the resolved runtime as the
@@ -670,6 +690,11 @@ def _run(args, verbosity: int) -> None:
     if verb.capability is not None:
         # the providers' specs and the arguments decide: before the start
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
+    if verb.precheck is not None:
+        # the handler's own refusals of the config and the arguments: under
+        # the docker runtime they came once the container was started
+        verb.precheck(manager, args)
 
     # Nothing the config alone refuses is left: the command goes on.
     if make_default:
