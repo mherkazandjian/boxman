@@ -36,6 +36,14 @@ from boxman.utils.shell import run
 #: chars — the kernel's IFNAMSIZ is 16 bytes *including* the trailing NUL.
 BRIDGE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
 
+#: The keys a ``shared_networks:`` entry takes, those its readers read: the
+#: bridge's own (:func:`ensure`), then a docker-compose box's macvlan network
+#: on it (``ComposeGenerator._shared_macvlan_networks()``). Nothing else
+#: reads an entry: containerlab names the bridge in its own topology. A key
+#: a reader starts to read goes here, or :func:`validate` refuses it.
+ENTRY_KEYS = ("bridge", "mtu", "stp", "disable_netfilter",
+              "subnet", "gateway", "ip_range", "compose_extra")
+
 
 def _validate_bridge_name(name: Any, entry_name: str) -> None:
     """Raise :class:`ConfigError` unless *name* is a usable bridge name.
@@ -207,12 +215,22 @@ def _settings(entry_name: str,
               entry: dict[str, Any]) -> tuple[str, int | None, bool | None, bool]:
     """What the entry *entry_name* asks of its bridge, read and checked from
     the config alone: the bridge's name, its ``mtu`` and ``stp`` (None: left
-    as they are), and ``disable_netfilter``.
+    as they are), and ``disable_netfilter``. A key outside
+    :data:`ENTRY_KEYS` is refused.
 
     Raises:
-        ConfigError: naming the entry and the value.
+        ConfigError: naming the entry and the key or the value.
     """
     bridge = entry.get("bridge")
+    # Before the bridge is looked for, so a misspelt ``brdige:`` is named.
+    # Read by nothing, an ``stpp: on`` left STP as it was, and said nothing.
+    unknown = [key for key in entry if key not in ENTRY_KEYS]
+    if unknown:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: unknown "
+            f"key{'s' if len(unknown) > 1 else ''} "
+            f"{', '.join(repr(key) for key in unknown)} "
+            f"(an entry takes {', '.join(ENTRY_KEYS)})")
     if not bridge:
         raise ConfigError(
             f"shared_networks[{entry_name!r}] missing required 'bridge' key"
@@ -244,7 +262,8 @@ def _settings(entry_name: str,
 
 def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     """Check every entry of *shared_networks* from the config alone, running
-    nothing: the values :func:`ensure` refuses before it touches a bridge.
+    nothing: the keys and values :func:`ensure` refuses before it touches a
+    bridge.
 
     ``validate_network_config()`` runs it with the other config-only checks
     of ``provision``, ``up`` and ``update``. Found by :func:`ensure` alone,
@@ -312,8 +331,9 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
       set instead, with a loud warning — it weakens docker/k8s bridge
       filtering host-wide and is reverted by any reboot / kubelet.
 
-    ``subnet``/``gateway``/``ip_range`` may also be present; those are
-    consumed by the docker-compose generator (macvlan IPAM), not here.
+    ``subnet``/``gateway``/``ip_range``/``compose_extra`` may also be
+    present; those are consumed by the docker-compose generator (macvlan
+    IPAM), not here. Any other key is refused (:data:`ENTRY_KEYS`).
     """
     if not shared_networks:
         return

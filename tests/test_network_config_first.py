@@ -26,7 +26,8 @@ A ``shared_networks:`` entry's values (``bridge``, ``mtu``, ``stp``,
 ``disable_netfilter``), and the block under the docker runtime, were refused
 where the bridges are made: on a first ``up`` once the project was registered
 and its template built. They are now refused with the networks', in the same
-words, before anything is made.
+words, before anything is made. So is a key of an entry that no reader reads
+(``stpp:``), which was ignored.
 
 The host is the fake of ``test_workspace_user_files``. The template is one it
 does not have, so a first ``up`` builds it: the build is recorded here, and
@@ -40,6 +41,7 @@ import os
 import time
 
 import pytest
+import yaml
 
 from boxman.config_cache import BoxmanCache
 from boxman.exceptions import ConfigError
@@ -353,6 +355,9 @@ def test_a_name_in_quotes_is_a_name(lab, block):
 
 #: what the shared bridge's own values must match
 PATTERN = "must match ^[a-zA-Z0-9_.-]{1,15}$ (kernel IFNAMSIZ 15-char limit)"
+#: the keys an entry takes, as a refusal of any other names them
+TAKES = ("(an entry takes bridge, mtu, stp, disable_netfilter, subnet, gateway, "
+         "ip_range, compose_extra)")
 #: entries under shared_networks: each, and the one line they are refused in
 SHARED_BAD = {
     "no-bridge": (
@@ -384,6 +389,12 @@ SHARED_BAD = {
         "  lab0:\n    bridge: br-lab\n  lab1:\n    bridge: br-name-much-too-long\n",
         f"shared_networks['lab1']: invalid bridge name "
         f"'br-name-much-too-long': {PATTERN}"),
+    "a-key-nothing-reads": (
+        "  lab1:\n    bridge: br-lab\n    stpp: on\n",
+        f"shared_networks['lab1']: unknown key 'stpp' {TAKES}"),
+    "a-misspelt-bridge": (
+        "  lab1:\n    brdige: br-lab\n",
+        f"shared_networks['lab1']: unknown key 'brdige' {TAKES}"),
 }
 #: the shared network as the fix leaves it
 SHARED_GOOD = "  lab1:\n    bridge: br-lab\n"
@@ -494,6 +505,31 @@ def test_a_shared_network_of_a_project_with_no_libvirt_network(lab):
     assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "up")
 
 
+#: an entry with every key it takes
+EVERY_KEY = ("  lab1:\n    bridge: br-lab\n    mtu: 9000\n    stp: on\n"
+             "    disable_netfilter: 'off'\n    subnet: 10.9.0.0/24\n"
+             "    gateway: 10.9.0.1\n    ip_range: 10.9.0.128/25\n"
+             "    compose_extra: {labels: {lab: one}}\n")
+
+
+def test_every_key_an_entry_takes_is_read(lab):
+    """None is refused: the bridge's are read by ensure(), the others by
+    the compose generator, for a box that attaches the shared network."""
+    lab.conf.write_text(
+        COMPOSE.format(project=PROJECT, ws=lab.ws, entries=EVERY_KEY).replace(
+            "image: alpine:3\n", "image: alpine:3\n        networks: [lab1]\n"))
+
+    assert lab.boxman("up") == 0, lab.errors()
+
+    assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "mtu", "9000")
+    compose = yaml.safe_load((lab.ws / "web" / "docker-compose.yml").read_text())
+    assert compose["networks"]["lab1"] == {
+        "driver": "macvlan", "driver_opts": {"parent": "br-lab"},
+        "ipam": {"config": [{"subnet": "10.9.0.0/24", "gateway": "10.9.0.1",
+                             "ip_range": "10.9.0.128/25"}]},
+        "labels": {"lab": "one"}}
+
+
 def test_shared_networks_under_the_docker_runtime(lab, monkeypatch):
     """The runtime and the block are known before anything is made: the
     refusal came where the bridges are made, the project registered and its
@@ -526,10 +562,25 @@ class TestWhatTheSharedCheckLetsThrough:
          "lab2": {"bridge": "br.100", "stp": False,
                   "disable_netfilter": True},
          "lab3": {"bridge": "br_0", "stp": "NO", "subnet": "10.9.0.0/24"}},
-    ], ids=["none", "empty", "empty-list", "a-bridge", "every-key"])
+        {"lab": {"bridge": "br-lab", "mtu": 9000, "stp": True,
+                 "disable_netfilter": False, "subnet": "10.9.0.0/24",
+                 "gateway": "10.9.0.1", "ip_range": "10.9.0.128/25",
+                 "compose_extra": {"labels": {"lab": "one"}}}},
+    ], ids=["none", "empty", "empty-list", "a-bridge", "every-key",
+            "the-eight-keys"])
     def test_the_forms_ensure_takes(self, fake_shell, shared):
         shared_bridges.validate(shared)
 
+        assert fake_shell.calls == []
+
+    def test_every_unknown_key_is_named(self, fake_shell):
+        """In the entry's order, a key YAML reads as no string among them."""
+        with pytest.raises(ConfigError) as refused:
+            shared_bridges.validate(
+                {"lab": {"stpp": True, "bridge": "br-lab", 1: "x"}})
+
+        assert str(refused.value) == (
+            f"shared_networks['lab']: unknown keys 'stpp', 1 {TAKES}")
         assert fake_shell.calls == []
 
     def test_a_bad_later_entry_is_refused_before_any_bridge(self, fake_shell):
