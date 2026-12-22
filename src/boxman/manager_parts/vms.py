@@ -2076,6 +2076,9 @@ class VMsMixin:
         self.validate_files_keys()
         self.validate_direct_boot_config()
         self.validate_clone_identity_config()
+        # an ISO the runtime cannot see: met as a VM was cloned, once the
+        # networks were reconciled, or as a VM already there failing
+        self.validate_iso_runtime()
         self.validate_snapshot_dirs()
         self.validate_guest_os_config()
 

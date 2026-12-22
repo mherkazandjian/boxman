@@ -1203,7 +1203,7 @@ DOCKER_CONFIG_CHECKS = {
              "        boot_order: [cdrom, hd]\n        cdroms: [inst]\n"))],
         "ISO boot ('isos:') is not yet supported under the 'docker' runtime; "
         "use the local runtime (the downloaded ISO is not visible inside the "
-        "libvirt container).", ("provision",)),
+        "libvirt container).", ("provision", "update")),
     "an-unattended-install": (
         [("        hostname: vm01\n", _vm01(
             "        os: windows\n        boot_order: [cdrom, hd]\n"
@@ -1546,6 +1546,51 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not ws.exists()
         assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("there, dry_run", [
+        (False, True), (True, False), (True, True)],
+        ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
+             "a-vm-that-is-there-dry-run"])
+    def test_an_iso_boot_update_is_refused_under_the_docker_runtime_first(
+            self, tmp_path, fake_shell, captured_logs, starts, there,
+            dry_run):
+        """update met it as it cloned the VM, once the networks were
+        reconciled; for a VM already there, as that VM's failure once the
+        others were updated; and a dry run said it would clone the VM, and
+        exited 0. Every command is answered: none is run."""
+        fake_shell.on(when=lambda call: True)
+        if there:
+            fake_shell.on("virsh", "list", stdout="bprj__pairs__bprj_c1_vm01\n")
+        changes, said, _verbs = DOCKER_CONFIG_CHECKS["an-iso-boot"]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "update", "-y",
+                                  *(["--dry-run"] if dry_run else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    def test_an_iso_boot_update_under_the_local_runtime_goes_on(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """The local runtime sees this host's ISOs: update is not refused
+        for one, and a dry run goes on to list what is there, as before."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(DOCKER_CONFIG_CHECKS["an-iso-boot"][0],
+                              tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "local",
+                         "update", "-y", "--dry-run"]) == 0
+        assert _errors(captured_logs) == []
+        assert fake_shell.runs("virsh", "list")
 
     def test_a_file_provision_cannot_write_is_found_once_the_workdirs_are_made(
             self, tmp_path, fake_shell, captured_logs, starts):
