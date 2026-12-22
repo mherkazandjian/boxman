@@ -13,12 +13,18 @@ class NetlabMixin:
 
     ### end register the project in the cache
     ### networks define / remove / destroy
-    def ensure_shared_bridges(self) -> None:
-        """Create host Linux bridges declared under top-level ``shared_networks:``.
+    def validate_shared_networks(self) -> None:
+        """
+        Check top-level ``shared_networks:`` from the config alone, running
+        nothing: refused under the docker runtime, then each entry's values
+        (:func:`boxman.netlab.shared_bridges.validate`).
+        :meth:`validate_network_config` runs it with the other config-only
+        checks, and :meth:`ensure_shared_bridges` first. Found there alone,
+        a refusal on a first ``up`` came once the project was registered and
+        its templates built.
 
-        Idempotent and cross-project safe. No-op when ``shared_networks`` is
-        absent. Bridges are intentionally *not* removed on destroy — multiple
-        boxman projects can share the same bridge.
+        Raises:
+            ConfigError: naming the runtime, or the entry and its value.
         """
         shared = (self.config or {}).get('shared_networks')
         if not shared:
@@ -43,6 +49,19 @@ class NetlabMixin:
                 f"the host, while the VMs run in the runtime container's "
                 f"network namespace and cannot see them. Use "
                 f"`--runtime local`, or drop the shared_networks block.")
+        shared_bridges.validate(shared)
+
+    def ensure_shared_bridges(self) -> None:
+        """Create host Linux bridges declared under top-level ``shared_networks:``.
+
+        Idempotent and cross-project safe. No-op when ``shared_networks`` is
+        absent. Bridges are intentionally *not* removed on destroy — multiple
+        boxman projects can share the same bridge.
+        """
+        shared = (self.config or {}).get('shared_networks')
+        if not shared:
+            return
+        self.validate_shared_networks()
 
         self.logger.info(f"ensuring {len(shared)} shared bridge(s) exist on host")
         # Deliberately no privilege argument. Host bridge commands need

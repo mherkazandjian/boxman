@@ -61,11 +61,15 @@ class NetworksMixin:
 
         A network was checked only where it was defined: on a first ``up``,
         after the project was registered in the cache and its templates
-        built, so the ``up`` after the fix needed ``--force``.
+        built, so the ``up`` after the fix needed ``--force``. So was a
+        ``shared_networks:`` entry, where its bridge was made: first, any
+        project's (:meth:`validate_shared_networks`).
 
         Raises:
-            ConfigError: naming each network as ``cluster/network``.
+            ConfigError: naming each network as ``cluster/network``, or the
+                shared network's entry.
         """
+        self.validate_shared_networks()
         networks = {
             f"{cluster_name}/{network_name}": network_info
             for cluster_name, cluster in (self.config.get('clusters') or {}).items()

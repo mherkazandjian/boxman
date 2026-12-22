@@ -37,13 +37,21 @@ from boxman.utils.shell import run
 BRIDGE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
 
 
-def _validate_bridge_name(name: str, entry_name: str) -> None:
+def _validate_bridge_name(name: Any, entry_name: str) -> None:
     """Raise :class:`ConfigError` unless *name* is a usable bridge name.
 
     Bridge names are interpolated into sudo'd shell commands and must
     fit the kernel's IFNAMSIZ 15-character limit, so reject anything
-    outside ``^[a-zA-Z0-9_.-]{1,15}$`` up front.
+    outside ``^[a-zA-Z0-9_.-]{1,15}$`` up front. A name YAML reads as no
+    string (``1234``, ``yes``) ended in a ``TypeError`` traceback here.
     """
+    if not isinstance(name, str):
+        kind = ('a boolean' if isinstance(name, bool)
+                else 'a number' if isinstance(name, int | float)
+                else f'a {type(name).__name__}')
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: invalid bridge name {name!r}: "
+            f"it is {kind}, not a string: put it in quotes")
     if not BRIDGE_NAME_RE.fullmatch(name):
         raise ConfigError(
             f"shared_networks[{entry_name!r}]: invalid bridge name {name!r}: "
@@ -195,6 +203,70 @@ def _ensure_scoped_accept(bridge: str, needs_sudo: bool = True) -> None:
         _ensure_iptables_rule("DOCKER-USER", body, needs_sudo=needs_sudo)
 
 
+def _settings(entry_name: str,
+              entry: dict[str, Any]) -> tuple[str, int | None, bool | None, bool]:
+    """What the entry *entry_name* asks of its bridge, read and checked from
+    the config alone: the bridge's name, its ``mtu`` and ``stp`` (None: left
+    as they are), and ``disable_netfilter``.
+
+    Raises:
+        ConfigError: naming the entry and the value.
+    """
+    bridge = entry.get("bridge")
+    if not bridge:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}] missing required 'bridge' key"
+        )
+    _validate_bridge_name(bridge, entry_name)
+
+    mtu = entry["mtu"] if "mtu" in entry else None
+    if "mtu" in entry and (
+            not isinstance(mtu, int) or isinstance(mtu, bool) or mtu <= 0):
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: 'mtu' must be a positive "
+            f"integer, got {mtu!r}"
+        )
+
+    # Normalised before anything is touched, so a typo cannot leave a
+    # freshly created, half-configured bridge behind.
+    #
+    # Membership rather than ``.get()``: those collapse an explicit
+    # ``stp:`` carrying no value into "absent", so a config mistake would
+    # silently mean "leave the setting alone" instead of being reported.
+    stp_enabled = (_normalise_bool(entry["stp"], entry_name, 'stp')
+                   if "stp" in entry else None)
+    disable_netfilter = (
+        _normalise_bool(entry["disable_netfilter"], entry_name,
+                        'disable_netfilter')
+        if "disable_netfilter" in entry else False)
+    return bridge, mtu, stp_enabled, disable_netfilter
+
+
+def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
+    """Check every entry of *shared_networks* from the config alone, running
+    nothing: the values :func:`ensure` refuses before it touches a bridge.
+
+    ``validate_network_config()`` runs it with the other config-only checks
+    of ``provision``, ``up`` and ``update``. Found by :func:`ensure` alone,
+    a bad value ended a first ``up`` once the project was registered and its
+    templates built, so the ``up`` after the fix needed ``--force``.
+
+    What only the host can answer stays in :func:`ensure`: whether the
+    bridge is there, and whether the kernel takes what is written to it. A
+    block or an entry that is no mapping is not looked at here: it is the
+    file's structure, not a value.
+
+    Raises:
+        ConfigError: for the first entry with a value :func:`ensure` refuses,
+            in its words.
+    """
+    if not isinstance(shared_networks, dict):
+        return
+    for entry_name, entry in shared_networks.items():
+        if isinstance(entry, dict):
+            _settings(entry_name, entry)
+
+
 def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     """Ensure every bridge declared in *shared_networks* exists and is up.
 
@@ -251,36 +323,13 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     # internally inconsistent.
     needs_sudo = _needs_sudo()
 
+    # Every entry read before any bridge is touched: a bad second entry was
+    # found once the first one's bridge was made and up.
+    entries = [_settings(entry_name, entry)
+               for entry_name, entry in shared_networks.items()]
+
     globally_disabled: list[str] = []
-    for entry_name, entry in shared_networks.items():
-        bridge = entry.get("bridge")
-        if not bridge:
-            raise ConfigError(
-                f"shared_networks[{entry_name!r}] missing required 'bridge' key"
-            )
-        _validate_bridge_name(bridge, entry_name)
-
-        mtu = entry["mtu"] if "mtu" in entry else None
-        if "mtu" in entry and (
-                not isinstance(mtu, int) or isinstance(mtu, bool) or mtu <= 0):
-            raise ConfigError(
-                f"shared_networks[{entry_name!r}]: 'mtu' must be a positive "
-                f"integer, got {mtu!r}"
-            )
-
-        # Normalised before anything is touched, so a typo cannot leave a
-        # freshly created, half-configured bridge behind.
-        #
-        # Membership rather than ``.get()``: those collapse an explicit
-        # ``stp:`` carrying no value into "absent", so a config mistake would
-        # silently mean "leave the setting alone" instead of being reported.
-        stp_enabled = (_normalise_bool(entry["stp"], entry_name, 'stp')
-                       if "stp" in entry else None)
-        disable_netfilter = (
-            _normalise_bool(entry["disable_netfilter"], entry_name,
-                            'disable_netfilter')
-            if "disable_netfilter" in entry else False)
-
+    for bridge, mtu, stp_enabled, disable_netfilter in entries:
         qbridge = shlex.quote(bridge)
 
         created = not _bridge_exists(bridge)

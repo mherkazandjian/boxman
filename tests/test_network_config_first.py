@@ -22,6 +22,12 @@ A network's name, a key of a cluster's ``networks:`` or of
 as none. That is the file's structure, not a network's value: it is refused as
 the config is loaded, so every verb refuses it, having run nothing.
 
+A ``shared_networks:`` entry's values (``bridge``, ``mtu``, ``stp``,
+``disable_netfilter``), and the block under the docker runtime, were refused
+where the bridges are made: on a first ``up`` once the project was registered
+and its template built. They are now refused with the networks', in the same
+words, before anything is made.
+
 The host is the fake of ``test_workspace_user_files``. The template is one it
 does not have, so a first ``up`` builds it: the build is recorded here, and
 the template is the host's from then on.
@@ -36,8 +42,11 @@ import time
 import pytest
 
 from boxman.config_cache import BoxmanCache
+from boxman.exceptions import ConfigError
 from boxman.manager import BoxmanManager
+from boxman.netlab import shared_bridges
 from boxman.providers.libvirt.net import Network
+from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _run_cli
 from test_workspace_user_files import CONF_VARS, DOMAIN, PROJECT, Host
 
@@ -340,6 +349,198 @@ def test_a_name_in_quotes_is_a_name(lab, block):
                 in lab.host.state()["networks"])
     else:
         assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "up")
+
+
+#: what the shared bridge's own values must match
+PATTERN = "must match ^[a-zA-Z0-9_.-]{1,15}$ (kernel IFNAMSIZ 15-char limit)"
+#: entries under shared_networks: each, and the one line they are refused in
+SHARED_BAD = {
+    "no-bridge": (
+        "  lab1:\n    mtu: 9000\n",
+        "shared_networks['lab1'] missing required 'bridge' key"),
+    "a-bridge-name-too-long": (
+        "  lab1:\n    bridge: br-name-much-too-long\n",
+        f"shared_networks['lab1']: invalid bridge name "
+        f"'br-name-much-too-long': {PATTERN}"),
+    "a-bridge-name-that-is-a-number": (
+        "  lab1:\n    bridge: 1234\n",
+        "shared_networks['lab1']: invalid bridge name 1234: it is a number, "
+        "not a string: put it in quotes"),
+    "a-bridge-name-that-is-a-boolean": (
+        "  lab1:\n    bridge: yes\n",
+        "shared_networks['lab1']: invalid bridge name True: it is a boolean, "
+        "not a string: put it in quotes"),
+    "mtu-negative": (
+        "  lab1:\n    bridge: br-lab\n    mtu: -1\n",
+        "shared_networks['lab1']: 'mtu' must be a positive integer, got -1"),
+    "stp-typo": (
+        "  lab1:\n    bridge: br-lab\n    stp: enabled\n",
+        "shared_networks['lab1']: 'stp' must be on or off, got 'enabled'"),
+    "disable-netfilter-with-no-value": (
+        "  lab1:\n    bridge: br-lab\n    disable_netfilter:\n",
+        "shared_networks['lab1']: 'disable_netfilter' must be on or off, "
+        "got None"),
+    "a-bad-second-entry": (
+        "  lab0:\n    bridge: br-lab\n  lab1:\n    bridge: br-name-much-too-long\n",
+        f"shared_networks['lab1']: invalid bridge name "
+        f"'br-name-much-too-long': {PATTERN}"),
+}
+#: the shared network as the fix leaves it
+SHARED_GOOD = "  lab1:\n    bridge: br-lab\n"
+DOCKER_REFUSAL = (
+    "shared_networks is not supported with the docker runtime: the 1 "
+    "declared bridge(s) would be created on the host, while the VMs run in "
+    "the runtime container's network namespace and cannot see them. Use "
+    "`--runtime local`, or drop the shared_networks block.")
+
+
+def write_shared(lab: Lab, entries: str) -> None:
+    """The config, with *entries* under ``shared_networks:``."""
+    lab.write(GOOD)
+    lab.conf.write_text(lab.conf.read_text().replace(
+        "clusters:\n", f"shared_networks:\n{entries}clusters:\n", 1))
+
+
+@pytest.mark.parametrize("case", sorted(SHARED_BAD))
+class TestASharedNetworkOnAFirstUp:
+    """Refused where its bridge was made: once the project was registered
+    and its template built, a bridge name that is no string in a TypeError
+    traceback, a bad second entry once the first's bridge was up."""
+
+    def test_is_refused_with_nothing_made(self, lab, case):
+        entries, refusal = SHARED_BAD[case]
+        write_shared(lab, entries)
+
+        assert lab.boxman("up") == 2
+
+        assert lab.errors() == [refusal]
+        assert lab.shell.calls == []
+        assert lab.built == []
+        assert not lab.registered()
+
+    def test_corrected_needs_no_force(self, lab, case):
+        write_shared(lab, SHARED_BAD[case][0])
+        lab.boxman("up")
+        write_shared(lab, SHARED_GOOD)
+
+        assert lab.boxman("up") == 0, lab.errors()
+
+        assert lab.built == [["base"]]
+        assert lab.registered()
+        assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "up")
+
+
+def test_a_shared_network_on_provision(lab):
+    entries, refusal = SHARED_BAD["stp-typo"]
+    write_shared(lab, entries)
+
+    assert lab.boxman("provision") == 2
+
+    assert lab.errors() == [refusal]
+    assert lab.shell.calls == []
+    assert not lab.registered()
+
+
+@pytest.mark.parametrize("case", sorted(SHARED_BAD))
+@pytest.mark.parametrize("verb", [["up"], ["update", "-y"]],
+                         ids=["up", "update"])
+def test_a_shared_network_on_a_project_that_is_there(lab, verb, case):
+    """Refused before ``up`` asks libvirt about the VMs, and before the
+    first entry's bridge is touched."""
+    write_shared(lab, SHARED_GOOD)
+    assert lab.boxman("up") == 0, lab.errors()
+    networks = lab.host.state()["networks"]
+    write_shared(lab, SHARED_BAD[case][0])
+
+    assert lab.boxman(*verb) == 2
+
+    assert lab.errors() == [SHARED_BAD[case][1]]
+    assert lab.shell.calls == []
+    assert lab.host.state()["networks"] == networks
+    assert lab.registered()
+
+
+COMPOSE = """\
+version: '2.0'
+project: {project}
+workspace:
+  path: {ws}
+shared_networks:
+{entries}clusters:
+  web:
+    provider: docker-compose
+    boxes:
+      app:
+        image: alpine:3
+"""
+
+
+def test_a_shared_network_of_a_project_with_no_libvirt_network(lab):
+    """Checked with or without a network of a cluster to check: a project
+    of containers ended its first ``up`` registered."""
+    entries, refusal = SHARED_BAD["mtu-negative"]
+    lab.conf.write_text(COMPOSE.format(project=PROJECT, ws=lab.ws,
+                                       entries=entries))
+
+    assert lab.boxman("up") == 2
+
+    assert lab.errors() == [refusal]
+    assert lab.shell.calls == []
+    assert not lab.registered()
+
+    lab.conf.write_text(COMPOSE.format(project=PROJECT, ws=lab.ws,
+                                       entries=SHARED_GOOD))
+    assert lab.boxman("up") == 0, lab.errors()
+    assert lab.shell.ran("ip", "link", "set", "dev", "br-lab", "up")
+
+
+def test_shared_networks_under_the_docker_runtime(lab, monkeypatch):
+    """The runtime and the block are known before anything is made: the
+    refusal came where the bridges are made, the project registered and its
+    template built first."""
+    started = []
+    monkeypatch.setattr(DockerComposeRuntime, "ensure_ready",
+                        lambda runtime: started.append(runtime.name))
+    write_shared(lab, SHARED_GOOD)
+
+    assert lab.boxman("--runtime", "docker", "up") == 2
+
+    assert lab.errors() == [DOCKER_REFUSAL]
+    assert started == ["docker-compose"]
+    # the runtime's own preparation, before any handler: its workdirs
+    # made in the container
+    assert all(call.container and call.argv[:2] == ["mkdir", "-p"]
+               for call in lab.shell.calls)
+    assert lab.built == []
+    assert not lab.registered()
+
+
+class TestWhatTheSharedCheckLetsThrough:
+    """Running nothing: the fake shell has no answer, so a command fails."""
+
+    @pytest.mark.parametrize("shared", [
+        None, {}, [],
+        {"lab": {"bridge": "br-lab"}},
+        {"lab": {"bridge": "a" * 15, "mtu": 9000, "stp": "on",
+                 "disable_netfilter": "off"},
+         "lab2": {"bridge": "br.100", "stp": False,
+                  "disable_netfilter": True},
+         "lab3": {"bridge": "br_0", "stp": "NO", "subnet": "10.9.0.0/24"}},
+    ], ids=["none", "empty", "empty-list", "a-bridge", "every-key"])
+    def test_the_forms_ensure_takes(self, fake_shell, shared):
+        shared_bridges.validate(shared)
+
+        assert fake_shell.calls == []
+
+    def test_a_bad_later_entry_is_refused_before_any_bridge(self, fake_shell):
+        """ensure() reads every entry before it touches the first bridge."""
+        with pytest.raises(ConfigError) as refused:
+            shared_bridges.ensure({"lab0": {"bridge": "br-lab"},
+                                   "lab1": {"bridge": "br-lab", "mtu": 0}})
+
+        assert str(refused.value) == (
+            "shared_networks['lab1']: 'mtu' must be a positive integer, got 0")
+        assert fake_shell.calls == []
 
 
 class TestWhatTheCheckLetsThrough:
