@@ -45,6 +45,21 @@ and exit 1, and it does not log an error and exit 0.
   to it under ``workspace.path``: from anywhere else, it was not found,
   even after ``up``. It is read where it is written, and a file boxman
   writes that is not there yet says when it is written.
+* A ``--boxman-conf`` naming a file that is not there, a directory, a file
+  this user may not read or one that is not text ended every verb that
+  reads it in a ``FileNotFoundError``, ``PermissionError`` or
+  ``UnicodeDecodeError`` traceback, and so did a directory where the
+  default ``boxman.yml`` belongs. A ``--conf`` that is a directory, may not
+  be read or is not text did the same; one that is not there was already
+  refused. Each is refused naming the file.
+* Steps of the setup that cannot be taken logged their line and called
+  ``sys.exit(2)`` where they were met, outside ``main()``: ``storage
+  pools`` with no project under the docker runtime, ``import-image`` of a
+  manifest it cannot read, a provider that does not run under the runtime
+  and one boxman does not know. ``snapshot log`` silences the log for its
+  whole run, so it said nothing of the last two. Each raises a
+  ``BoxmanError`` now, which ``main()`` reports, ``snapshot log``
+  included.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -54,12 +69,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from boxman.exceptions import ConfigError, ImageImportError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -777,4 +796,244 @@ def test_run_without_tasks(project, fake_shell, captured_logs):
         "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
         "for ad-hoc commands."]
     assert fake_shell.calls == []
+
+
+# ---------------------------------------------------------------------------
+# A config file that cannot be read
+# ---------------------------------------------------------------------------
+
+#: the ways a config file named on the command line cannot be read
+CANNOT_BE_READ = ["missing", "directory", "mode-000", "binary"]
+#: what is said of each, for the project config or the app config (kind)
+SAID = {
+    "missing": "{kind} config not found: {path}",
+    "directory": "{kind} config {path} is not a file",
+    "mode-000": "{kind} config {path} cannot be read: Permission denied",
+    # then the codec's own words
+    "binary": "{kind} config {path} cannot be read: ",
+}
+#: verbs that read boxman.yml
+READ_THE_APP_CONFIG = [
+    ["conf"], ["ps"], ["up"], ["destroy", "-y"], ["create-templates"],
+    ["storage", "pools"],
+    ["import-image", "--uri", "file:///nowhere/manifest.json", "--provider",
+     "libvirt"]]
+#: verbs that read the project config
+READ_THE_PROJECT_CONFIG = [
+    ["conf"], ["ps"], ["up"], ["destroy", "-y"], ["create-templates"],
+    ["ssh", "vm01"], ["run", "--cmd", "true"]]
+
+
+def _cannot_be_read(path: Path, how: str) -> None:
+    """Leave at *path* a config file that cannot be read *how*: nothing
+    there, a directory, a file this user may not read (skipped where mode
+    000 does not stop this user, as root) or one that is not text."""
+    if how == "directory":
+        path.mkdir()
+    elif how == "mode-000":
+        path.write_text("runtime: local\n")
+        path.chmod(0)
+        if os.access(path, os.R_OK):
+            path.chmod(0o600)
+            pytest.skip("mode 000 does not stop this user reading a file")
+    elif how == "binary":
+        path.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x00")
+
+
+def _is_said(error: str, kind: str, path, how: str) -> bool:
+    said = SAID[how].format(kind=kind, path=path)
+    if how == "binary":
+        return error.startswith(said) and "can't decode byte 0x89" in error
+    return error == said
+
+
+def _default_app_config() -> Path:
+    return Path(os.environ["HOME"]) / ".config" / "boxman" / "boxman.yml"
+
+
+class TestAConfigFileThatCannotBeRead:
+
+    @pytest.mark.parametrize("verb", READ_THE_APP_CONFIG, ids=" ".join)
+    @pytest.mark.parametrize("how", CANNOT_BE_READ)
+    def test_the_app_config_named_is_refused_naming_it(
+            self, project, tmp_path, fake_shell, captured_logs, how, verb):
+        conf = project()
+        app = tmp_path / "boxman.yml"
+        _cannot_be_read(app, how)
+
+        assert _run_cli(["--conf", str(conf), "--boxman-conf", str(app),
+                         *verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert _is_said(error, "boxman", app, how), error
+        assert fake_shell.calls == []
+        # no other app config was made in its place, and nothing of the
+        # project
+        assert not _default_app_config().exists()
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("verb", READ_THE_PROJECT_CONFIG, ids=" ".join)
+    @pytest.mark.parametrize("how", CANNOT_BE_READ)
+    def test_the_project_config_named_is_refused_naming_it(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, how, verb):
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+        _cannot_be_read(conf, how)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        [error] = _errors(captured_logs)
+        assert _is_said(error, "project", conf, how), error
+        assert fake_shell.calls == []
+        # before boxman.yml is looked for
+        assert not _default_app_config().exists()
+
+    @pytest.mark.parametrize("verb", [["conf"], ["up"], ["storage", "pools"]],
+                             ids=" ".join)
+    def test_a_directory_where_the_app_config_belongs_is_refused(
+            self, project, fake_shell, captured_logs, verb):
+        """It was taken for no app config at all, and writing the default
+        one over it ended in an ``IsADirectoryError`` traceback."""
+        conf = project()
+        _default_app_config().mkdir(parents=True)
+
+        assert _run_cli(["--conf", str(conf), *verb]) == 2
+
+        assert _errors(captured_logs) == [
+            f"boxman config {_default_app_config()} is not a file"]
+        assert fake_shell.calls == []
+
+    def test_a_verb_that_does_not_read_the_app_config_is_not_refused(
+            self, project, tmp_path, fake_shell, captured_logs):
+        conf = project()
+
+        assert _run_cli(["--conf", str(conf), "--boxman-conf",
+                         str(tmp_path / "nowhere.yml"),
+                         "run", "--cmd", "true"]) == 0
+
+        assert _errors(captured_logs) == []
+
+
+# ---------------------------------------------------------------------------
+# A step of the setup that cannot be taken
+# ---------------------------------------------------------------------------
+
+def _main_ends(argv: list[str]) -> tuple[object, BaseException | None]:
+    """Run ``main()`` with *argv*: its exit status, and the exception the
+    ``SystemExit`` was raised while handling. ``main()`` says a
+    ``BoxmanError`` and exits from its ``except``, so that is the error; a
+    ``sys.exit()`` met anywhere else has none, or the exception it was
+    handling there."""
+    from boxman.scripts.app import main
+
+    with patch.object(sys, "argv", ["boxman", *argv]):
+        with pytest.raises(SystemExit) as ended:
+            main()
+    return ended.value.code, ended.value.__context__
+
+
+class TestARefusalOfTheSetupIsRaised:
+    """A step of the setup that cannot be taken raises a ``BoxmanError``,
+    which ``main()`` reports in one line, exit 2, as it does any other."""
+
+    @pytest.mark.parametrize("runtime", ["docker", "docker-compose"])
+    def test_storage_pools_with_no_project_under_the_docker_runtime(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, runtime):
+        """It needs the project whose container libvirt runs in: the
+        conf.yml that is not there is the error, as for every verb that
+        needs one."""
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  "storage", "pools"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            f"no project config found ({conf}): under the '{runtime}' "
+            f"runtime libvirt runs in a project's container, so run this "
+            f"beside that project's conf.yml"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("provider", [[], ["--provider", "libvirt"]],
+                             ids=["read-for-its-provider", "with-a-provider"])
+    @pytest.mark.parametrize("uri, said", [
+        ("file:///nowhere/manifest.json",
+         "manifest file not found: /nowhere/manifest.json"),
+        ("gopher://host/manifest.json",
+         "unsupported manifest URI scheme: 'gopher://host/manifest.json' "
+         "(supported: file://, http://, https://)"),
+    ], ids=["not-there", "a-scheme-it-cannot-fetch"])
+    def test_import_image_of_a_manifest_it_cannot_read(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, uri, said,
+            provider):
+        """Read to learn its provider, or by the session with --provider:
+        the same refusal either way."""
+        monkeypatch.chdir(tmp_path)
+
+        code, error = _main_ends(["import-image", "--uri", uri, *provider])
+
+        assert (code, type(error)) == (2, ImageImportError)
+        assert type(error.__cause__) is ValueError
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["snapshot", "log"], ["snapshot", "list"],
+                                      ["up"]], ids=" ".join)
+    @pytest.mark.parametrize("kind, said", [
+        ("virtualbox",
+         "the 'virtualbox' provider only supports the 'local' runtime, but "
+         "the resolved runtime is 'docker'. Remove the --runtime flag / the "
+         "'runtime:' setting in boxman.yml, or set it to 'local'."),
+        ("docker-compose",
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+    ], ids=["virtualbox", "docker-compose"])
+    def test_a_provider_that_does_not_run_under_the_runtime(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, under_docker,
+            kind, said, verb):
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER).replace(
+                "  libvirt:\n", "  virtualbox:\n") if kind == "virtualbox"
+            else COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("verb", [["snapshot", "log"], ["snapshot", "list"],
+                                      ["up"], ["destroy", "-y"]], ids=" ".join)
+    def test_a_provider_boxman_does_not_know(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, verb):
+        monkeypatch.chdir(tmp_path)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER)
+                        .replace("  libvirt:\n", "  warpdrive:\n"))
+
+        code, error = _main_ends(["--conf", str(conf), *verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert type(error.__cause__) is ValueError
+        assert _errors(captured_logs) == [
+            "unknown provider type: 'warpdrive' (supported: docker-compose, "
+            "libvirt, virtualbox)"]
+        assert fake_shell.calls == []
+
+
+@pytest.fixture
+def under_docker(tmp_path, monkeypatch):
+    """The docker runtime, which is never started: its container is the
+    runtime's own business, not these tests'."""
+    from boxman.runtime.docker_compose import DockerComposeRuntime
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(DockerComposeRuntime, "ensure_ready", lambda self: None)
+    monkeypatch.setattr(BoxmanManager, "prepare_runtime_workdirs",
+                        lambda self, workdirs: None)
 

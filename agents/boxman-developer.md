@@ -133,7 +133,7 @@ live in `manager_parts/`:
 
 | Module | Owns |
 |---|---|
-| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation) |
+| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation), the shape of every block read as a mapping (`_check_block_shapes()`) |
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
@@ -176,7 +176,7 @@ to `manager_parts/vms.py` and the function name instead.
    | `Needs` | What the handler is given |
    |---|---|
    | `NOTHING` | a manager with no project config |
-   | `PROJECT` | the project's `conf.yml`, rendered and loaded |
+   | `PROJECT` | the project's `conf.yml`, rendered and loaded; one that names no project (`project:`) is refused here |
    | `APP` | `boxman.yml` as well, and the name of the runtime |
    | `RUNTIME` | the runtime bound to the project, for a command that only looks |
    | `READY` | the runtime prepared for work: bound, given its workdirs, started |
@@ -188,7 +188,7 @@ to `manager_parts/vms.py` and the function name instead.
    `tests/conftest.py` hides the difference from a test.
 
    A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
-   of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
+   of a row (`project`, `skip`, `precheck`, `extra`,
    `providers`, `capability`) are for a handler that differs from its level,
    and `Verb`'s docstring says what each does: a new difference between verbs
    belongs in the row, not in a branch on the handler's name. Then add the
@@ -394,6 +394,19 @@ one on an argv, where `ps` and `/proc` show it.
 
 - Add it to `data/templates/conf.libvirt.yml` (or `boxman.yml`) with a comment
   — that file is the canonical example users copy.
+- A key whose value is a block boxman reads as a mapping (iterates with
+  `.items()`, reads with `.get()`) goes into `_check_block_shapes()`
+  (`manager_parts/config.py`), which runs as the config is loaded, for every
+  verb: a list, a string or a number there is then one line naming its path
+  (`clusters.c1.vms is a list; …`), exit 2, and `[]` or nothing under it is
+  the empty block. What is inside the block is checked where it is first
+  read, below. A block of `boxman.yml` goes into `checked_app_config()`,
+  beside it, which `load_boxman_config()` calls; its `ssh.authorized_keys`,
+  a list of strings, by `_checked_keys()`. A compose box's `build:` is
+  checked there too, as the generator takes it (`_check_build()`), and the
+  network names of a compose cluster's and box's `networks:`
+  (`_check_network_names()`); a lab's `topology:`, `nodes:` and nodes by
+  `validate_netlab_config()`, for the verbs that read them.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,
@@ -486,6 +499,10 @@ Do not exit 0 on a failure path. Aborts on config/restore/update were
 deliberately converted from `exit 0` to raises; do not reintroduce the pattern.
 Dispatch calls `getattr(manager, handler)(args)` and discards the return value,
 so a verb that reports failure with `return False` exits 0 — raise instead.
+Nor log the error and `sys.exit(2)` where it is met, outside `main()`: raise,
+and let `main()` say it. `snapshot log` silences the log for its whole run,
+and only `main()` lets an error through again, so a step of `_run`'s setup
+that logged its refusal there ended in exit 2 and no word.
 Provider session methods return a bool for success; check every one you call
 rather than letting it drop.
 

@@ -80,8 +80,11 @@ class TestBoxmanConfOverride:
         assert default_loaded["providers"]["libvirt"]["uri"] == "qemu:///default"
 
     def test_missing_conf_raises(self):
-        """Verify that a non-existent *custom* config path raises an error."""
-        with pytest.raises(FileNotFoundError):
+        """A non-existent *custom* config path is a ConfigError naming it,
+        which main() says in one line (it was a FileNotFoundError)."""
+        with pytest.raises(ConfigError,
+                           match="^boxman config not found: "
+                                 "/nonexistent/path/boxman.yml$"):
             load_boxman_config("/nonexistent/path/boxman.yml")
 
     def test_default_conf_created_when_missing(self, tmp_path, monkeypatch):

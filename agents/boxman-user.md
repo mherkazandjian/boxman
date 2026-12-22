@@ -80,7 +80,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
 
 - `--conf` — project config filename (default `conf.yml`).
 - `--boxman-conf` — app config (default `~/.config/boxman/boxman.yml`);
-  auto-created with defaults on first run.
+  auto-created with defaults on first run, at the default path only. A
+  path given that is not there, a directory, or a file that cannot be read
+  stops every command that reads it, in one line naming it, exit 2; so
+  does a `--conf` that cannot be read, for every command that loads it.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
@@ -131,7 +134,7 @@ The file is rendered as a Jinja2 template, then parsed as YAML.
 ```yaml
 version: '1.0'                # '1.0' = classic libvirt-only (the value is a label).
                               # '2.0' = per-cluster providers; required for container clusters.
-project: <slug>
+project: <slug>               # required: every command that reads conf.yml refuses one without it
 
 provider:
   libvirt:
@@ -1612,6 +1615,62 @@ the file to a cluster's `files:`.
 A cluster's disks, files and generated files go in its `workdir`, which
 defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
 and `update` stop here, before doing anything.
+
+### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
+
+Every command, `conf` and `ps` included, stops as the config is loaded,
+before it does anything: the block `<path>` names (`clusters.c1.vms`,
+`clusters.c1.vms.vm01.cpus`, `tasks.build`, or the file itself) is read as
+a mapping of `name: value` entries, and is something else. Most often it is
+written as a list (`vms:` then `- vm01`): drop the `- `, so each entry is a
+`name:` key with its settings under it. `cpus:` takes `sockets:`, `cores:`
+and `threads:`, not a number. A block with nothing under it, or `[]`, is an
+empty block (`vms: []` is no VM, as `vms:` alone is), but a named entry with
+nothing under it (a cluster, a VM or box, a template, a shared network, a
+task) is refused as `is empty`: give it its settings or remove it. An empty
+`conf.yml`, or one that is only `[]`, is a project with nothing in it, which
+names no project (below).
+
+The same goes for:
+- `boxman.yml`'s blocks: `providers:` and a provider's block in it, `ssh:`,
+  `cache:` and `runtime_config:`. The line names the file too:
+  `providers.libvirt in /home/you/.config/boxman/boxman.yml is a list; …`.
+- `boxman.yml`'s `ssh.authorized_keys`, which is a list of keys: one key
+  written on the same line, as a string, is refused with
+  `… is a string (…); it must be a list: write each key on a line of its own, with '- ' before it`,
+  and so is an entry that is no string
+  (`ssh.authorized_keys[1] in <path> is a number (42); …`). Nothing under
+  it is no key, and so is an entry left empty, as
+  `- {{ env("BOXMAN_SSH_PUBKEY") }}` is with the variable unset.
+- A docker-compose cluster's `networks:`, and a box's written as a
+  mapping, name each network by a string. A key YAML reads as a number or
+  a boolean (`1:`, `yes:`) is refused; put the name in quotes:
+  `clusters.web.boxes.app.networks has a key that is a number (1); a network's name must be a string: put it in quotes`.
+- A docker-compose box's `build:`, which is a string (the build context) or
+  compose's long form (`context:`, `dockerfile:`, …), as in
+  `clusters.web.boxes.app.build is a number (3); it must be a string (the build context) or a mapping`.
+- A lab's `containerlab.topology`, its `nodes:` and each node, on the
+  commands that read them (`up`, `provision`, `netlab deploy`,
+  `netlab ssh`); `netlab destroy` and `inspect` go by the lab's name and
+  do not.
+
+### `<conf.yml> names no project: add a line 'project: <name>'`
+
+Every command that reads the project config stops here, before it does
+anything (exit 2): the file has no `project:`, or nothing after it. The
+project's name starts every name boxman gives its VMs, networks and cache
+entry (`bprj__<project>__bprj_…`). An empty `conf.yml`, or one that is only
+`[]` or `{}`, names no project either. Commands that need no project
+(`list`, `image`, `import-image`) do not read it.
+
+### `boxman config <path> is not a file` (or `boxman config not found: <path>`, `… cannot be read: …`)
+
+The app config, the one `--boxman-conf` names or
+`~/.config/boxman/boxman.yml`, is a directory, is not there (only the
+default path is made when it is missing), or cannot be read: its
+permissions, or it is not text. Every command that reads it stops here,
+before anything runs (exit 2). `project config <path> …` says the same of
+the `--conf` file, for every command that loads it.
 
 ### `the project has no workspace.path, so there is no inventory of the whole project: name a cluster with --cluster`
 

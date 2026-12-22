@@ -15,7 +15,12 @@ import yaml
 
 import boxman
 from boxman import log
-from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
+from boxman.exceptions import (
+    BoxmanError,
+    CapabilityError,
+    ConfigError,
+    ImageImportError,
+)
 from boxman.loggers.logger import (
     set_quiet,
     set_verbosity,
@@ -24,6 +29,7 @@ from boxman.loggers.logger import (
     to_stderr,
 )
 from boxman.manager import BoxmanManager
+from boxman.manager_parts.config import checked_app_config
 from boxman.providers import (
     PROVIDERS,
     create_session,
@@ -154,16 +160,22 @@ def load_boxman_config(path: str) -> dict:
     file is created with sensible defaults (system paths for libvirt
     tools, ``verbose: False``, ``use_sudo: False``).
 
-    For any other path a :class:`FileNotFoundError` is raised when the
-    file is missing.
+    Each block read as a mapping is checked, and an empty file or block
+    made ``{}``, by :func:`~boxman.manager_parts.config.checked_app_config`:
+    one that is something else is a :class:`ConfigError` naming *path* and
+    the block.
 
     :param path: The path to the configuration file
     :return: The configuration dictionary
+    :raises ConfigError: naming the file, for one that is not there (at any
+        other path), is not a file, or cannot be read. They were a
+        ``FileNotFoundError``, ``PermissionError`` or ``UnicodeDecodeError``
+        traceback, exit 1.
     """
     expanded = os.path.expanduser(path)
     default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
 
-    if not os.path.isfile(expanded):
+    if not os.path.exists(expanded):
         # Only auto-create when using the default location
         if os.path.abspath(expanded) == os.path.abspath(default_path):
             os.makedirs(os.path.dirname(default_path), exist_ok=True)
@@ -174,10 +186,10 @@ def load_boxman_config(path: str) -> dict:
                 f"created default boxman config at {default_path}"
             )
             return config
-        else:
-            raise FileNotFoundError(
-                f"boxman config not found: {expanded}"
-            )
+        raise ConfigError(f"boxman config not found: {expanded}")
+    if not os.path.isfile(expanded):
+        # a directory where it belongs, the default location included
+        raise ConfigError(f"boxman config {expanded} is not a file")
 
     # Render as Jinja2 template to resolve {{ env() }} etc.
     config_dir = os.path.dirname(os.path.abspath(expanded))
@@ -192,12 +204,17 @@ def load_boxman_config(path: str) -> dict:
         raise
     except jinja2.TemplateError as exc:
         raise template_config_error(exc, expanded) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # a file this user may not read, or one that is not text
+        raise ConfigError(
+            f"boxman config {expanded} cannot be read: "
+            f"{getattr(exc, 'strerror', None) or exc}") from exc
 
     try:
         config = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:
         raise yaml_config_error(exc, expanded) from exc
-    return config
+    return checked_app_config(config, expanded)
 
 
 #: Handlers whose ``--force`` already means "destroy the VMs that are there
@@ -222,7 +239,8 @@ class Needs(enum.IntEnum):
     """
     #: a manager, with no project config
     NOTHING = 0
-    #: the project's ``conf.yml``, rendered and loaded
+    #: the project's ``conf.yml``, rendered and loaded; it must name its
+    #: project (``project:``)
     PROJECT = 1
     #: boxman.yml as well, and from it the name of the runtime
     APP = 2
@@ -294,8 +312,8 @@ def _provider_of_the_image(manager: BoxmanManager, args,
             manifest, manifest_local_path = ImageImporter.load_manifest_from_uri(
                 args.manifest_uri)
         except ValueError as exc:
-            log.error(str(exc))
-            sys.exit(2)
+            # as the session says it, when --provider saves this look
+            raise ImageImportError(str(exc)) from exc
         provider_type = manifest['provider']
         # Stash the resolved local path so the session reuses it.
         args.manifest_local_path = manifest_local_path
@@ -329,8 +347,6 @@ class Verb:
             and asks this host's libvirt when it is not; ``'none'`` for one
             that has no project although it needs more than
             :attr:`Needs.NOTHING`.
-        refuses_empty_project: A project config with nothing in it ends the
-            command, exit 1.
         skip: The steps of :attr:`Needs.READY` the handler does without:
             ``'reconcile'``, the question about a workdir another runtime
             used, and ``'ensure_ready'``, starting the runtime.
@@ -348,7 +364,6 @@ class Verb:
     """
     needs: Needs
     project: str = 'required'
-    refuses_empty_project: bool = False
     skip: frozenset[str] = frozenset()
     precheck: Callable | None = None
     extra: Callable | None = None
@@ -366,18 +381,16 @@ VERBS: dict[str, Verb] = {
     'inspect_image': Verb(Needs.NOTHING),
 
     # the project, with no runtime and no provider session
-    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True),
+    'ssh_session': Verb(Needs.PROJECT),
     # (the docker-compose session it uses is created on demand)
-    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True),
-    'run_task': Verb(Needs.PROJECT, refuses_empty_project=True,
-                     precheck=_require_tasks),
+    'exec_container': Verb(Needs.PROJECT),
+    'run_task': Verb(Needs.PROJECT, precheck=_require_tasks),
 
-    'show_conf': Verb(Needs.APP, refuses_empty_project=True,
-                      extra=_merged_primary_provider),
+    'show_conf': Verb(Needs.APP, extra=_merged_primary_provider),
 
     # viewers: the same app config and runtime as the working verbs, so
     # that they look where those work
-    'ps': Verb(Needs.RUNTIME, refuses_empty_project=True),
+    'ps': Verb(Needs.RUNTIME),
     # libvirt's storage pools, with or without a project (#277)
     'storage_pools': Verb(Needs.RUNTIME, project='optional'),
 
@@ -559,8 +572,10 @@ def _run(args, verbosity: int) -> None:
     level after another, and call it.
 
     A step that cannot be taken ends the command: it raises a
-    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports, or
-    logs the reason and exits there and then.
+    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports.
+    None logs its reason and exits where it is met: ``snapshot log``
+    silences the log for its whole run, and only :func:`main` lets the
+    error through again.
 
     After a handler that is given no sessions the command ends here, with
     ``SystemExit(0)``. A handler given sessions returns, and :func:`main`
@@ -577,9 +592,14 @@ def _run(args, verbosity: int) -> None:
     # looked for, or created.
     conf = _project_conf(args, verb)
     manager = BoxmanManager(config=conf)
-    if verb.refuses_empty_project and not manager.config:
-        log.error("no project config found (conf.yml)")
-        sys.exit(1)
+    if conf is not None and manager.config.get('project') in (None, ''):
+        # The name of every VM, network and cache entry of the project
+        # starts with it. Without one the verbs ended in a KeyError
+        # traceback, or named them for None; an empty file, [] or {} was
+        # "no project config found", exit 1, on five of them.
+        raise ConfigError(
+            f"{os.path.abspath(conf)} names no project: add a line "
+            f"'project: <name>'")
     if verb.precheck is not None:
         verb.precheck(manager, args)
 
@@ -647,12 +667,14 @@ def _runtime_name(args, verb: Verb, conf: str | None, boxman_config: dict) -> st
         # Without a conf.yml the handler asks boxman.yml's libvirt provider
         # on the local runtime; under the docker runtime libvirt is a
         # project's container, so it needs that project's conf.yml (#277).
+        # The conf.yml that is not there is the error, as it is for every
+        # verb that needs one (load_config): no runtime is unreachable and
+        # no provider lacks a capability.
         if args.runtime not in (None, 'local'):
-            log.error(
+            raise ConfigError(
                 f"no project config found ({args.conf}): under the "
                 f"'{args.runtime}' runtime libvirt runs in a project's "
                 f"container, so run this beside that project's conf.yml")
-            sys.exit(2)
         return 'local'
     return args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
 
@@ -799,12 +821,10 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
     for _ptype in provider_types:
         # A provider that does not run under the resolved runtime (the
         # docker-compose provider and virtualbox need 'local') is refused
-        # before its session is built. Fail fast with a clean message.
-        try:
-            ensure_provider_runs_under(_ptype, manager.runtime)
-        except ConfigError as exc:
-            log.error(str(exc))
-            sys.exit(2)
+        # before its session is built: a ConfigError, which main() says.
+        # Logged here and exited on, it was not said at all under `snapshot
+        # log`, which silences the log for its whole run (oddity 1).
+        ensure_provider_runs_under(_ptype, manager.runtime)
         # Enrich the project config with runtime-aware provider
         # settings — for EVERY provider type, so app-level
         # (boxman.yml) settings serve as DEFAULTS and project-level
@@ -831,9 +851,8 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
             session = create_session(_ptype, session_config)
         except ValueError as exc:
             # a provider the registry does not know, named with the ones
-            # it does
-            log.error(str(exc))
-            sys.exit(2)
+            # it does: the project config names it
+            raise ConfigError(str(exc)) from exc
         session.manager = manager
         # before any command runs: a bad guest_clock_wait met after a
         # revert could only be ignored (#275). Every session has the
