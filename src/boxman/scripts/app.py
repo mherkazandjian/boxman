@@ -402,8 +402,9 @@ class Verb:
     capability: str | None = None
 
 
-#: The precheck of a verb that acts on the VMs ``--cluster`` and ``--vms``
-#: select: a name the project does not have is refused.
+#: The precheck of a verb that acts on the project's VMs, or on those
+#: ``--cluster`` and ``--vms`` select: a cluster with no workdir, or a name
+#: the project does not have, is refused.
 _SELECTED = BoxmanManager.vm_selection_checks
 
 #: What each handler the CLI dispatches to is given, by the name the parser
@@ -446,8 +447,8 @@ VERBS: dict[str, Verb] = {
     'up': Verb(Needs.SESSIONS, precheck=BoxmanManager.up_checks),
     'update': Verb(Needs.SESSIONS, capability='update',
                    precheck=BoxmanManager.update_checks),
-    'down': Verb(Needs.SESSIONS),
-    'deprovision': Verb(Needs.SESSIONS),
+    'down': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    'deprovision': Verb(Needs.SESSIONS, precheck=_SELECTED),
     # the VMs --cluster and --vms select, checked before the start
     'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots',
                           precheck=BoxmanManager.snapshot_take_checks),

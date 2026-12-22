@@ -647,12 +647,16 @@ class SnapshotsMixin:
 
     def vm_selection_checks(self, cli_args) -> None:
         """
-        What a verb that acts on the VMs ``--cluster`` / ``--vms`` select
-        refuses from its arguments alone (:meth:`_select_vm_targets`): a
-        cluster or a VM the project does not have. The CLI makes the check
-        before it starts the runtime (``Verb.precheck``); the verb selects
-        again, with the same answer.
+        What a verb that acts on the project's VMs, or on those
+        ``--cluster`` / ``--vms`` select, refuses from the config and its
+        arguments alone: a cluster with no workdir
+        (:meth:`validate_cluster_workdirs`; selecting its VMs ended in a
+        ``KeyError`` traceback), and a cluster or a VM the project does not
+        have (:meth:`_select_vm_targets`). The CLI makes the check before it
+        starts the runtime (``Verb.precheck``); the verb selects again, with
+        the same answer.
         """
+        self.validate_cluster_workdirs()
         self._select_vm_targets(cli_args)
 
     def snapshot_take_checks(self, cli_args) -> None:

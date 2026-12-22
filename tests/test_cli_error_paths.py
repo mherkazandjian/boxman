@@ -99,6 +99,10 @@ and exit 1, and it does not log an error and exit 0.
 * The ``netlab`` verbs refused a project with no lab, a lab with no name, a
   ``startup-config`` template that is not there and a node the lab has not
   once the docker runtime had been started. They refuse them before.
+* A cluster with no workdir (its own, or one under ``workspace.path``)
+  ended the verbs that act on its VMs in a ``KeyError`` traceback, and
+  ``deprovision`` in a line saying ``KeyError: 'workdir'`` once it had
+  listed them. They refuse it, naming the cluster, as ``provision`` does.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1282,6 +1286,15 @@ def _registered() -> bool:
     return path.exists() and "pairs" in json.loads(path.read_text())
 
 
+#: the sub-commands given sessions that act on no cluster's VMs by its
+#: workdir, or check it themselves (provision, up, update)
+_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "destroy", "import-image",
+                          "pxe-boot", "netlab")
+#: the others: each acts on the project's VMs, or on those it selects
+ACTING_ON_VMS = [argv for argv in SUB_COMMANDS_GIVEN_SESSIONS
+                 if argv[0] not in _NOT_BY_THEIR_WORKDIRS]
+
+
 def _typed(argv) -> str:
     """The words a sub-command was typed in: ``snapshot collapse``."""
     return " ".join(word for word in argv
@@ -1606,6 +1619,29 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not ws.exists()
         assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("argv", ACTING_ON_VMS, ids=_typed)
+    def test_a_cluster_with_no_workdir_is_refused_before_anything(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv):
+        """Its VMs are selected by its workdir: the verbs that act on them
+        ended in a KeyError traceback, and deprovision in a line that said
+        KeyError once it had listed the VMs. provision, up and update
+        refused it already."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([("workspace:\n  path: {ws}\n", ""),
+                               ("    workdir: {ws}/c1\n", "")], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "clusters.c1 has no workdir: set its workdir, or workspace.path "
+            "for one under it"]
+        assert fake_shell.calls == []
+        assert starts == []
 
     @pytest.mark.parametrize("verb", ["up", "provision"])
     @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))

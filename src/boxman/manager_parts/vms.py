@@ -745,6 +745,8 @@ class VMsMixin:
             ConfigError: a named VM is unknown or has no install-only media,
                 or no selected VM has any (see :meth:`finish_install`).
         """
+        # its VMs are selected by their clusters' workdirs
+        self.validate_cluster_workdirs()
         # a name no VM has is refused below, with the others
         targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 

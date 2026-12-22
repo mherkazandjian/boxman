@@ -1447,6 +1447,7 @@ class TestSnapshotDcWiring:
             "project": "demo",
             "provider": {"docker-compose": {}},
             "clusters": {"services": {"provider": "docker-compose",
+                                      "workdir": "/tmp/demo/services",
                                       "boxes": {"web": {"image": "x"}}}},
         }
         if extra:
