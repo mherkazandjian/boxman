@@ -106,6 +106,24 @@ def _check_build(box: dict, where: str) -> None:
         raise _not_a_mapping(where, box['build'], _BUILD_IS) from exc
 
 
+def _check_name_keys(entries: dict, where: str, name: str) -> None:
+    """
+    The keys of *entries*, the block at *where*, each what *name* says (``a
+    VM's name``). YAML reads a key written ``1:``, ``1.5:``, ``yes:``,
+    ``off:``, ``~:`` or a date as a number, a boolean, nothing or a date;
+    boxman uses a name as a string, in the names of what it makes, the
+    commands it runs and the paths it writes.
+
+    Raises:
+        ConfigError: naming *where* and the key, for one that is no string.
+    """
+    for key in entries:
+        if not isinstance(key, str):
+            raise ConfigError(
+                f"{where} has a key that is {_what(key)}; {name} must be a "
+                f"string: put it in quotes")
+
+
 def _check_network_names(networks: dict, where: str) -> None:
     """
     The networks a docker-compose cluster declares, or a box attaches to
@@ -120,11 +138,7 @@ def _check_network_names(networks: dict, where: str) -> None:
     Raises:
         ConfigError: naming *where* and the key, for one that is no string.
     """
-    for name in networks:
-        if not isinstance(name, str):
-            raise ConfigError(
-                f"{where} has a key that is {_what(name)}; a network's name "
-                f"must be a string: put it in quotes")
+    _check_name_keys(networks, where, "a network's name")
 
 
 #: what a docker-compose box's ``networks:`` is
@@ -407,7 +421,8 @@ class ConfigMixin:
 
         Whatever the version, the blocks boxman reads as mappings are first
         checked, and an empty one made the empty block, by
-        :meth:`_check_block_shapes`: the version's own handling iterates
+        :meth:`_check_block_shapes`, and the names the config gives are
+        strings (:meth:`_check_names`): the version's own handling iterates
         them too.
 
         The value is compared as a string so unquoted YAML numerics work:
@@ -426,14 +441,17 @@ class ConfigMixin:
             The version-normalized configuration.
 
         Raises:
-            ConfigError: If ``version:`` is set to an unsupported value, or
-                a block is no mapping (:meth:`_check_block_shapes`).
+            ConfigError: If ``version:`` is set to an unsupported value, a
+                block is no mapping (:meth:`_check_block_shapes`), or a name
+                no string (:meth:`_check_names`).
         """
         if not isinstance(conf, dict):
             return conf
 
         version = str(conf.get('version', '1.0')).strip()
-        self._check_block_shapes(conf, v2=version in ('2', '2.0'))
+        v2 = version in ('2', '2.0')
+        self._check_block_shapes(conf, v2=v2)
+        self._check_names(conf, v2)
         if version in ('1', '1.0'):
             self._reject_v1_docker_compose(conf)
             self._warn_on_v1_boxes(conf)
@@ -533,6 +551,68 @@ class ConfigMixin:
                         _check_build(unit, f'{where}.{key}.{name}.build')
                         _check_box_networks(unit.get('networks'),
                                             f'{where}.{key}.{name}.networks')
+
+    @staticmethod
+    def _check_names(conf: dict[str, Any], v2: bool) -> None:
+        """
+        Check, at load, that each name the config gives is a string, once
+        :meth:`_check_block_shapes` has made its blocks mappings: the keys of
+        ``provider``, ``templates``, ``tasks``, ``isos``, ``clusters``, a
+        cluster's ``vms`` and (under version 2.0) ``boxes``, the lab's
+        ``topology.nodes``, and a file's path, a key of ``workspace.files``
+        or a cluster's ``files``; and the value of ``project`` and of a
+        template's ``name``.
+
+        Each was used as a string where it was met (:func:`_check_name_keys`
+        says how YAML reads one that is not), and went wrong there: ``ps`` on
+        a cluster's, a VM's, a box's or a provider's name, ``up`` and
+        ``create-templates`` on a template's, ``run`` on a task's, and every
+        verb on a ``files:`` key ended in a ``TypeError`` traceback; ``yes``
+        or ``~`` named the VMs, the compose projects and the commands that
+        act on them ``True`` or ``None``; no ``cdroms:`` entry could name
+        such an ISO, nor ``netlab ssh`` such a node; a project named ``1``
+        was registered as ``'1'``, so the next ``up`` did not find it there.
+
+        Not checked here: a ``project`` with nothing in it, which the setup
+        refuses as naming no project; a network's name, the networks'
+        checks' (:func:`_check_network_names`).
+
+        Raises:
+            ConfigError: naming the block and the key, or the key whose
+                value is no string.
+        """
+        project = conf.get('project')
+        if project is not None and not isinstance(project, str):
+            raise ConfigError(
+                f"project is {_what(project)}; a project's name must be a "
+                f"string: put it in quotes")
+        for key, name in (('provider', "a provider's name"),
+                          ('templates', "a template's name"),
+                          ('tasks', "a task's name"),
+                          ('clusters', "a cluster's name")):
+            _check_name_keys(conf.get(key) or {}, key, name)
+        for key, template in (conf.get('templates') or {}).items():
+            if 'name' in template and not isinstance(template['name'], str):
+                raise ConfigError(
+                    f"templates.{key}.name is {_what(template['name'])}; a "
+                    f"template's name must be a string: put it in quotes")
+        if isinstance(conf.get('isos'), dict):
+            # what isos: is, is refused where it is read
+            _check_name_keys(conf['isos'], 'isos', "an ISO's name")
+        _check_name_keys((conf.get('workspace') or {}).get('files') or {},
+                         'workspace.files', "a file's path")
+        units = (('vms', "a VM's name"), ('boxes', "a box's name"))
+        for cname, cluster in (conf.get('clusters') or {}).items():
+            where = f'clusters.{cname}'
+            _check_name_keys(cluster.get('files') or {}, f'{where}.files',
+                             "a file's path")
+            for key, name in units if v2 else units[:1]:
+                _check_name_keys(cluster.get(key) or {}, f'{where}.{key}', name)
+        topology = (conf.get('containerlab') or {}).get('topology')
+        if isinstance(topology, dict) and isinstance(topology.get('nodes'), dict):
+            # what the topology is, is the lab's to refuse (validate_netlab_config)
+            _check_name_keys(topology['nodes'], 'containerlab.topology.nodes',
+                             "a node's name")
 
     def _reject_v1_docker_compose(self, conf: dict[str, Any]) -> None:
         """
