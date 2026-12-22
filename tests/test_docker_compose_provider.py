@@ -1981,6 +1981,8 @@ class TestFlowWiring:
             "validate_base_images", "provision_files", "deprovision_files",
             "setup_ssh_access", "connect_info",
             "write_ssh_config", "define_networks", "destroy_networks",
+            # the compose clusters' config, which no session checks here
+            "validate_compose_config",
         ]:
             monkeypatch.setattr(m, name, lambda *a, **k: None)
         # provision() aborts early when this returns falsy

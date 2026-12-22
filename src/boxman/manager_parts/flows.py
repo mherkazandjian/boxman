@@ -81,6 +81,7 @@ class FlowsMixin:
         self.validate_answer_media()
         self.validate_netlab_config()
         self.validate_files_keys()
+        self.validate_compose_config()
 
     def up_checks(self, cli_args=None) -> None:
         """
@@ -96,6 +97,8 @@ class FlowsMixin:
         self.validate_snapshot_dirs()
         self.validate_netlab_config()
         self.validate_files_keys()
+        # a project already there brings its docker-compose clusters up too
+        self.validate_compose_config()
 
     def provision(self, cli_args):
         """Provision the project, then report every clone that degraded.

@@ -89,6 +89,13 @@ and exit 1, and it does not log an error and exit 0.
   workdirs made for it. Each is checked before, once, so what one of them
   warns of is said once. Whether a file ``provision`` writes can be written
   is still asked after the start, which makes the workdirs, or repairs them.
+* What the docker-compose generator refuses (a box with no image, a network
+  the cluster has not, a volume at a relative path, a shared network with no
+  subnet, a readiness timeout that is no number, two clusters of one compose
+  project) was found as each cluster was brought up: on a first ``up`` once
+  the project was registered and its files written, on a mixed project once
+  its VMs were made, on a project that is there once the files and bridges
+  were. It is checked with ``provision``'s and ``up``'s other checks.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1216,6 +1223,62 @@ def _with(changes, ws: Path) -> str:
     return text.replace("{ws}", str(ws))
 
 
+#: name -> what it changes in COMPOSE_ONLY, and the line said of it
+COMPOSE_CHECKS = {
+    "a-box-with-no-image": (
+        [("        image: debian:12\n", "        command: sleep 1\n")],
+        "box 'c1.web' must define 'image:' or 'build:'."),
+    "a-network-the-cluster-has-not": (
+        [("        image: debian:12\n",
+          "        image: debian:12\n        networks: [nowhere]\n")],
+        "box 'c1.web': network 'nowhere' is not defined by this cluster "
+        "(available: default). Compose would refuse this file with 'service "
+        "\"web\" refers to undefined network nowhere'. Correct the name, "
+        "declare the network under 'networks:', or attach it through "
+        "'compose_extra:' if it is one boxman does not manage."),
+    "a-volume-at-a-relative-path": (
+        [("        image: debian:12\n", "        image: debian:12\n"
+          "        volumes:\n          - container_path: relative\n")],
+        "box 'c1.web': volume container_path 'relative' must be an absolute "
+        "path."),
+    "a-shared-network-with-no-subnet": (
+        [("clusters:\n", "shared_networks:\n  lan:\n    bridge: br0\n"
+          "clusters:\n"),
+         ("        image: debian:12\n",
+          "        image: debian:12\n        networks: [lan]\n")],
+        "box 'c1.web': shared network 'lan' needs a 'subnet:' for the docker "
+        "macvlan IPAM pool — add it under shared_networks['lan']."),
+    "a-readiness-timeout-that-is-no-number": (
+        [("    workdir: {ws}/c1\n",
+          "    workdir: {ws}/c1\n    readiness_timeout: soon\n")],
+        "docker-compose cluster 'c1': readiness_timeout must be an integer "
+        "number of seconds (got 'soon')."),
+    "two-clusters-of-one-compose-project": (
+        [("  c1:\n", "  x_y:\n    provider: docker-compose\n    workdir: "
+          "{ws}/x_y\n    boxes:\n      web:\n        image: debian:12\n"
+          "  x.y:\n    provider: docker-compose\n    workdir: {ws}/x.y\n"
+          "    boxes:\n      web:\n        image: debian:12\n  c1:\n")],
+        "clusters 'x_y' and 'x.y' both map to docker compose project "
+        "'pairs_x_y' — rename one so their compose state can't collide "
+        "(teardown uses --remove-orphans)."),
+}
+
+
+def _compose_with(changes, ws: Path, text: str = COMPOSE_ONLY) -> str:
+    for old, new in changes:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text.replace("{ws}", str(ws))
+
+
+def _registered() -> bool:
+    """Whether the project is in the projects cache."""
+    from boxman import config_cache
+
+    path = Path(config_cache.DEFAULT_CACHE_DIR).expanduser() / "projects.json"
+    return path.exists() and "pairs" in json.loads(path.read_text())
+
+
 def _typed(argv) -> str:
     """The words a sub-command was typed in: ``snapshot collapse``."""
     return " ".join(word for word in argv
@@ -1505,6 +1568,90 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
             "c1.vms.vm_01 has no hostname:, and its key 'vm_01' has the label "
             "'vm_01'; labels use letters, digits and inner hyphens only, so the "
             "guest keeps its template's name; declare hostname: to name it"]
+
+    @pytest.mark.parametrize("verb", ["up", "provision"])
+    @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))
+    def test_a_compose_file_the_generator_refuses_makes_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, verb,
+            check):
+        """The generator refused it as each cluster was brought up: on a
+        first up once the project was registered and its files written, so
+        the corrected provision needed --force."""
+        monkeypatch.chdir(tmp_path)
+        changes, said = COMPOSE_CHECKS[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert not _registered()
+        assert not ws.exists()
+
+    @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))
+    def test_a_compose_file_the_generator_refuses_is_refused_on_a_project_there(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, check):
+        """up on a registered project made the workspace files that were
+        missing and the shared bridges first."""
+        monkeypatch.chdir(tmp_path)
+        fake_shell.on(when=lambda call: True)
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with([], ws))
+        assert _run_cli(["--conf", str(conf), "up"]) == 0
+        assert _registered()
+        changes, said = COMPOSE_CHECKS[check]
+        conf.write_text(_compose_with(changes, ws))
+        ran = len(fake_shell.calls)
+
+        assert _run_cli(["--conf", str(conf), "up"]) == 2
+
+        assert _errors(captured_logs) == [said]
+        assert len(fake_shell.calls) == ran
+
+    def test_a_mixed_projects_compose_file_is_checked_before_its_vms(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """Its docker-compose clusters come up after its VMs: the generator
+        refused them once the VMs were made."""
+        monkeypatch.chdir(tmp_path)
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            "version: '2.0'\n" + PROJECT.format(ws=ws, adapters=ADAPTER)
+            .replace("    vms:\n", "    boxes:\n")
+            + "  c2:\n    provider: docker-compose\n    workdir: "
+            f"{ws}/c2\n    boxes:\n      web:\n        command: sleep 1\n")
+
+        code, error = _main_ends(["--conf", str(conf), "provision"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "box 'c2.web' must define 'image:' or 'build:'."]
+        assert fake_shell.calls == []
+        assert not _registered()
+
+    def test_what_the_generator_warns_of_is_said_once(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """It makes the compose file once to check it, and once to write
+        it: the first says nothing."""
+        monkeypatch.chdir(tmp_path)
+        fake_shell.on(when=lambda call: True)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with(
+            [("        image: debian:12\n",
+              "        image: debian:12\n        colour: blue\n")],
+            tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "up"]) == 0
+
+        assert [record.getMessage() for record in captured_logs.records
+                if "colour" in record.getMessage()] == [
+            "box 'c1.web': ignoring unknown key(s) 'colour' — not part of the "
+            "Phase-3 docker-compose box schema; use 'compose_extra:' to pass "
+            "them through to the service."]
 
     @pytest.mark.parametrize("conf_text, app_text, argv, said", [
         (PROJECT.replace("project: pairs\n", ""), "runtime: local\n", ["up"],
