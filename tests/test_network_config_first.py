@@ -27,8 +27,8 @@ A ``shared_networks:`` entry's values (``bridge``, ``mtu``, ``stp``,
 where the bridges are made: on a first ``up`` once the project was registered
 and its template built. They are now refused with the networks', in the same
 words, before anything is made. So is a key of an entry that no reader reads
-(``stpp:``), which was ignored, and an ``mtu`` under 68, which the kernel
-refused for a bridge once it was made.
+(``stpp:``), which was ignored, and an ``mtu`` under 68 or over 65535, which
+the kernel refused for a bridge once it was made.
 
 The host is the fake of ``test_workspace_user_files``, and it sets a bridge's
 ``mtu`` as the kernel does. The template is one it does not have, so a first
@@ -415,6 +415,10 @@ SHARED_BAD = {
         "  lab1:\n    bridge: br-lab\n    mtu: 67\n",
         "shared_networks['lab1']: 'mtu' must be at least 68, the least a "
         "Linux bridge takes, got 67"),
+    "an-mtu-over-what-a-bridge-takes": (
+        "  lab1:\n    bridge: br-lab\n    mtu: 65536\n",
+        "shared_networks['lab1']: 'mtu' must be at most 65535, the most a "
+        "Linux bridge takes, got 65536"),
 }
 #: the shared network as the fix leaves it
 SHARED_GOOD = "  lab1:\n    bridge: br-lab\n"
