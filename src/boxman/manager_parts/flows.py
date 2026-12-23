@@ -71,6 +71,13 @@ class FlowsMixin:
             return
         self.validate_cluster_workdirs()
         self.validate_direct_boot_config()
+        # a VM with no base_image to clone from, an ISO boot with no cdrom
+        # to boot: met once the project was registered and its templates
+        # built, so the corrected provision needed --force
+        try:
+            self.validate_base_images()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         self.validate_clone_identity_config()
         self.validate_iso_runtime()
         self.validate_snapshot_dirs()
@@ -189,11 +196,6 @@ class FlowsMixin:
             if not self.ensure_templates_exist():
                 raise ProvisionError(
                     "aborting: not every template could be created")
-
-        try:
-            self.validate_base_images()
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
 
         self.provision_files()
 

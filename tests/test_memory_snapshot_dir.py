@@ -31,7 +31,10 @@ def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
     mgr = BoxmanManager.__new__(BoxmanManager)
     mgr.config = {
         "project": "demo",
-        "clusters": {"cluster_1": {"vms": {"node01": {}}, **cluster}},
+        # base_image: what node01 is cloned from, which update's checks ask
+        # for before they come to the snapshot directory
+        "clusters": {"cluster_1": {"base_image": "tpl", "vms": {"node01": {}},
+                                   **cluster}},
     }
     mgr.provider = session_double()
     mgr.provider.has_managed_save.return_value = False

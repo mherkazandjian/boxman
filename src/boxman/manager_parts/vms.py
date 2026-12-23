@@ -2075,6 +2075,13 @@ class VMsMixin:
         # provision and up would not have
         self.validate_files_keys()
         self.validate_direct_boot_config()
+        # a VM with no base_image, an ISO boot with no cdrom to boot: met
+        # only for a VM to add, once the networks were reconciled, and
+        # never by a dry run
+        try:
+            self.validate_base_images()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         self.validate_clone_identity_config()
         # an ISO the runtime cannot see: met as a VM was cloned, once the
         # networks were reconciled, or as a VM already there failing
@@ -2215,10 +2222,6 @@ class VMsMixin:
                 if not self.ensure_templates_exist():
                     raise ProvisionError(
                         "aborting: not every template could be created")
-                try:
-                    self.validate_base_images()
-                except ValueError as exc:
-                    raise ConfigError(str(exc)) from exc
 
                 self._clone_and_configure_new_vms(new_vm_names)
 

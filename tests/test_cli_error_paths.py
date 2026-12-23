@@ -103,6 +103,16 @@ and exit 1, and it does not log an error and exit 0.
   ended the verbs that act on its VMs in a ``KeyError`` traceback, and
   ``deprovision`` in a line saying ``KeyError: 'workdir'`` once it had
   listed them. They refuse it, naming the cluster, as ``provision`` does.
+* A VM with no ``base_image`` to clone from, and an ISO-boot VM with no
+  cdrom to boot or one naming no ``isos:`` entry, were refused by
+  ``provision`` once the project was registered and its templates built,
+  so the provision of the corrected config needed ``--force``; by
+  ``update`` only for a VM it added, once the networks were reconciled, and
+  never by a dry run. They are refused with ``provision``'s and
+  ``update``'s other checks. A VM that boots from an ISO or the network
+  needs none, and ``up`` on a project that is there clones nothing. An
+  ISO-boot VM whose first cdrom gives a ``source:`` and a ``name:`` was
+  refused for the name, which is only a label there: it is not.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1186,6 +1196,52 @@ CONFIG_CHECKS = {
     "a-lab-with-no-name": (
         [("clusters:\n", "containerlab:\n  enabled: true\nclusters:\n")],
         "containerlab.lab_name is required", ("provision", "up")),
+    "a-vm-with-no-base-image": (
+        [("    base_image: some-template\n", "")],
+        "the following VM(s) have no base_image (set it at the cluster or VM "
+        "level): c1.vms.vm01", ("provision", "update")),
+    "an-iso-boot-with-no-cdrom": (
+        [("        hostname: vm01\n", _vm01("        boot_order: [cdrom, hd]\n"))],
+        "the following ISO-boot VM(s) have an invalid 'cdroms:' "
+        "configuration: c1.vms.vm01 (boot_order starts with 'cdrom' but no "
+        "'cdroms:' are defined)", ("provision", "update")),
+    "an-iso-boot-naming-no-iso": (
+        [("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n        cdroms: [nope]\n"))],
+        "the following ISO-boot VM(s) have an invalid 'cdroms:' "
+        "configuration: c1.vms.vm01 (cdroms references unknown iso 'nope' "
+        "(declare it under isos:))", ("provision", "update")),
+}
+#: name -> what it changes in PROJECT: a VM that needs no base_image, or
+#: has one, the cluster's left out
+NEEDS_NO_BASE_IMAGE = {
+    "a-pxe-boot": [
+        ("    base_image: some-template\n", ""),
+        ("        hostname: vm01\n", _vm01("        boot_order: [network, hd]\n"))],
+    "an-iso-boot-from-a-file": [
+        ("    base_image: some-template\n", ""),
+        ("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/x.iso\n"))],
+    # the name is a label: the source wins
+    "an-iso-boot-from-a-labelled-file": [
+        ("    base_image: some-template\n", ""),
+        ("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - name: installer\n"
+            "            source: /isos/x.iso\n"))],
+    "an-iso-boot-from-isos": [
+        ("    base_image: some-template\n", ""),
+        ("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
+         "x.iso\nclusters:\n"),
+        ("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n        cdroms: [inst]\n"))],
+    "a-vms-own-base-image": [
+        ("    base_image: some-template\n", ""),
+        ("        hostname: vm01\n", _vm01("        base_image: some-template\n"))],
+    "an-oci-base-image": [
+        ("    base_image: some-template\n",
+         "    base_image: oci://registry.example.invalid/boxman/img:1\n")],
 }
 #: the same, refused for the docker runtime only
 DOCKER_CONFIG_CHECKS = {
@@ -1591,6 +1647,137 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
                          "update", "-y", "--dry-run"]) == 0
         assert _errors(captured_logs) == []
         assert fake_shell.runs("virsh", "list")
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("there, dry_run", [
+        (False, True), (True, False), (True, True)],
+        ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
+             "a-vm-that-is-there-dry-run"])
+    def test_a_vm_with_no_base_image_is_refused_by_update_first(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, there,
+            dry_run):
+        """update met it only for a VM it added, once the networks were
+        reconciled: a dry run said it would clone the VM, and exited 0, and
+        a VM already there was updated. Every command is answered: none is
+        run."""
+        fake_shell.on(when=lambda call: True)
+        if there:
+            fake_shell.on("virsh", "list", stdout="bprj__pairs__bprj_c1_vm01\n")
+        changes, said, _verbs = CONFIG_CHECKS["a-vm-with-no-base-image"]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  "update", "-y",
+                                  *(["--dry-run"] if dry_run else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    def test_a_vm_with_no_base_image_registers_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime):
+        """provision registered the project before it found that a VM had
+        nothing to clone from, so the provision of the corrected config was
+        refused, for a project already registered, until it was given
+        --force."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        changes, said, _verbs = CONFIG_CHECKS["a-vm-with-no-base-image"]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+        argv = ["--conf", str(conf), "--runtime", runtime, "provision"]
+
+        code, error = _main_ends(argv)
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert not _registered()
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+
+        captured_logs.clear()
+        conf.write_text(_with([], ws))
+        _run_cli(argv)
+
+        assert not [line for line in _errors(captured_logs)
+                    if "already registered" in line or "base_image" in line]
+        assert _registered()
+
+    @pytest.mark.parametrize("runtime, kind", [
+        (runtime, kind) for runtime in ("docker", "local")
+        for kind in NEEDS_NO_BASE_IMAGE
+        # under docker an isos: entry is refused for the runtime
+        if (runtime, kind) != ("docker", "an-iso-boot-from-isos")])
+    def test_a_vm_that_needs_no_base_image_is_not_refused(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime, kind):
+        """A VM that boots from an ISO or the network is made by
+        virt-install, from nothing: it needs no base_image. One that has its
+        own, or an oci:// one, has one. update's dry run goes on to list
+        what is there."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(NEEDS_NO_BASE_IMAGE[kind], tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", runtime,
+                         "update", "-y", "--dry-run"]) == 0
+        assert _errors(captured_logs) == []
+        assert fake_shell.runs("virsh", "list")
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("kind", [
+        "a-pxe-boot", "an-iso-boot-from-a-file",
+        "an-iso-boot-from-a-labelled-file", "a-vms-own-base-image"])
+    def test_a_vm_that_needs_no_base_image_is_provisioned(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime, kind):
+        """provision goes past its checks and registers the project. Every
+        command is answered; what a VM's start makes of that is not the
+        point here."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        # the boot ISO virt-install is given is there
+        iso = tmp_path / "x.iso"
+        iso.write_bytes(b"iso")
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(NEEDS_NO_BASE_IMAGE[kind], tmp_path / "ws")
+                        .replace("/isos/x.iso", str(iso)))
+
+        _run_cli(["--conf", str(conf), "--runtime", runtime, "provision"])
+
+        assert not [line for line in _errors(captured_logs)
+                    if "base_image" in line or "cdroms" in line]
+        assert _registered()
+
+    def test_a_vm_with_no_base_image_on_a_project_that_is_there_is_up(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """up on a project whose VMs are all there clones nothing, so it
+        does not ask for a base_image: only a first up, which provisions,
+        does, with provision's other checks (once the listing has said
+        nothing is there)."""
+        domain = "bprj__pairs__bprj_c1_vm01"
+        fake_shell.on(when=lambda call: True)
+        fake_shell.on("virsh", "list", "--all", "--name", stdout=f"{domain}\n")
+        fake_shell.on("virsh", "list", "--all",
+                      stdout=f" Id   Name   State\n----\n 1    {domain}   running\n")
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        monkeypatch.delenv("GATEWAYHOST", raising=False)
+        changes, _said, _verbs = CONFIG_CHECKS["a-vm-with-no-base-image"]
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "local", "up"]) == 0
+        assert _errors(captured_logs) == []
 
     def test_a_file_provision_cannot_write_is_found_once_the_workdirs_are_made(
             self, tmp_path, fake_shell, captured_logs, starts):

@@ -1120,13 +1120,18 @@ clusters:
   `network_adapters[].mac`. Entries may also be bare names (`[live-net]`); a
   blank entry is refused, and an omitted `networks:` means libvirt's `default`
   network. The same applies to PXE VMs.
-- **Boot config is validated before any cloning starts.** An `hd`-boot VM needs
-  a `base_image`; a `cdrom`-boot VM needs a first `cdroms:` entry that either
-  names a known `isos:` key or carries an explicit `source:`; a `network`-boot
-  VM needs neither. Problems are aggregated into one error. Before even that,
-  `isos:` must be a mapping and every VM's `cdroms:` a list; `provision` and
-  `update` check those shapes before doing anything (no forced deprovision,
-  template build or network change).
+- **Boot config is validated before anything is made.** An `hd`-boot VM needs
+  a `base_image`, its own or its cluster's (an `oci://` one counts as
+  written); a `cdrom`-boot VM needs a first `cdroms:` entry that either
+  carries an explicit `source:` (a `name:` beside it is only a label) or
+  names a known `isos:` key; a `network`-boot VM needs neither. Problems are
+  aggregated into one error. With them, `isos:` must be a mapping and every
+  VM's `cdroms:` a list. `provision` and `update` check all of it before
+  doing anything: nothing is registered, so the corrected `provision` needs
+  no `--force`, and no template is built, network changed or runtime
+  started. `update` checks every VM, one already there and a dry run
+  included; a first `up` checks it before anything is built, and `up` on a
+  project that is there clones nothing and does not ask.
 - **Local runtime only** — under `--runtime docker`, a VM whose `cdroms:`
   names an `isos:` entry is rejected, by `provision` and `update` (a dry run
   too, and a VM already there) before anything runs, and by a first `up`
@@ -1882,6 +1887,15 @@ snapshot chain. Nothing was changed. Remove or rename it, or set
 
 Pass `--force` (deprovisions first) or `boxman destroy` then re-up. The check
 covers both live VMs and stale cache entries.
+
+### `the following VM(s) have no base_image (set it at the cluster or VM level): …`
+
+Each VM named boots from its disk (the default `boot_order`) and has nothing
+to be cloned from. Give it, or its cluster, a `base_image:` (a template
+VM's name, or `oci://…`), or boot it from an ISO
+(`boot_order: [cdrom, hd]` with `cdroms:`) or the network (`boot_order:
+[network, hd]`). `provision` and `update` refuse it before they do
+anything, so run the same command again; no `--force`.
 
 ### `partial infrastructure state: the following VM(s) are missing: …`
 

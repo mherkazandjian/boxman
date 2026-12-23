@@ -577,18 +577,20 @@ class ImagesMixin:
 
         Returns ``(ok, reason)``. An ISO-boot VM must declare a first cdrom that
         either references a known ``isos:`` entry or carries an explicit local
-        ``source:``.
+        ``source:``. A source wins over a name, which is then only a label,
+        as :meth:`_inject_resolved_iso` reads the entry: looked at first, the
+        name refused the documented ``{name: installer, source: ...}``.
         """
         cdroms = vm_info.get('cdroms')
         if not cdroms:
             return False, "boot_order starts with 'cdrom' but no 'cdroms:' are defined"
         first = cdroms[0]
+        if isinstance(first, dict) and first.get('source'):
+            return True, ""  # explicit local source, nothing to resolve
         if isinstance(first, str):
             name = first
         elif isinstance(first, dict) and first.get('name'):
             name = first['name']
-        elif isinstance(first, dict) and first.get('source'):
-            return True, ""  # explicit local source, nothing to resolve
         else:
             return False, f"first cdroms entry {first!r} has neither a name nor a source"
         if name not in iso_names:
@@ -778,7 +780,7 @@ class ImagesMixin:
 
         The direct-boot network and mac rules need no filesystem, no libvirt
         and no templates, yet they only ran from :meth:`validate_base_images`,
-        which sits after template creation -- and in ``update`` after the
+        which sat after template creation -- and in ``update`` after the
         networks had been reconciled. So a typo'd mac was reported only once a
         template had been built or a network changed, and "exit 2 before any
         virt-install" held solely for a project that needed no template work
@@ -850,6 +852,13 @@ class ImagesMixin:
         - ``network``-boot (PXE) VMs need neither.
         - direct-boot (``cdrom``/``network``) VMs may pin a NIC ``mac`` under
           ``networks:``; it must be well-formed and unique.
+
+        Configuration only: an ``oci://`` value, or a template's name, is a
+        ``base_image`` as written, before it is pulled or built. So it is
+        one of ``provision``'s and ``update``'s checks
+        (:meth:`provision_checks`, :meth:`update_checks`), made before the
+        runtime is started; ``update``'s for every VM, as its other checks
+        are, not only the ones it adds.
 
         Raises ``ValueError`` aggregating every problem found.
         """
