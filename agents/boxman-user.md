@@ -102,7 +102,13 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   echoes the underlying shell commands. `-q` / `--quiet` = warnings and errors
   only, and goes **after** the subcommand (`boxman up -q`; `boxman -q up` is an
   unrecognised-argument error). `BOXMAN_VERBOSITY=2` sets a default that any
-  explicit flag overrides.
+  explicit flag overrides. `exec` takes neither after it: write
+  `boxman -v exec …`.
+- ⚠ **Some reports need `-v`.** `snapshot list`, `storage df`, and the
+  `--dry-run` of `update`, of `snapshot collapse` and of `storage trim` /
+  `compact` / `optimize` log what they have to say at info level: without
+  `-v` they exit 0 having printed no plan. Run `boxman update --dry-run -v`,
+  and do not read the silence as "nothing to do".
 - `--version` — print version and exit.
 
 > **Runtime is not provider.** *Runtime* = where commands run (host vs.
@@ -130,9 +136,11 @@ not start or save, a compose cluster that failed, a running VM that did not
 get its ssh key); a failed `import-image` exits 2 too. Older boxman releases
 logged many of these and exited 0, so do not read exit 0 from one as proof of
 success. A VM that is merely not running, or an `update` change that waits for
-a restart, is a warning, not a failure. `ps` / `conf` / `run` / `ssh` / `exec`
-exit 1 when there is no `conf.yml`. Unknown flags are a hard parser error on
-every subcommand except `run`, which forwards its extras to the task.
+a restart, is a warning, not a failure. A `conf.yml` that is not there is a
+config error like any other (`project config not found: <path>`, exit 2), for
+every command that loads it. `boxman` with no subcommand prints its help and
+exits 1. Unknown flags are a hard parser error on every subcommand except
+`run`, which forwards its extras to the task.
 
 ---
 
@@ -158,6 +166,8 @@ provider:
     force_sudo_commands: [virt-sysprep] # always sudo these, whatever use_sudo says
     guest_clock_wait: 1                 # s, default 1: most a restore/resume waits for the
                                         # guest agent to set the clock; 0 = ask once
+    in_use_scan_workers: 8              # default 8: how many domains the scan for files other
+                                        # VMs use reads at once; 1 = one after another
 
 # Workspace-level outputs (env.sh, inventory, ansible.cfg, ssh_config)
 workspace:
@@ -259,6 +269,8 @@ clusters:
         memory: 2048
         max_vcpus: 16                    # optional ceiling for hot-scaling
         max_memory: 16384                # optional MB ceiling for hot-scaling
+        virt_install_extra_args: ['--cpu host-passthrough']   # ISO/PXE-boot VMs only:
+                                         # raw virt-install arguments, added as written
         memballoon:                      # optional virtio-balloon tuning
           free_page_reporting: true
           autodeflate: true
@@ -377,7 +389,7 @@ template time:
 | Command | Purpose |
 |---|---|
 | `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call, and writes any workspace file that is missing (never one that is there). A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
-| `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is with a line saying so; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
+| `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is, which a line says at `-v`; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
 | `boxman provision [--force] [--rebuild-templates]` | Full provision from scratch. Refuses if state exists unless `--force`. |
 | `boxman update [--dry-run] [-y] [--restart] [--force-restart] [--recreate-networks]` | Non-destructive reconcile: add new VMs, hot-scale CPU/memory, add/grow/detach disks, attach/detach shared folders and cdroms, remove orphaned VMs, plus the network reconcile. Runs the network pass even when no VM changed. A change that cannot reach a running guest is written to the persistent config and the VM reported as needing a restart; `--restart` lets `update` power-cycle it (`-y` does not imply it). |
 | `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. A file of `workspace.extra_env_files` is never removed. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
@@ -393,19 +405,19 @@ template time:
 | `boxman import-image --uri <file://\|http(s)://> [--name N] [--directory D] [--provider libvirt]` | Import a VM from a `manifest.json` package (XML + qcow2), local or remote. Strict schema validation; every failure exits 2. |
 | `boxman image push <ref> --qcow2 <path> [--metadata vmimage.json]` | Push a qcow2 to an OCI registry via `oras`. |
 | `boxman image inspect <ref>` | Print an OCI image's manifest, `kind`, and `vmimage.json` metadata without downloading the disk. |
-| `boxman snapshot take [--name N] [-m DESC] [--vms a,b] [--cluster c] [--compress-memory] [--force]` | Snapshot in parallel (default name = UTC timestamp). `--force` (aliases `--overwrite`/`--replace`) clears a colliding name and re-takes. |
-| `boxman snapshot {list\|log\|restore\|delete\|collapse}` | List / git-log-style graph / restore / delete / merge-newer-into-head. |
+| `boxman snapshot take [--name N] [-m DESC] [--vms a,b] [--cluster c] [--compress-memory] [--force]` | Snapshot in parallel (default name = UTC timestamp). A running or paused VM's saves memory and disks, a shut-off VM's is disk-only, and a VM `boxman down` saved is refused (run `boxman up` first). `--force` (aliases `--overwrite`/`--replace`) clears a colliding name and re-takes. |
+| `boxman snapshot {list\|log\|restore\|delete\|collapse}` | List (needs `-v`) / git-log-style graph / restore / delete / merge-newer-into-head. |
 | `boxman snapshot prune [--vms a,b] [--cluster c] [--kind overlay,memory,preserve] [--min-age 1h] [--all] [--dry-run] [-y] [PATH ...]` | Remove the snapshot files no snapshot records and no domain uses, after a prompt that lists them (each removable / kept (why) / unknown; only removable ones go). `--dry-run` only lists; `PATH ...` removes just those, all or nothing. Exits 2 when a scan fails, a PATH is refused, or a removal fails. |
-| `boxman restore` | Shortcut: restore all VMs to their latest snapshot. |
+| `boxman restore` | Shortcut for `snapshot restore` with no `--name`: every VM goes back to the snapshot it is on (see **Snapshots**). |
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
-| `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. |
+| `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. Needs no `conf.yml`, but reads one that is there. |
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
 | `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
 | `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
-**Selection flags.** Every snapshot, storage and control subcommand takes
-`--vms`; `--cluster` exists only on `snapshot take` / `restore` / `delete` /
+**Selection flags.** Every snapshot, storage and control subcommand but
+`storage pools` takes `--vms`; `--cluster` exists only on `snapshot take` / `restore` / `delete` /
 `prune` and the `control` verbs (plus `run` and `ssh`, where it scopes the workspace env).
 Where both exist they compose. Each `--vms` entry matches either the bare VM
 name (`node01`) or the cluster-qualified short name (`cluster_1_node01`); the
@@ -868,8 +880,8 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
   `inventory:` is auto-wired if undeclared.
 - `--cluster <name>` repoints the workspace env (inventory, gateway,
   `ssh_config`, `ansible.cfg`) at one cluster's tree on `run` and `ssh`, and
-  restricts `snapshot take` / `restore` / `delete` and `control` to one
-  cluster. The `storage` verbs do not take it.
+  restricts `snapshot take` / `restore` / `delete` / `prune` and `control` to
+  one cluster. The `storage` verbs do not take it.
 - With no `--cluster`, `run`, `run --cmd` and `ssh` cover the whole project:
   the combined inventory and the workspace's `ssh_config` / `ansible.cfg`
   (in a project of one cluster, that cluster's tree; with no `env.sh`, the
@@ -1088,6 +1100,12 @@ clusters:
   as the clock. Without it, virt-install detects the OS from the boot ISO with
   the host's osinfo-db, and that can differ between hosts. A PXE VM has no
   medium to detect from, so it needs the key to get anything but defaults.
+- **`virt_install_extra_args:`** is a list of raw `virt-install` arguments for
+  an ISO- or PXE-boot VM, for what boxman has no key for (`['--cpu
+  host-passthrough']`). Each goes on the command line as written, unquoted.
+  One that adds the guest-agent channel, or a `--clock` on an `os: windows`
+  VM, replaces the one boxman would add. On a cloned VM and in `templates:`
+  the key is inert.
 - **Direct-install VMs use a simpler schema than cloned VMs:** `vcpus:` (flat
   int) instead of `cpus:{…}`, and `networks: [{name: …}]` for the first NIC
   instead of `network_adapters:`; `disk_size:` sets the empty boot disk. On a
@@ -1330,10 +1348,15 @@ first `up` the project is not registered, so the corrected `up` needs no
   log` prints no log line at all, so it does not print that one. `snapshot
   prune --cluster <a docker-compose cluster>` is refused as above. To change
   containers, edit `conf.yml` and run `boxman up`; `update` is for VMs.
+- **A box's keys** are `image`, `build`, `command`, `environment`, `ports`,
+  `depends_on`, `restart`, `healthcheck`, `networks`, `volumes` and
+  `compose_extra`. Any other is dropped with a warning that names it: put it
+  under `compose_extra:`. That goes for `workdir:` too, which is a cluster's
+  key: to mount the project folder in a box, give it the volume
+  `{host_path: ., container_path: /work}`.
 - **Volumes:** a relative `host_path` resolves against the directory holding
   `conf.yml`, and boxman pre-creates it **as you** (left to docker, the daemon
-  would create it root-owned). `workdir: <path>` on a box is shorthand for a
-  bind of `.` at that path. `size:` on a named volume is **advisory** —
+  would create it root-owned). `size:` on a named volume is **advisory** —
   docker's `local` driver cannot enforce a quota, so boxman warns.
 - **Networking:** cluster-internal `networks:` are isolated. A box joining a
   top-level `shared_networks:` entry is attached with a **macvlan** whose
@@ -1415,7 +1438,9 @@ first `up` the project is not registered, so the corrected `up` needs no
 - **`shared_folders`** (virtiofs): hot-attached with a persistent fallback to
   config-only on next boot. Hotplug needs QEMU 6.2+ / libvirt 8.6+; older hosts
   fall back gracefully.
-- **`cdroms`**: swapping the media of an existing drive works live. Adding or
+- **`cdroms`**: swapping the media of an existing drive works live. A drive is
+  compared by the image at the bottom of its backing chain, so one a snapshot
+  restore left on an overlay of its ISO is still the declared drive. Adding or
   removing a drive on a running VM changes only the persistent definition
   (libvirt cannot hot-plug IDE/SATA): it appears at the next boot, or now with
   `--restart`. Without `target`, a new drive takes the first free target on a
@@ -1437,7 +1462,8 @@ first `up` the project is not registered, so the corrected `up` needs no
   creating. CD-ROM media, `attach_only` disks, anything outside the cluster
   workdirs and anything another domain uses (directly or as a backing file)
   are kept, each named in a warning.
-- **`--dry-run`** shows the diff without applying.
+- **`--dry-run`** shows the diff without applying. Add `-v`: the diff is
+  logged at info level.
 
 ---
 
@@ -1446,11 +1472,22 @@ first `up` the project is not registered, so the corrected `up` needs no
 ### Snapshots
 
 - `snapshot take` snapshots selected VMs in parallel (default name = UTC
-  timestamp); overlay disks are preserved. `--compress-memory` zstd-compresses
-  the memory `.raw` (~70% smaller, transparently decompressed on restore).
-  `--force` clears a colliding name or leftover files and re-takes; a
-  leftover any domain uses, or another domain's snapshot records as its
-  memory image (matched by path or by identity), refuses it. A take never
+  timestamp); overlay disks are preserved. **What a snapshot holds follows
+  the VM's state.** A running or paused VM's saves its memory with its disks
+  (a paused VM stays paused, and a restore brings it back paused). A shut-off
+  VM's is disk-only: there is no memory to save, and restoring it leaves the
+  VM shut off for `boxman up` to start. A VM holding a managed save (after
+  `boxman down`) refuses the whole take before anything is snapshotted: the
+  snapshot would not hold the saved memory, and the next start would restore
+  that memory against disks as they were before the snapshot. Run `boxman up`
+  first, or discard the saved memory with `virsh managedsave-remove <domain>`
+  and take a disk-only snapshot.
+- `--compress-memory` zstd-compresses the memory `.raw` (~70% smaller,
+  transparently decompressed on restore); a disk-only snapshot has none, which
+  is no failure. `--force` clears a colliding name or leftover files and
+  re-takes; a leftover any domain uses, or another domain's snapshot records
+  as its memory image (matched by path or by identity), refuses it, as a rule
+  before the snapshot it would replace is deleted. A take never
   writes its memory image over a file already there (a leftover, or another
   VM's image under the same name — VM `web`'s snapshot `replica_snapshot_s1`
   and VM `web_snapshot_replica`'s `s1` name one file): it refuses.
@@ -1490,18 +1527,37 @@ first `up` the project is not registered, so the corrected `up` needs no
   other: a take makes the directories it creates on QEMU's way to the
   overlays `0711`, and an existing `memory_snapshot_dir` there searchable
   too, named in a warning. Local runtime only, like `memory_snapshot_dir`.
-- `snapshot restore [--name N]` restores (latest if omitted). `boxman restore`
-  is the shortcut for "all VMs to latest".
+- `snapshot restore [--name N]` restores. ⚠ Without `--name`, each VM goes
+  back to the snapshot it is **on**: libvirt's current one, the last taken or
+  the last restored, whichever came later. After `restore --name s1` that is
+  `s1`, not a newer `s3`. `snapshot log` marks it `← current`; name the
+  snapshot when it matters. A container cluster goes to its newest one.
+  `boxman restore` is the shortcut for the nameless form on every VM. Every
+  snapshot is validated before any VM is touched, and a VM whose revert fails
+  is tried again, for up to 20 rounds.
 - **A restore backs up the overlays the revert deletes, and refuses if it
   cannot** (out of space, an unreadable snapshot chain, a stray
   `<overlay>.preserve` already there). Those are the target's, every newer
   snapshot's, and whatever the current snapshot records, wherever it is in
   the chain: after `snapshot delete` of the current one its parent is
-  current, and a newer snapshot is built on its overlays (#287). A running
-  guest is paused while they
-  are copied. If the revert itself fails the guest is deliberately left
-  paused — check `virsh domstate` first. Do not name a snapshot
-  `<something>.preserve`.
+  current, and a newer snapshot is built on its overlays (#287). Each backup
+  is a hard link, which takes no space and no time; only where the filesystem
+  or its permissions allow none is it a copy. A running guest is paused from
+  the backup to the revert. If the revert itself fails the guest is
+  deliberately left paused — check `virsh domstate` first. Do not name a
+  snapshot `<something>.preserve`.
+- **CD-ROMs after a restore.** libvirt's revert moves every CD-ROM onto a new
+  qcow2 overlay of its ISO, `<ISO stem>.<epoch>` beside the ISO. boxman puts
+  each drive back on its ISO at once, and no snapshot records the overlay any
+  more. The file itself stays a while, recorded in
+  `~/.config/boxman/cache/pending-iso-overlays/`: the VM's next `snapshot
+  take`, its teardown or `boxman snapshot prune` removes it, once a scan finds
+  that no domain uses it. So such a file beside an ISO after a restore is
+  expected. A drive that could not be put back is a warning, not a failed
+  restore, and the next take tries again.
+- **VMs that share an ISO are reverted one after another**, about a second
+  apart, since libvirt names those overlays by the second. VMs that share no
+  image still revert in parallel.
 - A restore puts the guest on new overlays libvirt makes beside each disk's
   source as it was when the snapshot was taken (`<disk>.<epoch>`), not in a
   `disk_snapshot_dir`; the next take goes back to it. An overlay the revert
@@ -1528,10 +1584,20 @@ first `up` the project is not registered, so the corrected `up` needs no
   (not a number ≥ 0) is refused before any command runs. Disk-only snapshots
   boot fresh and need nothing. On Linux the agent needs `/sbin/hwclock`
   (`util-linux-extra` on Debian/Ubuntu, then restart `qemu-guest-agent`).
-- `snapshot list` is the raw libvirt list; `snapshot log [-n N] [--reverse]
-  [--json] [--no-graph]` is a git-log-style aggregated view with an ASCII graph
-  and a `← current` marker. Prefer `log` for a human overview.
-- `snapshot delete --name N` deletes a named snapshot.
+- `snapshot list` is the raw libvirt list, and prints only with `-v`;
+  `snapshot log [-n N] [--reverse] [--json] [--no-graph]` is a git-log-style
+  aggregated view with an ASCII graph and a `← current` marker. Prefer `log`
+  for a human overview. Both mark a snapshot that saved no memory `(disk
+  only)`, `log` as `(disk only: vm1,vm2)` when only some VMs' are, since
+  restoring it leaves those VMs shut off; `log --json` lists them in
+  `disk_only_for`.
+- `snapshot delete --name N` deletes a named snapshot, and its memory image in
+  both forms (`.raw`, `.raw.zst`) unless another snapshot records that image.
+  It refuses when the VM's snapshots cannot be read. A libvirt before 9.0
+  does not delete external snapshots, so there boxman does it itself: a VM's
+  only snapshot is merged while the VM runs; the current one, when nothing is
+  built on it, by a collapse to its parent, which shuts the VM down; any other
+  is refused, with a pointer to `snapshot collapse` where that would drop it.
 - `snapshot collapse --to N [--no-shutdown] [--dry-run] [-y]` merges every
   snapshot between `N` and the live disk head into the head to reclaim space;
   `N` and older stay revertable. After a restore and a take the snapshots
@@ -1567,11 +1633,12 @@ qcow2 disks grow and do not shrink on their own.
 
 | Command | What it does |
 |---|---|
-| `storage df` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** |
+| `storage df -v` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** Prints nothing without `-v`. |
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
 | `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |
 | `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. |
+| `storage pools [--stale \| --prune [POOL ...]]` | List libvirt's storage pools, each with its target `there`, `gone` or `unknown`. `--prune` stops and forgets a directory pool whose target is gone and that no domain names; it deletes nothing on disk. ⚠ An NFS export that is not mounted reads as gone: mount it first, or name the pools to prune. |
 
 - **`discard='unmap'` is the default on every disk boxman creates**, so
   `storage trim` works out of the box (clones inherit it). VMs created before
@@ -1579,6 +1646,13 @@ qcow2 disks grow and do not shrink on their own.
   disk `<driver>`, reboot. `storage trim` warns when it is missing.
 - `compact` / `optimize` / `collapse` power VMs down (unless `--no-shutdown`)
   and rewrite disk images. Treat them as slow and disruptive.
+- **The in-use scan.** Before it removes a file another VM could need, boxman
+  reads what every domain on the host uses, other projects' included. On a
+  host with many domains that is what makes a teardown, a `take --force` or
+  the first take after a restore pause for a moment. It reads 8 domains at
+  once (71 domains: 1.1 s, against 7.8 s one at a time);
+  `in_use_scan_workers`, in `provider.libvirt` or `boxman.yml`'s
+  `providers.libvirt`, changes that.
 
 ---
 
@@ -1701,7 +1775,8 @@ anything (exit 2): the file has no `project:`, or nothing after it. The
 project's name starts every name boxman gives its VMs, networks and cache
 entry (`bprj__<project>__bprj_…`). An empty `conf.yml`, or one that is only
 `[]` or `{}`, names no project either. Commands that need no project
-(`list`, `image`, `import-image`) do not read it.
+(`list`, `image`, `import-image`) do not read it. `storage pools` works
+without a `conf.yml`, but reads one that is there.
 
 ### `boxman config <path> is not a file` (or `boxman config not found: <path>`, `… cannot be read: …`)
 
@@ -1774,6 +1849,27 @@ image to a disk that has moved on. Use it with `boxman control start --restore
 --vms <vm>`, or delete the file, then `boxman up`. `--restore` is deprecated:
 it, and support for these files, will be removed in the release after the next
 one, so do one or the other before then.
+
+### `snapshot list`, `storage df` or a `--dry-run` prints nothing, and exits 0
+
+Their output is at info level, below the default. Add `-v`. For snapshots,
+`boxman snapshot log` prints without it.
+
+### `refusing to take snapshot '<name>': a VM that holds managed saved state …`
+
+`boxman down` (or `control save`) saved one of the selected VMs, and a
+snapshot cannot hold that memory. Nothing was snapshotted, for any VM. Run
+`boxman up` and take it again; or, to do without the saved memory, `virsh
+managedsave-remove <domain>` and take a disk-only snapshot of the shut-off VM.
+`could not determine whether it holds managed saved state` in the list means
+libvirt did not answer, which counts as "yes".
+
+### `restore` went back to an older snapshot than expected
+
+No `--name` was given, and the VM was last restored to that one: a nameless
+restore goes to libvirt's *current* snapshot, not the newest. Name it:
+`boxman snapshot restore --name <newest>`. Every snapshot is still there; what
+the guest wrote since its last one is not.
 
 ### `refusing to create the disk image <path>: a file is already there`
 
@@ -1928,7 +2024,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | "Validate this conf.yml" | `boxman conf` renders Jinja, parses YAML and dumps the merged config. |
 | "Run a one-off command on all hosts" | Define a `tasks:` entry → `boxman run <task>`, or `boxman run --cmd 'ansible all -m shell -a "<cmd>"'`. |
 | "I broke the template, recreate it" | `boxman create-templates --force`. |
-| "Reclaim disk" | `boxman storage df`, then `boxman storage optimize`. |
+| "Reclaim disk" | `boxman storage df -v`, then `boxman storage optimize`. |
 | "See / prune snapshot history" | `boxman snapshot log`; `boxman snapshot collapse --to <name>`. |
 | "Which snapshot files are left over / can I delete these overlays?" | `boxman snapshot prune --dry-run` to list them, `boxman snapshot prune` to remove the removable ones after a prompt (`--min-age 0` for files changed in the last hour, while no snapshot command runs). |
 | "Turn up the logging" | `-v` / `-vv` / `-vvv` either side of the subcommand, or `BOXMAN_VERBOSITY=2`. `-q` (after the subcommand) for warnings only. |
@@ -1945,6 +2041,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | `<project_dir>/.boxman/runtime/docker/data/` | Docker runtime only: the container's libvirt image dir, ssh keys, and libvirt's own state (`etc-libvirt/`, `var-lib-libvirt-qemu/`). Removed by `destroy-runtime`. |
 | `~/.config/boxman/boxman.yml` | App-level config: defaults, runtime, ssh keys, image cache. |
 | `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. The directory is made when the first project is registered. |
+| `~/.config/boxman/cache/pending-iso-overlays/` | Overlays of ISOs that restores left for later removal. Leave it: without a record, nothing removes its file. |
 | `~/.cache/boxman/images/` | Image and ISO cache. |
 | `<workspace.path>/env.sh` | Sourced by `boxman ssh` / `boxman run`. |
 | `<workspace.path>/ssh_config` | OpenSSH config with `<cluster>_<hostname>` Host blocks. |

@@ -58,9 +58,11 @@ src/boxman/
                        # durations, descriptor-based tree removal (retained_tree.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
   image_cache.py       # base-image / ISO download cache
+  task_runner.py       # `boxman run`: named tasks and --cmd, with the workspace env
+  assets/              # libvirt XML templates, the Windows answer file and setup script
   exceptions.py        # the error hierarchy
   loggers/             # verbosity levels and formatting
-tests/                 # ~110 modules, marker-tiered
+tests/                 # ~180 modules, marker-tiered
 doc/                   # architecture + user reference docs
 boxes/                 # runnable example configs, also used by integration tests
 data/templates/        # canonical conf.yml / boxman.yml templates shipped to users
@@ -140,7 +142,10 @@ live in `manager_parts/`:
 | `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
 | `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
-| `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
+| `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs, `_select_vm_targets()` |
+| `snapshot_prune.py` | `snapshot prune`: the prompt, the listing and the removal; what may go is decided in `providers/libvirt/snapshot_prune.py` |
+| `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`) |
+| `guest_os.py` | `os: windows`: its config checks, the answer ISO, the ssh user |
 | `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
 | `compose.py` | docker-compose-provider cluster lifecycle |
 | `control.py` | suspend / resume / save / start |
@@ -514,6 +519,9 @@ BoxmanError
 │   │   └── CloneCleanupError
 │   ├── ImageImportError
 │   ├── DiskPathOccupiedError  # a new disk's path already has an entry; nothing written
+│   ├── PartialInstallError    # virt-install failed after defining the domain; never retry
+│   ├── DomainExistsError      # a direct-install VM's name is taken; nothing defined
+│   ├── InstallRefusedError    # an ISO/PXE VM refused before anything is made for it
 │   ├── SSHAccessError         # raised last; .failures holds one line per problem
 │   ├── NetworkError
 │   └── TemplateError
@@ -609,6 +617,32 @@ fails must read as "stop", never as "nothing there".
   a symlink; an occupied path raises `DiskPathOccupiedError`.
 - A recursive delete of a configured path is vetted by `_safe_delete_target()`
   (`manager_parts/flows.py`).
+- A snapshot verb refuses *before* it removes anything. The manager asks every
+  selected VM about a managed save (`has_managed_save()`) before the first
+  snapshot is taken, and an unanswered question counts as "yes". `take` reads
+  the VM's state (`_take_state()`) before `--force` clears anything, and
+  `_force_clear_for_retake()` asks about the leftovers before it deletes the
+  snapshot it replaces.
+- A revert runs only once the overlays it can delete are backed up
+  (`_preserve_snapshot_overlays()`): the target's, every newer snapshot's, and
+  what the *current* snapshot records, which need not be newer than the target
+  (`_overlays_the_revert_deletes()`). A backup is a hard link where one can be
+  made (`_link_backups()`), else a copy, on a path taken exclusively.
+  `SnapshotRecoveryError` means the revert ran: never retry it.
+- **No snapshot may record an overlay of a CD-ROM.** libvirt's own
+  `snapshot-delete` commits what a snapshot records into the image under it,
+  which for a CD-ROM is an ISO other VMs boot from. `delete_snapshot()`
+  rewrites such records first (`_unrecord_cdrom_overlays()`) and refuses when
+  it cannot.
+- An overlay a restore moved a CD-ROM off is *recorded* for removal
+  (`providers/libvirt/pending_overlays.py`) before the drive moves, and
+  removed later by the VM's next take, its teardown or `snapshot prune`: the
+  scan of every domain it needs costs more than the revert. Do not put that
+  scan back on the restore's path, and do not remove such a file without it.
+- Reverts of VMs whose disks read one image take turns, through the `flock`
+  locks of `providers/libvirt/revert_locks.py`: libvirt names the overlays by
+  image and whole second, so two at once were given one file (#303). The turn
+  is taken before the guest is paused.
 
 ### Logging
 
@@ -770,6 +804,13 @@ Never fire one off silently; ask, or run it in the background and say so.
   function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
   the name is renamed or merged. Many older files still do; move one over when
   you change it. `tests/README.md` has the details.
+- Where the code depends on what libvirt *does* (a revert, a delete, a media
+  change), use a double that does the same rather than asserting on a command
+  a real libvirt would answer differently: `_RevertingLibvirt` and `_Libvirt`
+  in `tests/test_libvirt_snapshot.py`, `_Domain` in
+  `tests/test_take_when_not_running.py`, and `FakeDomain` in
+  `tests/fakes/libvirt_cdrom_domain.py`. Extend the double when you rely on
+  another libvirt behaviour, and say in its docstring where you measured it.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a
@@ -851,6 +892,35 @@ python -m pytest tests
   `cache.projects` is a dict, the missing file's case included.
 - **`make loc` (runs cloc in docker) / `make loc-detailed` (plain Python)**
   report lines of code by category if you need to size a change.
+
+### libvirt behaviour the snapshot code is built on
+
+Measured on libvirt 10.10. The `qemuSnapshot…` names are libvirt's functions,
+for reading its source.
+
+- A memory snapshot of a shut-off domain is refused ("memory state cannot be
+  saved with offline or disk-only snapshot"), so it is taken `--disk-only`. A
+  domain holding a managed save takes a disk-only snapshot all the same, and
+  its next start then restores the saved memory against the disks as they were
+  before it, writing into the snapshot's backing files. Hence the refusal.
+- A revert to an external snapshot builds a new qcow2 overlay on *every* disk
+  with media, CD-ROMs included, whatever `snapshot='no'` says
+  (`qemuSnapshotRevertExternalPrepare`). It is `<source stem>.<epoch>`, beside
+  the source the snapshot's saved definition names, and never in a
+  `disk_snapshot_dir`.
+- The revert deletes the overlays the *current* snapshot records: its
+  `<revertDisks>` when it has any, else its `<disks>`. It records the new ones
+  in the snapshot reverted to, under `<revertDisks>` when that has children,
+  else as its `<disks>` (`qemuSnapshotRevertExternalFinish`).
+- Deleting the current snapshot makes its parent current, and
+  `snapshot-list` sorts by name. So never infer which snapshot is current, or
+  newer, from an order: read `snapshot-current` and the tree.
+- A domain a revert started from a memory image does not know its CD-ROM has a
+  tray, and a live media change fails with "Tray of device '…' is not open"
+  until the tray is opened through QMP (`CDROMManager.move_tray()`).
+- `virsh change-media` replaces the `<source>` alone and keeps the driver
+  type, which puts a raw ISO behind `type='qcow2'` on a drive a revert left on
+  an overlay. `change_media()` sends the whole element with `update-device`.
 
 ---
 
