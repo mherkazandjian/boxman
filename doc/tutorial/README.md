@@ -258,8 +258,8 @@ WARNING: 2 VM(s) may have kept identity from their template; the offline
   ...
 ```
 
-`boxman doctor` names the same consequence up front when `virt-sysprep` is
-missing, which is the usual cause.
+`python3 scripts/installer/check_prerequisites.py --check-only` reports a missing
+`virt-sysprep`, which is the usual cause, before you provision.
 
 The inspection is non-interactive and limited to 300 seconds by default. Set
 `provider.libvirt.virt_sysprep_timeout` in `boxman.yml` to another positive
@@ -1019,13 +1019,13 @@ Detach from tmux with `Ctrl-b d`, then `exit` the SSH session.
 
 ### Step 2: Take a Live Snapshot
 
-The `--live` flag captures the VM state **including running processes and memory**:
+A snapshot of a running VM captures its state **including running processes and memory**:
 
 ```bash
-boxman snapshot take --live --name "matrix-running"
+boxman snapshot take --name "matrix-running"
 ```
 
-The Matrix is still running inside the VMs while the snapshot is taken.
+Each VM pauses while its memory is written, then carries on: the Matrix is still running.
 
 ### Step 3: Destroy Everything
 
@@ -1128,11 +1128,10 @@ This removes all VMs, networks, SSH keys, and generated workspace files.
 | `boxman ssh [vm]` | SSH into a VM |
 | `boxman update` | Apply config changes (add VMs, disks, scale CPU/RAM) |
 | `boxman update --dry-run` | Preview what would change |
-| `boxman snapshot take --name X` | Capture VM state |
-| `boxman snapshot take --live` | Capture without stopping VMs |
+| `boxman snapshot take --name X` | Capture VM state, memory included (a running VM pauses, then carries on) |
 | `boxman snapshot list` | List all snapshots |
 | `boxman snapshot restore --name X` | Restore to a named snapshot |
-| `boxman restore` | Restore to the latest snapshot |
+| `boxman restore` | Restore to the current snapshot: the last one taken or restored |
 | `boxman run --list` | List available tasks |
 | `boxman run <task> [-- args]` | Run a named task |
 | `boxman deprovision --cleanup` | Tear everything down |

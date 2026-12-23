@@ -79,12 +79,12 @@ Paste the output into `doc/docker-compose-provider/spike/findings.md`.
 
 ```bash
 # after bootstrap, freeze the known-good state:
-boxman snapshot take pristine
+boxman snapshot take --name pristine
 
 # ...hack, test, break things inside...
 
 # reset to known-good between destructive runs:
-boxman snapshot restore pristine
+boxman snapshot restore --name pristine
 ```
 
 ## Teardown
