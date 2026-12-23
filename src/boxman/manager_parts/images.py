@@ -577,18 +577,20 @@ class ImagesMixin:
 
         Returns ``(ok, reason)``. An ISO-boot VM must declare a first cdrom that
         either references a known ``isos:`` entry or carries an explicit local
-        ``source:``.
+        ``source:``. A source wins over a name, which is then only a label,
+        as :meth:`_inject_resolved_iso` reads the entry: looked at first, the
+        name refused the documented ``{name: installer, source: ...}``.
         """
         cdroms = vm_info.get('cdroms')
         if not cdroms:
             return False, "boot_order starts with 'cdrom' but no 'cdroms:' are defined"
         first = cdroms[0]
+        if isinstance(first, dict) and first.get('source'):
+            return True, ""  # explicit local source, nothing to resolve
         if isinstance(first, str):
             name = first
         elif isinstance(first, dict) and first.get('name'):
             name = first['name']
-        elif isinstance(first, dict) and first.get('source'):
-            return True, ""  # explicit local source, nothing to resolve
         else:
             return False, f"first cdroms entry {first!r} has neither a name nor a source"
         if name not in iso_names:

@@ -110,7 +110,9 @@ and exit 1, and it does not log an error and exit 0.
   ``update`` only for a VM it added, once the networks were reconciled, and
   never by a dry run. They are refused with ``provision``'s and
   ``update``'s other checks. A VM that boots from an ISO or the network
-  needs none, and ``up`` on a project that is there clones nothing.
+  needs none, and ``up`` on a project that is there clones nothing. An
+  ISO-boot VM whose first cdrom gives a ``source:`` and a ``name:`` was
+  refused for the name, which is only a label there: it is not.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1221,6 +1223,13 @@ NEEDS_NO_BASE_IMAGE = {
         ("        hostname: vm01\n", _vm01(
             "        boot_order: [cdrom, hd]\n"
             "        cdroms:\n          - source: /isos/x.iso\n"))],
+    # the name is a label: the source wins
+    "an-iso-boot-from-a-labelled-file": [
+        ("    base_image: some-template\n", ""),
+        ("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - name: installer\n"
+            "            source: /isos/x.iso\n"))],
     "an-iso-boot-from-isos": [
         ("    base_image: some-template\n", ""),
         ("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
@@ -1727,7 +1736,8 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
 
     @pytest.mark.parametrize("runtime", ["docker", "local"])
     @pytest.mark.parametrize("kind", [
-        "a-pxe-boot", "an-iso-boot-from-a-file", "a-vms-own-base-image"])
+        "a-pxe-boot", "an-iso-boot-from-a-file",
+        "an-iso-boot-from-a-labelled-file", "a-vms-own-base-image"])
     def test_a_vm_that_needs_no_base_image_is_provisioned(
             self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
             runtime, kind):
