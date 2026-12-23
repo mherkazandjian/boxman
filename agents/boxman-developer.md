@@ -586,7 +586,9 @@ reads through `list_snapshots(strict=True)` and docker-compose's strict
 record read). `snapshot log` reads through `list_snapshots_detailed()`,
 which raises `SnapshotError`; its logger is silent, so the one line it ends
 with names each VM it could not read and what virsh said. `storage df` ends
-the same way, through `count_snapshots()`, its `SNAPS` cell `?`.
+the same way, through `count_snapshots()`, its `SNAPS` cell `?`. One dry run
+is not there yet: `update --dry-run`'s plan and summary are still `info`, so
+it prints them only at `-v`.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:
