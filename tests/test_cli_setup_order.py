@@ -26,6 +26,7 @@ replaced.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import inspect
 import logging
 import os
@@ -65,6 +66,14 @@ tasks:
   hello:
     description: say hello
     command: echo hello
+# a lab for the netlab verbs' own checks; netlab ssh is given "value" for the
+# node it requires
+containerlab:
+  lab_name: lab1
+  topology:
+    nodes:
+      value:
+        kind: linux
 clusters:
   c1:
     workdir: {ws}/c1
@@ -80,7 +89,13 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
+      # an install to declare done, for finish-install's own check
+      vm02:
+        boot_order: [cdrom, hd]
+        cdroms:
+          - source: /nowhere/install.iso
+            install_only: true
 """
 _BLOCK = "  libvirt:\n    use_sudo: false\n"
 NO_TASKS = LIBVIRT.replace(
@@ -297,6 +312,13 @@ class Run:
         self._patch.setattr(
             owner, name, staticmethod(entered) if static else entered)
 
+    def _recorded(self, label: str, check):
+        """*check*, recording *label* when it is entered."""
+        def entered(*args, **kwargs):
+            self.steps.append(label)
+            return check(*args, **kwargs)
+        return entered
+
     def _spies(self, handler: str) -> None:
         spy, how = self._spy, self._how
         # building the manager
@@ -305,19 +327,13 @@ class Run:
             "manager()" if config is None else "manager(conf)")
         spy(BoxmanManager, "load_config", "render conf")
         spy(BoxmanManager, "resolve_workspace_defaults", "workspace defaults")
-        spy(BoxmanCache, "__init__", "cache dir")
+        # the projects cache's handler, which makes nothing
+        spy(BoxmanCache, "__init__", "cache")
 
-        # the app config
-        load = app.load_boxman_config
-
-        def read_app_config(path):
-            self.steps.append("read app config")
-            existed = os.path.isfile(os.path.expanduser(path))
-            config = load(path)
-            if not existed:
-                self.steps.append("app config created")
-            return config
-        self._patch.setattr(app, "load_boxman_config", read_app_config)
+        # the app config: read, and the default written when nothing is
+        # where it belongs, once the checks the config decides are passed
+        spy(app, "read_boxman_config", "read app config")
+        spy(app, "make_default_boxman_config", "app config created")
         spy(BoxmanManager, "load_app_config", "load_app_config")
 
         # the runtime
@@ -383,6 +399,13 @@ class Run:
         spy(BoxmanManager, "register_session",
             lambda manager, provider, session: f"register session {provider}")
 
+        # the handler's own checks of the config and the arguments, made
+        # where they are recorded
+        for name, row in app.VERBS.items():
+            if row.precheck is not None:
+                self._patch.setitem(app.VERBS, name, dataclasses.replace(
+                    row, precheck=self._recorded("precheck", row.precheck)))
+
         # the verb
         def verb(manager, *args, **kwargs):
             self.at_handler = types.SimpleNamespace(
@@ -416,8 +439,13 @@ class Case:
     argv: tuple[str, ...]
 
 
+#: what a handler refuses to go without that the parser does not require
+NEEDS = {"snapshot_delete": ("--name", "value")}
+
+
 def _every_sub_command() -> list[Case]:
-    """Each leaf of the parser, with the arguments it requires."""
+    """Each leaf of the parser, with the arguments it requires, and those
+    its handler does (:data:`NEEDS`)."""
     argv, sys.argv = sys.argv, ["boxman"]
     try:
         parser = cli_parser.parse_args()
@@ -439,8 +467,9 @@ def _every_sub_command() -> list[Case]:
                              if action.dest == "manifest_uri" else "value")
                     required += ([action.option_strings[0], value]
                                  if action.option_strings else [value])
-            cases.append(Case(" ".join(path), sub._defaults["handler"],
-                              (*path, *required)))
+            handler = sub._defaults["handler"]
+            cases.append(Case(" ".join(path), handler,
+                              (*path, *required, *NEEDS.get(handler, ()))))
             return
         seen = set()
         for action in groups:
@@ -506,14 +535,21 @@ def names_no_project(run) -> str:
     not name its project."""
     return f"{run.conf} names no project: add a line 'project: <name>'"
 
-PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache dir"]
-NO_PROJECT = ["manager()", "cache dir"]
+PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache"]
+NO_PROJECT = ["manager()", "cache"]
+
+
+def guards_of(*providers: str) -> list[str]:
+    """The steps that ask whether each of *providers* runs under the
+    runtime: all of them, before the runtime is given the workdirs or
+    started."""
+    return [f"guard {provider}" for provider in providers]
 
 
 def sessions_of(*providers: str) -> list[str]:
     """The steps that build one session for each of *providers*."""
     return [step for provider in providers for step in (
-        f"guard {provider}", "provider config", f"create session {provider}",
+        "provider config", f"create session {provider}",
         "validate session", f"register session {provider}")]
 
 
@@ -528,47 +564,52 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     """
     shape = SHAPE[case.handler]
     docker = runtime != "local"
+    # the handler's own checks, once every other check is made
+    pre = ["precheck"] if app.VERBS[case.handler].precheck is not None else []
     if shape == "nothing":
         return [*NO_PROJECT, "handler"]
     if shape == "project":
-        return [*PROJECT, "handler"]
-    app_config = ["read app config", *(["app config created"] if created else []),
-                  "load_app_config", f"runtime = {runtime}"]
+        return [*PROJECT, *pre, "handler"]
+    app_config = ["read app config", "load_app_config", f"runtime = {runtime}"]
+    # written once the steps that refuse what the config decides are passed
+    made = ["app config created"] if created else []
     make = f"create runtime {runtime}"
     if shape == "conf":
         # the runtime is made by asking it for the provider config, and is
         # never bound to the project
-        return [*PROJECT, *app_config, "provider config", make,
+        return [*PROJECT, *app_config, "provider config", make, *made,
                 "handler(merged_provider)"]
     if shape == "viewer":
-        return [*PROJECT, *app_config, make, "bind project", "handler"]
+        return [*PROJECT, *app_config, make, "bind project", *made, "handler"]
 
     # the working path: bound for work, its workdirs brought to where
     # commands run
     recreate = case.handler in ("provision", "up") and "--force" in case.argv
     bind = f"bind project (allow_recreate={recreate})"
     mounts = ["collect workdirs", "prepare workdirs"] if docker else []
-    sessions = sessions_of(provider)
+    guards, sessions = guards_of(provider), sessions_of(provider)
     if shape == "destroy-runtime":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "handler"]
+                *made, *mounts, "handler"]
     if shape == "create-templates":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", "handler"]
+                *made, *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", *sessions, "handler"]
+                *guards, *sessions, *pre, *made, *mounts, "ensure_ready",
+                "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *mounts, *sessions, "handler"]
+        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *made,
+                *mounts, "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)
     manifest = [] if "--provider" in case.argv else ["load manifest"]
     return [*NO_PROJECT, *app_config, make, "reconcile workdirs", bind,
-            *(["collect workdirs"] if docker else []), "ensure_ready",
-            *manifest, *sessions_of("libvirt"), "handler"]
+            *manifest, *guards_of("libvirt"), *sessions_of("libvirt"), *made,
+            *(["collect workdirs"] if docker else []), "ensure_ready", "handler"]
 
 
 def until(steps: list[str], step: str) -> list[str] | None:
@@ -629,7 +670,8 @@ def no_conf(case, run):
 
 def no_conf_under_the_docker_runtime(case, run):
     if case.handler == "storage_pools":
-        return Outcome([*NO_PROJECT, "read app config", "load_app_config"], 2, [
+        # before boxman.yml is read, or made: only --runtime decides it
+        return Outcome(NO_PROJECT, 2, [
             f"no project config found ({run.conf}): under the 'docker' "
             f"runtime libvirt runs in a project's container, so run this "
             f"beside that project's conf.yml"])
@@ -668,7 +710,7 @@ def an_invalid_conf(case, run):
 
 def a_conf_without_tasks(case, run):
     if case.handler == "run_task":
-        return Outcome(PROJECT, 2, [NO_TASKS_SECTION])
+        return Outcome([*PROJECT, "precheck"], 2, [NO_TASKS_SECTION])
     return _ok(case, run)
 
 
@@ -829,13 +871,14 @@ class TestEverySubCommandInEveryScenario:
     @every_case()
     def test_what_is_left_on_disk(self, tmp_path, case, scenario):
         """Each file appears at a step of its own: the rendered copy when the
-        conf is rendered, the cache directory when the manager is built, the
-        default app config when it is asked for and is not there."""
+        conf is rendered, the default app config when it is asked for and is
+        not there. The cache directory is made by no step: only when the
+        projects cache is written, which the setup never does."""
         setup, _ending = SCENARIOS[scenario]
         run = Run(tmp_path, list(case.argv), case.handler, **setup)
         cache = run.home / ".config" / "boxman" / "cache"
 
-        assert cache.is_dir() is ("cache dir" in run.steps)
+        assert not cache.exists()
         assert run.rendered.is_file() is (
             "render conf" in run.steps and run.conf.is_file())
         assert run.default_app_config.is_file() is (
@@ -1145,7 +1188,7 @@ class TestRunWithoutTasks:
         case = Case("run", "run_task", ("run", *more))
         run = Run(tmp_path, list(case.argv), case.handler, conf=NO_TASKS)
         assert (run.ending, run.errors) == ("exit 0", [])
-        assert run.steps == [*PROJECT, "handler"]
+        assert run.steps == [*PROJECT, "precheck", "handler"]
 
     def test_is_refused_after_the_project_name_check(self, tmp_path):
         """An empty mapping has no tasks either; it is the project's name
@@ -1200,10 +1243,13 @@ class TestStoragePoolsWithoutAProject:
 
 class TestImportImage:
 
-    def test_the_manifest_is_read_once_the_runtime_is_started(self, tmp_path):
+    def test_the_manifest_is_read_before_the_runtime_is_started(self, tmp_path):
+        """Its provider is asked whether it runs under the runtime, and a
+        manifest that cannot be read is refused, before the runtime is
+        started."""
         run = _run(tmp_path, "import-image")
-        assert run.steps.index("ensure_ready") < run.steps.index("load manifest")
         assert run.steps.index("load manifest") < run.steps.index("guard libvirt")
+        assert run.steps.index("guard libvirt") < run.steps.index("ensure_ready")
 
     def test_where_the_manifest_was_fetched_to_is_handed_on(self, tmp_path):
         """So the session does not fetch it a second time."""
@@ -1308,8 +1354,10 @@ class TestWhichProvidersAreGivenASession:
         assert run.steps == [
             *PROJECT, "read app config", "load_app_config", "runtime = local",
             "create runtime local", "reconcile workdirs",
-            "bind project (allow_recreate=False)", "ensure_ready",
-            *sessions_of("libvirt", "virtualbox"), "handler"]
+            "bind project (allow_recreate=False)",
+            *guards_of("libvirt", "virtualbox"),
+            *sessions_of("libvirt", "virtualbox"), "precheck", "ensure_ready",
+            "handler"]
         assert list(run.at_handler.sessions) == ["libvirt", "virtualbox"]
 
     def test_and_the_provider_of_a_cluster_that_names_its_own(self, tmp_path):
@@ -1320,12 +1368,14 @@ class TestWhichProvidersAreGivenASession:
         run = _run(tmp_path, "up", conf=NO_PROVIDER_SECTION)
         assert run.built == [("libvirt", {"runtime": "local", **SUDO_LISTS})]
 
-    def test_the_first_one_refused_stops_the_rest(self, tmp_path):
+    def test_one_refused_stops_them_all(self, tmp_path):
+        """Each is asked whether it runs under the runtime before any
+        session is built."""
         run = _run(tmp_path, "up", conf=TWO_PROVIDERS,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        assert [provider for provider, _block in run.built] == ["libvirt"]
-        assert run.steps[-1] == "guard virtualbox"
+        assert run.built == []
+        assert run.steps[-2:] == ["guard libvirt", "guard virtualbox"]
 
     def test_a_session_with_no_check_of_its_config_is_registered_unchecked(
             self, tmp_path):
@@ -1511,17 +1561,19 @@ class TestOddities:
         assert block["runtime_container"] == "boxman-libvirt-pairs"
 
     @pytest.mark.parametrize("name", ["up", "snapshot list", "destroy"])
-    def test_oddity_7_a_provider_is_refused_only_after_the_runtime_is_readied(
+    def test_oddity_7_fixed_a_provider_is_refused_before_the_runtime_is_readied(
             self, tmp_path, name):
-        """The docker runtime has been made, bound, given its workdirs and,
-        for all but `destroy`, started, by the time virtualbox is told it
-        does not run under it."""
+        """The docker runtime had been made, bound, given its workdirs and,
+        for all but `destroy`, started, by the time virtualbox was told it
+        does not run under it. It is made and bound, which does nothing,
+        and virtualbox is refused there."""
         run = _run(tmp_path, name, conf=VIRTUALBOX,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        before = run.steps[:run.steps.index("guard virtualbox")]
-        assert "prepare workdirs" in before
-        assert ("ensure_ready" in before) is (name != "destroy")
+        assert run.steps[-1] == "guard virtualbox"
+        assert run.steps[-2].startswith("bind project")
+        assert "prepare workdirs" not in run.steps
+        assert "ensure_ready" not in run.steps
         assert run.built == []
 
     def test_oddity_8_fixed_a_provider_block_left_empty_is_an_empty_block(
@@ -1613,7 +1665,8 @@ class TestNothingOfTheUsersIsTouched:
     def test_a_run_puts_back_what_it_replaced(self, tmp_path):
         def state():
             return (BoxmanManager.up, app.create_session,
-                    app.load_boxman_config, os.getcwd(), list(sys.argv),
+                    app.read_boxman_config, app.make_default_boxman_config,
+                    os.getcwd(), list(sys.argv),
                     {name: os.environ.get(name) for name in CONF_ENVIRONMENT})
         before = state()
         _run(tmp_path, "up")

@@ -1262,10 +1262,11 @@ class ImagesMixin:
         Refuse a VM that boots from an ``isos:`` entry under a containerized
         runtime, before the command does anything.
 
-        :meth:`_resolve_isos` refuses the same thing, but ``provision`` only
-        reaches it from :meth:`clone_vms` -- after templates were built and
-        networks defined. Applies the same filter: only ``isos:`` entries some
-        VM's ``cdroms:`` names.
+        :meth:`_resolve_isos` refuses the same thing, but ``provision`` and
+        ``update`` only reach it as they clone a VM -- after templates were
+        built and networks defined -- and ``update`` for a VM already there
+        as that VM's failure. Applies the same filter: only ``isos:`` entries
+        some VM's ``cdroms:`` names.
 
         Raises:
             ConfigError: the runtime is not ``local`` and a VM names one.

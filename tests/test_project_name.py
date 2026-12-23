@@ -169,9 +169,11 @@ class TestWhatIsLeftAsItWas:
 
         assert _errors(captured_logs) == []
 
-    @pytest.mark.parametrize('name', ['0', 'p'])
+    @pytest.mark.parametrize('name', ["'0'", 'p'])
     def test_any_other_name_is_taken(self, here, fake_shell, captured_logs, name):
-        """A name a YAML loader takes for a number is a name too."""
+        """A name that is false is a name too: '0' in quotes, which written
+        bare YAML takes for a number, and is refused at load
+        (test_config_names)."""
         (here / 'conf.yml').write_text(
             yaml.safe_dump(libvirt(str(here / 'ws'))).replace(
                 'project: named', f'project: {name}'))

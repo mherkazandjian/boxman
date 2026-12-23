@@ -153,14 +153,14 @@ class TestJsonModes:
 
     @pytest.mark.parametrize("verbosity", [[], ["-v"]], ids=["default", "-v"])
     def test_list_prints_the_empty_cache_alone(self, conf, printed, verbosity):
+        """It reads the cache and writes none, so it makes no cache
+        directory, and with -v says nothing of one."""
         assert _run_cli(["list", "--json", *verbosity]) == 0
 
         out, err = printed.readouterr()
         assert out == "{}\n"
-        if verbosity:
-            assert err.startswith("cache directory created at: ")
-        else:
-            assert err == ""
+        assert err == ""
+        assert not Path(config_cache.DEFAULT_CACHE_DIR).expanduser().exists()
 
     @pytest.mark.parametrize("verbosity", [[], ["-v"]], ids=["default", "-v"])
     def test_conf_prints_one_json_document(self, conf, printed, verbosity):

@@ -80,10 +80,19 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
 
 - `--conf` — project config filename (default `conf.yml`).
 - `--boxman-conf` — app config (default `~/.config/boxman/boxman.yml`);
-  auto-created with defaults on first run, at the default path only. A
-  path given that is not there, a directory, or a file that cannot be read
-  stops every command that reads it, in one line naming it, exit 2; so
-  does a `--conf` that cannot be read, for every command that loads it.
+  auto-created with defaults at the default path only, by the first
+  command that gets past its config checks. A path given that is not
+  there, a directory, or a file that cannot be read stops every command
+  that reads it, in one line naming it, exit 2; so does a `--conf` that
+  cannot be read, for every command that loads it.
+- A command refused for its config alone (a block of the wrong shape, a
+  name YAML reads as no string, a provider the runtime does not run, a
+  capability no cluster has, a `--vms` or `--cluster` the project does not
+  have, a check `provision`, `up` or `update` makes of the config, a compose
+  file the generator refuses, …) does nothing first: no runtime container
+  is started, no workdir is made, and no `boxman.yml` or cache directory is
+  written. It leaves only `conf.rendered.yml` beside the conf, which a YAML
+  error points into.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
@@ -1101,7 +1110,9 @@ clusters:
   `update` check those shapes before doing anything (no forced deprovision,
   template build or network change).
 - **Local runtime only** — under `--runtime docker`, a VM whose `cdroms:`
-  names an `isos:` entry is rejected, by `provision` before anything is built
+  names an `isos:` entry is rejected, by `provision` and `update` (a dry run
+  too, and a VM already there) before anything runs, and by a first `up`
+  before anything is built
   (*ISO boot ('isos:') is not yet supported under the '<runtime>' runtime*;
   exit 2), because the host image cache is not visible
   to the in-container `virt-install`. ⚠ The guard fires only for referenced
@@ -1285,7 +1296,12 @@ Each box becomes a compose *service*. boxman writes a real
 `docker-compose.yml` into the cluster `workdir` — a **generated artifact**:
 edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 --wait`, so the command returns only once every service is `running`, or
-`healthy` when the box declares a `healthcheck:`.
+`healthy` when the box declares a `healthcheck:`. What boxman refuses in the
+file it would write (a box with no `image:` or `build:`, a network the
+cluster does not define, a volume at a relative path, a shared network with
+no `subnet:`) is refused before `provision` or `up` does anything: on a
+first `up` the project is not registered, so the corrected `up` needs no
+`--force`. Whether Compose itself takes the file is asked as it is written.
 
 | Verb | Docker equivalent | Named volumes |
 |---|---|---|
@@ -1349,7 +1365,7 @@ edit `conf.yml`, not the output. `provision` / `up` run `docker compose up -d
 
 | Symptom | Cause |
 |---|---|
-| `requires runtime 'local'` | The provider was used under the `docker` **runtime**. |
+| `requires runtime 'local'` | The provider was used under the `docker` **runtime**; refused before the runtime container is started. |
 | `'docker compose' … not available` | Compose v2 plugin missing, or docker needs `use_sudo: true`. |
 | `snapshot 'x' already exists` | Names are single-use; delete first. Names differing only by punctuation collide too. |
 | `No python interpreters found` | Ansible module against a minimal image. |
@@ -1613,8 +1629,10 @@ the file to a cluster's `files:`.
 ### `clusters.<name> has no workdir: set its workdir, or workspace.path for one under it`
 
 A cluster's disks, files and generated files go in its `workdir`, which
-defaults to `<workspace.path>/<cluster>`. With neither, `provision`, `up`
-and `update` stop here, before doing anything.
+defaults to `<workspace.path>/<cluster>`. With neither, every command that
+acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, and the
+`snapshot`, `restore`, `storage` and `control` commands) stops here, before
+doing anything.
 
 ### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
 
@@ -1646,6 +1664,14 @@ The same goes for:
   mapping, name each network by a string. A key YAML reads as a number or
   a boolean (`1:`, `yes:`) is refused; put the name in quotes:
   `clusters.web.boxes.app.networks has a key that is a number (1); a network's name must be a string: put it in quotes`.
+- A docker-compose box's `networks:` is a name, a list of names, or a
+  mapping of each name to nothing or its options (`ipv4_address:`).
+  Anything else (`networks: 3`, `true`) is refused, and so is a network
+  given a list, a string or a number: write `backend: {ipv4_address: 10.10.0.5}`,
+  not `backend: 10.10.0.5`, which is
+  `clusters.web.boxes.app.networks.backend is a string ('10.10.0.5'); it must be nothing or a mapping of its options (ipv4_address: ...)`.
+  Each of a cluster's `networks:` is a mapping (`subnet:`, `driver:`, …) or
+  nothing.
 - A docker-compose box's `build:`, which is a string (the build context) or
   compose's long form (`context:`, `dockerfile:`, …), as in
   `clusters.web.boxes.app.build is a number (3); it must be a string (the build context) or a mapping`.
@@ -1653,6 +1679,20 @@ The same goes for:
   commands that read them (`up`, `provision`, `netlab deploy`,
   `netlab ssh`); `netlab destroy` and `inspect` go by the lab's name and
   do not.
+
+### `<block> has a key that is a number (1); a VM's name must be a string: put it in quotes`
+
+Every command stops as the config is loaded, before it does anything (exit
+2). YAML reads a name written `1`, `1.5`, `yes`, `off`, `~` or a date as a
+number, a boolean, nothing or a date, and boxman names what it makes with
+it; put it in quotes (`'1':`, `'yes':`), and it is a name like any other.
+The same goes for every name the config gives: a cluster's, a VM's or a
+box's (`clusters:`, `vms:`, `boxes:`), a template's (its key, or its
+`name:`), a task's, an ISO's (`isos:`), a provider's (`provider:`), a lab
+node's (`containerlab.topology.nodes`), a file's path (a key of
+`workspace.files` or of a cluster's `files:`), a network's (above), and the
+project's: `project: 1` is
+`project is a number (1); a project's name must be a string: put it in quotes`.
 
 ### `<conf.yml> names no project: add a line 'project: <name>'`
 
@@ -1904,7 +1944,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | `<project_dir>/conf.rendered.yml` | Jinja-rendered conf, written by `conf` / config load. Every `env()` is resolved in it (passwords included), so it is written mode 0600. Gitignored, safe to delete. |
 | `<project_dir>/.boxman/runtime/docker/data/` | Docker runtime only: the container's libvirt image dir, ssh keys, and libvirt's own state (`etc-libvirt/`, `var-lib-libvirt-qemu/`). Removed by `destroy-runtime`. |
 | `~/.config/boxman/boxman.yml` | App-level config: defaults, runtime, ssh keys, image cache. |
-| `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. |
+| `~/.config/boxman/cache/projects.json` | Cache of provisioned projects and networks. Runtime-scoped. The directory is made when the first project is registered. |
 | `~/.cache/boxman/images/` | Image and ISO cache. |
 | `<workspace.path>/env.sh` | Sourced by `boxman ssh` / `boxman run`. |
 | `<workspace.path>/ssh_config` | OpenSSH config with `<cluster>_<hostname>` Host blocks. |

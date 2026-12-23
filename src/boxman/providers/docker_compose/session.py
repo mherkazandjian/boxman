@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -37,6 +38,12 @@ from boxman.providers.docker_compose.compose_runner import (
 from boxman.providers.session_base import SessionConfigMixin
 from boxman.utils.compose_names import sanitize_project_name
 from boxman.utils.io import mkstemp_in
+
+#: The logger of the compose file :meth:`DockerComposeSession.check_cluster`
+#: makes and throws away: what the generator warns of is said when
+#: ``up_cluster`` makes the file it writes, not before as well.
+_UNSAID = logging.Logger("boxman.compose.check")
+_UNSAID.disabled = True
 
 
 class _FileFirstRunner:
@@ -119,6 +126,25 @@ class DockerComposeSession(SessionConfigMixin):
         self._generator = ComposeGenerator(logger=self.logger)
 
     # -- coarse per-cluster lifecycle (the real work) ----------------------
+
+    def check_cluster(self, cluster_name: str,
+                      cluster_cfg: dict[str, Any]) -> None:
+        """
+        What :meth:`up_cluster` refuses from the config alone, made before
+        anything is (``validate_compose_config``): its
+        ``readiness_timeout`` and ``workdir``, and the compose file the
+        generator makes of its boxes, which nothing writes here. Whether
+        Compose takes the file is Compose's to say once it is written.
+
+        Raises:
+            ConfigError: naming the cluster, and the box.
+        """
+        self._readiness_timeout(cluster_cfg, cluster_name)
+        self._workdir(cluster_cfg, cluster_name)
+        ComposeGenerator(logger=_UNSAID).generate(
+            cluster_name, cluster_cfg, self._conf_dir(),
+            self.config.get("shared_networks") or {},
+            project_name=self._compose_project(cluster_name))
 
     def up_cluster(self, cluster_name: str, cluster_cfg: dict[str, Any]) -> bool:
         """boxman provision/up → generate the compose file and

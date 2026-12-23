@@ -179,15 +179,38 @@ to `manager_parts/vms.py` and the function name instead.
    | `PROJECT` | the project's `conf.yml`, rendered and loaded; one that names no project (`project:`) is refused here |
    | `APP` | `boxman.yml` as well, and the name of the runtime |
    | `RUNTIME` | the runtime bound to the project, for a command that only looks |
-   | `READY` | the runtime prepared for work: bound, given its workdirs, started |
+   | `READY` | the runtime prepared for work: bound, then given its workdirs and started |
    | `SESSIONS` | a session for every provider the project uses |
+
+   **What the config alone refuses comes before anything is made.** `_run`
+   binds the runtime (which makes nothing), names the providers and asks
+   each whether it runs under the runtime, builds and checks the sessions,
+   checks the verb's capability, and calls the row's `precheck`, the
+   handler's own refusals of the config and its arguments; only then does
+   it write the default `boxman.yml` (when nothing is at its path) and give
+   the runtime its workdirs and start it (`_start_runtime()`). A new check
+   of the setup goes before that point; a step that makes, writes or starts
+   something goes after it. `BoxmanCache` makes its directory only when it
+   writes the projects cache.
+
+   A verb's own check of its config goes into its precheck, which makes,
+   writes and runs nothing: `provision_checks()`, `up_checks()` and
+   `update_checks()` (the validators each verb runs before it makes
+   anything; the verb calls its list too, made once on a manager by
+   `_first_checks()`), `vm_selection_checks()` for a verb that acts on the
+   VMs `--cluster` / `--vms` select (a cluster with no workdir, a name the
+   project has not), and the `netlab` verbs' (`_lab()`). A new config-only
+   check of `provision`, `up` or `update` is a line in its list. A check
+   that asks the host stays in the verb, after the start: whether a file
+   `provision` writes can be written (the start makes or repairs the
+   workdirs), which VMs `update` adds.
 
    The level also decides how the command ends: once a handler below
    `SESSIONS` returns, `main()` raises `SystemExit(0)`; after one at `SESSIONS`
    it returns. A shell sees status 0 either way, and `_run_cli` in
    `tests/conftest.py` hides the difference from a test.
 
-   A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
+   A verb that acts on VMs is a `Verb(Needs.SESSIONS)`, with its precheck. The other fields
    of a row (`project`, `skip`, `precheck`, `extra`,
    `providers`, `capability`) are for a handler that differs from its level,
    and `Verb`'s docstring says what each does: a new difference between verbs
@@ -200,7 +223,8 @@ to `manager_parts/vms.py` and the function name instead.
    `Verb(Needs.SESSIONS, capability='storage')`. The names are `CAPABILITIES`
    in `providers/__init__.py`, and each provider's spec says which it has
    (`ProviderSpec.capabilities`). One check, `_refuse_what_no_cluster_can_do`
-   in `app.py`, runs after the sessions are built and before the handler:
+   in `app.py`, runs after the sessions are built and before the runtime is
+   given its workdirs or started:
 
    - when no selected cluster's provider has the capability it raises
      `CapabilityError`: one line naming the sub-command, the capability and
@@ -403,16 +427,27 @@ one on an argv, where `ps` and `/proc` show it.
   read, below. A block of `boxman.yml` goes into `checked_app_config()`,
   beside it, which `load_boxman_config()` calls; its `ssh.authorized_keys`,
   a list of strings, by `_checked_keys()`. A compose box's `build:` is
-  checked there too, as the generator takes it (`_check_build()`), and the
-  network names of a compose cluster's and box's `networks:`
-  (`_check_network_names()`); a lab's `topology:`, `nodes:` and nodes by
+  checked there too, as the generator takes it (`_check_build()`), and so
+  is its `networks:` (`_check_box_networks()`); a compose cluster's
+  `networks:` names each network by a string (`_check_network_names()`)
+  and gives it a mapping or nothing; a lab's `topology:`, `nodes:` and nodes by
   `validate_netlab_config()`, for the verbs that read them.
+- A key that names something (a cluster, a VM or box, a template, a task,
+  an ISO, a provider, a lab node, a file's path), and `project:` and a
+  template's `name:`, is a string: `_check_names()`, after
+  `_check_block_shapes()`, refuses one YAML reads as a number, a boolean,
+  nothing or a date, naming the block and the key (`_check_name_keys()`).
+  A new block whose keys are names goes there.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,
   `validate_clone_identity_config()`, network validation) deliberately run up
   front — in `update` as well as `provision` — and aggregate every problem into
-  one error rather than dying halfway through a parallel clone.
+  one error rather than dying halfway through a parallel clone. Those are the
+  verbs' prechecks (above), made before the runtime is started; the compose
+  generator's checks join `provision`'s and `up`'s through
+  `validate_compose_config()` (each compose session's `check_cluster()`,
+  which makes the file without writing it).
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
   One VM's plan and its application are in `providers/libvirt/vm_update.py`.

@@ -35,6 +35,71 @@ from boxman.utils.retained_tree import (
 
 class FlowsMixin:
 
+    #: the verbs whose checks of the config alone this manager has made
+    #: (:meth:`_first_checks`)
+    _checks_made: frozenset[str] = frozenset()
+
+    def _first_checks(self, verb: str) -> bool:
+        """
+        Whether *verb*'s checks of the config alone are yet to be made on
+        this manager; from now on they are. The CLI makes them before it
+        starts the runtime (``Verb.precheck``), and the verb then finds
+        them made: made twice, a warning they give (a VM key that is no
+        hostname, under ``clone_hostname: auto``) was said twice.
+        """
+        if verb in self._checks_made:
+            return False
+        self._checks_made = self._checks_made | {verb}
+        return True
+
+    def provision_checks(self, cli_args=None) -> None:
+        """
+        What ``provision`` refuses from the config alone, before anything
+        is made: they need nothing built, so a typo'd mac or an
+        unresolvable network costs nothing -- no forced deprovision, no
+        template build, no virt-install (#171 A3). The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``provision``
+        makes them when the CLI has not (``up`` on a project that is not
+        there), once on a manager (:meth:`_first_checks`).
+
+        Not among them: whether the files it writes can be written
+        (:meth:`validate_workspace_files`), which the host says once the
+        runtime's start has made the workdirs, or repaired them
+        (``prepare_runtime_workdirs``).
+        """
+        if not self._first_checks('provision'):
+            return
+        self.validate_cluster_workdirs()
+        self.validate_direct_boot_config()
+        self.validate_clone_identity_config()
+        self.validate_iso_runtime()
+        self.validate_snapshot_dirs()
+        # os: windows, and the answer ISOs of the VMs this run installs: a
+        # password Windows would refuse at OOBE stops the run here, not a
+        # guest at a prompt nobody answers
+        self.validate_guest_os_config()
+        self.validate_answer_media()
+        self.validate_netlab_config()
+        self.validate_files_keys()
+        self.validate_compose_config()
+
+    def up_checks(self, cli_args=None) -> None:
+        """
+        What ``up`` refuses from the config alone, before anything is made:
+        ``provision`` makes these checks itself (:meth:`provision_checks`),
+        but a project already there never reaches them. The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``up`` makes them
+        when the CLI has not, once on a manager (:meth:`_first_checks`).
+        """
+        if not self._first_checks('up'):
+            return
+        self.validate_cluster_workdirs()
+        self.validate_snapshot_dirs()
+        self.validate_netlab_config()
+        self.validate_files_keys()
+        # a project already there brings its docker-compose clusters up too
+        self.validate_compose_config()
+
     def provision(self, cli_args):
         """Provision the project, then report every clone that degraded.
 
@@ -57,21 +122,9 @@ class FlowsMixin:
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
 
-        # Config-only checks first: they need nothing built, and running them
-        # here means a typo'd mac or an unresolvable network costs nothing --
-        # no forced deprovision, no template build, no virt-install (#171 A3).
-        self.validate_cluster_workdirs()
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_iso_runtime()
-        self.validate_snapshot_dirs()
-        # os: windows, and the answer ISOs of the VMs this run installs: a
-        # password Windows would refuse at OOBE stops the run here, not a
-        # guest at a prompt nobody answers
-        self.validate_guest_os_config()
-        self.validate_answer_media()
-        self.validate_netlab_config()
-        self.validate_files_keys()
+        self.provision_checks(cli_args)
+        # whether the files it writes can be written is the host's to say,
+        # once the runtime's start has made the workdirs, or repaired them
         self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
@@ -274,12 +327,7 @@ class FlowsMixin:
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
         """
-        # provision makes these checks itself, but a project already there
-        # never reaches them
-        self.validate_cluster_workdirs()
-        self.validate_snapshot_dirs()
-        self.validate_netlab_config()
-        self.validate_files_keys()
+        self.up_checks(cli_args)
         config = self.config
         expected_vms = self._get_project_vm_names()
 

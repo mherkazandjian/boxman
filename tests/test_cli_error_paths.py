@@ -60,6 +60,49 @@ and exit 1, and it does not log an error and exit 0.
   whole run, so it said nothing of the last two. Each raises a
   ``BoxmanError`` now, which ``main()`` reports, ``snapshot log``
   included.
+* A provider the docker runtime does not run (docker-compose, virtualbox)
+  was refused once the runtime had been given the project's workdirs, which
+  were made, and started: the libvirt container ran for a project that
+  could not use it. It is refused before either.
+* ``storage pools`` with no project under the docker runtime read
+  ``boxman.yml``, or made it, before it was refused; only ``--runtime``
+  decides it. It is refused before.
+* A provider boxman does not know, and a session that refuses its own
+  config (``guest_clock_wait``), were refused once the docker runtime had
+  been given the workdirs and started. They are refused before, and so is
+  a sub-command that needs a capability no selected cluster's provider has.
+* The projects cache's directory was made as the setup began, so every
+  refusal of the setup left one behind. It is made when the cache is
+  written. With no ``boxman.yml`` at its default place, the default was
+  written there as the app config was read, before a provider, a session
+  or a capability was refused: it is written once they have been.
+* A sub-command's own refusals of its arguments came, under the docker
+  runtime, once the container had been started and the workdirs made for
+  it: ``--vms`` or ``--cluster`` naming what the project has not,
+  ``snapshot delete`` with no ``--name``, ``control finish-install`` with no
+  install to finish, ``snapshot take`` into a directory the container does
+  not see. They come before either (``Verb.precheck``).
+* ``provision``, ``up`` and ``update`` check the config before they make
+  anything (a cluster's workdir, an adapter's network, clone identity, the
+  guest OS, a snapshot directory, a ``files:`` key, the lab's name): under
+  the docker runtime that was once the container had been started and the
+  workdirs made for it. Each is checked before, once, so what one of them
+  warns of is said once. Whether a file ``provision`` writes can be written
+  is still asked after the start, which makes the workdirs, or repairs them.
+* What the docker-compose generator refuses (a box with no image, a network
+  the cluster has not, a volume at a relative path, a shared network with no
+  subnet, a readiness timeout that is no number, two clusters of one compose
+  project) was found as each cluster was brought up: on a first ``up`` once
+  the project was registered and its files written, on a mixed project once
+  its VMs were made, on a project that is there once the files and bridges
+  were. It is checked with ``provision``'s and ``up``'s other checks.
+* The ``netlab`` verbs refused a project with no lab, a lab with no name, a
+  ``startup-config`` template that is not there and a node the lab has not
+  once the docker runtime had been started. They refuse them before.
+* A cluster with no workdir (its own, or one under ``workspace.path``)
+  ended the verbs that act on its VMs in a ``KeyError`` traceback, and
+  ``deprovision`` in a line saying ``KeyError: 'workdir'`` once it had
+  listed them. They refuse it, naming the cluster, as ``provision`` does.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -78,7 +121,13 @@ from unittest.mock import patch
 
 import pytest
 
-from boxman.exceptions import ConfigError, ImageImportError
+from boxman.exceptions import (
+    CapabilityError,
+    ConfigError,
+    ImageImportError,
+    ProvisionError,
+    SnapshotError,
+)
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
@@ -1037,3 +1086,785 @@ def under_docker(tmp_path, monkeypatch):
     monkeypatch.setattr(BoxmanManager, "prepare_runtime_workdirs",
                         lambda self, workdirs: None)
 
+
+
+def _sub_commands_given_sessions() -> list[tuple[str, ...]]:
+    """Each sub-command whose handler is given a session for each provider
+    (its row of ``VERBS`` needs ``SESSIONS``), as typed, with the arguments
+    it requires; import-image with the provider named, so that the provider
+    and not the manifest decides."""
+    from boxman.scripts.app import VERBS, Needs
+    from test_cli_setup_order import _every_sub_command
+
+    typed = []
+    for case in _every_sub_command():
+        if VERBS[case.handler].needs < Needs.SESSIONS:
+            continue
+        typed.append(case.argv + (("--provider", "{kind}")
+                                  if case.handler == "import_image" else ()))
+    return typed
+
+
+SUB_COMMANDS_GIVEN_SESSIONS = _sub_commands_given_sessions()
+
+
+def _sub_commands_needing_a_capability() -> list[tuple[tuple[str, ...], str]]:
+    """Each sub-command whose row of ``VERBS`` names a capability, as typed
+    with the arguments it requires, and the capability."""
+    from boxman.scripts.app import VERBS
+    from test_cli_setup_order import _every_sub_command
+
+    return [(case.argv, VERBS[case.handler].capability)
+            for case in _every_sub_command()
+            if VERBS[case.handler].capability is not None]
+
+
+def _sub_commands_that_take(flag: str) -> list[tuple[str, ...]]:
+    """Each sub-command given sessions whose parser takes *flag*, as typed
+    with the arguments it requires."""
+    from boxman.scripts import cli_parser
+
+    argv, sys.argv = sys.argv, ["boxman"]
+    try:
+        parser = cli_parser.parse_args()
+    finally:
+        sys.argv = argv
+    return [typed for typed in SUB_COMMANDS_GIVEN_SESSIONS
+            if typed[0] != "import-image"
+            and not parser.parse_known_args([*typed, flag, "nope"])[1]]
+
+
+#: each sub-command given sessions that selects VMs, and the flag it selects
+#: them by
+NAMING = [(typed, flag) for flag in ("--vms", "--cluster")
+          for typed in _sub_commands_that_take(flag)]
+
+
+def _no_such(argv, flag: str) -> str:
+    """What *argv* says of ``<flag> nope``."""
+    if flag == "--cluster":
+        return "cluster 'nope' not found in config (available: c1)"
+    if argv[:2] == ("control", "finish-install"):
+        # in its own words (TestVmsNamingNoVm)
+        return ("control finish-install: there is no VM 'nope' -- nothing "
+                "was ejected")
+    return "--vms: this project has no VM named 'nope'"
+
+
+def _vm01(extra: str) -> str:
+    """vm01's lines of :data:`PROJECT`, *extra* after its hostname."""
+    return "        hostname: vm01\n" + extra
+
+
+#: name -> what it changes in PROJECT (each old text, its new text), the
+#: line provision, up or update says of it, and the verbs that say it
+CONFIG_CHECKS = {
+    "a-cluster-with-no-workdir": (
+        [("workspace:\n  path: {ws}\n", ""), ("    workdir: {ws}/c1\n", "")],
+        "clusters.c1 has no workdir: set its workdir, or workspace.path for "
+        "one under it", ("provision", "up", "update")),
+    "an-adapter-with-no-network": (
+        [("            network_source: mgmt\n", "")],
+        "invalid network adapter configuration: "
+        "c1.vms.vm01.network_adapters[0] ('adapter_1') has no "
+        "network_source, the network it attaches to",
+        ("provision", "update")),
+    "a-clone-identity-policy-there-is-not": (
+        [("        hostname: vm01\n", _vm01("        clone_hostname: bogus\n"))],
+        "invalid clone identity configuration: c1.vms.vm01.clone_hostname "
+        "must be one of auto, off, required, got 'bogus'",
+        ("provision", "update")),
+    "an-os-there-is-not": (
+        [("        hostname: vm01\n", _vm01("        os: plan9\n"))],
+        "invalid guest os configuration: c1.vms.vm01.os must be one of "
+        "linux, windows, got 'plan9'", ("provision", "update")),
+    "a-files-key-out-of-its-root": (
+        [("  path: {ws}\n", "  path: {ws}\n  files:\n    ../escape.txt: x\n")],
+        "workspace.files: '../escape.txt' is not a path under workspace.path "
+        "({ws}): a files: key is relative to it, with no ~, $ or .. out of "
+        "it", ("provision", "up", "update")),
+    "a-lab-with-no-name": (
+        [("clusters:\n", "containerlab:\n  enabled: true\nclusters:\n")],
+        "containerlab.lab_name is required", ("provision", "up")),
+}
+#: the same, refused for the docker runtime only
+DOCKER_CONFIG_CHECKS = {
+    "a-memory-snapshot-dir-the-container-does-not-see": (
+        [("    workdir: {ws}/c1\n",
+          "    workdir: {ws}/c1\n    memory_snapshot_dir: /snapshots/mem\n")],
+        "clusters.c1.memory_snapshot_dir is not supported under the 'docker' "
+        "runtime, whose libvirt container does not see that directory; use "
+        "the local runtime, or leave it unset so the memory images go to "
+        "the cluster workdir", ("provision", "up", "update")),
+    "an-iso-boot": (
+        [("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
+          "x.iso\nclusters:\n"),
+         ("        hostname: vm01\n", _vm01(
+             "        boot_order: [cdrom, hd]\n        cdroms: [inst]\n"))],
+        "ISO boot ('isos:') is not yet supported under the 'docker' runtime; "
+        "use the local runtime (the downloaded ISO is not visible inside the "
+        "libvirt container).", ("provision", "update")),
+    "an-unattended-install": (
+        [("        hostname: vm01\n", _vm01(
+            "        os: windows\n        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/win.iso\n"
+            "        unattend: true\n"))],
+        "invalid guest os configuration: c1.vms.vm01: an unattended install "
+        "needs the local runtime (the answer ISO is built on this host)",
+        ("provision", "update")),
+}
+
+
+def _config_check_cases(checks: dict, runtimes) -> list:
+    return [pytest.param(runtime, verb, name, id=f"{verb}-{name}-{runtime}")
+            for runtime in runtimes for name, (_c, _s, verbs) in checks.items()
+            for verb in verbs]
+
+
+def _with(changes, ws: Path) -> str:
+    """:data:`PROJECT` with *changes* made, under the workspace *ws*."""
+    text = PROJECT.replace("{adapters}", ADAPTER)
+    for old, new in changes:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text.replace("{ws}", str(ws))
+
+
+#: name -> what it changes in COMPOSE_ONLY, and the line said of it
+COMPOSE_CHECKS = {
+    "a-box-with-no-image": (
+        [("        image: debian:12\n", "        command: sleep 1\n")],
+        "box 'c1.web' must define 'image:' or 'build:'."),
+    "a-network-the-cluster-has-not": (
+        [("        image: debian:12\n",
+          "        image: debian:12\n        networks: [nowhere]\n")],
+        "box 'c1.web': network 'nowhere' is not defined by this cluster "
+        "(available: default). Compose would refuse this file with 'service "
+        "\"web\" refers to undefined network nowhere'. Correct the name, "
+        "declare the network under 'networks:', or attach it through "
+        "'compose_extra:' if it is one boxman does not manage."),
+    "a-volume-at-a-relative-path": (
+        [("        image: debian:12\n", "        image: debian:12\n"
+          "        volumes:\n          - container_path: relative\n")],
+        "box 'c1.web': volume container_path 'relative' must be an absolute "
+        "path."),
+    "a-shared-network-with-no-subnet": (
+        [("clusters:\n", "shared_networks:\n  lan:\n    bridge: br0\n"
+          "clusters:\n"),
+         ("        image: debian:12\n",
+          "        image: debian:12\n        networks: [lan]\n")],
+        "box 'c1.web': shared network 'lan' needs a 'subnet:' for the docker "
+        "macvlan IPAM pool — add it under shared_networks['lan']."),
+    "a-readiness-timeout-that-is-no-number": (
+        [("    workdir: {ws}/c1\n",
+          "    workdir: {ws}/c1\n    readiness_timeout: soon\n")],
+        "docker-compose cluster 'c1': readiness_timeout must be an integer "
+        "number of seconds (got 'soon')."),
+    "two-clusters-of-one-compose-project": (
+        [("  c1:\n", "  x_y:\n    provider: docker-compose\n    workdir: "
+          "{ws}/x_y\n    boxes:\n      web:\n        image: debian:12\n"
+          "  x.y:\n    provider: docker-compose\n    workdir: {ws}/x.y\n"
+          "    boxes:\n      web:\n        image: debian:12\n  c1:\n")],
+        "clusters 'x_y' and 'x.y' both map to docker compose project "
+        "'pairs_x_y' — rename one so their compose state can't collide "
+        "(teardown uses --remove-orphans)."),
+}
+
+
+def _compose_with(changes, ws: Path, text: str = COMPOSE_ONLY) -> str:
+    for old, new in changes:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text.replace("{ws}", str(ws))
+
+
+def _registered() -> bool:
+    """Whether the project is in the projects cache."""
+    from boxman import config_cache
+
+    path = Path(config_cache.DEFAULT_CACHE_DIR).expanduser() / "projects.json"
+    return path.exists() and "pairs" in json.loads(path.read_text())
+
+
+#: the sub-commands given sessions that act on no cluster's VMs by its
+#: workdir, or check it themselves (provision, up, update)
+_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "destroy", "import-image",
+                          "pxe-boot", "netlab")
+#: the others: each acts on the project's VMs, or on those it selects
+ACTING_ON_VMS = [argv for argv in SUB_COMMANDS_GIVEN_SESSIONS
+                 if argv[0] not in _NOT_BY_THEIR_WORKDIRS]
+
+
+def _typed(argv) -> str:
+    """The words a sub-command was typed in: ``snapshot collapse``."""
+    return " ".join(word for word in argv
+                    if word[0].isalpha() and word != "value")
+
+
+@pytest.fixture
+def starts(tmp_path, monkeypatch):
+    """The docker runtime's start, recorded and never done."""
+    from boxman.runtime.docker_compose import DockerComposeRuntime
+
+    monkeypatch.chdir(tmp_path)
+    started = []
+    monkeypatch.setattr(DockerComposeRuntime, "ensure_ready",
+                        lambda self: started.append(self.container_name))
+    return started
+
+
+class TestWhatTheConfigRefusesIsRefusedFirst:
+    """A refusal that the config alone decides is made before the setup
+    acts: the runtime is neither given the workdirs nor started, and no
+    command runs."""
+
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=_typed)
+    @pytest.mark.parametrize("kind, said", [
+        ("virtualbox",
+         "the 'virtualbox' provider only supports the 'local' runtime, but "
+         "the resolved runtime is 'docker'. Remove the --runtime flag / the "
+         "'runtime:' setting in boxman.yml, or set it to 'local'."),
+        ("docker-compose",
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+    ], ids=["virtualbox", "docker-compose"])
+    def test_a_provider_the_runtime_does_not_run_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, kind, said,
+            argv):
+        """Under the docker runtime the libvirt container was started, and
+        the project's workdirs made for it, before the provider was
+        refused."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER).replace(
+                "  libvirt:\n", "  virtualbox:\n") if kind == "virtualbox"
+            else COMPOSE_ONLY.format(ws=tmp_path / "ws"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *(word.format(kind=kind) for word in argv)])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("app_config", [
+        [], ["--boxman-conf", "{tmp}/nowhere/boxman.yml"]],
+        ids=["the-default-path", "a-path-with-nothing-there"])
+    @pytest.mark.parametrize("runtime", ["docker", "docker-compose"])
+    def test_storage_pools_with_no_project_reads_no_boxman_yml(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime,
+            app_config):
+        """Only the command line names its runtime: boxman.yml was read
+        first, and made at its default path when nothing was there; one
+        named that is not there was said instead."""
+        conf = tmp_path / "conf.yml"
+
+        code, error = _main_ends([
+            "--conf", str(conf), "--runtime", runtime,
+            *(word.format(tmp=tmp_path) for word in app_config),
+            "storage", "pools"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            f"no project config found ({conf}): under the '{runtime}' "
+            f"runtime libvirt runs in a project's container, so run this "
+            f"beside that project's conf.yml"]
+        assert fake_shell.calls == []
+        assert not (Path(os.environ["HOME"]) / ".config" / "boxman"
+                    / "boxman.yml").exists()
+
+    @pytest.mark.parametrize("argv", [
+        argv for argv in SUB_COMMANDS_GIVEN_SESSIONS if argv[0] != "import-image"],
+        ids=_typed)
+    def test_a_provider_boxman_does_not_know_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, argv):
+        """Its session was built, and the registry's refusal met, once the
+        runtime had been given the workdirs and started."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER)
+                        .replace("  libvirt:\n", "  warpdrive:\n"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "unknown provider type: 'warpdrive' (supported: docker-compose, "
+            "libvirt, virtualbox)"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("argv", SUB_COMMANDS_GIVEN_SESSIONS, ids=_typed)
+    def test_a_session_that_refuses_its_config_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, argv):
+        """libvirt's session refuses a guest_clock_wait no command could
+        use, before any command runs: it did so once the runtime had been
+        given the workdirs and started."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+        app_config = tmp_path / "boxman.yml"
+        app_config.write_text(
+            "providers:\n  libvirt:\n    guest_clock_wait: -5\n")
+
+        code, error = _main_ends([
+            "--conf", str(conf), "--boxman-conf", str(app_config),
+            "--runtime", "docker",
+            *(word.format(kind="libvirt") for word in argv)])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "guest_clock_wait in provider.libvirt (conf.yml) or "
+            "providers.libvirt (boxman.yml) must be a number of seconds, 0 or "
+            "more (0 asks the guest agent once, without waiting), not -5"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("argv, needed", _sub_commands_needing_a_capability(),
+                             ids=lambda value: value if isinstance(value, str)
+                             else _typed(value))
+    def test_a_capability_no_selected_cluster_has_starts_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            argv, needed):
+        """No provider registered today both runs under the docker runtime
+        and lacks a capability: libvirt, the one that runs there, has them
+        all. Here it lacks the one the sub-command needs. The refusal is
+        the specs' and the arguments' to make, and was made once the
+        runtime had been given the workdirs and started."""
+        import dataclasses
+
+        from boxman.providers import PROVIDERS
+
+        spec = PROVIDERS["libvirt"]
+        monkeypatch.setitem(PROVIDERS, "libvirt", dataclasses.replace(
+            spec, capabilities=spec.capabilities - {needed}))
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  *argv])
+
+        assert (code, type(error)) == (2, CapabilityError)
+        assert _errors(captured_logs) == [
+            f"'{_typed(argv)}' needs {needed}, which no selected cluster has "
+            f"(c1: libvirt)"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("argv, flag", NAMING,
+                             ids=[f"{_typed(argv)} {flag}" for argv, flag in NAMING])
+    def test_a_vm_or_cluster_the_project_has_not_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv,
+            flag):
+        """The handler refused it: under the docker runtime once the
+        container had been started, and the workdirs made for it. Under the
+        local runtime it is refused as before."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv, flag, "nope"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [_no_such(argv, flag)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not (tmp_path / "ws").exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime, argv, extra, refused, said", [
+        *((runtime, ["snapshot", "delete"], "", SnapshotError,
+           "snapshot name is required for delete")
+          for runtime in ("docker", "local")),
+        *((runtime, ["control", "finish-install"], "", ConfigError,
+           "control finish-install: no selected VM has install-only media -- "
+           "nothing was ejected")
+          for runtime in ("docker", "local")),
+        # under the local runtime this directory is one it can use
+        ("docker", ["snapshot", "take", "--name", "s1"],
+         "    memory_snapshot_dir: /snapshots/mem\n", ConfigError,
+         "clusters.c1.memory_snapshot_dir is not supported under the 'docker' "
+         "runtime, whose libvirt container does not see that directory; use "
+         "the local runtime, or leave it unset so the memory images go to "
+         "the cluster workdir"),
+    ], ids=["snapshot-delete-with-no-name-docker",
+            "snapshot-delete-with-no-name-local",
+            "finish-install-of-no-install-docker",
+            "finish-install-of-no-install-local",
+            "snapshot-take-into-a-directory-it-cannot-use-docker"])
+    def test_a_handlers_own_refusal_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv,
+            extra, refused, said):
+        """The handler refused these from the config and its arguments, as
+        it does: under the docker runtime once the container had been
+        started, and the workdirs made for it."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=ws, adapters=ADAPTER).replace(
+            f"    workdir: {ws}/c1\n", f"    workdir: {ws}/c1\n{extra}"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, refused)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize(
+        "runtime, verb, check",
+        _config_check_cases(CONFIG_CHECKS, ("docker", "local"))
+        + _config_check_cases(DOCKER_CONFIG_CHECKS, ("docker",)))
+    def test_a_check_of_provision_up_or_update_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, verb,
+            check):
+        """provision, up and update check the config before they make
+        anything: under the docker runtime that was once the container had
+        been started and the workdirs made for it. Under the local runtime
+        each is refused as before, with no command run."""
+        changes, said, _verbs = {**CONFIG_CHECKS, **DOCKER_CONFIG_CHECKS}[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  verb, *(["-y"] if verb == "update" else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(ws=ws)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("there, dry_run", [
+        (False, True), (True, False), (True, True)],
+        ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
+             "a-vm-that-is-there-dry-run"])
+    def test_an_iso_boot_update_is_refused_under_the_docker_runtime_first(
+            self, tmp_path, fake_shell, captured_logs, starts, there,
+            dry_run):
+        """update met it as it cloned the VM, once the networks were
+        reconciled; for a VM already there, as that VM's failure once the
+        others were updated; and a dry run said it would clone the VM, and
+        exited 0. Every command is answered: none is run."""
+        fake_shell.on(when=lambda call: True)
+        if there:
+            fake_shell.on("virsh", "list", stdout="bprj__pairs__bprj_c1_vm01\n")
+        changes, said, _verbs = DOCKER_CONFIG_CHECKS["an-iso-boot"]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "update", "-y",
+                                  *(["--dry-run"] if dry_run else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    def test_an_iso_boot_update_under_the_local_runtime_goes_on(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """The local runtime sees this host's ISOs: update is not refused
+        for one, and a dry run goes on to list what is there, as before."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(DOCKER_CONFIG_CHECKS["an-iso-boot"][0],
+                              tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "local",
+                         "update", "-y", "--dry-run"]) == 0
+        assert _errors(captured_logs) == []
+        assert fake_shell.runs("virsh", "list")
+
+    def test_a_file_provision_cannot_write_is_found_once_the_workdirs_are_made(
+            self, tmp_path, fake_shell, captured_logs, starts):
+        """Whether a file can be written where it goes is the host's to say,
+        and under the docker runtime the start makes the workdirs, or
+        repairs one a container left root's: provision asks once it has."""
+        fake_shell.on(when=lambda call: True)
+        ws = tmp_path / "ws"
+        (ws / "adir").mkdir(parents=True)
+        # this runtime's: no question about the workdir
+        (ws / ".boxman-runtime").write_text("docker-compose\n")
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(
+            [("  path: {ws}\n", "  path: {ws}\n  files:\n    adir: x\n")], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "provision"])
+
+        assert (code, type(error)) == (2, ProvisionError)
+        assert _errors(captured_logs) == [
+            f"workspace.files: cannot write {ws}/adir: Is a directory"]
+        assert starts == ["boxman-libvirt-pairs"]
+
+    def test_a_check_made_before_the_start_is_not_made_again(
+            self, project, fake_shell, captured_logs):
+        """provision's checks are made once: what one of them warns of is
+        said once, not again when provision itself comes to them."""
+        conf = project()
+        conf.write_text(conf.read_text().replace(
+            "      vm01:\n        hostname: vm01\n", "      vm_01:\n"))
+
+        _run_cli(["--conf", str(conf), "provision"])
+
+        assert [record.getMessage() for record in captured_logs.records
+                if "has no hostname:" in record.getMessage()] == [
+            "c1.vms.vm_01 has no hostname:, and its key 'vm_01' has the label "
+            "'vm_01'; labels use letters, digits and inner hyphens only, so the "
+            "guest keeps its template's name; declare hostname: to name it"]
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("lab, argv, said", [
+        *(("", ["netlab", *verb], NO_LAB)
+          for verb in (["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"])),
+        *((NAMELESS, ["netlab", *verb], "containerlab.lab_name is required")
+          for verb in (["deploy"], ["destroy"], ["inspect"], ["ssh", "sw1"])),
+        (TEMPLATED, ["netlab", "deploy"],
+         "containerlab.topology.nodes.sw1.startup-config: template not "
+         "found: {box}/configs/sw1.cfg.j2"),
+        (LAB.format(enabled="true"), ["netlab", "ssh", "nope"],
+         "node 'nope' not declared in lab 'lab1'"),
+    ], ids=[*(f"no-lab-{verb}" for verb in ("deploy", "destroy", "inspect", "ssh")),
+            *(f"no-lab-name-{verb}"
+              for verb in ("deploy", "destroy", "inspect", "ssh")),
+            "a-template-that-is-not-there-deploy", "a-node-it-has-not-ssh"])
+    def test_a_lab_the_netlab_verbs_cannot_act_on_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, lab,
+            argv, said):
+        """The verb refused it from the config and its arguments: under the
+        docker runtime once the container had been started, and the workdirs
+        made for it."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=ws, adapters=ADAPTER) + lab)
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(box=tmp_path)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("argv", ACTING_ON_VMS, ids=_typed)
+    def test_a_cluster_with_no_workdir_is_refused_before_anything(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, argv):
+        """Its VMs are selected by its workdir: the verbs that act on them
+        ended in a KeyError traceback, and deprovision in a line that said
+        KeyError once it had listed the VMs. provision, up and update
+        refused it already."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([("workspace:\n  path: {ws}\n", ""),
+                               ("    workdir: {ws}/c1\n", "")], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  *argv])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "clusters.c1 has no workdir: set its workdir, or workspace.path "
+            "for one under it"]
+        assert fake_shell.calls == []
+        assert starts == []
+
+    @pytest.mark.parametrize("verb", ["up", "provision"])
+    @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))
+    def test_a_compose_file_the_generator_refuses_makes_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, verb,
+            check):
+        """The generator refused it as each cluster was brought up: on a
+        first up once the project was registered and its files written, so
+        the corrected provision needed --force."""
+        monkeypatch.chdir(tmp_path)
+        changes, said = COMPOSE_CHECKS[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), verb])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert not _registered()
+        assert not ws.exists()
+
+    @pytest.mark.parametrize("check", list(COMPOSE_CHECKS))
+    def test_a_compose_file_the_generator_refuses_is_refused_on_a_project_there(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, check):
+        """up on a registered project made the workspace files that were
+        missing and the shared bridges first."""
+        monkeypatch.chdir(tmp_path)
+        fake_shell.on(when=lambda call: True)
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with([], ws))
+        assert _run_cli(["--conf", str(conf), "up"]) == 0
+        assert _registered()
+        changes, said = COMPOSE_CHECKS[check]
+        conf.write_text(_compose_with(changes, ws))
+        ran = len(fake_shell.calls)
+
+        assert _run_cli(["--conf", str(conf), "up"]) == 2
+
+        assert _errors(captured_logs) == [said]
+        assert len(fake_shell.calls) == ran
+
+    def test_a_mixed_projects_compose_file_is_checked_before_its_vms(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """Its docker-compose clusters come up after its VMs: the generator
+        refused them once the VMs were made."""
+        monkeypatch.chdir(tmp_path)
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            "version: '2.0'\n" + PROJECT.format(ws=ws, adapters=ADAPTER)
+            .replace("    vms:\n", "    boxes:\n")
+            + "  c2:\n    provider: docker-compose\n    workdir: "
+            f"{ws}/c2\n    boxes:\n      web:\n        command: sleep 1\n")
+
+        code, error = _main_ends(["--conf", str(conf), "provision"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "box 'c2.web' must define 'image:' or 'build:'."]
+        assert fake_shell.calls == []
+        assert not _registered()
+
+    def test_what_the_generator_warns_of_is_said_once(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs):
+        """It makes the compose file once to check it, and once to write
+        it: the first says nothing."""
+        monkeypatch.chdir(tmp_path)
+        fake_shell.on(when=lambda call: True)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_compose_with(
+            [("        image: debian:12\n",
+              "        image: debian:12\n        colour: blue\n")],
+            tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "up"]) == 0
+
+        assert [record.getMessage() for record in captured_logs.records
+                if "colour" in record.getMessage()] == [
+            "box 'c1.web': ignoring unknown key(s) 'colour' — not part of the "
+            "Phase-3 docker-compose box schema; use 'compose_extra:' to pass "
+            "them through to the service."]
+
+    @pytest.mark.parametrize("conf_text, app_text, argv, said", [
+        (PROJECT.replace("project: pairs\n", ""), "runtime: local\n", ["up"],
+         "{conf} names no project: add a line 'project: <name>'"),
+        (PROJECT, "runtime: local\n", ["run", "hello"],
+         "no 'tasks' section found in conf.yml. Define tasks or use --cmd "
+         "for ad-hoc commands."),
+        (PROJECT, "runtime: [unclosed\n", ["up"],
+         "invalid YAML in {app}: expected ',' or ']', but got '<stream end>' "
+         "at line 1, column 19"),
+        (PROJECT, "runtime: podman\n", ["ps"],
+         "unknown runtime 'podman', supported: local, docker, docker-compose"),
+        (COMPOSE_ONLY, "runtime: docker\n", ["up"],
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+        (COMPOSE_ONLY, "runtime: local\n", ["update"],
+         "'update' needs update, which no selected cluster has "
+         "(c1: docker-compose)"),
+        (None, "runtime: local\n", ["--runtime", "docker", "storage", "pools"],
+         "no project config found ({conf}): under the 'docker' runtime "
+         "libvirt runs in a project's container, so run this beside that "
+         "project's conf.yml"),
+    ], ids=["no-project-name", "no-tasks", "boxman-yml-invalid",
+            "an-unknown-runtime", "a-provider-the-runtime-does-not-run",
+            "a-capability-no-cluster-has", "storage-pools-under-docker"])
+    def test_a_refusal_leaves_no_cache_directory(
+            self, tmp_path, fake_shell, captured_logs, starts, conf_text,
+            app_text, argv, said):
+        """The projects cache's directory was made as the manager was
+        built, before any of these: it is made when the cache is written."""
+        from boxman import config_cache
+
+        conf, app = tmp_path / "conf.yml", tmp_path / "boxman.yml"
+        if conf_text is not None:
+            conf.write_text(conf_text.format(ws=tmp_path / "ws",
+                                             adapters=ADAPTER))
+        app.write_text(app_text)
+
+        code, _error = _main_ends(["--conf", str(conf), "--boxman-conf",
+                                   str(app), *argv])
+
+        assert code == 2
+        assert _errors(captured_logs) == [said.format(conf=conf, app=app)]
+        assert fake_shell.calls == []
+        assert not Path(config_cache.DEFAULT_CACHE_DIR).expanduser().exists()
+
+    @pytest.mark.parametrize("conf_text, argv, said", [
+        (COMPOSE_ONLY, ["--runtime", "docker", "up"],
+         "the docker-compose provider requires runtime 'local' (got "
+         "'docker'). The 'docker-compose' runtime is libvirt-in-a-container "
+         "— a different setting; see "
+         "doc/docker-compose-provider/config-schema.md."),
+        (PROJECT.replace("  libvirt:\n", "  warpdrive:\n"), ["up"],
+         "unknown provider type: 'warpdrive' (supported: docker-compose, "
+         "libvirt, virtualbox)"),
+        (PROJECT.replace("    use_sudo: false\n",
+                         "    use_sudo: false\n    guest_clock_wait: -5\n"),
+         ["up"],
+         "guest_clock_wait in provider.libvirt (conf.yml) or "
+         "providers.libvirt (boxman.yml) must be a number of seconds, 0 or "
+         "more (0 asks the guest agent once, without waiting), not -5"),
+        (COMPOSE_ONLY, ["update"],
+         "'update' needs update, which no selected cluster has "
+         "(c1: docker-compose)"),
+        (None, ["import-image", "--uri", "file:///nowhere/manifest.json"],
+         "manifest file not found: /nowhere/manifest.json"),
+        (None, ["--runtime", "docker", "storage", "pools"],
+         "no project config found ({conf}): under the 'docker' runtime "
+         "libvirt runs in a project's container, so run this beside that "
+         "project's conf.yml"),
+    ], ids=["a-provider-the-runtime-does-not-run", "an-unknown-provider",
+            "a-session-that-refuses-its-config", "a-capability-no-cluster-has",
+            "a-manifest-that-is-not-there", "storage-pools-under-docker"])
+    def test_a_refusal_with_no_boxman_yml_makes_none(
+            self, tmp_path, fake_shell, captured_logs, starts, conf_text, argv,
+            said):
+        """With nothing at ~/.config/boxman/boxman.yml the default was
+        written there as the app config was read, before any of these.
+        It is written once they have been made: a command refused leaves
+        nothing in HOME, and beside the conf.yml only its rendered copy,
+        which a YAML error points into."""
+        conf = tmp_path / "conf.yml"
+        if conf_text is not None:
+            conf.write_text(conf_text.format(ws=tmp_path / "ws",
+                                             adapters=ADAPTER))
+
+        code, _error = _main_ends(["--conf", str(conf), *argv])
+
+        assert code == 2
+        assert _errors(captured_logs) == [said.format(conf=conf)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert list(Path(os.environ["HOME"]).iterdir()) == []
+        assert sorted(path.name for path in tmp_path.iterdir()) == (
+            ["conf.rendered.yml", "conf.yml"] if conf_text is not None else [])

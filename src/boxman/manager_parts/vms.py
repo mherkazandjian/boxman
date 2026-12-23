@@ -728,6 +728,25 @@ class VMsMixin:
         """
         self._update_sessions_with_runtime()
         dry_run = getattr(cli_args, 'dry_run', False)
+        chosen = self.finish_install_targets(cli_args)
+
+        # logged where they happen; raised here, together
+        failed = self.eject_install_media(chosen, dry_run=dry_run,
+                                          declared_done=True)
+        self._raise_for_control_failures(failed, 'finish-install')
+
+    def finish_install_targets(self, cli_args) -> list[str]:
+        """
+        The VMs ``control finish-install`` declares done: the selected ones
+        with install-only media. The CLI asks before it starts the runtime
+        (``Verb.precheck``): the config and the arguments alone decide.
+
+        Raises:
+            ConfigError: a named VM is unknown or has no install-only media,
+                or no selected VM has any (see :meth:`finish_install`).
+        """
+        # its VMs are selected by their clusters' workdirs
+        self.validate_cluster_workdirs()
         # a name no VM has is refused below, with the others
         targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 
@@ -759,11 +778,7 @@ class VMsMixin:
             raise ConfigError(
                 "control finish-install: " + "; ".join(problems)
                 + " -- nothing was ejected")
-
-        # logged where they happen; raised here, together
-        failed = self.eject_install_media(chosen, dry_run=dry_run,
-                                          declared_done=True)
-        self._raise_for_control_failures(failed, 'finish-install')
+        return chosen
 
     def _forget_answer_iso(self, cluster: dict[str, Any],
                            vm_info: dict[str, Any], full_vm_name: str,
@@ -2042,6 +2057,31 @@ class VMsMixin:
             result_queue, dry_run=dry_run, allow_restart=allow_restart,
             force_restart=force_restart, install_done=install_done)
 
+    def update_checks(self, cli_args=None) -> None:
+        """
+        What ``update`` refuses from the config alone, before anything is
+        reconciled: it can create direct-boot VMs, and its network
+        reconciliation runs before the old validation point, so a bad mac
+        was reported only after the networks had changed (#171 A3). The
+        CLI makes them before it starts the runtime (``Verb.precheck``);
+        ``update`` makes them when the CLI has not, once on a manager
+        (:meth:`_first_checks`). The answer media of the VMs it adds are
+        not among them: which VMs those are, the host says.
+        """
+        if not self._first_checks('update'):
+            return
+        self.validate_cluster_workdirs()
+        # update writes no files:, but it makes the VMs a refused key's
+        # provision and up would not have
+        self.validate_files_keys()
+        self.validate_direct_boot_config()
+        self.validate_clone_identity_config()
+        # an ISO the runtime cannot see: met as a VM was cloned, once the
+        # networks were reconciled, or as a VM already there failing
+        self.validate_iso_runtime()
+        self.validate_snapshot_dirs()
+        self.validate_guest_os_config()
+
     def update(self, cli_args):
         """Apply config changes, then report every clone that degraded.
 
@@ -2071,18 +2111,7 @@ class VMsMixin:
         """
         config = self.config
 
-        # Before anything is reconciled: `update` can create direct-boot VMs,
-        # and its network reconciliation runs before the old validation point,
-        # so a bad mac was reported only after the networks had changed
-        # (#171 A3).
-        self.validate_cluster_workdirs()
-        # update writes no files:, but it makes the VMs a refused key's
-        # provision and up would not have
-        self.validate_files_keys()
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_snapshot_dirs()
-        self.validate_guest_os_config()
+        self.update_checks(cli_args)
         # A new VM installed unattended needs its password, its computer
         # name and its answer file now. Checked where it is built, that came
         # after the network reconcile, the template builds and the download
