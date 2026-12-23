@@ -51,6 +51,8 @@ PROJECT_CONFIG = {
     'clusters': {
         'cluster_1': {
             'workdir': '/tmp/boxman-test-merge',
+            # what its VMs are cloned from, which provision's checks ask for
+            'base_image': 'tpl',
             'vms': {'node01': {}},
         },
     },

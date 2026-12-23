@@ -24,6 +24,9 @@ def _manager():
         "clusters": {
             "cluster_1": {
                 "workdir": "/tmp/ws/c1",
+                # what its VMs are cloned from: provision's and update's
+                # checks refuse a VM with nothing to clone from
+                "base_image": "tpl",
                 "vms": {"service01": {}, "node01": {}},
             },
         },

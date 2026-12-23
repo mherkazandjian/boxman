@@ -959,7 +959,7 @@ class TestNoRestartMidInstall:
         assert args.force_restart is True
         mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
         captured = {}
-        for name in ('validate_direct_boot_config',
+        for name in ('validate_direct_boot_config', 'validate_base_images',
                      'validate_clone_identity_config',
                      '_update_sessions_with_runtime', 'ensure_shared_bridges',
                      'report_network_results', 'raise_on_network_failures',
