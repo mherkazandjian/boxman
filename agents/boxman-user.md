@@ -169,7 +169,7 @@ workspace:
 shared_networks:
   <name>:
     bridge: <linux-bridge-name>
-    mtu: 9500                 # optional, 68 or more; containerlab veths default 9500, bridges 1500
+    mtu: 9500                 # optional, 68 to 65535; containerlab veths default 9500, bridges 1500
     stp: false                # optional — declared vs omitted matters, see networking
     disable_netfilter: true   # discouraged host-global switch; the default is a scoped rule
     subnet: 10.10.0.0/24      # for a docker-compose box on it (macvlan), with gateway,
@@ -724,13 +724,13 @@ is made, by `provision` (so a first `up`), `up` and `update`: a key the entry
 does not take (`stpp:`, `brdige:`; it takes the eight above), no `bridge:`, a
 bridge name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a
 number or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no
-integer of at least 68 (the least a Linux bridge takes), an `stp` or
+integer from 68 to 65535 (what a Linux bridge takes), an `stp` or
 `disable_netfilter` neither on nor off. One line naming the entry, exit 2,
 nothing run
 (`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
 on a first `up` no cache entry and no template, so the `up` after the fix
-needs no `--force`. What only the host answers (making the bridge, an `mtu`
-over the kernel's most, 65535) is found when the bridge is made.
+needs no `--force`. What only the host answers (whether it makes the bridge
+and sets it as asked) is found when the bridge is made.
 
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the

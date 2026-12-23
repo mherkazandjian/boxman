@@ -415,8 +415,8 @@ one on an argv, where `ps` and `/proc` show it.
   another key adds it there. `validate_network_config()` runs it first, for
   any project, through `validate_shared_networks()`
   (`manager_parts/netlab.py`), which also refuses the block under the docker
-  runtime. What the host answers (the bridge made, an `mtu` over the
-  kernel's most) stays in `ensure()`.
+  runtime. What the host answers (whether the bridge is made and set as
+  asked) stays in `ensure()`.
 - A network's name, a key of any cluster's `networks:` or of
   `shared_networks:`, is a string: `_check_network_keys()`
   (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean
