@@ -113,6 +113,13 @@ and exit 1, and it does not log an error and exit 0.
   needs none, and ``up`` on a project that is there clones nothing. An
   ISO-boot VM whose first cdrom gives a ``source:`` and a ``name:`` was
   refused for the name, which is only a label there: it is not.
+* Any other ``cdroms:`` entry that named no ``isos:`` entry and gave no
+  ``source:`` (a cloned VM's, an ISO boot's second) was refused only as its
+  VM was made: by ``provision`` once the project was registered, so the
+  provision of the corrected config needed ``--force``; by ``update`` once
+  the networks were reconciled, as the failure of a VM already there, and
+  never by a dry run of a VM to add. It is refused with ``provision``'s and
+  ``update``'s other checks, for every VM.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1211,6 +1218,55 @@ CONFIG_CHECKS = {
         "the following ISO-boot VM(s) have an invalid 'cdroms:' "
         "configuration: c1.vms.vm01 (cdroms references unknown iso 'nope' "
         "(declare it under isos:))", ("provision", "update")),
+    "a-cdrom-naming-no-iso": (
+        [("        hostname: vm01\n", _vm01("        cdroms: [nope]\n"))],
+        "invalid cdroms configuration: c1.vms.vm01.cdroms[0] names the iso "
+        "'nope', which isos: does not declare (a cdrom names an isos: entry, "
+        "or gives its source:)", ("provision", "update")),
+    "an-iso-boots-second-cdrom-naming-no-iso": (
+        [("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/x.iso\n          - nope\n"))],
+        "invalid cdroms configuration: c1.vms.vm01.cdroms[1] names the iso "
+        "'nope', which isos: does not declare (a cdrom names an isos: entry, "
+        "or gives its source:)", ("provision", "update")),
+    "an-install-only-cdrom-naming-no-iso": (
+        [("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/x.iso\n"
+            "          - name: nope\n            install_only: true\n"))],
+        "invalid cdroms configuration: c1.vms.vm01.cdroms[1] names the iso "
+        "'nope', which isos: does not declare (a cdrom names an isos: entry, "
+        "or gives its source:)", ("provision", "update")),
+    "a-cdrom-naming-nothing": (
+        [("        hostname: vm01\n", _vm01("        cdroms:\n          - {}\n"))],
+        # {{}}: the line is formatted with the workspace
+        "invalid cdroms configuration: c1.vms.vm01.cdroms[0] is {{}}, which "
+        "names no iso and gives no source (a cdrom names an isos: entry, or "
+        "gives its source:)", ("provision", "update")),
+}
+#: name -> what it changes in PROJECT: a VM's cdroms that name what they
+#: are, and whether the docker runtime takes them (an isos: entry it does not)
+CDROMS_THAT_NAME_THEIR_MEDIUM = {
+    "a-cdrom-from-a-file": ([
+        ("        hostname: vm01\n", _vm01(
+            "        cdroms:\n          - source: /isos/x.iso\n"))], True),
+    # the name is a label: the source wins
+    "a-labelled-cdrom-from-a-file": ([
+        ("        hostname: vm01\n", _vm01(
+            "        cdroms:\n          - name: tools\n"
+            "            source: /isos/x.iso\n"))], True),
+    "a-cdrom-from-isos": ([
+        ("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
+         "x.iso\nclusters:\n"),
+        ("        hostname: vm01\n", _vm01("        cdroms: [inst]\n"))], False),
+    "an-iso-boots-second-cdrom-from-isos": ([
+        ("clusters:\n", "isos:\n  inst:\n    uri: https://example.invalid/"
+         "x.iso\nclusters:\n"),
+        ("        hostname: vm01\n", _vm01(
+            "        boot_order: [cdrom, hd]\n"
+            "        cdroms:\n          - source: /isos/x.iso\n"
+            "          - inst\n"))], False),
 }
 #: name -> what it changes in PROJECT: a VM that needs no base_image, or
 #: has one, the cluster's left out
@@ -1773,6 +1829,155 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         monkeypatch.setattr(time, "sleep", lambda *_: None)
         monkeypatch.delenv("GATEWAYHOST", raising=False)
         changes, _said, _verbs = CONFIG_CHECKS["a-vm-with-no-base-image"]
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "local", "up"]) == 0
+        assert _errors(captured_logs) == []
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("check", [
+        "a-cdrom-naming-no-iso", "an-iso-boots-second-cdrom-naming-no-iso"])
+    @pytest.mark.parametrize("there, dry_run", [
+        (False, True), (True, False), (True, True)],
+        ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
+             "a-vm-that-is-there-dry-run"])
+    def test_a_cdrom_naming_no_iso_is_refused_by_update_first(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, check,
+            there, dry_run):
+        """update met it as it cloned a VM to add, once the networks were
+        reconciled, and a dry run said it would clone the VM, and exited 0;
+        a VM already there failed on its own, once the others were updated.
+        Every command is answered: none is run."""
+        fake_shell.on(when=lambda call: True)
+        if there:
+            fake_shell.on("virsh", "list", stdout="bprj__pairs__bprj_c1_vm01\n")
+        changes, said, _verbs = CONFIG_CHECKS[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  "update", "-y",
+                                  *(["--dry-run"] if dry_run else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    def test_a_cdrom_naming_no_iso_registers_nothing(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime):
+        """provision registered the project, and defined its networks,
+        before it found the cdrom, so the provision of the corrected config
+        was refused, for a project already registered, until it was given
+        --force."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        changes, said, _verbs = CONFIG_CHECKS["a-cdrom-naming-no-iso"]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+        argv = ["--conf", str(conf), "--runtime", runtime, "provision"]
+
+        code, error = _main_ends(argv)
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said]
+        assert not _registered()
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+
+        captured_logs.clear()
+        conf.write_text(_with([], ws))
+        _run_cli(argv)
+
+        assert not [line for line in _errors(captured_logs)
+                    if "already registered" in line or "cdrom" in line]
+        assert _registered()
+
+    def test_every_cdrom_naming_no_iso_is_said_in_one_line(
+            self, tmp_path, fake_shell, captured_logs, starts):
+        """Each entry is named, with its VM and its place in the list."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([("        hostname: vm01\n", _vm01(
+            "        cdroms:\n          - nope\n"
+            "          - source: /isos/x.iso\n          - name: nope2\n"))], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "provision"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "invalid cdroms configuration: c1.vms.vm01.cdroms[0] names the iso "
+            "'nope', which isos: does not declare; c1.vms.vm01.cdroms[2] names "
+            "the iso 'nope2', which isos: does not declare (a cdrom names an "
+            "isos: entry, or gives its source:)"]
+        assert fake_shell.calls == []
+
+    @pytest.mark.parametrize("runtime, kind", [
+        (runtime, kind) for runtime in ("docker", "local")
+        for kind, (_changes, under_docker) in CDROMS_THAT_NAME_THEIR_MEDIUM.items()
+        # under docker an isos: entry is refused for the runtime
+        if runtime == "local" or under_docker])
+    def test_a_cdrom_that_names_its_medium_is_not_refused(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime, kind):
+        """A source is the medium, a name beside it a label; a name isos:
+        declares is looked up there. update's dry run goes on to list what
+        is there."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(CDROMS_THAT_NAME_THEIR_MEDIUM[kind][0],
+                              tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", runtime,
+                         "update", "-y", "--dry-run"]) == 0
+        assert _errors(captured_logs) == []
+        assert fake_shell.runs("virsh", "list")
+
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    @pytest.mark.parametrize("kind", [
+        "a-cdrom-from-a-file", "a-labelled-cdrom-from-a-file"])
+    def test_a_cdrom_from_a_file_is_provisioned(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts,
+            runtime, kind):
+        """provision goes past its checks and registers the project. Every
+        command is answered; what a VM's start makes of that is not the
+        point here."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        iso = tmp_path / "x.iso"
+        iso.write_bytes(b"iso")
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(CDROMS_THAT_NAME_THEIR_MEDIUM[kind][0],
+                              tmp_path / "ws").replace("/isos/x.iso", str(iso)))
+
+        _run_cli(["--conf", str(conf), "--runtime", runtime, "provision"])
+
+        assert not [line for line in _errors(captured_logs) if "cdrom" in line]
+        assert _registered()
+
+    def test_a_cdrom_naming_no_iso_on_a_project_that_is_there_is_up(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """up on a project whose VMs are all there makes no VM and reads no
+        cdrom: only a first up, which provisions, refuses it, with
+        provision's other checks (once the listing has said nothing is
+        there)."""
+        domain = "bprj__pairs__bprj_c1_vm01"
+        fake_shell.on(when=lambda call: True)
+        fake_shell.on("virsh", "list", "--all", "--name", stdout=f"{domain}\n")
+        fake_shell.on("virsh", "list", "--all",
+                      stdout=f" Id   Name   State\n----\n 1    {domain}   running\n")
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        monkeypatch.delenv("GATEWAYHOST", raising=False)
+        changes, _said, _verbs = CONFIG_CHECKS["a-cdrom-naming-no-iso"]
         conf = tmp_path / "conf.yml"
         conf.write_text(_with(changes, tmp_path / "ws"))
 

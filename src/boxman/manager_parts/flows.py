@@ -80,6 +80,9 @@ class FlowsMixin:
             raise ConfigError(str(exc)) from exc
         self.validate_clone_identity_config()
         self.validate_iso_runtime()
+        # a cdrom naming no isos: entry, beside an ISO boot's first: met as
+        # its VM was cloned, once the project was registered
+        self.validate_cdroms()
         self.validate_snapshot_dirs()
         # os: windows, and the answer ISOs of the VMs this run installs: a
         # password Windows would refuse at OOBE stops the run here, not a

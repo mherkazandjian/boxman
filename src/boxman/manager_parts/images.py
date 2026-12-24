@@ -1291,6 +1291,58 @@ class ImagesMixin:
         if needed & isos_conf.keys():
             self._refuse_iso_boot_under_container_runtime()
 
+    def validate_cdroms(self) -> None:
+        """
+        Refuse a ``cdroms:`` entry that names no ``isos:`` entry, before the
+        command does anything, for every VM.
+
+        Each entry is read as :meth:`_inject_resolved_iso` reads it: a
+        ``source:`` is the medium (a name beside it is a label), and
+        anything else names an ``isos:`` entry. Only an ISO boot's first
+        entry was checked up front (:meth:`validate_base_images`, which
+        comes first and says it in the boot's words). Every other -- a
+        cloned VM's, an ISO boot's second -- was met as its VM was made
+        (:meth:`_resolve_iso_config`): by ``provision`` once the project
+        was registered, so the corrected provision needed ``--force``; by
+        ``update`` once the networks were reconciled, as that VM's failure
+        for one already there, and not by a dry run. Configuration only:
+        whether a source is there, or an ISO can be fetched, is the host's
+        to say.
+
+        Raises:
+            ConfigError: naming each VM and entry.
+        """
+        isos_conf = self.config.get("isos") or {}
+        if not isinstance(isos_conf, dict):
+            return  # validate_direct_boot_config reports the shape
+        problems = []
+        for cluster_name, cluster in (self.config.get("clusters") or {}).items():
+            for vm_name, vm_info in (cluster.get("vms") or {}).items():
+                cdroms = vm_info.get("cdroms") or []
+                if not isinstance(cdroms, list):
+                    continue  # and this one
+                for i, entry in enumerate(cdroms):
+                    where = f"{cluster_name}.vms.{vm_name}.cdroms[{i}]"
+                    if isinstance(entry, dict) and entry.get("source"):
+                        continue
+                    if isinstance(entry, str):
+                        name = entry
+                    elif isinstance(entry, dict) and entry.get("name"):
+                        name = entry["name"]
+                    else:
+                        problems.append(
+                            f"{where} is {entry!r}, which names no iso and "
+                            f"gives no source")
+                        continue
+                    if not isinstance(name, str) or name not in isos_conf:
+                        problems.append(
+                            f"{where} names the iso {name!r}, which isos: "
+                            f"does not declare")
+        if problems:
+            raise ConfigError(
+                "invalid cdroms configuration: " + "; ".join(problems)
+                + " (a cdrom names an isos: entry, or gives its source:)")
+
     def _resolve_isos(self, names: set | None = None) -> dict[str, str]:
         """Download and cache ISOs declared in the ``isos:`` config section.
 
