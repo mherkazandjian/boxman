@@ -123,6 +123,12 @@ and exit 1, and it does not log an error and exit 0.
   names that gives no ``uri``, an ISO boot's first included, which was met
   the same way under the local runtime; under the docker runtime a VM that
   names an ``isos:`` entry is still refused for the runtime first.
+* ``netlab ssh`` only prints a node's ssh command, which the lab and its
+  arguments decide, yet it was set up as a verb that works: a default
+  ``boxman.yml`` was written, one named that is not there refused it, a
+  provider the runtime does not run refused it, and under the docker
+  runtime the container was started and the workdirs made for it. It is
+  given only the project, as ``ssh`` is.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -309,6 +315,53 @@ class TestNetlab:
         assert _run_cli(["--conf", str(conf), "netlab", "ssh", "sw1"]) == 0
 
         assert capsys.readouterr().out == "ssh admin@clab-lab1-sw1\n"
+
+    @pytest.mark.parametrize("app_config", [
+        [], ["--boxman-conf", "{tmp}/nowhere/boxman.yml"]],
+        ids=["the-default-path", "a-path-with-nothing-there"])
+    @pytest.mark.parametrize("runtime", ["docker", "local"])
+    def test_ssh_starts_nothing(self, tmp_path, fake_shell, captured_logs,
+                                capsys, starts, runtime, app_config):
+        """The command is the lab's and the arguments': containerlab's
+        containers are on this host, whatever the runtime, and are reached
+        by their names. Under the docker runtime the container was started,
+        and the workdirs made for it, only to print it; under either a
+        default boxman.yml was written, and a boxman.yml named that is not
+        there refused it. No command is answered: none may run."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=ws, adapters=ADAPTER)
+                        + LAB.format(enabled="true"))
+
+        assert _run_cli([
+            "--conf", str(conf), "--runtime", runtime,
+            *(word.format(tmp=tmp_path) for word in app_config),
+            "netlab", "ssh", "sw1", "--user", "u"]) == 0
+
+        assert capsys.readouterr().out == "ssh u@clab-lab1-sw1\n"
+        assert _errors(captured_logs) == []
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+        assert not _default_app_config().exists()
+
+    def test_ssh_asks_no_provider(self, tmp_path, fake_shell, captured_logs,
+                                  capsys, starts):
+        """A provider that does not run under the runtime has no part in
+        the command: it was refused all the same."""
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(ws=tmp_path / "ws", adapters=ADAPTER)
+                        .replace("  libvirt:\n", "  virtualbox:\n")
+                        + LAB.format(enabled="true"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "docker",
+                         "netlab", "ssh", "sw1"]) == 0
+
+        assert capsys.readouterr().out == "ssh admin@clab-lab1-sw1\n"
+        assert _errors(captured_logs) == []
+        assert fake_shell.calls == []
+        assert starts == []
 
     @pytest.mark.parametrize("node,error", [
         ("nope", "node 'nope' not declared in lab 'lab1'"),
