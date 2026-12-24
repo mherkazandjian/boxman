@@ -505,7 +505,7 @@ SESSIONS = (
     "storage_compress_snapshots",
     "suspend_vm", "resume_vm", "save_vm", "finish_install", "start_vm",
     "pxe_boot",
-    "netlab_deploy", "netlab_destroy", "netlab_inspect", "netlab_ssh",
+    "netlab_deploy", "netlab_destroy", "netlab_inspect",
 )
 
 #: handler -> the shape of its setup (see :func:`steps_of`)
@@ -516,6 +516,8 @@ SHAPE = {
     "run_task": "project",
     "ssh_session": "project",
     "exec_container": "project",
+    # it prints a command the lab and its arguments decide
+    "netlab_ssh": "project",
     "show_conf": "conf",
     "ps": "viewer",
     "storage_pools": "viewer",

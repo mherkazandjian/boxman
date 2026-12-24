@@ -488,8 +488,9 @@ VERBS: dict[str, Verb] = {
                            precheck=BoxmanManager.netlab_checks),
     'netlab_inspect': Verb(Needs.SESSIONS,
                            precheck=BoxmanManager.netlab_checks),
-    'netlab_ssh': Verb(Needs.SESSIONS,
-                       precheck=BoxmanManager.netlab_ssh_command),
+    # prints a node's ssh command, which the lab and the arguments decide:
+    # the project, with no runtime and no provider session, as for ssh
+    'netlab_ssh': Verb(Needs.PROJECT),
 }
 
 #: Names of the :class:`BoxmanManager` methods the CLI may dispatch to: the

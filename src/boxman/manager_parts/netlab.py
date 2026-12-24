@@ -249,9 +249,13 @@ class NetlabMixin:
 
     def netlab_ssh_command(self, cli_args) -> str:
         """
-        The command ``netlab ssh`` prints: the config and the arguments
-        alone decide it, so the CLI asks for it before it starts the runtime
-        (``Verb.precheck``).
+        The command ``netlab ssh`` prints: the lab's block and the
+        arguments alone decide it. The lab's containers are containerlab's,
+        on this host whatever the runtime, and are reached by their names
+        (``clab-<lab>-<node>``), so the verb needs only the project
+        (``Needs.PROJECT``): no app config, no runtime, no session. Under
+        ``Needs.SESSIONS`` it started the docker runtime, made the workdirs
+        and wrote a default boxman.yml, only to print this.
 
         Raises:
             ConfigError: no lab to act on (:meth:`_lab`), or no node of it

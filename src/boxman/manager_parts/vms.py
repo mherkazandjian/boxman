@@ -2086,6 +2086,9 @@ class VMsMixin:
         # an ISO the runtime cannot see: met as a VM was cloned, once the
         # networks were reconciled, or as a VM already there failing
         self.validate_iso_runtime()
+        # a cdrom naming no isos: entry: the same, for every VM, and never
+        # by a dry run of a VM to add
+        self.validate_cdroms()
         self.validate_snapshot_dirs()
         self.validate_guest_os_config()
 
@@ -2272,10 +2275,11 @@ class VMsMixin:
                     if full not in update_vm_names:
                         continue
                     if full in media_failures:
-                        # This VM's media could not be resolved. Fail it on
-                        # its own rather than aborting the run — one bad ISO
-                        # reference should not stop every other VM from
-                        # reconciling.
+                        # This VM's media could not be had (a download, a
+                        # checksum; a name isos: lacks is refused first, by
+                        # update_checks). Fail it on its own rather than
+                        # aborting the run — one ISO should not stop every
+                        # other VM from reconciling.
                         skipped_media[vm_name] = media_failures[full]
                         continue
                     update_tasks.append(

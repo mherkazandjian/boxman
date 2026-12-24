@@ -412,7 +412,7 @@ template time:
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
 | `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. Needs no `conf.yml`, but reads one that is there. |
 | `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after]` | Network-boot a VM; optionally poll SSH then restore boot order to `[hd]`. |
-| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
+| `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; it reads only `conf.yml`, so it reads no `boxman.yml` and starts no runtime, under `--runtime docker` either; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
 | `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
 
@@ -1065,7 +1065,12 @@ clusters:
   The first cdrom is the boot ISO; the others go to virt-install with it, so
   an installer sees them on its first boot (a driver ISO, an answer file).
   One that is not there fails the VM at once, naming the path, before its
-  boot disk is made, and is not retried.
+  boot disk is made, and is not retried. Every entry of every VM names an
+  `isos:` key that has a `uri`, or gives a `source:`; one that does not is
+  refused by `provision` and `update` before they do anything, a dry run
+  and a VM already there included, in one line naming the VM and the
+  entry (`invalid cdroms configuration: c1.vms.vm01.cdroms[1] names the iso
+  'nope', which isos: does not declare (…)`), exit 2.
 - **`install_only: true`** on a cdroms entry (ISO-boot VMs only; refused on a
   cloned VM) marks a medium the install needs and the installed guest does
   not: an answer ISO holding a password, a driver ISO, the installer itself.
@@ -1453,7 +1458,9 @@ first `up` the project is not registered, so the corrected `up` needs no
   cloned VMs the template's emptied seed drive usually holds `sda`, so do not
   name `sda` yourself. An `isos:` entry a cdrom names is downloaded if not yet
   cached; a cached file is never re-fetched, and a checksum mismatch fails
-  that VM rather than triggering a download. `--dry-run` downloads nothing.
+  that VM rather than triggering a download. A cdrom naming no `isos:`
+  entry, or one with no `uri`, does not fail just its VM: `update` refuses
+  it before anything, for every VM. `--dry-run` downloads nothing.
   An `install_only` entry is not compared at all; `update` ejects it once
   the install is done (see ISO boot).
 - **SSH step**: `update` ends by rewriting `ssh_config` and adding the cluster
@@ -1896,6 +1903,18 @@ VM's name, or `oci://…`), or boot it from an ISO
 (`boot_order: [cdrom, hd]` with `cdroms:`) or the network (`boot_order:
 [network, hd]`). `provision` and `update` refuse it before they do
 anything, so run the same command again; no `--force`.
+
+### `invalid cdroms configuration: c1.vms.vm01.cdroms[0] names the iso 'nope', which isos: does not declare …`
+
+A `cdroms:` entry is an `isos:` key (a bare string or `{name: …}`) or a
+file (`{source: /path.iso}`, a `name:` beside it only a label). Declare the
+name under `isos:`, with its `uri` (`… whose isos: entry gives no uri`
+otherwise), correct it, or give the entry its `source:`; an entry that is
+neither (`{}`) is named as such. `provision` and `update` refuse it before
+they do anything, for every VM, so run the same command again; no
+`--force`. An ISO boot's first entry naming nothing `isos:` declares is
+said in the boot's words (`the following ISO-boot VM(s) have an invalid
+'cdroms:' configuration: …`).
 
 ### `partial infrastructure state: the following VM(s) are missing: …`
 
