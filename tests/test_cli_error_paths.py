@@ -119,7 +119,10 @@ and exit 1, and it does not log an error and exit 0.
   provision of the corrected config needed ``--force``; by ``update`` once
   the networks were reconciled, as the failure of a VM already there, and
   never by a dry run of a VM to add. It is refused with ``provision``'s and
-  ``update``'s other checks, for every VM.
+  ``update``'s other checks, for every VM. So is an ``isos:`` entry a cdrom
+  names that gives no ``uri``, an ISO boot's first included, which was met
+  the same way under the local runtime; under the docker runtime a VM that
+  names an ``isos:`` entry is still refused for the runtime first.
 
 Each runs through ``main()``. Every command boxman runs succeeds and prints
 nothing, unless a test says otherwise.
@@ -1963,6 +1966,86 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
 
         assert not [line for line in _errors(captured_logs) if "cdrom" in line]
         assert _registered()
+
+    @pytest.mark.parametrize("vm, at", [
+        ("        cdroms: [inst]\n", 0),
+        ("        boot_order: [cdrom, hd]\n        cdroms: [inst]\n", 0),
+        ("        boot_order: [cdrom, hd]\n        cdroms:\n"
+         "          - source: /isos/x.iso\n          - inst\n", 1)],
+        ids=["a-cloned-vms-cdrom", "an-iso-boots-first", "an-iso-boots-second"])
+    @pytest.mark.parametrize("iso", [
+        "  inst:\n    checksum: sha256:00\n", "  inst: x.iso\n"],
+        ids=["a-mapping-with-no-uri", "no-mapping"])
+    def test_a_cdrom_naming_an_iso_with_no_uri_is_refused_by_provision_first(
+            self, tmp_path, fake_shell, captured_logs, iso, vm, at):
+        """provision met it as it fetched the ISO, once the project was
+        registered and its networks defined; an ISO boot's first entry
+        passed the boot's check, which looks only at the name."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([("clusters:\n", f"isos:\n{iso}clusters:\n"),
+                               ("        hostname: vm01\n", _vm01(vm))], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "local",
+                                  "provision"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            f"invalid cdroms configuration: c1.vms.vm01.cdroms[{at}] names the "
+            f"iso 'inst', whose isos: entry gives no uri (a cdrom names an "
+            f"isos: entry, or gives its source:)"]
+        assert fake_shell.calls == []
+        assert not ws.exists()
+        assert not _registered()
+
+    @pytest.mark.parametrize("there, dry_run", [
+        (False, True), (True, False), (True, True)],
+        ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
+             "a-vm-that-is-there-dry-run"])
+    def test_a_cdrom_naming_an_iso_with_no_uri_is_refused_by_update_first(
+            self, tmp_path, fake_shell, captured_logs, there, dry_run):
+        """update met it as it cloned a VM to add, and a dry run exited 0; a
+        VM already there failed on its own: "iso 'inst' has no 'uri'"."""
+        fake_shell.on(when=lambda call: True)
+        if there:
+            fake_shell.on("virsh", "list", stdout="bprj__pairs__bprj_c1_vm01\n")
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([
+            ("clusters:\n", "isos:\n  inst:\n    checksum: sha256:00\nclusters:\n"),
+            ("        hostname: vm01\n", _vm01("        cdroms: [inst]\n"))], ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "local",
+                                  "update", "-y",
+                                  *(["--dry-run"] if dry_run else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [
+            "invalid cdroms configuration: c1.vms.vm01.cdroms[0] names the iso "
+            "'inst', whose isos: entry gives no uri (a cdrom names an isos: "
+            "entry, or gives its source:)"]
+        assert fake_shell.calls == []
+        assert not ws.exists()
+
+    @pytest.mark.parametrize("verb", ["provision", "update"])
+    def test_under_the_docker_runtime_an_iso_is_refused_for_the_runtime_first(
+            self, tmp_path, fake_shell, captured_logs, starts, verb):
+        """A VM that names an isos: entry cannot have it under the docker
+        runtime, uri or not: that is said first, in its words, as before."""
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([
+            ("clusters:\n", "isos:\n  inst:\n    checksum: sha256:00\nclusters:\n"),
+            ("        hostname: vm01\n", _vm01("        cdroms: [inst, nope]\n"))],
+            ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  verb, *(["-y"] if verb == "update" else [])])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [DOCKER_CONFIG_CHECKS["an-iso-boot"][1]]
+        assert fake_shell.calls == []
+        assert starts == []
 
     def test_a_cdrom_naming_no_iso_on_a_project_that_is_there_is_up(
             self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):

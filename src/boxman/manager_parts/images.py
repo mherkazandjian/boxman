@@ -1293,16 +1293,19 @@ class ImagesMixin:
 
     def validate_cdroms(self) -> None:
         """
-        Refuse a ``cdroms:`` entry that names no ``isos:`` entry, before the
-        command does anything, for every VM.
+        Refuse a ``cdroms:`` entry that names no ``isos:`` entry, or one
+        that gives no ``uri``, before the command does anything, for every
+        VM.
 
         Each entry is read as :meth:`_inject_resolved_iso` reads it: a
         ``source:`` is the medium (a name beside it is a label), and
-        anything else names an ``isos:`` entry. Only an ISO boot's first
-        entry was checked up front (:meth:`validate_base_images`, which
-        comes first and says it in the boot's words). Every other -- a
-        cloned VM's, an ISO boot's second -- was met as its VM was made
-        (:meth:`_resolve_iso_config`): by ``provision`` once the project
+        anything else names an ``isos:`` entry, a mapping with a ``uri``
+        (:meth:`_resolve_isos`, :meth:`_iso_paths_from_cache`). Only the
+        name of an ISO boot's first entry was checked up front
+        (:meth:`validate_base_images`, which comes first and says it in the
+        boot's words). Any other entry -- a cloned VM's, an ISO boot's
+        second -- and an ``isos:`` entry with no ``uri`` were met as the VM
+        was made (:meth:`_resolve_iso_config`): by ``provision`` once the project
         was registered, so the corrected provision needed ``--force``; by
         ``update`` once the networks were reconciled, as that VM's failure
         for one already there, and not by a dry run. Configuration only:
@@ -1338,6 +1341,13 @@ class ImagesMixin:
                         problems.append(
                             f"{where} names the iso {name!r}, which isos: "
                             f"does not declare")
+                    elif not (isinstance(isos_conf[name], dict)
+                              and isos_conf[name].get("uri")):
+                        # what _resolve_isos() and _iso_paths_from_cache()
+                        # need of it to fetch it, or find it in the cache
+                        problems.append(
+                            f"{where} names the iso {name!r}, whose isos: "
+                            f"entry gives no uri")
         if problems:
             raise ConfigError(
                 "invalid cdroms configuration: " + "; ".join(problems)
