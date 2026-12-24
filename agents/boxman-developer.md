@@ -204,7 +204,9 @@ to `manager_parts/vms.py` and the function name instead.
    anything; the verb calls its list too, made once on a manager by
    `_first_checks()`), `vm_selection_checks()` for a verb that acts on the
    VMs `--cluster` / `--vms` select (a cluster with no workdir, a name the
-   project has not), and the `netlab` verbs' (`_lab()`). A new config-only
+   project has not), and the `netlab` verbs' (`_lab()`; `netlab ssh` only
+   prints a command the lab decides, so it is a `Needs.PROJECT` verb, as
+   `ssh` is, with nothing to start). A new config-only
    check of `provision`, `up` or `update` is a line in its list. A check
    that asks the host stays in the verb, after the start: whether a file
    `provision` writes can be written (the start makes or repairs the
