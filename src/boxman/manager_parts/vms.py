@@ -656,7 +656,8 @@ class VMsMixin:
                     outcomes[full] = outcome
                 if not outcome.held:
                     if declared_done:
-                        self.logger.info(
+                        # a dry run's plan is printed by default
+                        (self.logger.status if dry_run else self.logger.info)(
                             f"vm {label}: no install-only medium is left in "
                             f"its drives; nothing to eject")
                     # ejected by an earlier run, or by hand
@@ -680,7 +681,7 @@ class VMsMixin:
                 why = ("its install is declared done" if declared_done
                        else "its install is done")
                 if outcome.would_eject:
-                    self.logger.info(
+                    self.logger.status(
                         f"[dry-run] vm {label}: would eject its install-only "
                         f"media {held}, now that {why}")
                     continue

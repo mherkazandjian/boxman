@@ -1476,8 +1476,8 @@ first `up` the project is not registered, so the corrected `up` needs no
   workdirs and anything another domain uses (directly or as a backing file)
   are kept, each named in a warning.
 - **`--dry-run`** prints the plan without applying it: the VMs it would
-  add, update and remove, what would change on each, and each network's
-  plan. `-q` hides it.
+  add, update and remove, what would change on each, each network's plan,
+  and the install-only media it would eject. `-q` hides it.
 
 ---
 

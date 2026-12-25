@@ -584,7 +584,7 @@ class TestTheManagerPass:
         mgr.eject_install_media(dry_run=True)
         assert session.eject_install_media.call_args.kwargs == {
             'dry_run': True, 'declared_done': False}
-        mgr.logger.info.assert_called_with(
+        mgr.logger.status.assert_called_with(
             "[dry-run] vm c1/win01: would eject its install-only media sda "
             "(/c/win.iso), now that its install is done")
 
@@ -846,7 +846,7 @@ class TestDeclaringTheInstallDone:
         mgr.finish_install(self._cli(vms='win01', dry_run=True))
         assert session.eject_install_media.call_args.kwargs == {
             'dry_run': True, 'declared_done': True}
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "[dry-run] vm c1/win01: would eject its install-only media sda "
             "(/c/win.iso), now that its install is declared done")
 

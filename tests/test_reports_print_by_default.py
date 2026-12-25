@@ -253,7 +253,8 @@ def updating(tmp_path, monkeypatch, fake_shell):
     # the results of the inline workers, read back at once
     monkeypatch.setattr(vms_module, "Queue", queue.Queue)
 
-    def run(*args, existing=(), diff=None, networks="", vms="{node01: {}}"):
+    def run(*args, existing=(), diff=None, networks="", vms="{node01: {}}",
+            verb=("update", "-y")):
         fake_shell.on("virsh", "list", stdout="".join(f"{d}\n" for d in existing))
 
         def update_vm(self, vm_name, full_vm_name, vm_info, workdir, finish,
@@ -269,7 +270,7 @@ def updating(tmp_path, monkeypatch, fake_shell):
         app_conf = tmp_path / "boxman.yml"
         app_conf.write_text("runtime: local\n")
         return _run_cli(["--conf", str(conf), "--boxman-conf", str(app_conf),
-                         "update", "-y", "--dry-run", *args])
+                         *verb, "--dry-run", *args])
 
     return run
 
@@ -336,3 +337,50 @@ def test_update_dry_run_prints_its_network_plan(
     assert updating(*args, *level, networks=NET1) == 0
 
     _lines(printed.readouterr().out, level, *lines)
+
+
+
+# ---------------------------------------------------------------------------
+# the install-only media a dry run would eject
+# ---------------------------------------------------------------------------
+
+ISO = "/isos/installer.iso"
+INSTALLING = (f"{{node01: {{boot_order: [cdrom, hd], "
+              f"cdroms: [{{source: {ISO}, install_only: true}}]}}}}")
+
+
+def _media(held: bool):
+    from boxman.providers.libvirt.install_media import InstallMediaOutcome
+    drives = [("sda", ISO)] if held else []
+    return InstallMediaOutcome(held=drives, would_eject=drives)
+
+
+@pytest.mark.parametrize("held,line", [
+    (True, f"[dry-run] vm c1/node01: would eject its install-only media sda "
+           f"({ISO}), now that its install is declared done"),
+    (False, "vm c1/node01: no install-only medium is left in its drives; "
+            "nothing to eject"),
+], ids=["held", "nothing-left"])
+@LEVELS
+def test_finish_install_dry_run_says_what_it_would_eject(
+        printed, updating, monkeypatch, level, held, line):
+    monkeypatch.setattr(LibVirtSession, "eject_install_media",
+                        lambda *a, **k: _media(held))
+
+    assert updating(*level, vms=INSTALLING,
+                    verb=("control", "finish-install")) == 0
+
+    _lines(printed.readouterr().out, level, line)
+
+
+@LEVELS
+def test_update_dry_run_says_what_it_would_eject(
+        printed, updating, monkeypatch, level):
+    monkeypatch.setattr(LibVirtSession, "eject_install_media",
+                        lambda *a, **k: _media(True))
+
+    assert updating(*level, existing=[VM], vms=INSTALLING) == 0
+
+    _lines(printed.readouterr().out, level,
+           f"[dry-run] vm c1/node01: would eject its install-only media sda "
+           f"({ISO}), now that its install is done")
