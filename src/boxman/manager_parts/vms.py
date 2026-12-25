@@ -2334,10 +2334,12 @@ class VMsMixin:
                 for vm_name in dry_run_items:
                     self.logger.status(f"  {vm_name}: {results[vm_name]['details']}")
 
+            # what the update found or did, dry run or not: printed by
+            # default; what it changed on each VM is the detail
             if no_change:
-                plan(f"no changes: {', '.join(no_change)}")
+                self.logger.status(f"no changes: {', '.join(no_change)}")
             if updated:
-                self.logger.info(f"updated: {', '.join(updated)}")
+                self.logger.status(f"updated: {', '.join(updated)}")
                 for vm_name in updated:
                     self.logger.info(f"  {vm_name}: {results[vm_name]['details']}")
             if needs_restart:
@@ -2371,10 +2373,13 @@ class VMsMixin:
                     f"{label}: {reason}"
                     for label, reason in sorted(destroy_failures.items()))
 
-                short = [n.split('_')[-1] for n in sorted(removed_vm_names)]
-                self.logger.info(
-                    f"removed {len(removed_vm_names)} VM(s): "
-                    f"{', '.join(short)}")
+                # the ones that failed are named in the error the run ends
+                # with, not counted here
+                removed = sorted(set(removed_vm_names) - set(destroy_failures))
+                if removed:
+                    short = [n.split('_')[-1] for n in removed]
+                    self.logger.status(
+                        f"removed {len(removed)} VM(s): {', '.join(short)}")
 
         # regenerate SSH config and display connect info
         if not dry_run:

@@ -256,32 +256,44 @@ def _plan(action: str, **kw) -> dict:
 def updating(tmp_path, monkeypatch, fake_shell):
     """``update --dry-run`` of a project whose cluster c1 holds node01;
     *existing* are the domains libvirt lists, and *diff* what the update of
-    an existing VM finds, by VM name."""
+    an existing VM finds, by VM name. With ``dry_run=False``, a real
+    ``update``, which then gives each VM its key (not here)."""
     fake_shell.on(when=lambda call: True)
     monkeypatch.setattr(time, "sleep", lambda *_: None)
     monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
     # the results of the inline workers, read back at once
     monkeypatch.setattr(vms_module, "Queue", queue.Queue)
+    monkeypatch.setattr(BoxmanManager, "setup_ssh_access", lambda *a, **k: None)
 
     def run(*args, existing=(), diff=None, networks="", vms="{node01: {}}",
-            verb=("update", "-y")):
+            verb=("update", "-y"), dry_run=True):
         fake_shell.on("virsh", "list", stdout="".join(f"{d}\n" for d in existing))
 
         def update_vm(self, vm_name, full_vm_name, vm_info, workdir, finish,
                       result_queue, **kwargs):
             details = (diff or {}).get(vm_name)
             result_queue.put((vm_name, {
-                "status": "dry_run" if details else "no_change",
+                "status": (("dry_run" if dry_run else "updated") if details
+                           else "no_change"),
                 "details": details or ""}))
 
         monkeypatch.setattr(LibVirtSession, "update_vm", update_vm)
-        return _run_cli([*_conf(tmp_path, networks, vms), *verb, "--dry-run", *args])
+        return _run_cli([*_conf(tmp_path, networks, vms), *verb,
+                         *(["--dry-run"] if dry_run else []), *args])
 
     return run
 
 
 def _inline(self, tasks, **kwargs):
-    return {name: target(*args) for name, target, args in tasks}, {}
+    """``_run_parallel``, the workers run in turn here: one that raises is a
+    failure, named by its label."""
+    results, failures = {}, {}
+    for name, target, args in tasks:
+        try:
+            results[name] = target(*args)
+        except Exception as exc:
+            failures[name] = str(exc)
+    return results, failures
 
 
 @LEVELS
@@ -469,3 +481,77 @@ def test_finish_install_says_what_it_ejected(
     ejects = fake_shell.runs("virsh", "change-media")
     assert [call.argv[-5:] for call in ejects] == (
         [[VM, "sda", "--eject", "--force", "--config"]] if held else [])
+
+
+@LEVELS
+def test_update_says_what_it_updated(printed, updating, level):
+    """What it changed on the VM is the detail, from ``-v``."""
+    assert updating(*level, existing=[VM], diff={"node01": "cpus: 1 -> 2"},
+                    dry_run=False) == 0
+
+    out = printed.readouterr().out
+    _lines(out, level, "updated: node01")
+    assert ("  node01: cpus: 1 -> 2" in out.splitlines()) is (level in (["-v"], ["-vv"]))
+    assert ("VM(s) to update: node01" in out.splitlines()) is (level in (["-v"], ["-vv"]))
+
+
+@LEVELS
+def test_update_says_what_it_left_as_it_was(printed, updating, level):
+    assert updating(*level, existing=[VM], dry_run=False) == 0
+
+    _lines(printed.readouterr().out, level, "no changes: node01")
+
+
+@LEVELS
+def test_an_update_ejects_as_one_step_of_its_own(printed, updating, monkeypatch, level):
+    """An ISO-boot VM whose install is done loses its install-only media on
+    a real update: one step of the update, printed from ``-v``, unlike what
+    ``control finish-install`` ejects."""
+    from boxman.providers.libvirt.install_media import InstallMediaOutcome
+    drives = [("sda", ISO)]
+    monkeypatch.setattr(LibVirtSession, "eject_install_media", lambda *a, **k: (
+        InstallMediaOutcome(held=drives, ejected=drives)))
+
+    assert updating(*level, existing=[VM], vms=INSTALLING, dry_run=False) == 0
+
+    out = printed.readouterr().out
+    _lines(out, level, "no changes: node01")
+    ejected = (f"vm c1/node01: ejected install-only medium {ISO} from sda: its "
+               f"install is done")
+    assert (ejected in out.splitlines()) is (level in (["-v"], ["-vv"])), out
+
+
+VM3 = "bprj__demo__bprj_c1_node03"
+
+
+@LEVELS
+def test_update_says_which_vms_it_removed(printed, updating, monkeypatch, level):
+    removed = []
+    monkeypatch.setattr(BoxmanManager, "_destroy_removed_vm",
+                        lambda self, name: removed.append(name))
+
+    assert updating(*level, existing=[VM, VM2, VM3], dry_run=False) == 0
+
+    assert sorted(removed) == [VM2, VM3]
+    _lines(printed.readouterr().out, level, "removed 2 VM(s): node02, node03")
+
+
+@pytest.mark.parametrize("level", [[], ["-q"]], ids=["default", "quiet"])
+def test_update_does_not_count_a_vm_it_could_not_remove(
+        printed, updating, monkeypatch, level):
+    """node03's teardown fails: the run says which one went, and ends with
+    the one that did not."""
+    def destroy(self, name):
+        if name == VM3:
+            raise RuntimeError("its disk could not be removed")
+
+    monkeypatch.setattr(BoxmanManager, "_destroy_removed_vm", destroy)
+
+    assert updating(*level, existing=[VM, VM2, VM3], dry_run=False) == 2
+
+    out = printed.readouterr().out
+    lines = out.splitlines()
+    assert ("removed 1 VM(s): node02" in lines) is (level == [])
+    assert not any(line.startswith("removed 2 VM(s)") for line in lines), out
+    assert (f"update finished with 1 failure(s): {VM3}: its disk could not be "
+            f"removed") in out
