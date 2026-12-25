@@ -138,7 +138,7 @@ def test_list_says_when_there_is_no_project(printed, level):
     (True, [], True),
     (True, ["--color", "no"], False),
     (False, [], False),
-    (False, ["--color", "yes"], False),
+    (False, ["--color", "yes"], True),
 ], ids=["terminal", "terminal-color-no", "pipe", "pipe-color-yes"])
 def test_a_plain_list_is_coloured_only_on_a_terminal(
         tmp_path, printed, monkeypatch, terminal, color, coloured):
@@ -156,10 +156,11 @@ def test_a_plain_list_is_coloured_only_on_a_terminal(
 
 
 @pytest.mark.parametrize("level", [[], ["-q"]], ids=["default", "quiet"])
-def test_list_pretty_prints_as_it_did(tmp_path, printed, level):
-    """``--pretty`` prints, whatever the level, in colour unless told not
-    to, on a terminal or not."""
+def test_list_pretty_prints_as_it_did(tmp_path, printed, monkeypatch, level):
+    """``--pretty`` prints, whatever the level; on a terminal, in colour
+    unless told not to."""
     conf = _register(tmp_path)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
     assert _run_cli(["list", "--pretty", "--color", "no", *level]) == 0
     assert printed.readouterr().out == _listing(conf)
@@ -194,8 +195,40 @@ def test_list_pretty_table_heads_its_columns(tmp_path, printed):
     assert _run_cli(["list", "--pretty", "table", "--color", "no"]) == 0
     assert printed.readouterr().out.splitlines()[1] == header
 
-    assert _run_cli(["list", "--pretty", "table"]) == 0
+    assert _run_cli(["list", "--pretty", "table", "--color", "yes"]) == 0
     assert printed.readouterr().out.splitlines()[1] == f"\033[1m{header}\033[0m"
+
+
+@pytest.mark.parametrize("color", [[], ["--color", "auto"], ["--color", "yes"],
+                                   ["--color", "no"]],
+                         ids=["default", "auto", "yes", "no"])
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "pipe"])
+@pytest.mark.parametrize("layout", [[], ["--pretty"], ["--pretty", "table"]],
+                         ids=["plain", "pretty", "table"])
+def test_list_is_coloured_on_a_terminal_unless_told(
+        tmp_path, printed, monkeypatch, layout, terminal, color):
+    """``auto``, the default, colours a terminal and not a pipe; ``yes``
+    colours both, and ``no`` neither, whatever the layout."""
+    _register(tmp_path)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal)
+
+    assert _run_cli(["list", *layout, *color]) == 0
+
+    out = printed.readouterr().out
+    coloured = color[1:] == ["yes"] or (terminal and color[1:] in ([], ["auto"]))
+    assert ("\033[1m" in out) is coloured, out
+    assert ("\033[" in out) is coloured, out
+
+
+@pytest.mark.parametrize("color", [[], ["--color", "yes"]], ids=["default", "yes"])
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "pipe"])
+def test_list_json_is_never_coloured(tmp_path, printed, monkeypatch, terminal, color):
+    _register(tmp_path)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal)
+
+    assert _run_cli(["list", "--json", *color]) == 0
+
+    assert "\033[" not in printed.readouterr().out
 
 
 

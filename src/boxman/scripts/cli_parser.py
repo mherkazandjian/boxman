@@ -340,9 +340,10 @@ def parse_args():
 
     parser_list.add_argument(
         '--color',
-        default='yes',
-        choices=['yes', 'no'],
-        help='enable or disable colored output (default: yes)'
+        default='auto',
+        choices=['auto', 'yes', 'no'],
+        help='colored output: auto (the default) only when stdout is a '
+             'terminal, yes always, no never; --json is never colored'
     )
 
     #

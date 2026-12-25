@@ -20,16 +20,17 @@ class MiscMixin:
 
         The listing is what ``list`` is asked to show, so a plain run logs
         it at ``status``: it is printed by default, once at ``-v``, and
-        ``-q`` hides it. It is laid out as ``--pretty`` lays it out, in
-        colour only on a terminal, and never with ``--color no``.
-        ``--pretty`` prints it whatever the level, in colour unless
-        ``--color no``; ``--json`` prints the document alone.
+        ``-q`` hides it. It is laid out as ``--pretty`` lays it out.
+        ``--pretty`` prints it whatever the level. Either is in colour
+        only on a terminal (``--color auto``, the default), always with
+        ``--color yes`` and never with ``--color no``. ``--json`` prints
+        the document alone, never in colour.
         """
         projects = self.cache.list_projects()
 
         pretty = getattr(cli_args, 'pretty', None) if cli_args else None
         use_json = getattr(cli_args, 'json', False) if cli_args else False
-        use_color = getattr(cli_args, 'color', 'yes') != 'no' if cli_args else True
+        color = getattr(cli_args, 'color', 'auto') if cli_args else 'auto'
 
         # --- JSON output ---
         if use_json:
@@ -41,7 +42,9 @@ class MiscMixin:
         else:
             show = self.logger.status
             pretty = 'plain'
-            use_color = use_color and sys.stdout.isatty()
+        # escape codes are for a terminal: a pipe or a file gets them only
+        # when asked for
+        use_color = sys.stdout.isatty() if color == 'auto' else color == 'yes'
         for line in self._project_listing(projects, pretty, use_color):
             show(line)
 
