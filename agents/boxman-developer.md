@@ -725,7 +725,9 @@ silences the log. Print the document with `print()`; never log it.
 
 The one line saying what a command did is `status`, so a plain run prints it
 and `-q` hides it: `control suspend`'s `vm <name> suspended`. The steps before
-it and the detail after it are `info`.
+it and the detail after it are `info`. A verb that ends with another one's
+work prints its own line, not both: `up` calls
+`provision(closing_line=False)`.
 
 The handler colours a level (`WARNING:`, `ERROR:`) only where it writes to a
 terminal: its formatter asks `colour_wanted()` of the handler's stream for

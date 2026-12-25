@@ -112,18 +112,26 @@ class FlowsMixin:
         # a project already there brings its docker-compose clusters up too
         self.validate_compose_config()
 
-    def provision(self, cli_args):
+    def provision(self, cli_args, closing_line: bool = True):
         """Provision the project, then report every clone that degraded.
 
         The report sits in a ``finally`` because it matters most when the run
         does not finish cleanly: a batch where one clone failed and another
         merely kept its template's identity raises out of the clone step, and
         the degraded clone would otherwise never reach the closing summary.
+
+        Args:
+            cli_args: Parsed CLI arguments.
+            closing_line: Whether to end by saying it is complete. ``up``
+                passes False: it ends with a line of its own.
         """
         try:
             self._provision(cli_args)
         finally:
             self.report_clone_degradations()
+        if closing_line:
+            # what the verb did: printed by default, hidden by -q
+            self.logger.status("provision complete")
 
     def _provision(self, cli_args):
 
@@ -388,7 +396,7 @@ class FlowsMixin:
                 else:
                     self.logger.info(
                         "no existing project state found, running full provision...")
-                    self.provision(cli_args)
+                    self.provision(cli_args, closing_line=False)
                 return
             raise ConfigError("no VMs defined in configuration")
 
@@ -399,7 +407,7 @@ class FlowsMixin:
         # --- Case 1: No VMs exist → full provision ---
         if not existing_names:
             self.logger.info("no existing VMs found, running full provision...")
-            self.provision(cli_args)
+            self.provision(cli_args, closing_line=False)
             return
 
         # --- Case 2: Partial state (some exist, some don't) ---
@@ -418,7 +426,7 @@ class FlowsMixin:
                     f"partial state detected (missing: {names_str}). "
                     f"Deprovisioning and re-provisioning (--force)..."
                 )
-                self.provision(cli_args)
+                self.provision(cli_args, closing_line=False)
                 return
 
         # --- Case 3: All VMs exist → check states ---

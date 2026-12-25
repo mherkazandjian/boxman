@@ -111,7 +111,9 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   `optimize`.
 - What a command did is printed by default too, and `-q` hides it: `up`
   ends with `infrastructure is up` whatever it had to do, and `down` with
-  `infrastructure is down`; `deprovision` ends with `deprovision complete`;
+  `infrastructure is down`; `provision` ends with `provision complete` and
+  `deprovision` with `deprovision complete`, which `--force` prints too once
+  the old project is down;
   `destroy` ends with `destroy complete`, or with
   `nothing to do — …` when nothing of the project is left, and
   `destroy-runtime` with `destroy-runtime complete`; each VM
