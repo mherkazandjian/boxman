@@ -437,3 +437,35 @@ def test_control_says_what_it_did_to_each_vm(
     assert _run_cli([*_conf(tmp_path), "control", verb, *level]) == 0
 
     _outcome(printed.readouterr().out, level, line)
+
+
+def _drives(iso: str) -> str:
+    """What ``virsh domblklist --details`` prints for node01, its CD-ROM
+    drive holding *iso* (``-``: nothing)."""
+    return (" Type   Device   Target   Source\n"
+            "------------------------------------------------\n"
+            " file   disk     vda      /c1/node01.qcow2\n"
+            f" file   cdrom    sda      {iso}\n")
+
+
+@pytest.mark.parametrize("held,line", [
+    (True, f"vm c1/node01: ejected install-only medium {ISO} from sda: its "
+           f"install is declared done"),
+    (False, "vm c1/node01: no install-only medium is left in its drives; "
+            "nothing to eject"),
+], ids=["held", "nothing-left"])
+@LEVELS
+def test_finish_install_says_what_it_ejected(
+        tmp_path, printed, fake_shell, level, held, line):
+    """node01 is shut off: its medium leaves the persistent definition."""
+    fake_shell.on("virsh", "domstate", stdout="shut off\n")
+    fake_shell.on("virsh", "domblklist", stdout=_drives(ISO if held else "-"))
+    fake_shell.on("virsh", "change-media")
+
+    assert _run_cli([*_conf(tmp_path, vms=INSTALLING),
+                     "control", "finish-install", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, line)
+    ejects = fake_shell.runs("virsh", "change-media")
+    assert [call.argv[-5:] for call in ejects] == (
+        [[VM, "sda", "--eject", "--force", "--config"]] if held else [])

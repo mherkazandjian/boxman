@@ -110,7 +110,8 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   0 having printed no plan. Add `-v`, and do not read the silence as "nothing
   to do". `update --dry-run` prints its plan without it, and `-q` hides it.
 - What a command did is printed by default too, and `-q` hides it: each VM
-  `control suspend` / `resume` / `save` acted on (`vm <name> suspended`).
+  `control suspend` / `resume` / `save` acted on (`vm <name> suspended`);
+  what `control finish-install` ejected, or that nothing was left to eject.
   The steps before it and the detail after it show from `-v`.
 - `--version` — print version and exit.
 

@@ -802,14 +802,14 @@ class TestDeclaringTheInstallDone:
         session.eject_install_media.assert_called_once_with(
             FULL, {mgr._iso_cache_path('installer')}, dry_run=False,
             declared_done=True)
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "vm c1/win01: ejected install-only medium /c/win.iso from sda: "
             "its install is declared done")
 
     def test_a_vm_with_nothing_left_is_a_no_op_that_says_so(self, tmp_path):
         mgr, _session = self._manager(tmp_path, InstallMediaOutcome())
         mgr.finish_install(self._cli(vms='c1_win01'))
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "vm c1/win01: no install-only medium is left in its drives; "
             "nothing to eject")
 
