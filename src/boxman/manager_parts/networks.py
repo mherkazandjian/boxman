@@ -660,8 +660,14 @@ class NetworksMixin:
                 self.logger.warning(
                     f"network {full_name}: recreated, but at least one VM "
                     f"could not be reconnected")
-            else:
+            elif outcome == 'skipped':
+                # nothing was done to it: a dry run, its plan said above, or
+                # a change the run was not allowed to make, warned about
                 self.logger.info(f"network {full_name}: {outcome}")
+            else:
+                # what was done to it (created, updated, recreated,
+                # removed): printed by default
+                self.logger.status(f"network {full_name}: {outcome}")
 
     def raise_on_network_failures(self, results: dict[str, str]) -> None:
         """

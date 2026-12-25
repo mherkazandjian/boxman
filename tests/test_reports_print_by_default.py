@@ -555,3 +555,56 @@ def test_update_does_not_count_a_vm_it_could_not_remove(
     assert not any(line.startswith("removed 2 VM(s)") for line in lines), out
     assert (f"update finished with 1 failure(s): {VM3}: its disk could not be "
             f"removed") in out
+
+
+NET = "bprj__demo__bprj__clstr__c1__clstr__net1"
+
+
+@pytest.fixture
+def network_session(monkeypatch):
+    """libvirt does what a reconcile asks of it."""
+    monkeypatch.setattr(LibVirtSession, "define_network", lambda *a, **k: True)
+    monkeypatch.setattr(LibVirtSession, "apply_network_live_plan", lambda *a, **k: True)
+    monkeypatch.setattr(LibVirtSession, "remove_network", lambda *a, **k: True)
+    monkeypatch.setattr(LibVirtSession, "reattach_domain_network",
+                        lambda *a, **k: "reattached")
+    # a recreated network's guests are waited for
+    monkeypatch.setattr(BoxmanManager, "wait_for_vm_ips", lambda *a, **k: True)
+
+
+@pytest.mark.parametrize("plan,args,outcome", [
+    (_plan("create"), [], "created"),
+    (_plan("live", host_ops=[
+        ("add-last", {"mac": "52:54:00:aa:bb:01", "ip": "192.168.50.10",
+                      "name": "node01"})]), [], "updated"),
+    (_plan("recreate", structural=["forward mode: nat -> route"],
+           attached_vms=[VM]), ["--recreate-networks"], "recreated"),
+], ids=["created", "updated", "recreated"])
+@LEVELS
+def test_update_says_what_it_did_to_each_network(
+        printed, updating, network_session, monkeypatch, level, plan, args,
+        outcome):
+    """Its plan, before it, is printed from ``-v``."""
+    monkeypatch.setattr(LibVirtSession, "plan_network", lambda *a, **k: plan)
+
+    assert updating(*args, *level, existing=[VM], networks=NET1, dry_run=False) == 0
+
+    out = printed.readouterr().out
+    _lines(out, level, f"network {NET}: {outcome}", "no changes: node01")
+    planned = [line for line in out.splitlines() if line.startswith("network c1/net1")]
+    assert bool(planned) is (level in (["-v"], ["-vv"])), out
+
+
+@pytest.mark.parametrize("level", [[], ["-v"]], ids=["default", "verbose"])
+def test_a_network_update_left_alone_is_not_said_to_be_done(
+        printed, updating, network_session, monkeypatch, level):
+    """A recreate not allowed is warned about; the network's ``skipped`` is
+    printed from ``-v``."""
+    monkeypatch.setattr(LibVirtSession, "plan_network", lambda *a, **k: _plan(
+        "recreate", structural=["forward mode: nat -> route"], attached_vms=[VM]))
+
+    assert updating(*level, existing=[VM], networks=NET1, dry_run=False) == 0
+
+    out = printed.readouterr().out
+    assert "Re-run with --recreate-networks to apply them" in out
+    assert (f"network {NET}: skipped" in out.splitlines()) is (level == ["-v"])

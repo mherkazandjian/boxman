@@ -113,7 +113,9 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`);
   what `control finish-install` ejected, or that nothing was left to eject;
   which VMs a real `update` updated, left as they were and removed
-  (`updated: …`, `no changes: …`, `removed N VM(s): …`).
+  (`updated: …`, `no changes: …`, `removed N VM(s): …`); each network the
+  reconcile of `up` or `update` created, updated, recreated or removed
+  (`network <name>: created`).
   The steps before it and the detail after it show from `-v`.
 - `--version` — print version and exit.
 
