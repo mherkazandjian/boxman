@@ -1703,6 +1703,7 @@ class SnapshotsMixin:
             self.logger.info(f"storage {action}-snapshots: {full_vm_name}")
             processed, total = self.session_for_vm(full_vm_name).compress_snapshots_memory(
                 full_vm_name, level=level, decompress=decompress)
-            self.logger.info(
-                f"  {action}ed {processed}/{total} snapshot memory file(s) "
+            # what the verb did: printed by default, hidden by -q
+            self.logger.status(
+                f"{action}ed {processed}/{total} snapshot memory file(s) "
                 f"for {full_vm_name}")

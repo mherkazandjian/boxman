@@ -115,7 +115,9 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   unpaused as a whole (`cluster <name> suspended`);
   the snapshot `snapshot take` took of each VM (`snapshot ok: <vm> / 's1'`),
   `snapshot restore` put it back on (`restored: <vm> to 's1'`) or
-  `snapshot delete` deleted (`Snapshot s1 deleted for VM <vm>`);
+  `snapshot delete` deleted (`Snapshot s1 deleted for VM <vm>`); how many of
+  each VM's memory images `storage compress-snapshots` compressed
+  (`compressed 1/2 snapshot memory file(s) for <vm>`);
   what `control finish-install` ejected, or that nothing was left to eject;
   which VMs a real `update` updated, left as they were and removed
   (`updated: …`, `no changes: …`, `removed N VM(s): …`); each network the

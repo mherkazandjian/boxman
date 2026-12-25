@@ -791,6 +791,32 @@ def test_a_snapshot_not_deleted_is_not_said_to_be(printed, two_vms, monkeypatch)
     assert f"deleted for VM {VM2}" not in out, out
 
 
+@pytest.mark.parametrize("args,done", [
+    ([], "compressed"), (["--decompress"], "decompressed")],
+    ids=["compress", "decompress"])
+@LEVELS
+def test_compress_snapshots_says_how_many_it_did(
+        tmp_path, printed, fake_shell, level, args, done):
+    """Of node01's two snapshots, one saved its memory."""
+    image = tmp_path / "s1.raw"
+    (tmp_path / ("s1.raw.zst" if args else "s1.raw")).write_bytes(b"memory")
+    fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n")
+    for name, memory in (
+            ("s1", f"<memory snapshot='external' file='{image}'/>"), ("s2", "")):
+        fake_shell.on(
+            "virsh", "snapshot-dumpxml", name,
+            stdout=f"<domainsnapshot><name>{name}</name>{memory}</domainsnapshot>")
+    fake_shell.on("command", "-v", "zstd")
+    fake_shell.on("zstd")
+
+    assert _run_cli([*_conf(tmp_path), "storage", "compress-snapshots", *args,
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level,
+             f"{done} 1/1 snapshot memory file(s) for {VM}")
+    assert len(fake_shell.runs("zstd", "-q")) == 1
+
+
 def _drives(iso: str) -> str:
     """What ``virsh domblklist --details`` prints for node01, its CD-ROM
     drive holding *iso* (``-``: nothing)."""
