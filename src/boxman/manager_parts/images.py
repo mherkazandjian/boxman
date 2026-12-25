@@ -92,13 +92,22 @@ class ImagesMixin:
 
         Designed to be used with a Cobbler PXE provisioning server.
 
+        A VM that is already running is not restarted: the order is set
+        for its next start from shut off (libvirt keeps a running domain's
+        boot order until then; a reboot inside it does not count), and the
+        closing line says so, with the command that boots it from the
+        network now. With ``--expected-ip`` such a VM is refused before
+        anything is changed: nothing would boot from the network, and the
+        ssh that answered would be the system already on it.
+
         Every failure here used to ``return False``, but ``app.py``'s
         dispatch discards the handler's return value, so ``boxman
         pxe-boot`` exited 0 on a failed boot-order change, a VM that
         would not start, and an SSH timeout alike (#164 X3).
 
         Raises:
-            ProvisionError: on any of those.
+            ProvisionError: on any of those, and for a running VM given
+                ``--expected-ip``.
         """
         vm_name = cli_args.vm
         # the session of the VM's cluster; a domain the config does not have
@@ -106,10 +115,42 @@ class ImagesMixin:
         # default session, which may be docker-compose's
         session = self.session_for_vm(vm_name)
 
+        # its state is its session's to say (units): the session of the
+        # cluster the config has it in, or of the VM clusters for a domain it
+        # does not name, as above. One that cannot say is started as before.
+        owner = self._vm_cluster_map().get(vm_name)
+        clusters = [owner] if owner is not None else list(self._vm_clusters)
+        running = (bool(clusters)
+                   and all(self.cluster_can(name, 'units') for name in clusters)
+                   and session.unit_states([vm_name]).get(
+                       vm_name, ('', ''))[1] == 'running')
+        again = ["boxman", "pxe-boot", "--vm", vm_name]
+        if cli_args.expected_ip:
+            again += ["--expected-ip", cli_args.expected_ip,
+                      "--wait-timeout", str(cli_args.wait_timeout)]
+            if cli_args.restore_after:
+                again.append("--restore-after")
+        boot_now = (f"to boot it from the network now, shut it down (from "
+                    f"inside it, or 'virsh -c {session.uri} shutdown "
+                    f"{vm_name}'), then run '{shlex.join(again)}' again")
+        if running and cli_args.expected_ip:
+            raise ProvisionError(
+                f"pxe-boot: vm '{vm_name}' is running, and pxe-boot does not "
+                f"restart it, so it would not boot from the network and "
+                f"--expected-ip would reach the system already on it; nothing "
+                f"was changed: {boot_now}")
+
         self.logger.info(f"setting boot order to [network, hd] for '{vm_name}'")
         if not session.set_boot_order(vm_name, ['network', 'hd']):
             raise ProvisionError(
                 f"pxe-boot: failed to set the boot order for '{vm_name}'")
+
+        if running:
+            self.logger.status(
+                f"pxe-boot: vm '{vm_name}' is running and was not restarted: "
+                f"its boot order is set to [network, hd], which takes effect "
+                f"at its next start from shut off, not at a reboot; {boot_now}")
+            return
 
         self.logger.info(f"starting VM '{vm_name}'")
         if not session.start_vm(vm_name):

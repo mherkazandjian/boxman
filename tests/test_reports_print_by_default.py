@@ -875,3 +875,64 @@ def test_pxe_boot_says_what_it_did(
     _outcome(printed.readouterr().out, level, f"vm {VM} started successfully", line)
     assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == (
         [["network", "hd"], ["hd"]] if args else [["network", "hd"]])
+
+
+#: what ``virsh list --all`` prints with node01 running
+RUNNING = (" Id   Name                         State\n"
+           "---------------------------------------------\n"
+           f" 3    {VM}   running\n")
+
+
+@LEVELS
+def test_pxe_boot_sets_a_running_vm_for_its_next_start(
+        tmp_path, printed, fake_shell, level):
+    """node01 is running: it is not restarted, so nothing boots from the
+    network now. The line says the order waits for its next start, and how
+    to boot it now. Nothing starts it: a ``virsh start`` or ``domstate``
+    would fail the test, as they are given no answer."""
+    defined = []
+    fake_shell.on("virsh", "list", "--all", stdout=RUNNING)
+    fake_shell.on("virsh", "dumpxml", stdout=(
+        f"<domain><name>{VM}</name><os><type>hvm</type><boot dev='hd'/></os>"
+        f"</domain>"))
+    fake_shell.on("virsh", "define",
+                  does=lambda call: defined.append(Path(call.argv[-1]).read_text()))
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, *level]) == 0
+
+    _outcome(printed.readouterr().out, level,
+             f"pxe-boot: vm '{VM}' is running and was not restarted: its boot "
+             f"order is set to [network, hd], which takes effect at its next "
+             f"start from shut off, not at a reboot; to boot it from the "
+             f"network now, shut it down (from inside it, or 'virsh -c "
+             f"qemu:///system shutdown {VM}'), then run 'boxman pxe-boot --vm "
+             f"{VM}' again")
+    assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == [
+        ["network", "hd"]]
+
+
+@pytest.mark.parametrize("args,again", [
+    (["--expected-ip", "192.168.50.10"],
+     "--expected-ip 192.168.50.10 --wait-timeout 600"),
+    (["--expected-ip", "192.168.50.10", "--wait-timeout", "60", "--restore-after"],
+     "--expected-ip 192.168.50.10 --wait-timeout 60 --restore-after"),
+], ids=["wait", "wait-and-restore"])
+def test_pxe_boot_will_not_wait_on_a_running_vm(
+        tmp_path, printed, fake_shell, args, again):
+    """It would not boot from the network, and ssh would answer from the
+    system already on it, then the order went back to [hd]: exit 0, and no
+    install. Refused, before the boot order is touched."""
+    fake_shell.on("virsh", "list", "--all", stdout=RUNNING)
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, *args]) == 2
+
+    assert printed.readouterr().out == (
+        f"ERROR: pxe-boot: vm '{VM}' is running, and pxe-boot does not "
+        f"restart it, so it would not boot from the network and --expected-ip "
+        f"would reach the system already on it; nothing was changed: to boot "
+        f"it from the network now, shut it down (from inside it, or 'virsh -c "
+        f"qemu:///system shutdown {VM}'), then run 'boxman pxe-boot --vm {VM} "
+        f"{again}' again\n")
+    # its state was asked, and nothing else was run
+    assert fake_shell.calls == fake_shell.runs("virsh", "list", "--all")
+    assert len(fake_shell.calls) == 1

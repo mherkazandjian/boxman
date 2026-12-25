@@ -301,6 +301,31 @@ class TestPxeBoot:
         assert host.domains[domain] == "running"
         assert _virsh_uris(fake_shell) == {URI}
 
+    @pytest.mark.parametrize("domain", [VM, "pxe-test01"],
+                             ids=["its-vm", "a-domain-it-does-not-name"])
+    def test_leaves_a_running_one_running(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project,
+            domain):
+        """Its cluster's session says it is running, whichever provider
+        ``provider:`` names first: its order is set for its next start, it
+        is not started, and the line names that session's URI."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {domain: "running"})
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project,
+                    "pxe-boot", "--vm", domain) == 0
+
+        assert len(host.defined) == 1
+        assert re.findall(r"<boot dev=.(\w+).", host.defined[0]) == [
+            "network", "hd"]
+        assert fake_shell.runs("virsh", "start") == []
+        assert _virsh_uris(fake_shell) == {URI}
+        said = [record.getMessage() for record in captured_logs.records
+                if record.levelno == 25]
+        assert said[-1].startswith(
+            f"pxe-boot: vm '{domain}' is running and was not restarted: ")
+        assert f"'virsh -c {URI} shutdown {domain}'" in said[-1]
+
 
 class TestStorage:
     """The storage verbs measure, trim and compact a VM through its own

@@ -1247,6 +1247,13 @@ boxman pxe-boot --vm <full-domain-name> \
 That sets boot order to `[network, hd]`, starts the VM, polls SSH at
 `--expected-ip`, and on success restores boot order to `[hd]`.
 
+A VM that is already running is not restarted. `pxe-boot` sets its order,
+which libvirt applies at its next start from shut off (not at a reboot), and
+its closing line says so, and how to boot it now: shut it down, then run the
+same `pxe-boot` again. With `--expected-ip` it refuses a running VM (exit 2)
+before it changes anything, since the ssh that answered would be the system
+already on it.
+
 The libvirt network used for PXE must be the same network the PXE server's
 DHCP/TFTP/HTTP serves on.
 
