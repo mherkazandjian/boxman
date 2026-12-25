@@ -856,7 +856,13 @@ nothing run
 (`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
 on a first `up` no cache entry and no template, so the `up` after the fix
 needs no `--force`. What only the host answers (whether it makes the bridge
-and sets it as asked) is found when the bridge is made.
+and sets it as asked) is found when the bridge is made: no `CAP_NET_ADMIN`, a
+`sudo` that wants a password, a link of that name that is no bridge. That is
+one line too, exit 2, naming the entry, the command and what it printed:
+`` shared_networks['lab1']: could not set up bridge 'br-lab': `sudo ip link add
+name br-lab type bridge` exited 2: RTNETLINK answers: Operation not permitted ``.
+A first `up` has registered the project by then, so once the host allows it,
+run `up --force`.
 
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the

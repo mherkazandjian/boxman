@@ -472,7 +472,8 @@ one on an argv, where `ps` and `/proc` show it.
   any project, through `validate_shared_networks()`
   (`manager_parts/netlab.py`), which also refuses the block under the docker
   runtime. What the host answers (whether the bridge is made and set as
-  asked) stays in `ensure()`.
+  asked) stays in `ensure()`, as a `NetworkError` naming the entry, the
+  command and what it printed (`_host_refusal()`).
 - A network's name, a key of any cluster's `networks:` or of
   `shared_networks:`, is a string: `_check_network_keys()`
   (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean

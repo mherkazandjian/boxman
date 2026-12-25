@@ -14,7 +14,7 @@ import pytest
 from invoke.exceptions import UnexpectedExit
 from invoke.runners import Result
 
-from boxman.exceptions import ConfigError
+from boxman.exceptions import ConfigError, NetworkError
 from boxman.netlab import shared_bridges
 from conftest import make_bare_manager
 from fakes.sessions import session_double
@@ -670,9 +670,10 @@ class TestPrivilegeIsDerivedFromTheProcess:
         calls, fake_run = _recorder(fails=("ip link add",))
         with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
-            with pytest.raises(UnexpectedExit):
+            with pytest.raises(NetworkError) as refused:
                 shared_bridges.ensure({"lab": {"bridge": "br_lab"}})
 
+        assert type(refused.value.__cause__) is UnexpectedExit
         # and it stopped there: nothing after the failed create was attempted
         assert not any("ip link set dev br_lab up" in c for c in calls), calls
 
@@ -686,7 +687,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         calls, fake_run = _recorder(fails=("tee",))
         with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=True):
-            with pytest.raises(UnexpectedExit):
+            with pytest.raises(NetworkError, match="disable_netfilter"):
                 shared_bridges.ensure(
                     {"lab": {"bridge": "br_lab", "disable_netfilter": True}})
         assert any("bridge-nf-call-iptables" in c for c in calls), calls
@@ -741,7 +742,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
         calls, fake_run = _recorder(fails=("ip link add name br_b",))
         with shell_answered_by(fake_run), \
                 patch("pathlib.Path.exists", return_value=False):
-            with pytest.raises(UnexpectedExit):
+            with pytest.raises(NetworkError, match=r"\['b'\].*'br_b'"):
                 shared_bridges.ensure(cfg)
         assert any("ip link add name br_a" in c for c in calls), calls
 

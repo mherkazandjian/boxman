@@ -28,7 +28,8 @@ where the bridges are made: on a first ``up`` once the project was registered
 and its template built. They are now refused with the networks', in the same
 words, before anything is made. So is a key of an entry that no reader reads
 (``stpp:``), which was ignored, and an ``mtu`` under 68 or over 65535, which
-the kernel refused for a bridge once it was made.
+the kernel refused for a bridge once it was made. What only the host can
+refuse, where the bridge is made, is one line too, not a traceback.
 
 The host is the fake of ``test_workspace_user_files``, and it sets a bridge's
 ``mtu`` as the kernel does. The template is one it does not have, so a first
@@ -41,6 +42,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -571,6 +573,115 @@ def test_shared_networks_under_the_docker_runtime(lab, monkeypatch):
     assert lab.shell.calls == []
     assert lab.built == []
     assert not lab.registered()
+
+
+#: name -> the command of a shared bridge's the host refuses (its words, after
+#: any sudo), its answer, the entry's lines, and what the line says of it
+HOST_REFUSES = {
+    "making-it": (
+        ("ip", "link", "add", "name", "br-lab", "type", "bridge"),
+        Answer(stderr="RTNETLINK answers: Operation not permitted\n", code=2),
+        "", "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "with-no-sudo-to-be-had": (
+        ("ip", "link", "add", "name", "br-lab", "type", "bridge"),
+        Answer(stderr="sudo: a terminal is required to read the password\n"
+                      "sudo: a password is required\n", code=1),
+        "", "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "bringing-it-up": (
+        ("ip", "link", "set", "dev", "br-lab", "up"),
+        Answer(stderr="RTNETLINK answers: Operation not permitted\n", code=2),
+        "", "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "its-mtu": (
+        ("ip", "link", "set", "dev", "br-lab", "mtu", "9000"),
+        Answer(stderr="RTNETLINK answers: Numerical result out of range\n",
+               code=2),
+        "    mtu: 9000\n",
+        "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "its-stp-on-a-link-that-is-no-bridge": (
+        ("ip", "link", "set", "dev", "br-lab", "type", "bridge", "stp_state",
+         "1"),
+        Answer(stderr="RTNETLINK answers: Operation not supported\n", code=2),
+        "    stp: on\n",
+        "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "its-accept-rule-saying-nothing": (
+        ("iptables", "-t", "filter", "-I", "FORWARD"),
+        Answer(code=4), "",
+        "shared_networks['lab1']: could not set up bridge 'br-lab'"),
+    "the-host-wide-netfilter-switch": (
+        ("tee", "/proc/sys/net/bridge/bridge-nf-call-iptables"),
+        Answer(stderr="tee: /proc/sys/net/bridge/bridge-nf-call-iptables: "
+                      "Permission denied\n", code=1),
+        "    disable_netfilter: on\n",
+        "shared_networks['lab1']: could not apply disable_netfilter"),
+}
+
+
+def refuse(lab: Lab, case: str) -> tuple[str, str]:
+    """The host refuses *case*'s command: how the line starts and ends."""
+    words, answer, _lines, what = HOST_REFUSES[case]
+    # neither the link nor the rule is there yet: the command is reached
+    lab.shell.on("ip", "link", "show", code=1)
+    lab.shell.on("iptables", "-t", "filter", "-C", code=1)
+    lab.shell.on(*words, stderr=answer.stderr, code=answer.code)
+    said = "; ".join(answer.stderr.splitlines()) or "no error output"
+    return f"{what}: `", f"` exited {answer.code}: {said}"
+
+
+@pytest.mark.parametrize("case", sorted(HOST_REFUSES))
+class TestTheHostRefusesASharedBridge:
+    """Only the host can say it, so it comes where the bridge is made: in an
+    UnexpectedExit traceback, exit 1. It is one line, exit 2, naming the
+    entry, the command and what it said."""
+
+    @pytest.fixture(autouse=True)
+    def br_netfilter(self, monkeypatch):
+        """The module is loaded, whatever the host the tests run on has."""
+        exists = Path.exists
+        monkeypatch.setattr(Path, "exists", lambda path: (
+            str(path) == "/proc/sys/net/bridge/bridge-nf-call-iptables"
+            or exists(path)))
+
+    def refused(self, lab: Lab, case: str, *argv: str) -> None:
+        starts, ends = refuse(lab, case)
+
+        assert lab.boxman(*argv) == 2
+
+        (said,) = lab.errors()
+        assert said.startswith(starts), said
+        assert said.endswith(ends), said
+        # the command it names is the one that was refused, sudo and all
+        assert said[len(starts):-len(ends)] in lab.shell.commands
+
+    @pytest.mark.parametrize("verb", ["up", "provision"])
+    def test_on_a_first_run(self, lab, verb, case):
+        write_shared(lab, SHARED_GOOD + HOST_REFUSES[case][2])
+
+        self.refused(lab, case, verb)
+
+        # and nothing after it: no network of the project's was defined
+        assert lab.host.state()["networks"] == []
+
+    @pytest.mark.parametrize("verb", [["up"], ["update", "-y"]],
+                             ids=["up", "update"])
+    def test_on_a_project_that_is_there(self, lab, verb, case):
+        write_shared(lab, SHARED_GOOD + HOST_REFUSES[case][2])
+        assert lab.boxman("up") == 0, lab.errors()
+
+        self.refused(lab, case, *verb)
+
+
+def test_a_containers_projects_bridge_the_host_refuses(lab):
+    """A project of docker-compose clusters alone: the bridge comes before
+    its containers, and none is brought up without it."""
+    lab.conf.write_text(COMPOSE.format(project=PROJECT, ws=lab.ws,
+                                       entries=SHARED_GOOD))
+    refuse(lab, "making-it")
+
+    assert lab.boxman("up") == 2
+
+    (said,) = lab.errors()
+    assert said.startswith("shared_networks['lab1']: could not set up bridge ")
+    assert not lab.shell.runs("docker", "compose")
 
 
 class TestWhatTheSharedCheckLetsThrough:

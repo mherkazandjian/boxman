@@ -662,6 +662,9 @@ still add the prefix.
 A seccomp profile is a third, separate restriction: it filters the syscall
 itself, so granting the capability does not lift it.
 
+A command the host refuses ends the run in one line, exit 2: the entry, the
+command and what it printed. The bridges done so far stay.
+
 This is deliberately **not** governed by `provider.libvirt.use_sudo`. That
 setting answers a different question — whether *virsh* needs sudo — and `false`
 is the correct answer for a libvirt-group user whose `ip link` nonetheless needs
