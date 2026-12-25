@@ -631,7 +631,9 @@ class Doctor:
         self.results = []
         self.manual_steps = []
         self.relogin_needed = False
-        self.use_color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+        # NO_COLOR counts when set to anything but nothing (no-color.org),
+        # as boxman's own log has it (colour_wanted(), loggers/logger.py)
+        self.use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         self.interactive = (
             sys.stdin.isatty() and not opts.check_only
         ) or bool(opts.yes)

@@ -2,11 +2,14 @@
 
 The checker is a standalone stdlib-only script (not part of the importable
 ``boxman`` package), so we load it by path via importlib. Only the
-side-effect-free helpers are exercised here -- no libvirt/subprocess/host calls.
+side-effect-free helpers are exercised here, and ``main()`` with its checks
+left out -- no libvirt/subprocess/host calls.
 """
 
 import importlib.util
+import io
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1055,3 +1058,47 @@ def test_install_fix_unknown_family_is_flagged_unrecognized():
     fix = _doctor_with_family("unknown", osid="weird")._install_fix("install rsync", "rsync")
     assert fix.commands == []
     assert "unrecognized distro 'weird'" in fix.description
+
+
+# --------------------------------------------------------------------------- #
+# colour, through main()                                                      #
+# --------------------------------------------------------------------------- #
+class _Stdout(io.StringIO):
+    """What the checker prints to, a terminal or not."""
+
+    def __init__(self, tty):
+        super().__init__()
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+@pytest.mark.parametrize("tty,no_color,coloured", [
+    (True, None, True),
+    (True, "", True),
+    (True, "1", False),
+    (False, None, False),
+], ids=["terminal", "terminal-NO_COLOR-empty", "terminal-NO_COLOR", "pipe"])
+def test_main_colours_a_terminal_unless_no_color_is_set(
+        monkeypatch, tty, no_color, coloured):
+    """A terminal is coloured, unless NO_COLOR is set to anything but
+    nothing (https://no-color.org), as boxman's own log has it: an empty
+    NO_COLOR used to turn the colour off. The checks are left out: only
+    the header and the summary are printed."""
+    for check in ("check_env", "check_virt_hw", "check_local_runtime",
+                  "check_config_and_capacity"):
+        monkeypatch.setattr(checker.Doctor, check, lambda self: None)
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    stdout = _Stdout(tty)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    assert checker.main(["--check-only", "--runtime", "local"]) == 0
+
+    printed = stdout.getvalue()
+    assert "Boxman prerequisites checker" in printed
+    assert "Result: all prerequisites satisfied." in printed
+    assert ("\033[" in printed) is coloured
