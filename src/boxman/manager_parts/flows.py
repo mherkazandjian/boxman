@@ -306,12 +306,19 @@ class FlowsMixin:
         except SSHAccessError as exc:
             ssh_failures = exc.failures
 
-        # display connection information (after ssh setup so connections are ready)
-        self.connect_info()
-
         # bring up docker-compose clusters (no-op for libvirt-only projects);
         # after libvirt VMs, mirroring the netlab hook's "extra infra last" order
-        self.provision_compose_clusters()
+        try:
+            self.provision_compose_clusters()
+        except Exception:
+            # the VMs are up: a cluster that is not must not cost the
+            # operator their connection information
+            self.connect_info()
+            raise
+
+        # display connection information (after ssh setup so connections are
+        # ready, and after the containers, which it shows the state of)
+        self.connect_info()
 
         # render and deploy the containerlab topology (no-op if not configured)
         self.deploy_netlab()

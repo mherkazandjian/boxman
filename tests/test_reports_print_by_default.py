@@ -1060,6 +1060,66 @@ def test_up_of_containers_alone_says_so(tmp_path, printed, fake_shell, level):
     _outcome(printed.readouterr().out, level, "infrastructure is up")
 
 
+def _app_once_up(fake_shell, state: str, **up) -> None:
+    """Container app, which ``docker compose ps`` lists only once ``docker
+    compose up`` (answered *up*) has made it, in *state*."""
+    app = json.dumps({
+        "Service": "app", "Name": "demo_web-app-1", "State": state,
+        "Publishers": [{"PublishedPort": 8080, "TargetPort": 80}]}) + "\n"
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("env", "docker", "compose", "up", **up)
+    fake_shell.on(
+        "env", "docker", "compose", "ps",
+        does=lambda call: app if fake_shell.runs(
+            "env", "docker", "compose", "up") else "")
+
+
+CONTAINERS = """\
+=== vm connection information ===
+cluster: web (docker-compose)
+container: app  [{state}]
+  published ports: 8080->80
+  connect: boxman exec web.app
+
+"""
+
+
+@pytest.mark.parametrize("verb,line", [
+    ("provision", "provision complete"), ("up", "infrastructure is up")],
+    ids=["provision", "up"])
+@LEVELS
+def test_a_first_run_of_containers_alone_shows_them(
+        tmp_path, printed, fake_shell, level, verb, line):
+    """Under the header, which had nothing under it; as they are once they
+    are up, not before."""
+    _app_once_up(fake_shell, "running")
+
+    assert _run_cli([*_compose_conf(tmp_path), verb, *level]) == 0
+
+    out = printed.readouterr().out
+    shown = CONTAINERS.format(state="running")
+    if level == []:
+        assert out == f"{shown}{line}\n"
+    elif level == ["-q"]:
+        assert out == ""
+    else:
+        for row in shown.splitlines()[:-1]:
+            assert out.splitlines().count(row) == 1, out
+
+
+def test_a_cluster_that_did_not_come_up_is_shown_before_the_error(
+        tmp_path, printed, fake_shell):
+    """And so is what else the project has, a VM's address say."""
+    _app_once_up(fake_shell, "exited", stderr="unhealthy", code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), "provision"]) == 2
+
+    shown, _, error = printed.readouterr().out.rpartition("\n\n")
+    assert CONTAINERS.format(state="exited") in f"{shown}\n\n"
+    assert error.startswith("ERROR: ") and "web" in error, error
+
+
 @LEVELS
 def test_provision_ends_by_saying_it_is_complete(
         tmp_path, printed, fake_shell, level):

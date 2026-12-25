@@ -286,8 +286,9 @@ Every boxman verb treats a mixed (libvirt + docker-compose) project uniformly;
 containers appear alongside VMs, and no verb tracebacks on an unsupported op.
 
 - **`boxman ps`** lists VMs and containers with a `Provider` column and each
-  container's `State` (+ health). `boxman connect_info` adds a per-container
-  section with published ports and the `boxman exec` entry point.
+  container's `State` (+ health). The connection information `provision`
+  and a first `up` give at the end has a section per container, with its
+  published ports and the `boxman exec` entry point.
 - **`boxman exec <cluster>.<box>`** runs `docker compose exec` on a container —
   an interactive shell (default `sh`; `--shell bash`), or a one-shot command
   after `--` (`boxman exec services.cache -- redis-cli ping`). A bare

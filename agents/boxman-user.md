@@ -113,7 +113,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   ends with `infrastructure is up` whatever it had to do, and `down` with
   `infrastructure is down`; `provision` ends with `provision complete` and
   `deprovision` with `deprovision complete`, which `--force` prints too once
-  the old project is down;
+  the old project is down; the connection information `provision`, a first
+  `up`, and an `up` or `update` of VMs give before the end has each VM's
+  addresses and ssh command, and each container's state, published ports and
+  `boxman exec` command;
   `destroy` ends with `destroy complete`, or with
   `nothing to do — …` when nothing of the project is left, and
   `destroy-runtime` with `destroy-runtime complete`; each VM
