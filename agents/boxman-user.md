@@ -115,6 +115,8 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   `nothing to do — …` when nothing of the project is left, and
   `destroy-runtime` with `destroy-runtime complete`; each VM
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`),
+  or `control start` started, found running or brought back
+  (`vm <name> is already running`),
   and each docker-compose cluster `control suspend` / `resume` paused or
   unpaused as a whole (`cluster <name> suspended`);
   the snapshot `snapshot take` took of each VM (`snapshot ok: <vm> / 's1'`),

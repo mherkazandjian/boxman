@@ -617,6 +617,42 @@ def test_control_says_what_it_did_to_each_vm(
     _outcome(printed.readouterr().out, level, line)
 
 
+@LEVELS
+def test_control_start_says_a_vm_is_already_running(
+        tmp_path, printed, fake_shell, level):
+    fake_shell.on("virsh", "domstate", stdout="running\n")
+
+    assert _run_cli([*_conf(tmp_path), "control", "start", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"vm {VM} is already running")
+
+
+@pytest.mark.parametrize("verb", [["control", "start", "--restore"], ["up"]],
+                         ids=" ".join)
+@LEVELS
+def test_a_vm_brought_back_from_its_saved_state_is_said_to_be(
+        tmp_path, printed, fake_shell, monkeypatch, level, verb):
+    """Its session starts it, and ``virsh domstate`` says it runs. What
+    ``up`` prints after it is not this test's."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    states = iter(["managedsave"])
+    monkeypatch.setattr(BoxmanManager, "_get_vm_states",
+                        lambda self: {VM: next(states, "running")})
+    fake_shell.on(when=lambda call: True)
+    fake_shell.on("virsh", "list", "--with-managed-save", stdout=f"{VM}\n")
+    fake_shell.on("virsh", "domstate", stdout="running\n")
+    # its clock already reads the host's
+    fake_shell.on("virsh", "dumpxml", stdout=AGENT_CONNECTED)
+    fake_shell.on("virsh", "domtime", does=lambda call: f"Time: {int(time.time())}\n")
+
+    assert _run_cli([*_conf(tmp_path), *verb, *level]) == 0
+
+    printed_lines = printed.readouterr().out.splitlines()
+    assert printed_lines.count(f"vm {VM} is running") == (level != ["-q"])
+    assert fake_shell.ran("virsh", "start")
+
+
 COMPOSE = """\
 version: '2.0'
 project: demo
