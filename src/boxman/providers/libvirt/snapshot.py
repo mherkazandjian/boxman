@@ -435,18 +435,6 @@ class SnapshotManager:
                 pass
         return bool(result.ok), (result.stderr or "").strip()
 
-    @classmethod
-    def _names_a_cdrom_overlay(cls, xml_text: str) -> bool:
-        """
-        Whether a snapshot's XML records an external overlay of a CDROM of
-        its saved definitions — what libvirt's own delete of it commits
-        into the ISO. One that does not parse is taken to.
-        """
-        try:
-            return cls._retarget_snapshot_xml(xml_text, {}) is not None
-        except ValueError:
-            return True
-
     def _unrecord_cdrom_overlays(self, vm_name: str, snapshots: dict[str, str],
                                  retired: dict[str, str]) -> set[str]:
         """
@@ -2401,34 +2389,6 @@ class SnapshotManager:
             self.logger.error(f"error listing snapshots for vm {vm_name}: {exc}")
             return None if strict else []
 
-    def _get_snapshot_overlay_files(self, vm_name: str) -> dict[str, str]:
-        """
-        Return a mapping of snapshot_name -> set of overlay file paths
-        for every external snapshot on *vm_name*.
-
-        Raises:
-            SnapshotError: the snapshot list could not be read
-                (:meth:`_snapshot_graph`).
-        """
-        overlays: dict[str, list[str]] = {}
-        for snap, info in self._snapshot_graph(vm_name).items():
-            if info['xml'] is None:
-                continue
-            try:
-                root = ET.fromstring(info['xml'])
-                files = []
-                for disk in root.findall(".//disks/disk"):
-                    if disk.get("snapshot") != "external":
-                        continue
-                    source = disk.find("source")
-                    if source is not None and source.get("file"):
-                        files.append(source.get("file"))
-                if files:
-                    overlays[snap] = files
-            except ET.ParseError:
-                continue
-        return overlays
-
     @staticmethod
     def _listed_snapshot_names(stdout: str) -> list[str]:
         """
@@ -2455,15 +2415,13 @@ class SnapshotManager:
         Enumerate every snapshot of *vm_name*, its external overlays and the
         chain order — refusing on any gap rather than skipping it.
 
-        The permissive helpers behind the display verbs skip whatever they
-        cannot read: :meth:`_snapshot_graph` records ``xml=None`` for a
-        dumpxml that failed, and :meth:`_get_snapshot_overlay_files` then
-        ``continue``s past those entries and past XML that will not parse
-        (a list that cannot be read raises). That is the right
-        shape for drawing a table and the wrong one for deciding what a
-        revert is about to delete: a snapshot missing from the inventory
-        is a snapshot whose overlay nothing backs up, and
-        ``snapshot-revert`` deletes it all the same.
+        :meth:`_snapshot_graph`, behind the display verbs, goes on past
+        what it cannot read: ``xml=None`` for a dumpxml that failed, no
+        fields for XML that will not parse (a list that cannot be read
+        raises). That is the right shape for drawing a table and the wrong
+        one for deciding what a revert is about to delete: a snapshot
+        missing from the inventory is a snapshot whose overlay nothing
+        backs up, and ``snapshot-revert`` deletes it all the same.
 
         Args:
             vm_name: the domain to enumerate.
