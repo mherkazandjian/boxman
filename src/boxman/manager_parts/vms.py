@@ -2131,6 +2131,8 @@ class VMsMixin:
                 set(self._get_project_vm_names())
                 - set(self._find_all_existing_project_vms()))
         dry_run = getattr(cli_args, 'dry_run', False)
+        # a dry run's plan is what it was asked to show: printed by default
+        plan = self.logger.status if dry_run else self.logger.info
         auto_accept = getattr(cli_args, 'yes', False)
         # Deliberately not `auto_accept or ...`: --yes answers the VM-removal
         # prompt, and someone passing it to avoid an interactive update has
@@ -2177,19 +2179,19 @@ class VMsMixin:
         removed_vm_names = all_existing_vms - expected_vms
 
         if not new_vm_names and not update_vm_names and not removed_vm_names:
-            self.logger.info("no VMs to add, update, or remove")
+            plan("no VMs to add, update, or remove")
             return
 
         # --- summary ---
         if new_vm_names:
             short = [n.split('_')[-1] for n in sorted(new_vm_names)]
-            self.logger.info(f"VM(s) to add: {', '.join(short)}")
+            plan(f"VM(s) to add: {', '.join(short)}")
         if update_vm_names:
             short = [n.split('_')[-1] for n in sorted(update_vm_names)]
-            self.logger.info(f"VM(s) to update: {', '.join(short)}")
+            plan(f"VM(s) to update: {', '.join(short)}")
         if removed_vm_names:
             short = [n.split('_')[-1] for n in sorted(removed_vm_names)]
-            self.logger.info(f"VM(s) to remove: {', '.join(short)}")
+            plan(f"VM(s) to remove: {', '.join(short)}")
 
         # --- confirmation for destructive removal ---
         if removed_vm_names and not dry_run and not auto_accept:
@@ -2215,7 +2217,7 @@ class VMsMixin:
         # --- handle new VMs ---
         if new_vm_names:
             if dry_run:
-                self.logger.info("[dry-run] would clone and configure new VMs")
+                self.logger.status("[dry-run] would clone and configure new VMs")
             else:
                 # expand any `base_image: oci://…` into implicit templates
                 # before resolving/cloning (the clone path needs a VM name).
@@ -2323,12 +2325,12 @@ class VMsMixin:
             dry_run_items = [n for n, r in results.items() if r['status'] == 'dry_run']
 
             if dry_run_items:
-                self.logger.info("--- dry-run summary ---")
+                self.logger.status("--- dry-run summary ---")
                 for vm_name in dry_run_items:
-                    self.logger.info(f"  {vm_name}: {results[vm_name]['details']}")
+                    self.logger.status(f"  {vm_name}: {results[vm_name]['details']}")
 
             if no_change:
-                self.logger.info(f"no changes: {', '.join(no_change)}")
+                plan(f"no changes: {', '.join(no_change)}")
             if updated:
                 self.logger.info(f"updated: {', '.join(updated)}")
                 for vm_name in updated:
@@ -2350,9 +2352,9 @@ class VMsMixin:
         # --- handle removed VMs ---
         if removed_vm_names:
             if dry_run:
-                self.logger.info("[dry-run] would destroy the following VMs:")
+                self.logger.status("[dry-run] would destroy the following VMs:")
                 for vm_name in sorted(removed_vm_names):
-                    self.logger.info(f"  {vm_name}")
+                    self.logger.status(f"  {vm_name}")
             else:
                 processes = [
                     (vm_name, self._destroy_removed_vm, (vm_name,))

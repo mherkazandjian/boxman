@@ -134,6 +134,8 @@ class NetworksMixin:
 
         results: dict[str, str] = self._prune_orphaned_networks(
             dry_run=dry_run, prune=prune)
+        # a dry run's plan is what it was asked to show: printed by default
+        say = self.logger.status if dry_run else self.logger.info
 
         for cluster_name, cluster in self.config['clusters'].items():
             if not self._has_networks(cluster_name):
@@ -171,10 +173,10 @@ class NetworksMixin:
                     continue
 
                 for line in net_reconcile.describe_plan(label, plan):
-                    self.logger.info(line)
+                    say(line)
 
                 if plan['action'] == 'create':
-                    self.logger.info(f"network {label}: not defined yet")
+                    say(f"network {label}: not defined yet")
                     if dry_run:
                         results[full_name] = 'skipped'
                         continue
@@ -185,7 +187,7 @@ class NetworksMixin:
                 elif plan['action'] == 'live':
                     if dry_run:
                         if plan.get('inactive'):
-                            self.logger.info(
+                            self.logger.status(
                                 f"[dry-run] network {label}: is defined but "
                                 f"not running, would start it")
                         results[full_name] = 'skipped'
@@ -990,7 +992,7 @@ class NetworksMixin:
             return 'skipped'
 
         if dry_run:
-            self.logger.info(
+            self.logger.status(
                 f"[dry-run] would recreate network {network_name} and "
                 f"reconnect: {attached_text}")
             return 'skipped'

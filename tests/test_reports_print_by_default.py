@@ -14,13 +14,18 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from boxman import config_cache, log
+from boxman.manager import BoxmanManager
+from boxman.manager_parts import vms as vms_module
+from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
 
 LEVELS = pytest.mark.parametrize(
@@ -186,3 +191,148 @@ def test_list_pretty_table_heads_its_columns(tmp_path, printed):
 
     assert _run_cli(["list", "--pretty", "table"]) == 0
     assert printed.readouterr().out.splitlines()[1] == f"\033[1m{header}\033[0m"
+
+
+
+def _lines(out: str, level: list[str], *lines: str) -> None:
+    """Each of *lines* is a line of its own, once, at the default level, at
+    ``-v`` and at ``-vv``; ``-q`` prints nothing."""
+    if level == ["-q"]:
+        assert out == ""
+        return
+    printed = out.splitlines()
+    for line in lines:
+        assert printed.count(line) == 1, (line, out)
+
+
+# ---------------------------------------------------------------------------
+# boxman update --dry-run
+# ---------------------------------------------------------------------------
+
+VM = "bprj__demo__bprj_c1_node01"
+VM2 = "bprj__demo__bprj_c1_node02"
+
+PROJECT = """\
+project: demo
+provider:
+  libvirt:
+    use_sudo: false
+clusters:
+  c1:
+    workdir: {wd}
+    base_image: tmpl
+{networks}    vms: {vms}
+"""
+NET1 = """\
+    networks:
+      net1:
+        mode: nat
+        bridge:
+          name: virbr50
+        ip:
+          address: 192.168.50.1
+          netmask: 255.255.255.0
+"""
+
+
+def _plan(action: str, **kw) -> dict:
+    """A network's plan, as ``plan_network()`` returns it."""
+    return {"action": action, "structural": [], "host_ops": [],
+            "range_ops": [], "attached_vms": [], "actual": {},
+            "inactive": False, **kw}
+
+
+@pytest.fixture
+def updating(tmp_path, monkeypatch, fake_shell):
+    """``update --dry-run`` of a project whose cluster c1 holds node01;
+    *existing* are the domains libvirt lists, and *diff* what the update of
+    an existing VM finds, by VM name."""
+    fake_shell.on(when=lambda call: True)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    # the results of the inline workers, read back at once
+    monkeypatch.setattr(vms_module, "Queue", queue.Queue)
+
+    def run(*args, existing=(), diff=None, networks="", vms="{node01: {}}"):
+        fake_shell.on("virsh", "list", stdout="".join(f"{d}\n" for d in existing))
+
+        def update_vm(self, vm_name, full_vm_name, vm_info, workdir, finish,
+                      result_queue, **kwargs):
+            details = (diff or {}).get(vm_name)
+            result_queue.put((vm_name, {
+                "status": "dry_run" if details else "no_change",
+                "details": details or ""}))
+
+        monkeypatch.setattr(LibVirtSession, "update_vm", update_vm)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(PROJECT.format(wd=tmp_path / "c1", networks=networks, vms=vms))
+        app_conf = tmp_path / "boxman.yml"
+        app_conf.write_text("runtime: local\n")
+        return _run_cli(["--conf", str(conf), "--boxman-conf", str(app_conf),
+                         "update", "-y", "--dry-run", *args])
+
+    return run
+
+
+def _inline(self, tasks, **kwargs):
+    return {name: target(*args) for name, target, args in tasks}, {}
+
+
+@LEVELS
+def test_update_dry_run_says_which_vms_it_would_add(printed, updating, level):
+    assert updating(*level) == 0
+
+    _lines(printed.readouterr().out, level,
+           "VM(s) to add: node01",
+           "[dry-run] would clone and configure new VMs")
+
+
+@LEVELS
+def test_update_dry_run_prints_what_it_would_change(printed, updating, level):
+    assert updating(*level, existing=[VM], diff={"node01": "cpus: 1 -> 2"}) == 0
+
+    _lines(printed.readouterr().out, level,
+           "VM(s) to update: node01",
+           "--- dry-run summary ---",
+           "  node01: cpus: 1 -> 2")
+
+
+@LEVELS
+def test_update_dry_run_says_what_stays_and_what_goes(printed, updating, level):
+    assert updating(*level, existing=[VM, VM2]) == 0
+
+    _lines(printed.readouterr().out, level,
+           "VM(s) to update: node01",
+           "VM(s) to remove: node02",
+           "no changes: node01",
+           "[dry-run] would destroy the following VMs:",
+           f"  {VM2}")
+
+
+@LEVELS
+def test_update_dry_run_of_a_project_with_no_vm_says_so(printed, updating, level):
+    assert updating(*level, vms="{}") == 0
+
+    _lines(printed.readouterr().out, level, "no VMs to add, update, or remove")
+
+
+@pytest.mark.parametrize("plan,args,lines", [
+    (_plan("create"), [], ["network c1/net1: not defined yet"]),
+    (_plan("live", inactive=True, host_ops=[
+        ("add-last", {"mac": "52:54:00:aa:bb:01", "ip": "192.168.50.10",
+                      "name": "node01"})]), [],
+     ["network c1/net1: add reservation 52:54:00:aa:bb:01 -> 192.168.50.10 (node01)",
+      "[dry-run] network c1/net1: is defined but not running, would start it"]),
+    (_plan("recreate", structural=["forward mode: nat -> route"],
+           attached_vms=[VM]), ["--recreate-networks"],
+     ["network c1/net1: forward mode: nat -> route (needs recreate)",
+      f"[dry-run] would recreate network c1/net1 and reconnect: {VM}"]),
+], ids=["create", "start-and-reserve", "recreate"])
+@LEVELS
+def test_update_dry_run_prints_its_network_plan(
+        printed, updating, monkeypatch, level, plan, args, lines):
+    monkeypatch.setattr(LibVirtSession, "plan_network", lambda *a, **k: plan)
+
+    assert updating(*args, *level, networks=NET1) == 0
+
+    _lines(printed.readouterr().out, level, *lines)

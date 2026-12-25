@@ -105,10 +105,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   explicit flag overrides. `exec` takes neither after it: write
   `boxman -v exec …`.
 - ⚠ **Some reports need `-v`.** `snapshot list`, `storage df`, and the
-  `--dry-run` of `update`, of `snapshot collapse` and of `storage trim` /
-  `compact` / `optimize` log what they have to say at info level: without
-  `-v` they exit 0 having printed no plan. Run `boxman update --dry-run -v`,
-  and do not read the silence as "nothing to do".
+  `--dry-run` of `snapshot collapse` and of `storage trim` / `compact` /
+  `optimize` log what they have to say at info level: without `-v` they exit
+  0 having printed no plan. Add `-v`, and do not read the silence as "nothing
+  to do". `update --dry-run` prints its plan without it, and `-q` hides it.
 - `--version` — print version and exit.
 
 > **Runtime is not provider.** *Runtime* = where commands run (host vs.
@@ -848,7 +848,8 @@ bridge and leaves attached guests with a dead NIC. libvirt does not reconnect
 them. Without the flag, boxman reports the drift and applies nothing. With it,
 you get a prompt naming the affected VMs (skip with `-y`), and each one is
 reconnected afterwards: a hot detach/attach where the machine type supports PCI
-hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines.
+hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines;
+`update --dry-run` prints them without it.
 
 - **Removing a network from `conf.yml` does not delete it.** The network
   reconcile (`up` on an existing cluster, and `update`) reports every network
@@ -1474,8 +1475,9 @@ first `up` the project is not registered, so the corrected `up` needs no
   creating. CD-ROM media, `attach_only` disks, anything outside the cluster
   workdirs and anything another domain uses (directly or as a backing file)
   are kept, each named in a warning.
-- **`--dry-run`** shows the diff without applying. Add `-v`: the diff is
-  logged at info level.
+- **`--dry-run`** prints the plan without applying it: the VMs it would
+  add, update and remove, what would change on each, and each network's
+  plan. `-q` hides it.
 
 ---
 
@@ -1864,8 +1866,10 @@ one, so do one or the other before then.
 
 ### `snapshot list`, `storage df` or a `--dry-run` prints nothing, and exits 0
 
-Their output is at info level, below the default. Add `-v`. For snapshots,
-`boxman snapshot log` prints without it.
+The output of `snapshot list`, `storage df` and the `--dry-run` of
+`snapshot collapse` and `storage trim` / `compact` / `optimize` is at info
+level, below the default. Add `-v`. For snapshots, `boxman snapshot log`
+prints without it. `update --dry-run` prints its plan by default.
 
 ### `refusing to take snapshot '<name>': a VM that holds managed saved state …`
 
