@@ -60,8 +60,11 @@ class ControlMixin:
                 failed.append(vm_name)
                 self.logger.error(f"vm {vm_name} could not be suspended")
         for cluster_name, cluster in self._select_dc_clusters(cli_args):
-            if not self._dc_session(cluster_name).pause_cluster(
+            # one `docker compose pause` for the whole cluster: one line
+            if self._dc_session(cluster_name).pause_cluster(
                     cluster_name, cluster):
+                self.logger.status(f"cluster {cluster_name} suspended")
+            else:
                 failed.append(cluster_name)
                 self.logger.error(f"[{cluster_name}] pause failed")
         self._raise_for_control_failures(failed, 'suspend')
@@ -82,8 +85,10 @@ class ControlMixin:
                 failed.append(vm_name)
                 self.logger.error(f"vm {vm_name} could not be resumed")
         for cluster_name, cluster in self._select_dc_clusters(cli_args):
-            if not self._dc_session(cluster_name).unpause_cluster(
+            if self._dc_session(cluster_name).unpause_cluster(
                     cluster_name, cluster):
+                self.logger.status(f"cluster {cluster_name} resumed")
+            else:
                 failed.append(cluster_name)
                 self.logger.error(f"[{cluster_name}] unpause failed")
         self._raise_for_control_failures(failed, 'resume')

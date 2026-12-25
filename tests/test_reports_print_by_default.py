@@ -489,6 +489,60 @@ def test_control_says_what_it_did_to_each_vm(
     _outcome(printed.readouterr().out, level, line)
 
 
+COMPOSE = """\
+version: '2.0'
+project: demo
+clusters:
+  web:
+    provider: docker-compose
+    workdir: {wd}
+    boxes:
+      app:
+        image: debian:12
+"""
+
+
+def _compose_conf(tmp_path: Path) -> list[str]:
+    """A project of one docker-compose cluster, web, and an app conf with
+    the local runtime: the arguments that load them."""
+    conf = tmp_path / "conf.yml"
+    conf.write_text(COMPOSE.format(wd=tmp_path / "web"))
+    app_conf = tmp_path / "boxman.yml"
+    app_conf.write_text("runtime: local\n")
+    return ["--conf", str(conf), "--boxman-conf", str(app_conf)]
+
+
+@pytest.mark.parametrize("verb,compose,line", [
+    ("suspend", "pause", "cluster web suspended"),
+    ("resume", "unpause", "cluster web resumed"),
+], ids=["suspend", "resume"])
+@LEVELS
+def test_control_says_what_it_did_to_each_compose_cluster(
+        tmp_path, printed, fake_shell, level, verb, compose, line):
+    """One ``docker compose pause`` for the whole cluster, so one line, as
+    for a VM. The compose command is a step, printed from ``-v``."""
+    fake_shell.on("env", "docker", "compose", compose)
+
+    assert _run_cli([*_compose_conf(tmp_path), "control", verb, *level]) == 0
+
+    _outcome(printed.readouterr().out, level, line)
+    assert fake_shell.ran("env", "docker", "compose", compose).argv[-1] == compose
+
+
+@pytest.mark.parametrize("verb,compose", [
+    ("suspend", "pause"), ("resume", "unpause")], ids=["suspend", "resume"])
+def test_a_compose_cluster_not_paused_is_not_said_to_be(
+        tmp_path, printed, fake_shell, verb, compose):
+    fake_shell.on("env", "docker", "compose", compose, stderr="no such project",
+                  code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), "control", verb]) == 2
+
+    out = printed.readouterr().out
+    assert f"[web] {compose} failed" in out, out
+    assert "cluster web" not in out, out
+
+
 def _drives(iso: str) -> str:
     """What ``virsh domblklist --details`` prints for node01, its CD-ROM
     drive holding *iso* (``-``: nothing)."""
