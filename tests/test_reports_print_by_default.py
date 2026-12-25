@@ -1049,6 +1049,36 @@ def test_up_of_containers_alone_says_so(tmp_path, printed, fake_shell, level):
 
 
 @LEVELS
+def test_deprovision_says_it_is_complete(tmp_path, printed, fake_shell, level):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    printed.readouterr()
+
+    assert _run_cli([*args, "deprovision", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "deprovision complete")
+    assert fake_shell.ran("env", "docker", "compose", "down")
+
+
+def test_a_deprovision_that_failed_does_not_say_so(tmp_path, printed, fake_shell):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    fake_shell.on("env", "docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*args, "deprovision", "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "deprovision did not complete" in out, out
+    assert "deprovision complete" not in out, out
+
+
+@LEVELS
 def test_destroy_ends_by_saying_it_is_complete(
         tmp_path, printed, fake_shell, level):
     """After the plan, which is printed at every level; a second one has
@@ -1061,7 +1091,10 @@ def test_destroy_ends_by_saying_it_is_complete(
     printed.readouterr()
 
     assert _run_cli([*args, "destroy", "-y", *level]) == 0
-    _ends(printed.readouterr().out, level, "destroy complete")
+    out = printed.readouterr().out
+    _ends(out, level, "destroy complete")
+    # one of its steps, which the line above covers
+    assert "deprovision complete" not in out, out
 
     assert _run_cli([*args, "destroy", "-y", *level]) == 0
     _outcome(printed.readouterr().out, level,

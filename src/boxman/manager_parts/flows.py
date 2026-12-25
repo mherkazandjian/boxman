@@ -902,6 +902,9 @@ class FlowsMixin:
 
         self.unregister_from_cache()
 
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("deprovision complete")
+
     def destroy_runtime(self, cli_args):
         """
         Destroy the Docker Compose runtime environment and remove
