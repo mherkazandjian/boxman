@@ -92,13 +92,17 @@ class ImagesMixin:
 
         Designed to be used with a Cobbler PXE provisioning server.
 
-        A VM that is already running is not restarted: the order is set
-        for its next start from shut off (libvirt keeps a running domain's
-        boot order until then; a reboot inside it does not count), and the
-        closing line says so, with the command that boots it from the
-        network now. With ``--expected-ip`` such a VM is refused before
-        anything is changed: nothing would boot from the network, and the
-        ssh that answered would be the system already on it.
+        A VM that is already running is restarted only with ``--restart``:
+        its order is set, then it is shut down as ``update --restart``
+        shuts one down (cleanly, forced off after the session's timeout)
+        and started, so it boots from the network now. Without the flag,
+        the order is set for its next start from shut off (libvirt keeps a
+        running domain's boot order until then; a reboot inside it does
+        not count), and the closing line says so, with the command that
+        boots it from the network now. With ``--expected-ip`` and no
+        ``--restart`` such a VM is refused before anything is changed:
+        nothing would boot from the network, and the ssh that answered
+        would be the system already on it.
 
         Every failure here used to ``return False``, but ``app.py``'s
         dispatch discards the handler's return value, so ``boxman
@@ -106,8 +110,9 @@ class ImagesMixin:
         would not start, and an SSH timeout alike (#164 X3).
 
         Raises:
-            ProvisionError: on any of those, and for a running VM given
-                ``--expected-ip``.
+            ProvisionError: on any of those, for a running VM that could
+                not be shut down or did not start again, and for a running
+                VM given ``--expected-ip`` without ``--restart``.
         """
         vm_name = cli_args.vm
         # the session of the VM's cluster; a domain the config does not have
@@ -124,41 +129,59 @@ class ImagesMixin:
                    and all(self.cluster_can(name, 'units') for name in clusters)
                    and session.unit_states([vm_name]).get(
                        vm_name, ('', ''))[1] == 'running')
+        restart = running and cli_args.restart
         again = ["boxman", "pxe-boot", "--vm", vm_name]
         if cli_args.expected_ip:
             again += ["--expected-ip", cli_args.expected_ip,
                       "--wait-timeout", str(cli_args.wait_timeout)]
             if cli_args.restore_after:
                 again.append("--restore-after")
-        boot_now = (f"to boot it from the network now, shut it down (from "
-                    f"inside it, or 'virsh -c {session.uri} shutdown "
-                    f"{vm_name}'), then run '{shlex.join(again)}' again")
-        if running and cli_args.expected_ip:
+        boot_now = (f"to boot it from the network now, run "
+                    f"'{shlex.join([*again, '--restart'])}'")
+        if running and not restart and cli_args.expected_ip:
             raise ProvisionError(
-                f"pxe-boot: vm '{vm_name}' is running, and pxe-boot does not "
-                f"restart it, so it would not boot from the network and "
-                f"--expected-ip would reach the system already on it; nothing "
-                f"was changed: {boot_now}")
+                f"pxe-boot: vm '{vm_name}' is running, and pxe-boot restarts "
+                f"it only with --restart, so it would not boot from the "
+                f"network and --expected-ip would reach the system already on "
+                f"it; nothing was changed: {boot_now}")
 
         self.logger.info(f"setting boot order to [network, hd] for '{vm_name}'")
         if not session.set_boot_order(vm_name, ['network', 'hd']):
             raise ProvisionError(
                 f"pxe-boot: failed to set the boot order for '{vm_name}'")
 
-        if running:
+        if running and not restart:
             self.logger.status(
                 f"pxe-boot: vm '{vm_name}' is running and was not restarted: "
                 f"its boot order is set to [network, hd], which takes effect "
                 f"at its next start from shut off, not at a reboot; {boot_now}")
             return
 
+        if restart:
+            # as update --restart shuts one down: cleanly, forced off once
+            # the session's timeout runs out. Checked before the start, as
+            # start_vm() on a VM still running returns True
+            self.logger.info(
+                f"restarting VM '{vm_name}' to boot it from the network")
+            if not session.shutdown_and_wait(vm_name):
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' is running and could not be "
+                    f"shut down, so it was not restarted: its boot order is "
+                    f"set to [network, hd], which takes effect at its next "
+                    f"start from shut off")
+
         self.logger.info(f"starting VM '{vm_name}'")
         if not session.start_vm(vm_name):
+            if restart:
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' was shut down to restart it and "
+                    f"did not start again: it is shut off, its boot order set "
+                    f"to [network, hd]")
             raise ProvisionError(
                 f"pxe-boot: failed to start VM '{vm_name}'")
         # what it did, said once at the end: printed by default
         done = (f"pxe-boot: vm '{vm_name}' set to boot from the network "
-                f"([network, hd]) and running")
+                f"([network, hd]) and {'restarted' if restart else 'running'}")
 
         if cli_args.expected_ip:
             ok = session.wait_for_ssh(

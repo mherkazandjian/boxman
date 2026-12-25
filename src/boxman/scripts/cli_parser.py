@@ -1093,8 +1093,12 @@ def parse_args():
         'pxe-boot', parents=[common],
         help='set a VM to network-boot and optionally wait for SSH',
         description=(
-            "Set a VM's boot order to [network, hd], start it, and\n"
-            "optionally poll for SSH availability after PXE provisioning.\n"
+            "Set a VM's boot order to [network, hd], start it if it is shut\n"
+            "off, and optionally poll for SSH availability after PXE\n"
+            "provisioning. A running VM is restarted only with --restart;\n"
+            "without it, its new boot order takes effect at its next start\n"
+            "from shut off (not at a reboot), and with --expected-ip it is\n"
+            "refused.\n"
             "\n"
             "Requires a Cobbler (or compatible) PXE provisioning server on\n"
             "the same libvirt network as the VM.\n"
@@ -1106,6 +1110,9 @@ def parse_args():
             "    # Boot from network and wait for SSH, then restore boot order\n"
             "    $ boxman pxe-boot --vm pxe-test01 --expected-ip 192.168.123.50 "
             "--restore-after\n"
+            "\n"
+            "    # Re-install a running VM: shut it down, boot it from network\n"
+            "    $ boxman pxe-boot --vm pxe-test01 --restart\n"
         ),
         formatter_class=RawTextHelpFormatter
     )
@@ -1129,6 +1136,18 @@ def parse_args():
         '--restore-after',
         action='store_true',
         help='restore boot order to [hd] after SSH becomes available'
+    )
+    parser_pxe.add_argument(
+        '--restart',
+        action='store_true',
+        # RawTextHelpFormatter: the lines are wrapped here
+        help=(
+            'shut a running VM down and start it, so it boots from\n'
+            'the network now: a clean shutdown, forced off if it has\n'
+            'not shut off in time, as update --restart does. Without\n'
+            'it, a running VM keeps running and its boot order takes\n'
+            'effect at its next start from shut off'
+        )
     )
 
     # ── netlab (containerlab) ────────────────────────────────────────

@@ -154,7 +154,7 @@ class Libvirt:
                     f" {i}    {n}   {self.domains[n]}"
                     for i, n in enumerate(names, 1)])
         if sub in ("domstate", "domifaddr", "domiflist", "dumpxml", "dominfo", "domblklist", "domfstrim",
-                   "start", "destroy", "undefine") and name not in self.domains:
+                   "start", "shutdown", "destroy", "undefine") and name not in self.domains:
             return missing
         if sub == "domstate":
             return self.domains[name] + "\n"
@@ -197,6 +197,10 @@ class Libvirt:
         if sub == "start":
             self.domains[name] = "running"
             return f"Domain '{name}' started\n"
+        if sub == "shutdown":
+            # a guest that heeds it, at once
+            self.domains[name] = "shut off"
+            return f"Domain '{name}' is being shutdown\n"
         if sub == "destroy":
             self.domains[name] = "shut off"
             return ""
@@ -324,7 +328,36 @@ class TestPxeBoot:
                 if record.levelno == 25]
         assert said[-1].startswith(
             f"pxe-boot: vm '{domain}' is running and was not restarted: ")
-        assert f"'virsh -c {URI} shutdown {domain}'" in said[-1]
+        assert said[-1].endswith(
+            f"run 'boxman pxe-boot --vm {domain} --restart'")
+        assert fake_shell.runs("virsh", "shutdown") == []
+
+    @pytest.mark.parametrize("domain", [VM, "pxe-test01"],
+                             ids=["its-vm", "a-domain-it-does-not-name"])
+    def test_restarts_a_running_one_with_restart(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project,
+            domain):
+        """With --restart, its cluster's session shuts it down and starts
+        it, whichever provider ``provider:`` names first: each virsh it
+        runs connects to libvirt's URI."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {domain: "running"})
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project,
+                    "pxe-boot", "--vm", domain, "--restart") == 0
+
+        assert len(host.defined) == 1
+        assert re.findall(r"<boot dev=.(\w+).", host.defined[0]) == [
+            "network", "hd"]
+        assert len(fake_shell.runs("virsh", "shutdown", domain)) == 1
+        assert len(fake_shell.runs("virsh", "start", domain)) == 1
+        assert host.domains[domain] == "running"
+        assert _virsh_uris(fake_shell) == {URI}
+        said = [record.getMessage() for record in captured_logs.records
+                if record.levelno == 25]
+        assert said[-1] == (
+            f"pxe-boot: vm '{domain}' set to boot from the network "
+            f"([network, hd]) and restarted")
 
 
 class TestStorage:

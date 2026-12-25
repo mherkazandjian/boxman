@@ -853,7 +853,12 @@ def test_import_image_says_which_vm_it_imported(tmp_path, printed, fake_shell, l
     (["--expected-ip", "192.168.50.10", "--restore-after"],
      f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) and "
      f"running; ssh answers at 192.168.50.10; boot order back to [hd]"),
-], ids=["start", "wait-and-restore"])
+    # nothing to restart: it is started as without the flag, and never shut
+    # down (a ``virsh shutdown`` is given no answer)
+    (["--restart"],
+     f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) "
+     f"and running"),
+], ids=["start", "wait-and-restore", "restart-a-shut-off-one"])
 @LEVELS
 def test_pxe_boot_says_what_it_did(
         tmp_path, printed, fake_shell, monkeypatch, level, args, line):
@@ -874,7 +879,8 @@ def test_pxe_boot_says_what_it_did(
 
     _outcome(printed.readouterr().out, level, f"vm {VM} started successfully", line)
     assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == (
-        [["network", "hd"], ["hd"]] if args else [["network", "hd"]])
+        [["network", "hd"], ["hd"]] if "--restore-after" in args
+        else [["network", "hd"]])
 
 
 #: what ``virsh list --all`` prints with node01 running
@@ -886,10 +892,11 @@ RUNNING = (" Id   Name                         State\n"
 @LEVELS
 def test_pxe_boot_sets_a_running_vm_for_its_next_start(
         tmp_path, printed, fake_shell, level):
-    """node01 is running: it is not restarted, so nothing boots from the
-    network now. The line says the order waits for its next start, and how
-    to boot it now. Nothing starts it: a ``virsh start`` or ``domstate``
-    would fail the test, as they are given no answer."""
+    """node01 is running, and no --restart: it is not restarted, so nothing
+    boots from the network now. The line says the order waits for its next
+    start, and how to boot it now. Nothing stops or starts it: a ``virsh
+    shutdown``, ``start`` or ``domstate`` would fail the test, as they are
+    given no answer."""
     defined = []
     fake_shell.on("virsh", "list", "--all", stdout=RUNNING)
     fake_shell.on("virsh", "dumpxml", stdout=(
@@ -904,9 +911,7 @@ def test_pxe_boot_sets_a_running_vm_for_its_next_start(
              f"pxe-boot: vm '{VM}' is running and was not restarted: its boot "
              f"order is set to [network, hd], which takes effect at its next "
              f"start from shut off, not at a reboot; to boot it from the "
-             f"network now, shut it down (from inside it, or 'virsh -c "
-             f"qemu:///system shutdown {VM}'), then run 'boxman pxe-boot --vm "
-             f"{VM}' again")
+             f"network now, run 'boxman pxe-boot --vm {VM} --restart'")
     assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == [
         ["network", "hd"]]
 
@@ -927,12 +932,109 @@ def test_pxe_boot_will_not_wait_on_a_running_vm(
     assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, *args]) == 2
 
     assert printed.readouterr().out == (
-        f"ERROR: pxe-boot: vm '{VM}' is running, and pxe-boot does not "
-        f"restart it, so it would not boot from the network and --expected-ip "
-        f"would reach the system already on it; nothing was changed: to boot "
-        f"it from the network now, shut it down (from inside it, or 'virsh -c "
-        f"qemu:///system shutdown {VM}'), then run 'boxman pxe-boot --vm {VM} "
-        f"{again}' again\n")
+        f"ERROR: pxe-boot: vm '{VM}' is running, and pxe-boot restarts it "
+        f"only with --restart, so it would not boot from the network and "
+        f"--expected-ip would reach the system already on it; nothing was "
+        f"changed: to boot it from the network now, run 'boxman pxe-boot --vm "
+        f"{VM} {again} --restart'\n")
     # its state was asked, and nothing else was run
     assert fake_shell.calls == fake_shell.runs("virsh", "list", "--all")
     assert len(fake_shell.calls) == 1
+
+
+def _running_node01(fake_shell, defined: list[str], *states: str) -> None:
+    """node01 is running; ``domstate`` says *states* in turn. Its order is
+    set, and a ``virsh define`` keeps the XML in *defined*. A ``virsh
+    shutdown``, ``start`` or ``destroy`` is the test's to answer."""
+    fake_shell.on("virsh", "list", "--all", stdout=RUNNING)
+    # start_vm() asks whether it holds a managed save: it does not
+    fake_shell.on("virsh", "list", "--all", "--with-managed-save", "--name")
+    fake_shell.on("virsh", "dumpxml", stdout=(
+        f"<domain><name>{VM}</name><os><type>hvm</type><boot dev='hd'/></os>"
+        f"</domain>"))
+    fake_shell.on("virsh", "define",
+                  does=lambda call: defined.append(Path(call.argv[-1]).read_text()))
+    fake_shell.on("virsh", "domstate", does=_in_turn(*states))
+
+
+@pytest.mark.parametrize("args,line", [
+    ([], f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) "
+         f"and restarted"),
+    (["--expected-ip", "192.168.50.10", "--restore-after"],
+     f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) and "
+     f"restarted; ssh answers at 192.168.50.10; boot order back to [hd]"),
+], ids=["restart", "restart-wait-and-restore"])
+@LEVELS
+def test_pxe_boot_restarts_a_running_vm_with_restart(
+        tmp_path, printed, fake_shell, monkeypatch, level, args, line):
+    """node01 is running, and --restart is given: its order is set, it is
+    shut down, then started, so it boots from the network now; with
+    --expected-ip that is what ssh is waited for. It used to be no option:
+    pxe-boot left a running VM running, and refused it with
+    --expected-ip."""
+    defined = []
+    # shutdown_and_wait: running, then shut off; start_vm: shut off, then
+    # running
+    _running_node01(fake_shell, defined,
+                    "running", "shut off", "shut off", "running")
+    fake_shell.on("virsh", "shutdown")
+    fake_shell.on("virsh", "start")
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda *a, **k: contextlib.nullcontext())
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, "--restart",
+                     *args, *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"vm {VM} started successfully", line)
+    assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == (
+        [["network", "hd"], ["hd"]] if args else [["network", "hd"]])
+    # the order was set before it went down, and it went down before the start
+    order = [word for call in fake_shell.runs("virsh") for word in call.argv
+             if word in ("define", "shutdown", "start")]
+    assert order[:3] == ["define", "shutdown", "start"]
+
+
+def test_pxe_boot_restart_that_cannot_shut_it_down(
+        tmp_path, printed, fake_shell, monkeypatch):
+    """node01 ignores the shutdown, and is not forced off either: it is
+    not started, and the run ends in one line with exit 2 saying its order
+    waits for its next start from shut off."""
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    # nothing is waited for: an ssh poll would be of the system on it
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda *a, **k: pytest.fail("ssh was waited for"))
+    defined = []
+    _running_node01(fake_shell, defined, "running")
+    fake_shell.on("virsh", "shutdown")
+    fake_shell.on("virsh", "destroy", stderr="error: Failed to destroy domain",
+                  code=1)
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, "--restart",
+                     "--expected-ip", "192.168.50.10"]) == 2
+
+    assert printed.readouterr().out.splitlines()[-1] == (
+        f"ERROR: pxe-boot: vm '{VM}' is running and could not be shut down, "
+        f"so it was not restarted: its boot order is set to [network, hd], "
+        f"which takes effect at its next start from shut off")
+    assert fake_shell.runs("virsh", "start") == []
+    assert len(fake_shell.runs("virsh", "destroy")) == 1
+
+
+def test_pxe_boot_restart_that_does_not_start_it_again(
+        tmp_path, printed, fake_shell):
+    """node01 shuts down, and libvirt refuses to start it: one line, exit
+    2, saying it is shut off now. Not the shut-off VM's "failed to start",
+    which would not say pxe-boot shut it down."""
+    defined = []
+    _running_node01(fake_shell, defined, "running", "shut off", "shut off")
+    fake_shell.on("virsh", "shutdown")
+    fake_shell.on("virsh", "start", stderr="error: Failed to start domain",
+                  code=1)
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM,
+                     "--restart"]) == 2
+
+    assert printed.readouterr().out.splitlines()[-1] == (
+        f"ERROR: pxe-boot: vm '{VM}' was shut down to restart it and did not "
+        f"start again: it is shut off, its boot order set to [network, hd]")
+    assert len(fake_shell.runs("virsh", "shutdown")) == 1
