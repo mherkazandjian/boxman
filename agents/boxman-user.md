@@ -1830,7 +1830,7 @@ qcow2 disks grow and do not shrink on their own.
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
 | `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. A VM whose snapshots virsh cannot list is refused, with virsh's reason, and nothing is run on it, not even a shutdown; the other VMs are compacted, then the command exits 2 (`--dry-run` too). |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |
-| `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. |
+| `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. A file that could not be, or a VM whose snapshots virsh cannot list, is named with the reason in one line at the end, exit 2; the rest is done first. |
 | `storage pools [--stale \| --prune [POOL ...]]` | List libvirt's storage pools, each with its target `there`, `gone` or `unknown`. `--prune` stops and forgets a directory pool whose target is gone and that no domain names; it deletes nothing on disk. ⚠ An NFS export that is not mounted reads as gone: mount it first, or name the pools to prune. |
 
 - **`discard='unmap'` is the default on every disk boxman creates**, so

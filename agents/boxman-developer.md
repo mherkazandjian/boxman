@@ -711,7 +711,7 @@ its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
 `collapse ok`). A prompt's answer (`Aborted.`) is printed. A report never
 says it found nothing in a list it could not read: that is an error naming
 the cause, and the verb exits 2 once the rest is listed (`snapshot list`
-reads through `list_snapshots(strict=True)` and docker-compose's strict
+reads through `list_snapshots()` and docker-compose's strict
 record read). `snapshot log` reads through `list_snapshots_detailed()`,
 which raises `SnapshotError`; its logger is silent, so the one line it ends
 with names each VM it could not read and what virsh said. `storage df` ends

@@ -712,6 +712,10 @@ boxman storage compress-snapshots --level 10
 boxman storage compress-snapshots --decompress
 ```
 
+It says how many files it did for each VM. When one could not be done, or
+virsh could not list a VM's snapshots, the rest is still done, and the command
+then ends with one line naming each file or VM and the reason, exit 2.
+
 ### Deleting a compressed snapshot
 
 `boxman snapshot delete`, `snapshot take --force` (which deletes the

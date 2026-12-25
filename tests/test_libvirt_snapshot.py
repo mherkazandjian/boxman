@@ -479,18 +479,16 @@ class TestListSnapshots:
              "disk_only": False},
         ]
 
-    def test_empty_list_on_failure(self, sm: SnapshotManager):
-        with patch.object(sm.virsh, "execute", return_value=_result(ok=False)):
-            assert sm.list_snapshots("vm01") == []
-
-    def test_the_lenient_list_still_sees_a_failed_list_as_empty(
+    def test_no_reader_sees_a_failed_list_as_empty(
             self, sm: SnapshotManager, fake_shell):
-        """``storage compress-snapshots`` reads a failed list as an empty
-        one, and so compresses nothing; every other reader tells the two
-        apart: the report's list, the graph (below), and the tree a
-        collapse or a delete decides from (``TestSnapshotTree``)."""
+        """The report's list and the memory images' here; the graph below,
+        and the tree a collapse or a delete decides from
+        (``TestSnapshotTree``)."""
         fake_shell.on("virsh", "snapshot-list", code=1)
-        assert sm.list_snapshots("vm01") == []
+        assert sm.list_snapshots("vm01") is None
+        said = "could not list the snapshots of vm vm01: virsh snapshot-list failed"
+        assert sm.compress_all_memory("vm01") == (0, 0, [said])
+        assert sm.decompress_all_memory("vm01") == (0, 0, [said])
 
     @pytest.mark.parametrize("stderr,said", [
         ("error: failed to get domain 'vm01'\n", "error: failed to get domain 'vm01'"),
@@ -506,13 +504,12 @@ class TestListSnapshots:
                 reader("vm01")
             assert str(exc.value) == f"could not list the snapshots of vm vm01: {said}"
 
-    def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
+    def test_the_list_of_a_virsh_that_could_not_run_is_none(
             self, sm: SnapshotManager, fake_shell):
         fake_shell.on("virsh", "snapshot-list", raises=OSError("virsh: not found"))
-        assert sm.list_snapshots("vm01") == []
-        assert sm.list_snapshots("vm01", strict=True) is None
+        assert sm.list_snapshots("vm01") is None
 
-    def test_only_the_strict_list_carries_what_it_could_not_read(
+    def test_the_list_carries_what_it_could_not_read(
             self, sm: SnapshotManager, fake_shell):
         fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n")
         fake_shell.on("virsh", "snapshot-dumpxml", code=1, stderr="error: denied\n",
@@ -522,8 +519,7 @@ class TestListSnapshots:
                              "<description>s2 kept</description></domainsnapshot>",
                       when=lambda call: call.argv[-1] == "s2")
         kept = {"name": "s2", "description": "s2 kept", "disk_only": False}
-        assert sm.list_snapshots("vm01") == [kept]
-        assert sm.list_snapshots("vm01", strict=True) == [
+        assert sm.list_snapshots("vm01") == [
             {"name": "s1", "unreadable": True}, kept]
 
 
@@ -2625,20 +2621,19 @@ class TestMemoryCompression:
         compress.assert_not_called()
 
     def test_compress_all_memory_iterates_snapshots(self, sm: SnapshotManager,
-                                                   tmp_path: Path):
+                                                   tmp_path: Path, fake_shell):
         # two snapshots; one .raw on disk, one already compressed (no .raw)
         m1 = tmp_path / "vm01_snapshot_a.raw"
         m1.write_bytes(b"x")
         m2 = tmp_path / "vm01_snapshot_b.raw"  # NOT created → already compressed
 
-        with patch.object(sm, "list_snapshots",
-                          return_value=[{"name": "a", "description": ""},
-                                        {"name": "b", "description": ""}]), \
-             patch.object(sm, "_memory_path_from_xml",
-                          side_effect=[str(m1), str(m2)]), \
-             patch.object(sm, "compress_memory_file", return_value=True) as compress:
-            compressed, total = sm.compress_all_memory("vm01")
-        assert (compressed, total) == (1, 1)
+        fake_shell.on("virsh", "snapshot-list", stdout="a\nb\n")
+        for name, image in (("a", m1), ("b", m2)):
+            fake_shell.on("virsh", "snapshot-dumpxml", "vm01", name,
+                          stdout=f"<domainsnapshot><memory file='{image}'/>"
+                                 f"</domainsnapshot>")
+        with patch.object(sm, "compress_memory_file", return_value=True) as compress:
+            assert sm.compress_all_memory("vm01") == (1, 1, [])
         compress.assert_called_once()
 
 

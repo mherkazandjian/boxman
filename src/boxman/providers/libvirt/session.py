@@ -3157,10 +3157,13 @@ class LibVirtSession(SessionConfigMixin):
     def compress_snapshots_memory(self,
                                   vm_name: str,
                                   level: int = 3,
-                                  decompress: bool = False) -> tuple[int, int]:
+                                  decompress: bool = False
+                                  ) -> tuple[int, int, list[str]]:
         """
         Compress (or decompress, if ``decompress=True``) every snapshot's
-        memory ``.raw`` file for *vm_name*. Returns ``(processed, total)``.
+        memory ``.raw`` file for *vm_name*. Returns ``(processed, total,
+        failures)``, *failures* saying what could not be read or converted
+        (:meth:`SnapshotManager.compress_all_memory`).
         """
         snapshot_mgr = SnapshotManager(self.provider_config)
         if decompress:
@@ -3181,7 +3184,7 @@ class LibVirtSession(SessionConfigMixin):
         """
         self.logger.info(f"list the snapshots for the vm: {vm_name}")
         snapshot_mgr = SnapshotManager(self.provider_config)
-        snapshots = snapshot_mgr.list_snapshots(vm_name, strict=True)
+        snapshots = snapshot_mgr.list_snapshots(vm_name)
         if snapshots is None:
             return None
         if not snapshots:

@@ -111,12 +111,13 @@ def _search_through(path: str, identities: set[tuple[int, int]],
 
 def _lists_not_read(reasons: list[str]) -> SnapshotError:
     """
-    The error a snapshot report ends with, once it has printed what it
-    could read: each of *reasons* (a VM and what virsh said), all on one
-    line, as virsh's own can take several.
+    The error a verb that reads the VMs' snapshots ends with, once it has
+    done, or printed, what it could: each of *reasons* (a VM or a file, and
+    what virsh or zstd said) once, all on one line, as virsh's own can take
+    several.
     """
-    return SnapshotError("; ".join(" ".join(reason.split())
-                                   for reason in reasons))
+    return SnapshotError("; ".join(dict.fromkeys(
+        " ".join(reason.split()) for reason in reasons)))
 
 
 class SnapshotsMixin:
@@ -1709,15 +1710,26 @@ class SnapshotsMixin:
         zstd-compress every snapshot's memory ``.raw`` file (or decompress
         with ``--decompress``). Use this retroactively on snapshots that
         were taken without ``--compress-memory``.
+
+        Raises:
+            SnapshotError: a VM's snapshots could not be read, or a file not
+                converted, naming each; the others are converted first.
         """
         decompress = getattr(cli_args, 'decompress', False)
         level = getattr(cli_args, 'level', 3)
         action = "decompress" if decompress else "compress"
+        failures: list[str] = []
         for full_vm_name, _c, _v, _workdir in self._select_vm_targets(cli_args):
             self.logger.info(f"storage {action}-snapshots: {full_vm_name}")
-            processed, total = self.session_for_vm(full_vm_name).compress_snapshots_memory(
-                full_vm_name, level=level, decompress=decompress)
-            # what the verb did: printed by default, hidden by -q
-            self.logger.status(
-                f"{action}ed {processed}/{total} snapshot memory file(s) "
-                f"for {full_vm_name}")
+            processed, total, failed = self.session_for_vm(
+                full_vm_name).compress_snapshots_memory(
+                    full_vm_name, level=level, decompress=decompress)
+            failures.extend(failed)
+            # what the verb did: printed by default, hidden by -q. Not 0/0
+            # of a VM whose files it could not find out
+            if total or not failed:
+                self.logger.status(
+                    f"{action}ed {processed}/{total} snapshot memory file(s) "
+                    f"for {full_vm_name}")
+        if failures:
+            raise _lists_not_read(failures)

@@ -854,6 +854,110 @@ def test_compress_snapshots_says_how_many_it_did(
     assert len(fake_shell.runs("zstd", "-q")) == 1
 
 
+def _memory_of(fake_shell, tmp_path: Path, **snapshots: list[str]) -> None:
+    """The snapshots of node01 and node02 (``node01=["s1", ...]``), each with
+    its memory image on disk, ``<node>-<snapshot>.raw``; zstd is there."""
+    fake_shell.on("command", "-v", "zstd")
+    fake_shell.on("zstd")
+    for node, names in snapshots.items():
+        vm = f"bprj__demo__bprj_c1_{node}"
+        fake_shell.on("virsh", "snapshot-list", vm, stdout="\n".join(names) + "\n")
+        for name in names:
+            image = tmp_path / f"{node}-{name}.raw"
+            image.write_bytes(b"memory")
+            fake_shell.on(
+                "virsh", "snapshot-dumpxml", vm, name,
+                stdout=f"<domainsnapshot><name>{name}</name><memory "
+                       f"snapshot='external' file='{image}'/></domainsnapshot>")
+
+
+def _zstd_refuses(fake_shell, tmp_path):
+    image = tmp_path / "node01-s1.raw"
+    fake_shell.on("zstd", when=lambda call: str(image) in call.argv, code=1,
+                  stderr="zstd: error 70 : Write error :\nNo space left on device\n")
+    return f"zstd compress failed for {image}: zstd: error 70 : Write error : " \
+           f"No space left on device"
+
+
+def _zstd_is_missing(fake_shell, tmp_path):
+    fake_shell.on("command", "-v", "zstd", code=1)
+    return "zstd not found in runtime — install zstd in the docker image / " \
+           "host to compress memory files"
+
+
+def _list_is_refused(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-list", VM, code=1,
+                  stderr=f"error: failed to get domain '{VM}'\n\n")
+    return f"could not list the snapshots of vm {VM}: error: failed to get " \
+           f"domain '{VM}'"
+
+
+def _list_does_not_run(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-list", VM, raises=OSError("virsh: not found"))
+    return f"could not list the snapshots of vm {VM}: virsh: not found"
+
+
+def _snapshot_is_refused(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-dumpxml", VM, "s1", code=1,
+                  stderr="error: denied\n")
+    return f"could not read snapshot s1 of vm {VM}: error: denied"
+
+
+def _snapshot_does_not_parse(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-dumpxml", VM, "s1", stdout="<domainsnapshot>")
+    return f"could not read snapshot s1 of vm {VM}: its XML does not parse: " \
+           f"no element found: line 1, column 16"
+
+
+def _image_cannot_be_looked_up(fake_shell, tmp_path):
+    """A link to itself: there, and no path through it can be followed."""
+    image = tmp_path / "node01-s1.raw"
+    image.unlink()
+    image.symlink_to(image)
+    return f"could not look up {image}: Too many levels of symbolic links"
+
+
+@pytest.mark.parametrize("level", [[], ["-q"]], ids=["default", "quiet"])
+@pytest.mark.parametrize("refusal,node01,node02", [
+    (_zstd_refuses, "1/2", "1/1"),
+    (_zstd_is_missing, "0/2", "0/1"),
+    (_list_is_refused, None, "1/1"),
+    (_list_does_not_run, None, "1/1"),
+    (_snapshot_is_refused, "1/1", "1/1"),
+    (_snapshot_does_not_parse, "1/1", "1/1"),
+    (_image_cannot_be_looked_up, "1/1", "1/1"),
+], ids=lambda value: getattr(value, "__name__", None))
+def test_a_compress_that_failed_in_part_ends_by_naming_what_did(
+        tmp_path, printed, fake_shell, level, refusal, node01, node02):
+    """node01's s1, or its list; the rest is compressed first. One error
+    line, exit 2, and no 0/0 for a VM whose images are not known."""
+    _memory_of(fake_shell, tmp_path, node01=["s1", "s2"], node02=["s1"])
+    error = refusal(fake_shell, tmp_path)
+
+    assert _run_cli([*_conf(tmp_path, vms="{node01: {}, node02: {}}"),
+                     "storage", "compress-snapshots", *level]) == 2
+
+    done = [f"compressed {count} snapshot memory file(s) for {vm}"
+            for vm, count in ((VM, node01), (VM2, node02)) if count]
+    assert printed.readouterr().out.splitlines() == [
+        *(done if not level else []), f"ERROR: {error}"]
+
+
+def test_a_decompress_that_failed_names_the_file(tmp_path, printed, fake_shell):
+    _memory_of(fake_shell, tmp_path, node01=["s1", "s2"])
+    for name in ("s1", "s2"):
+        (tmp_path / f"node01-{name}.raw").rename(tmp_path / f"node01-{name}.raw.zst")
+    image = tmp_path / "node01-s2.raw.zst"
+    fake_shell.on("zstd", when=lambda call: str(image) in call.argv, code=1)
+
+    assert _run_cli([*_conf(tmp_path), "storage", "compress-snapshots",
+                     "--decompress"]) == 2
+
+    assert printed.readouterr().out.splitlines() == [
+        f"decompressed 1/2 snapshot memory file(s) for {VM}",
+        f"ERROR: zstd decompress failed for {image}: zstd did not say why"]
+
+
 def _ends(out: str, level: list[str], line: str) -> None:
     """*line* is the last one printed, and is printed once; ``-q`` does not
     print it. What a command prints before it, a prompt's plan or the
