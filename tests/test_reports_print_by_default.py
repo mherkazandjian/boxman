@@ -33,6 +33,7 @@ from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli, in_german, virsh_in_english
 from fakes.shell import Answer
 from test_import_image_failures import _build_package
+from test_libvirt_snapshot import _restoring, _RevertingLibvirt
 
 LEVELS = pytest.mark.parametrize(
     "level", [[], ["-v"], ["-vv"], ["-q"]],
@@ -667,6 +668,127 @@ def test_a_compose_cluster_not_paused_is_not_said_to_be(
     out = printed.readouterr().out
     assert f"[web] {compose} failed" in out, out
     assert "cluster web" not in out, out
+
+
+class _Libvirt(_RevertingLibvirt):
+    """The libvirt double that takes, reverts to and deletes the snapshots
+    of one VM, node01."""
+    VM = VM
+
+
+@pytest.fixture
+def snapshots(tmp_path, monkeypatch) -> Iterator[_Libvirt]:
+    """node01, shut off, on a libvirt that does what is asked of its
+    snapshots; the workers run in turn here."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    (tmp_path / "c1").mkdir()
+    libvirt = _Libvirt(tmp_path / "c1", state="shut off")
+    execute, shell = _restoring(None, libvirt)
+    with execute, shell:
+        yield libvirt
+
+
+@LEVELS
+def test_snapshot_take_says_which_vm_it_took_it_of(
+        tmp_path, printed, snapshots, level):
+    """The one line naming the VM and the snapshot; that all of them were
+    verified, after it, is printed from ``-v``."""
+    assert _run_cli([*_conf(tmp_path), "snapshot", "take", "--name", "s1",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"snapshot ok: {VM} / 's1'")
+    assert list(snapshots.snapshots) == ["s1"]
+
+
+@pytest.mark.parametrize("verb,name", [
+    (["snapshot", "restore", "--name", "s1"], "s1"),
+    (["snapshot", "restore"], "s2"),
+    (["restore"], "s2"),
+], ids=["named", "latest", "restore"])
+@LEVELS
+def test_a_restore_says_which_snapshot_each_vm_is_on(
+        tmp_path, printed, snapshots, level, verb, name):
+    """With no ``--name`` it is the latest one, which only this line
+    names. What the revert warns of, at every level, is not this test's."""
+    snapshots.take("s1")
+    snapshots.take("s2")
+
+    assert _run_cli([*_conf(tmp_path), *verb, *level]) == 0
+
+    out = "".join(line for line in printed.readouterr().out.splitlines(True)
+                  if not line.startswith("WARNING: "))
+    _outcome(out, level, f"restored: {VM} to '{name}'")
+
+
+@LEVELS
+def test_snapshot_delete_says_which_vm_it_deleted_it_of(
+        tmp_path, printed, snapshots, level):
+    snapshots.take("s1")
+
+    assert _run_cli([*_conf(tmp_path), "snapshot", "delete", "--name", "s1",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"Snapshot s1 deleted for VM {VM}")
+    assert snapshots.snapshots == {}
+
+
+@pytest.fixture
+def two_vms(tmp_path, monkeypatch, fake_shell) -> list[str]:
+    """node01 and node02, neither holding saved state, each with a snapshot
+    s1 that is valid; the workers run in turn here. The arguments that load
+    them."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    fake_shell.on("virsh", "list")
+    monkeypatch.setattr(LibVirtSession, "validate_snapshot",
+                        lambda *a: (True, []))
+    return _conf(tmp_path, vms="{node01: {}, node02: {}}")
+
+
+@pytest.mark.parametrize("level", [[], ["-v"]], ids=["default", "verbose"])
+def test_a_vm_whose_take_failed_is_not_said_to_have_it(
+        printed, two_vms, monkeypatch, level):
+    """The snapshot that is valid on node02 is an older one of the name."""
+    monkeypatch.setattr(LibVirtSession, "snapshot_take",
+                        lambda self, vm_name, **kw: vm_name == VM)
+
+    assert _run_cli([*two_vms, "snapshot", "take", "--name", "s1", *level]) == 2
+
+    out = printed.readouterr().out
+    assert out.count(f"snapshot ok: {VM} / 's1'\n") == 1, out
+    assert f"snapshot ok: {VM2}" not in out, out
+    assert f"take failed for {VM2}" in out, out
+
+
+def test_a_vm_restored_in_a_later_round_is_said_so_once(
+        printed, two_vms, monkeypatch):
+    rounds = []
+
+    def restore(self, vm_name, snapshot_name):
+        rounds.append(vm_name)
+        return vm_name == VM or rounds.count(VM2) == 2
+
+    monkeypatch.setattr(LibVirtSession, "snapshot_restore", restore)
+
+    assert _run_cli([*two_vms, "snapshot", "restore", "--name", "s1"]) == 0
+
+    assert rounds == [VM, VM2, VM2]
+    assert printed.readouterr().out.splitlines() == [
+        f"restored: {VM} to 's1'",
+        f"WARNING: failed: {VM2} to 's1', will retry",
+        f"restored: {VM2} to 's1'"]
+
+
+def test_a_snapshot_not_deleted_is_not_said_to_be(printed, two_vms, monkeypatch):
+    monkeypatch.setattr(LibVirtSession, "snapshot_delete",
+                        lambda self, vm_name, snapshot_name: vm_name == VM)
+
+    assert _run_cli([*two_vms, "snapshot", "delete", "--name", "s1"]) == 2
+
+    out = printed.readouterr().out
+    assert out.count(f"Snapshot s1 deleted for VM {VM}\n") == 1, out
+    assert f"deleted for VM {VM2}" not in out, out
 
 
 def _drives(iso: str) -> str:

@@ -113,6 +113,9 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`),
   and each docker-compose cluster `control suspend` / `resume` paused or
   unpaused as a whole (`cluster <name> suspended`);
+  the snapshot `snapshot take` took of each VM (`snapshot ok: <vm> / 's1'`),
+  `snapshot restore` put it back on (`restored: <vm> to 's1'`) or
+  `snapshot delete` deleted (`Snapshot s1 deleted for VM <vm>`);
   what `control finish-install` ejected, or that nothing was left to eject;
   which VMs a real `update` updated, left as they were and removed
   (`updated: …`, `no changes: …`, `removed N VM(s): …`); each network the

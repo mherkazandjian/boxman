@@ -834,7 +834,13 @@ class SnapshotsMixin:
             valid, errors = self.session_for_vm(full_vm_name).validate_snapshot(
                 full_vm_name, cli_args.snapshot_name)
             if valid:
-                self.logger.info(f"snapshot ok: {full_vm_name} / '{cli_args.snapshot_name}'")
+                # what the take did: printed by default, hidden by -q. Not
+                # for a VM whose take failed: an older snapshot of the name
+                # is what is valid there
+                if full_vm_name not in take_failures:
+                    self.logger.status(
+                        f"snapshot ok: {full_vm_name} / "
+                        f"'{cli_args.snapshot_name}'")
             else:
                 invalid.append(full_vm_name)
                 for err in errors:
@@ -1061,7 +1067,8 @@ class SnapshotsMixin:
                     self.logger.error(f"unrecoverable: {vm}: {fatal}")
                     unrecoverable[vm] = fatal
                 elif vm not in failures and ok:
-                    self.logger.info(f"restored: {vm} to '{snap}'")
+                    # once per VM, whichever round it was restored in
+                    self.logger.status(f"restored: {vm} to '{snap}'")
                 else:
                     self.logger.warning(f"failed: {vm} to '{snap}', will retry")
                     failed.append((vm, snap))
@@ -1195,7 +1202,7 @@ class SnapshotsMixin:
             deleted = self.session_for_cluster(_cluster_name).snapshot_delete(
                 full_vm_name, cli_args.snapshot_name)
             if deleted:
-                self.logger.info(
+                self.logger.status(
                     f"Snapshot {cli_args.snapshot_name} deleted for VM {full_vm_name}")
             else:
                 refused.append(full_vm_name)
