@@ -817,6 +817,96 @@ def test_compress_snapshots_says_how_many_it_did(
     assert len(fake_shell.runs("zstd", "-q")) == 1
 
 
+def _ends(out: str, level: list[str], line: str) -> None:
+    """*line* is the last one printed, and is printed once; ``-q`` does not
+    print it. What a command prints before it, a prompt's plan or the
+    connection information, is not looked at."""
+    if level == ["-q"]:
+        assert line not in out, out
+    else:
+        assert out.splitlines()[-1] == line, out
+        assert out.splitlines().count(line) == 1, out
+
+
+@pytest.fixture
+def bringing_up(tmp_path, monkeypatch, fake_shell):
+    """``up`` of node01, in the state it is given; every command boxman
+    runs works, its session brings the VM up, and no guest has an
+    address."""
+    fake_shell.on(when=lambda call: True)
+    for verb in ("start_vm", "resume_vm", "restore_vm"):
+        monkeypatch.setattr(LibVirtSession, verb, lambda *a, **k: True)
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+
+    def run(state: str | None, *args) -> int:
+        # running, once up has read the state it finds
+        states = _in_turn(state or "", "running")
+        monkeypatch.setattr(
+            BoxmanManager, "_get_vm_states",
+            lambda self: {VM: states(None).strip()} if state else {})
+        return _run_cli([*_conf(tmp_path), "up", *args])
+
+    return run
+
+
+@pytest.mark.parametrize("state", ["running", "shut off", "paused", "managedsave"])
+@LEVELS
+def test_up_ends_by_saying_the_infrastructure_is_up(
+        printed, bringing_up, level, state):
+    """A VM started, resumed, restored, or already running."""
+    assert bringing_up(state, *level) == 0
+
+    _ends(printed.readouterr().out, level, "infrastructure is up")
+
+
+@LEVELS
+def test_a_first_up_ends_by_saying_so_too(printed, bringing_up, monkeypatch, level):
+    """No VM is there: ``up`` provisions, which raises if it could not."""
+    provisioned = []
+    monkeypatch.setattr(BoxmanManager, "provision",
+                        lambda self, cli_args: provisioned.append(True))
+
+    assert bringing_up(None, *level) == 0
+
+    _ends(printed.readouterr().out, level, "infrastructure is up")
+    assert provisioned == [True]
+
+
+@pytest.mark.parametrize("state", ["running", "shut off"])
+def test_an_up_that_failed_does_not_say_so(
+        printed, bringing_up, monkeypatch, state):
+    """The VM is up; the ssh config, written last, could not be."""
+    monkeypatch.setattr(BoxmanManager, "_rewrite_ssh_config",
+                        lambda self: ["the ssh config could not be written"])
+
+    assert bringing_up(state, "-v") == 2
+
+    out = printed.readouterr().out
+    assert "the ssh config could not be written" in out, out
+    assert "infrastructure is up" not in out, out
+
+
+APP_UP = json.dumps({"Service": "app", "Name": "demo_web-app-1",
+                     "State": "running"}) + "\n"
+
+
+@LEVELS
+def test_up_of_containers_alone_says_so(tmp_path, printed, fake_shell, level):
+    """A first ``up`` provisions; the second finds the project there and
+    brings the cluster up again, of which a plain run said nothing."""
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    args = [*_compose_conf(tmp_path), "up", *level]
+
+    assert _run_cli(args) == 0
+    _ends(printed.readouterr().out, level, "infrastructure is up")
+
+    assert _run_cli(args) == 0
+    _outcome(printed.readouterr().out, level, "infrastructure is up")
+
+
 def _drives(iso: str) -> str:
     """What ``virsh domblklist --details`` prints for node01, its CD-ROM
     drive holding *iso* (``-``: nothing)."""

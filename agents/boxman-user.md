@@ -109,7 +109,9 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   VM, and the plan of the `--dry-run` of `update`, of `control
   finish-install`, of `snapshot collapse` and of `storage trim` / `compact` /
   `optimize`.
-- What a command did is printed by default too, and `-q` hides it: each VM
+- What a command did is printed by default too, and `-q` hides it: `up`
+  ends with `infrastructure is up` whatever it had to do, and `down` with
+  `infrastructure is down`; each VM
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`),
   and each docker-compose cluster `control suspend` / `resume` paused or
   unpaused as a whole (`cluster <name> suspended`);

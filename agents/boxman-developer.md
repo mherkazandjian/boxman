@@ -285,7 +285,9 @@ to `manager_parts/vms.py` and the function name instead.
 6. **Hook new subsystems into `up`'s existing-VM branch**, not just into
    `provision`. `up` is the primary entry point, and anything that only runs on
    a fresh provision silently stops reconciling for everyone with an existing
-   cluster.
+   cluster. `up()` is that work, `_bring_infrastructure_up()`, and then the
+   line `infrastructure is up`: whatever returns from it is taken for up, so a
+   branch that could not bring something up raises.
 
 ### A provider
 

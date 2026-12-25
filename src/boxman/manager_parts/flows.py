@@ -333,6 +333,18 @@ class FlowsMixin:
 
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
+
+        Whichever of these it did, it ends by saying the infrastructure is
+        up, as ``down`` ends by saying it is down.
+        """
+        self._bring_infrastructure_up(cli_args)
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("infrastructure is up")
+
+    def _bring_infrastructure_up(self, cli_args) -> None:
+        """
+        :meth:`up`'s work. It returns once the project is up, on every
+        branch; one that could not bring something up raises.
         """
         self.up_checks(cli_args)
         config = self.config
@@ -592,8 +604,6 @@ class FlowsMixin:
             raise ProvisionError(
                 f"{'; '.join(problems)}. The rest of the project was "
                 f"reconciled — see the preceding errors for the cause.")
-
-        self.logger.info("infrastructure is up")
 
     def _rewrite_ssh_config(self) -> list[str]:
         """Rewrite the ssh config for ``up``, returning its problems.
