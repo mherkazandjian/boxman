@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from boxman.exceptions import BoxmanError, ConfigError
+from boxman.loggers.logger import colour_wanted
 from boxman.task_runner import TaskRunner
 from boxman.utils.hostnames import ssh_alias
 
@@ -43,8 +44,8 @@ class MiscMixin:
             show = self.logger.status
             pretty = 'plain'
         # escape codes are for a terminal: a pipe or a file gets them only
-        # when asked for
-        use_color = sys.stdout.isatty() if color == 'auto' else color == 'yes'
+        # when asked for, and NO_COLOR turns them off; the logger's rule
+        use_color = colour_wanted(sys.stdout, color)
         for line in self._project_listing(projects, pretty, use_color):
             show(line)
 

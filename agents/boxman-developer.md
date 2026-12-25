@@ -667,6 +667,13 @@ The one line saying what a command did is `status`, so a plain run prints it
 and `-q` hides it: `control suspend`'s `vm <name> suspended`. The steps before
 it and the detail after it are `info`.
 
+The handler colours a level (`WARNING:`, `ERROR:`) only where it writes to a
+terminal: its formatter asks `colour_wanted()` of the handler's stream for
+each line, so a log `to_stderr()` moved is judged by stderr. `auto` honours
+`NO_COLOR`; `list --color` sets the mode for the command (`set_color()` in
+`_main()`, put back by `streams_kept()`). Colour anything else through
+`colour_wanted()` too (`list` does), not `sys.stdout.isatty()` alone.
+
 ### Docs
 
 User-visible behaviour changes need the doc updated in the same change:

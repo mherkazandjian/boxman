@@ -60,6 +60,8 @@ def printed(capsys, monkeypatch, fake_shell) -> Iterator[pytest.CaptureFixture]:
         if type(handler) is logging.StreamHandler:
             monkeypatch.setattr(handler, "stream", _Stdout())
     monkeypatch.delenv("BOXMAN_VERBOSITY", raising=False)
+    # set, it turns colour off: a test of colour sets it itself
+    monkeypatch.delenv("NO_COLOR", raising=False)
     # main() sets the level it is given, and leaves it so
     previous = log.level
     yield capsys
@@ -229,6 +231,128 @@ def test_list_json_is_never_coloured(tmp_path, printed, monkeypatch, terminal, c
     assert _run_cli(["list", "--json", *color]) == 0
 
     assert "\033[" not in printed.readouterr().out
+
+
+@pytest.mark.parametrize("color", [[], ["--color", "auto"]], ids=["default", "auto"])
+@pytest.mark.parametrize("layout", [[], ["--pretty"], ["--pretty", "table"]],
+                         ids=["plain", "pretty", "table"])
+def test_no_color_keeps_the_list_plain_on_a_terminal(
+        tmp_path, printed, monkeypatch, layout, color):
+    """``NO_COLOR`` set to anything turns ``auto`` off (https://no-color.org);
+    ``--color yes`` still colours."""
+    conf = _register(tmp_path)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    assert _run_cli(["list", *layout, *color]) == 0
+    out = printed.readouterr().out
+    assert "\033[" not in out, out
+    if layout != ["--pretty", "table"]:
+        assert out == _listing(conf)
+
+    assert _run_cli(["list", *layout, "--color", "yes"]) == 0
+    assert "\033[1m" in printed.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# the logger's own level prefixes (WARNING:, ERROR:) are coloured only where
+# it writes to a terminal
+# ---------------------------------------------------------------------------
+
+class _Terminal(_Stdout):
+    """This test's stdout, as a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _console_on(monkeypatch, terminal: bool) -> None:
+    """The logger's console handler writes to this test's stdout, as a
+    terminal or as a pipe."""
+    for handler in log.handlers:
+        if type(handler) is logging.StreamHandler:
+            monkeypatch.setattr(handler, "stream",
+                                _Terminal() if terminal else _Stdout())
+
+
+def _corrupt_cache() -> None:
+    """A projects cache that does not parse: ``list`` warns that it moved
+    it aside, and lists nothing."""
+    cache = Path(config_cache.DEFAULT_CACHE_DIR).expanduser()
+    cache.mkdir(parents=True)
+    (cache / "projects.json").write_text("{not json")
+
+
+def _warned(out: str, coloured: bool) -> None:
+    """*out* holds the one warning about the cache, its ``WARNING`` in
+    yellow or plain."""
+    warning = [line for line in out.splitlines() if "projects cache at" in line]
+    assert len(warning) == 1, out
+    prefix = "\033[33m\033[1mWARNING\033[0m: " if coloured else "WARNING: "
+    assert warning[0].startswith(prefix + "projects cache at "), warning
+    assert ("\033[" in warning[0]) is coloured, warning
+
+
+@pytest.mark.parametrize("terminal,no_color,coloured", [
+    (True, None, True),
+    (False, None, False),
+    (True, "1", False),
+    (True, "", True),
+], ids=["terminal", "pipe", "terminal-NO_COLOR", "terminal-NO_COLOR-empty"])
+def test_the_log_is_coloured_only_on_a_terminal(
+        printed, monkeypatch, terminal, no_color, coloured):
+    """A pipe or a file gets ``WARNING: ``, not its escape codes, and so
+    does a terminal while ``NO_COLOR`` is set to anything but nothing."""
+    _console_on(monkeypatch, terminal)
+    if no_color is not None:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    _corrupt_cache()
+
+    assert _run_cli(["list"]) == 0
+
+    _warned(printed.readouterr().out, coloured)
+
+
+@pytest.mark.parametrize("stdout_terminal", [True, False],
+                         ids=["stdout-terminal", "stderr-terminal"])
+def test_under_json_the_log_is_coloured_by_stderr(
+        printed, monkeypatch, stdout_terminal):
+    """``--json`` moves the log to stderr: whether its lines are coloured
+    is stderr's to say, not stdout's."""
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout_terminal)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: not stdout_terminal)
+    _corrupt_cache()
+
+    assert _run_cli(["list", "--json"]) == 0
+
+    out, err = printed.readouterr()
+    assert json.loads(out) == {}
+    _warned(err, coloured=not stdout_terminal)
+
+
+@pytest.mark.parametrize("terminal,color,no_color,coloured", [
+    (True, "no", None, False),
+    (False, "yes", None, True),
+    (False, "yes", "1", True),
+    (True, "auto", None, True),
+    (False, "auto", None, False),
+], ids=["terminal-no", "pipe-yes", "pipe-yes-NO_COLOR", "terminal-auto",
+        "pipe-auto"])
+def test_list_color_says_it_for_the_log_too(
+        printed, monkeypatch, terminal, color, no_color, coloured):
+    """``--color`` is for the whole command: ``no`` never colours, ``yes``
+    always, ``NO_COLOR`` or not. Once the command ends, the log is coloured
+    by its stream again."""
+    _console_on(monkeypatch, terminal)
+    if no_color is not None:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    _corrupt_cache()
+
+    assert _run_cli(["list", "--color", color]) == 0
+    _warned(printed.readouterr().out, coloured)
+
+    log.warning("projects cache at the end")
+    _warned(printed.readouterr().out, terminal and no_color is None)
 
 
 

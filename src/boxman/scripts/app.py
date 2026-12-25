@@ -22,6 +22,7 @@ from boxman.exceptions import (
     ImageImportError,
 )
 from boxman.loggers.logger import (
+    set_color,
     set_quiet,
     set_verbosity,
     streams_kept,
@@ -586,6 +587,10 @@ def _main():
     else:
         _verbosity = resolve_verbosity(args)
         set_verbosity(_verbosity)
+
+    # The logger colours a level (ERROR:, WARNING:) only where it writes to
+    # a terminal, as `list` colours its rows; `list --color` sets both.
+    set_color(getattr(args, 'color', 'auto'))
 
     if args.version:
         print(f'v{boxman.metadata.version}')

@@ -120,6 +120,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   (`network <name>: created`); the VM `import-image` imported; what
   `pxe-boot` did, in one line at the end.
   The steps before it and the detail after it show from `-v`.
+- Colour: a line's `WARNING:` / `ERROR:` is coloured only where the log is
+  written to a terminal (stderr under `--json`); a pipe or a file gets plain
+  text, and so does a terminal while `NO_COLOR` is set. `list --color`
+  decides it for that run, as it does for the list.
 - `--version` — print version and exit.
 
 > **Runtime is not provider.** *Runtime* = where commands run (host vs.
@@ -406,7 +410,7 @@ template time:
 | `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. A file of `workspace.extra_env_files` is never removed. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
 | `boxman destroy [-y] [--templates]` | Nuke everything for this config; a generated file outside the workspace goes, its folders stay. A file of `workspace.extra_env_files` stays, one in the workspace with the folders on the way to it. `--templates` also removes template workdirs. Prompts unless `-y`. There is no `--force`. Checks every path it would delete up front, and exits 2 keeping what is left if the teardown did not complete. |
 | `boxman destroy-runtime [-y]` | Destroy only the docker runtime and `.boxman` — which holds libvirt's own state under that runtime, so every domain, network and snapshot definition goes too. |
-| `boxman list [-p[=plain\|table]] [--json] [--color auto\|yes\|no]` | List provisioned projects from the cache, each with its config, runtime and networks. A plain run prints them as `--pretty` does, and `-q` hides them; `--pretty` prints whatever the level. Either is in colour only on a terminal (`--color auto`, the default), always with `--color yes`, never with `--color no`; `--json` never is. Before the first `provision` there is no cache file: the list is empty (`No projects registered.`; `{}` with `--json`), and that is not a warning. |
+| `boxman list [-p[=plain\|table]] [--json] [--color auto\|yes\|no]` | List provisioned projects from the cache, each with its config, runtime and networks. A plain run prints them as `--pretty` does, and `-q` hides them; `--pretty` prints whatever the level. Either is in colour only on a terminal (`--color auto`, the default), always with `--color yes`, never with `--color no`; `--json` never is. `NO_COLOR` turns `auto` off, and `--color` sets the log's `WARNING:` / `ERROR:` the same way. Before the first `provision` there is no cache file: the list is empty (`No projects registered.`; `{}` with `--json`), and that is not a warning. |
 | `boxman ps [-p] [--json]` | Show VM/container states. `-p` adds provider info. |
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
 | `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`, reached through its own cluster's `ssh_config`. Not for containers. With no `<vm>` and no `--cluster`, the whole project (see *Multi-cluster projects*). |
