@@ -28,7 +28,7 @@ import re
 import shlex
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import invoke
 
@@ -247,12 +247,19 @@ def _ensure_scoped_accept(bridge: str, needs_sudo: bool = True) -> None:
         _ensure_iptables_rule("DOCKER-USER", body, needs_sudo=needs_sudo)
 
 
-def _settings(entry_name: str,
-              entry: dict[str, Any]) -> tuple[str, int | None, bool | None, bool]:
+class _Settings(NamedTuple):
+    """What an entry asks of its bridge. None is a key it does not have: it
+    has no opinion on it."""
+    entry: str
+    bridge: str
+    mtu: int | None
+    stp: bool | None
+    disable_netfilter: bool | None
+
+
+def _settings(entry_name: str, entry: dict[str, Any]) -> _Settings:
     """What the entry *entry_name* asks of its bridge, read and checked from
-    the config alone: the bridge's name, its ``mtu`` and ``stp`` (None: left
-    as they are), and ``disable_netfilter``. A key outside
-    :data:`ENTRY_KEYS` is refused.
+    the config alone. A key outside :data:`ENTRY_KEYS` is refused.
 
     Raises:
         ConfigError: naming the entry and the key or the value.
@@ -302,14 +309,55 @@ def _settings(entry_name: str,
     disable_netfilter = (
         _normalise_bool(entry["disable_netfilter"], entry_name,
                         'disable_netfilter')
-        if "disable_netfilter" in entry else False)
-    return bridge, mtu, stp_enabled, disable_netfilter
+        if "disable_netfilter" in entry else None)
+    return _Settings(entry_name, bridge, mtu, stp_enabled, disable_netfilter)
+
+
+def _all_settings(shared_networks: dict[str, dict[str, Any]]) -> list[_Settings]:
+    """
+    :func:`_settings` of every entry of *shared_networks* that is a mapping,
+    in order. Two entries may name one bridge, but not set it differently:
+    a bridge has one ``mtu``, so whichever entry came last won, and said
+    nothing. An entry without the key has no opinion, as between projects
+    (:func:`ensure`); the keys of a docker network (``subnet``, ...) are each
+    entry's own.
+
+    Raises:
+        ConfigError: for the first entry with a key or a value it cannot
+            have, or that sets its bridge otherwise than an earlier one.
+    """
+    entries = [_settings(entry_name, entry)
+               for entry_name, entry in shared_networks.items()
+               if isinstance(entry, dict)]
+
+    def said(value: int | bool) -> str:
+        return ('on' if value else 'off') if isinstance(value, bool) else str(value)
+
+    first: dict[tuple[str, str], _Settings] = {}
+    for settings in entries:
+        differs = []
+        for key in ("mtu", "stp", "disable_netfilter"):
+            here = getattr(settings, key)
+            if here is None:
+                continue
+            other = first.setdefault((settings.bridge, key), settings)
+            there = getattr(other, key)
+            if there != here:
+                differs.append(f"{key!r} is {said(here)} here and {said(there)} "
+                               f"in shared_networks[{other.entry!r}]")
+        if differs:
+            raise ConfigError(
+                f"shared_networks[{settings.entry!r}]: bridge "
+                f"{settings.bridge!r} is another entry's too, and they set it "
+                f"differently: {', '.join(differs)} (give both the same, or "
+                f"set it in one)")
+    return entries
 
 
 def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     """Check every entry of *shared_networks* from the config alone, running
     nothing: the keys and values :func:`ensure` refuses before it touches a
-    bridge.
+    bridge, and two entries that set one bridge differently.
 
     ``validate_network_config()`` runs it with the other config-only checks
     of ``provision``, ``up`` and ``update``. Found by :func:`ensure` alone,
@@ -322,14 +370,11 @@ def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     file's structure, not a value.
 
     Raises:
-        ConfigError: for the first entry with a value :func:`ensure` refuses,
-            in its words.
+        ConfigError: for the first entry :func:`ensure` refuses, in its
+            words.
     """
-    if not isinstance(shared_networks, dict):
-        return
-    for entry_name, entry in shared_networks.items():
-        if isinstance(entry, dict):
-            _settings(entry_name, entry)
+    if isinstance(shared_networks, dict):
+        _all_settings(shared_networks)
 
 
 def _set_up_bridge(bridge: str, mtu: int | None, stp_enabled: bool | None,
@@ -381,7 +426,8 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     whichever bridge the name resolves to, so two projects declaring the same
     bridge differently get last-run-wins. What *is* guaranteed across projects
     is that boxman never tears a shared bridge down; agreeing on the settings
-    is the callers' problem. Omitting a key is how an entry stays out of a
+    is the callers' problem. Within one project they must agree
+    (:func:`_all_settings`). Omitting a key is how an entry stays out of a
     co-tenant's way -- ``stp: false`` is an opinion, no ``stp`` key at all is
     not. ``disable_netfilter`` escapes even that, being a host-global sysctl
     nothing here restores.
@@ -431,8 +477,7 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
 
     # Every entry read before any bridge is touched: a bad second entry was
     # found once the first one's bridge was made and up.
-    entries = [(entry_name, *_settings(entry_name, entry))
-               for entry_name, entry in shared_networks.items()]
+    entries = _all_settings(shared_networks)
 
     globally_disabled: list[tuple[str, str]] = []
     for entry_name, bridge, mtu, stp_enabled, disable_netfilter in entries:

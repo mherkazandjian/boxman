@@ -468,7 +468,9 @@ one on an argv, where `ps` and `/proc` show it.
   the config alone, and `ensure()` reads every entry before it touches a
   bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
   compose generator reads for a box's macvlan: a reader that starts to read
-  another key adds it there. `validate_network_config()` runs it first, for
+  another key adds it there. Entries that name one bridge must agree on what
+  they set of it (`_all_settings()`): a key that sets the bridge goes into
+  that comparison. `validate_network_config()` runs it first, for
   any project, through `validate_shared_networks()`
   (`manager_parts/netlab.py`), which also refuses the block under the docker
   runtime. What the host answers (whether the bridge is made and set as

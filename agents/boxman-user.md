@@ -851,7 +851,9 @@ does not take (`stpp:`, `brdige:`; it takes the eight above), no `bridge:`, a
 bridge name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a
 number or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no
 integer from 68 to 65535 (what a Linux bridge takes), an `stp` or
-`disable_netfilter` neither on nor off. One line naming the entry, exit 2,
+`disable_netfilter` neither on nor off, two entries of the project that name
+one bridge and set its `mtu`, `stp` or `disable_netfilter` differently (leave
+the key out of one, or give both the same). One line naming the entry, exit 2,
 nothing run
 (`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
 on a first `up` no cache entry and no template, so the `up` after the fix

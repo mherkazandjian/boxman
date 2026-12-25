@@ -27,9 +27,10 @@ A ``shared_networks:`` entry's values (``bridge``, ``mtu``, ``stp``,
 where the bridges are made: on a first ``up`` once the project was registered
 and its template built. They are now refused with the networks', in the same
 words, before anything is made. So is a key of an entry that no reader reads
-(``stpp:``), which was ignored, and an ``mtu`` under 68 or over 65535, which
-the kernel refused for a bridge once it was made. What only the host can
-refuse, where the bridge is made, is one line too, not a traceback.
+(``stpp:``), which was ignored, an ``mtu`` under 68 or over 65535, which the
+kernel refused for a bridge once it was made, and two entries that set one
+bridge differently, of which the last won. What only the host can refuse,
+where the bridge is made, is one line too, not a traceback.
 
 The host is the fake of ``test_workspace_user_files``, and it sets a bridge's
 ``mtu`` as the kernel does. The template is one it does not have, so a first
@@ -421,6 +422,20 @@ SHARED_BAD = {
         "  lab1:\n    bridge: br-lab\n    mtu: 65536\n",
         "shared_networks['lab1']: 'mtu' must be at most 65535, the most a "
         "Linux bridge takes, got 65536"),
+    "one-bridge-with-two-mtus": (
+        "  lab1:\n    bridge: br-lab\n    mtu: 9000\n"
+        "  lab2:\n    bridge: br-lab\n    mtu: 1500\n",
+        "shared_networks['lab2']: bridge 'br-lab' is another entry's too, and "
+        "they set it differently: 'mtu' is 1500 here and 9000 in "
+        "shared_networks['lab1'] (give both the same, or set it in one)"),
+    "one-bridge-set-two-ways-in-two-keys": (
+        "  lab0:\n    bridge: br-lab\n    stp: on\n"
+        "  lab1:\n    bridge: br-lab\n    disable_netfilter: off\n"
+        "  lab2:\n    bridge: br-lab\n    stp: 'no'\n    disable_netfilter: on\n",
+        "shared_networks['lab2']: bridge 'br-lab' is another entry's too, and "
+        "they set it differently: 'stp' is off here and on in "
+        "shared_networks['lab0'], 'disable_netfilter' is on here and off in "
+        "shared_networks['lab1'] (give both the same, or set it in one)"),
 }
 #: the shared network as the fix leaves it
 SHARED_GOOD = "  lab1:\n    bridge: br-lab\n"
@@ -702,8 +717,21 @@ class TestWhatTheSharedCheckLetsThrough:
         # what the kernel takes for a bridge: minmtu 68, maxmtu 65535
         {"lab": {"bridge": "br-lab", "mtu": 68},
          "lab2": {"bridge": "br-lab2", "mtu": 65535}},
+        # one bridge, by two names: alike, in another spelling, or silent
+        {"lab": {"bridge": "br-lab", "mtu": 9000, "stp": "on",
+                 "disable_netfilter": False},
+         "lab2": {"bridge": "br-lab", "mtu": 9000, "stp": True,
+                  "disable_netfilter": "no"},
+         "lab3": {"bridge": "br-lab"}},
+        # its docker networks are each their own: only the bridge is one
+        {"lab": {"bridge": "br-lab", "subnet": "10.9.0.0/24"},
+         "lab2": {"bridge": "br-lab", "subnet": "10.10.0.0/24"}},
+        {"lab": {"bridge": "br-lab", "mtu": 9000},
+         "lab2": {"bridge": "br-lab2", "mtu": 1500}},
     ], ids=["none", "empty", "empty-list", "a-bridge", "every-key",
-            "the-eight-keys", "the-least-and-the-most-mtu"])
+            "the-eight-keys", "the-least-and-the-most-mtu",
+            "one-bridge-twice-alike", "one-bridge-two-subnets",
+            "two-bridges-two-mtus"])
     def test_the_forms_ensure_takes(self, fake_shell, shared):
         shared_bridges.validate(shared)
 
