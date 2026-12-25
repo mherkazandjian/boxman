@@ -663,6 +663,10 @@ Everything the logger prints goes to stdout, through one handler
 command, and `main()` puts it back (`streams_kept()`); `ps --json` also
 silences the log. Print the document with `print()`; never log it.
 
+The one line saying what a command did is `status`, so a plain run prints it
+and `-q` hides it: `control suspend`'s `vm <name> suspended`. The steps before
+it and the detail after it are `info`.
+
 ### Docs
 
 User-visible behaviour changes need the doc updated in the same change:

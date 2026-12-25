@@ -235,6 +235,16 @@ NET1 = """\
 """
 
 
+def _conf(tmp_path: Path, networks: str = "", vms: str = "{node01: {}}") -> list[str]:
+    """The project above, with *networks* and *vms*, and an app conf with
+    the local runtime: the arguments that load them."""
+    conf = tmp_path / "conf.yml"
+    conf.write_text(PROJECT.format(wd=tmp_path / "c1", networks=networks, vms=vms))
+    app_conf = tmp_path / "boxman.yml"
+    app_conf.write_text("runtime: local\n")
+    return ["--conf", str(conf), "--boxman-conf", str(app_conf)]
+
+
 def _plan(action: str, **kw) -> dict:
     """A network's plan, as ``plan_network()`` returns it."""
     return {"action": action, "structural": [], "host_ops": [],
@@ -265,12 +275,7 @@ def updating(tmp_path, monkeypatch, fake_shell):
                 "details": details or ""}))
 
         monkeypatch.setattr(LibVirtSession, "update_vm", update_vm)
-        conf = tmp_path / "conf.yml"
-        conf.write_text(PROJECT.format(wd=tmp_path / "c1", networks=networks, vms=vms))
-        app_conf = tmp_path / "boxman.yml"
-        app_conf.write_text("runtime: local\n")
-        return _run_cli(["--conf", str(conf), "--boxman-conf", str(app_conf),
-                         *verb, "--dry-run", *args])
+        return _run_cli([*_conf(tmp_path, networks, vms), *verb, "--dry-run", *args])
 
     return run
 
@@ -384,3 +389,51 @@ def test_update_dry_run_says_what_it_would_eject(
     _lines(printed.readouterr().out, level,
            f"[dry-run] vm c1/node01: would eject its install-only media sda "
            f"({ISO}), now that its install is done")
+
+
+# ---------------------------------------------------------------------------
+# what a command did: the one line saying so is printed by default; the
+# steps before it and the detail after it are printed from -v
+# ---------------------------------------------------------------------------
+
+def _outcome(out: str, level: list[str], *lines: str) -> None:
+    """*lines* are all a plain run prints; ``-v`` and ``-vv`` print each of
+    them once, among the rest; ``-q`` prints nothing."""
+    if level == []:
+        assert out.splitlines() == list(lines), out
+    else:
+        _lines(out, level, *lines)
+
+
+def _in_turn(*answers: str):
+    """A command that prints *answers* in turn, and the last one from then
+    on."""
+    left = list(answers)
+    return lambda call: (left.pop(0) if len(left) > 1 else left[0]) + "\n"
+
+
+AGENT_CONNECTED = (
+    "<domain><devices><channel type='unix'><source mode='bind'/>"
+    "<target type='virtio' name='org.qemu.guest_agent.0' state='connected'/>"
+    "</channel></devices></domain>")
+
+
+@pytest.mark.parametrize("verb,states,line", [
+    ("suspend", ("running", "paused"), f"vm {VM} suspended"),
+    ("resume", ("paused", "running"), f"vm {VM} resumed"),
+    ("save", ("running", "shut off"), f"vm {VM} saved"),
+], ids=["suspend", "resume", "save"])
+@LEVELS
+def test_control_says_what_it_did_to_each_vm(
+        tmp_path, printed, fake_shell, level, verb, states, line):
+    """``virsh domstate`` reads the state before and after; a resumed
+    guest's clock already reads the host's."""
+    fake_shell.on("virsh", "domstate", does=_in_turn(*states))
+    fake_shell.on("virsh", "managedsave" if verb == "save" else verb)
+    fake_shell.on("virsh", "list", stdout=f"{VM}\n")
+    fake_shell.on("virsh", "dumpxml", stdout=AGENT_CONNECTED)
+    fake_shell.on("virsh", "domtime", does=lambda call: f"Time: {int(time.time())}\n")
+
+    assert _run_cli([*_conf(tmp_path), "control", verb, *level]) == 0
+
+    _outcome(printed.readouterr().out, level, line)
