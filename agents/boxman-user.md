@@ -554,7 +554,8 @@ read the generated `ssh_config`.
   `deprovision` and `destroy` do not check: a project provisioned with such a
   key by an earlier boxman is still torn down, and the file goes.
 - **A cluster needs a `workdir`**, its own or `<workspace.path>/<cluster>`.
-  With neither, `provision`, `up` and `update` refuse it by name.
+  With neither, `provision`, `up`, `update`, `deprovision` and `destroy`
+  refuse it by name.
 - **How `workspace.path` is read.** It and each cluster `workdir` are read
   once, as the project loads: `~` expanded, a relative path made absolute
   against the directory boxman is started in (not the conf's folder), and
@@ -1684,7 +1685,11 @@ first `up` the project is not registered, so the corrected `up` needs no
   it, and only from a cluster workdir or `memory_snapshot_dir`: after the
   key is changed or unset, one left anywhere else is kept and named in a
   warning, to remove by hand. Local runtime only: a container runtime
-  refuses it up front (`provision`, `up`, `update`, `snapshot take`).
+  refuses it up front (`provision`, `up`, `update`, `snapshot take`), so no
+  VM there has a snapshot in it; `deprovision` and `destroy` under one do not
+  look in it, say so in a warning, and go on. A value that is no absolute (or
+  `~/…`) path they refuse, in one line before anything is torn down; so with
+  `disk_snapshot_dir`.
 - A cluster's disk overlays go to its `disk_snapshot_dir` when it sets one
   (same path rules; made `0711` on first use, the directories made on the
   way searchable, since QEMU opens the overlays as another user), else
@@ -1918,9 +1923,9 @@ the file to a cluster's `files:`.
 
 A cluster's disks, files and generated files go in its `workdir`, which
 defaults to `<workspace.path>/<cluster>`. With neither, every command that
-acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, and the
-`snapshot`, `restore`, `storage` and `control` commands) stops here, before
-doing anything.
+acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, `destroy`,
+and the `snapshot`, `restore`, `storage` and `control` commands) stops here,
+before doing anything.
 
 ### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
 

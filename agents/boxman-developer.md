@@ -204,7 +204,10 @@ to `manager_parts/vms.py` and the function name instead.
    anything; the verb calls its list too, made once on a manager by
    `_first_checks()`), `vm_selection_checks()` for a verb that acts on the
    VMs `--cluster` / `--vms` select (a cluster with no workdir, a name the
-   project has not), and the `netlab` verbs' (`_lab()`; `netlab ssh` only
+   project has not), `teardown_checks()` for `deprovision` and `destroy` (that,
+   and a snapshot directory that names none: what a teardown reads of the
+   config it must not meet with half of the project gone), and the `netlab`
+   verbs' (`_lab()`; `netlab ssh` only
    prints a command the lab decides, so it is a `Needs.PROJECT` verb, as
    `ssh` is, with nothing to start). A new config-only
    check of `provision`, `up` or `update` is a line in its list. `up`'s

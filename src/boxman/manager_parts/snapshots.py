@@ -9,6 +9,7 @@ import time
 from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
 from boxman.providers import provider_spec
+from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 
 
 def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
@@ -177,21 +178,46 @@ class SnapshotsMixin:
                                  unset_means: str) -> str | None:
         """
         The snapshot directory *cluster_name* sets as *key*
+        (:meth:`_snapshot_dir_as_set`), for a verb that takes snapshots, or
+        makes VMs that will have them.
+
+        Raises:
+            ConfigError: its value is not usable, or it is set under a
+                container runtime, which bind-mounts the workspace and the
+                workdirs into the libvirt container but not this directory —
+                the refusal says what leaving it unset does (*unset_means*).
+        """
+        path = self._snapshot_dir_as_set(cluster_name, key)
+        if path is not None and not self._sees_snapshot_dirs():
+            raise ConfigError(
+                f"clusters.{cluster_name}.{key} is not supported under the "
+                f"'{self._runtime_name}' runtime, whose libvirt container "
+                f"does not see that directory; use the local runtime, or "
+                f"leave it unset so {unset_means}")
+        return path
+
+    def _sees_snapshot_dirs(self) -> bool:
+        """Whether libvirt, where the runtime has it, sees the directories
+        ``memory_snapshot_dir`` and ``disk_snapshot_dir`` name on this
+        host."""
+        return shares_host_filesystem(
+            getattr(self, '_runtime_name', None) or DEFAULT_RUNTIME)
+
+    def _snapshot_dir_as_set(self, cluster_name: str, key: str) -> str | None:
+        """
+        The snapshot directory *cluster_name* sets as *key*
         (``memory_snapshot_dir``, ``disk_snapshot_dir``), ``~`` expanded and
-        otherwise as written (:meth:`cluster_memory_snapshot_dir`); ``None``
-        when it sets none. Its ``workdir`` is not looked
+        otherwise as written (:meth:`cluster_memory_snapshot_dir`), under any
+        runtime; ``None`` when it sets none. Its ``workdir`` is not looked
         at: a cluster may have none yet (no ``workspace.path`` to derive one
         from), and that is not this key's to refuse.
 
         Raises:
             ConfigError: it is set on a docker-compose cluster, is not a
-                non-empty string or not an absolute path once ``~`` is
+                non-empty string, or is not an absolute path once ``~`` is
                 expanded (relative to wherever boxman runs, a teardown run
                 from elsewhere would look in another directory than the
-                take wrote to), or is set under a container runtime,
-                which bind-mounts the workspace and the workdirs into the
-                libvirt container but not this directory — the refusal
-                says what leaving it unset does (*unset_means*).
+                take wrote to).
         """
         cluster = self.config['clusters'][cluster_name]
         if not isinstance(cluster, dict):
@@ -212,13 +238,6 @@ class SnapshotsMixin:
             raise ConfigError(
                 f"{where} must be an absolute path (or start with ~), not "
                 f"{configured!r}")
-        runtime_name = getattr(self, '_runtime_name', 'local') or 'local'
-        if runtime_name != 'local':
-            raise ConfigError(
-                f"{where} is not supported under the '{runtime_name}' "
-                f"runtime, whose libvirt container does not see that "
-                f"directory; use the local runtime, or leave it unset so "
-                f"{unset_means}")
         return path
 
     def validate_snapshot_dirs(self) -> None:
@@ -230,34 +249,79 @@ class SnapshotsMixin:
         Raises:
             ConfigError: one of them is not usable.
         """
-        self._cluster_memory_snapshot_dirs()
-        self._cluster_disk_snapshot_dirs()
+        clusters = self.config.get('clusters') or {}
+        for cluster_name in clusters:
+            self._configured_memory_snapshot_dir(cluster_name)
+        for cluster_name in clusters:
+            self.cluster_disk_snapshot_dir(cluster_name)
 
     def _cluster_memory_snapshot_dirs(self) -> list[str]:
         """
         The ``memory_snapshot_dir`` of every cluster that sets one, resolved
-        (:meth:`_configured_snapshot_dir`): where a VM teardown also looks
+        (:meth:`_snapshot_dirs_to_look_in`): where a VM teardown also looks
         for the VM's memory images, and the only files it may remove there.
 
         Raises:
-            ConfigError: one of them is not usable.
+            ConfigError: the value of one of them is not usable.
         """
-        configured = (self._configured_memory_snapshot_dir(cluster_name)
-                      for cluster_name in (self.config.get('clusters') or {}))
-        return sorted({path for path in configured if path is not None})
+        return self._snapshot_dirs_to_look_in('memory_snapshot_dir')
 
     def _cluster_disk_snapshot_dirs(self) -> list[str]:
         """
         The ``disk_snapshot_dir`` of every cluster that sets one, resolved
-        (:meth:`cluster_disk_snapshot_dir`): where a VM teardown also looks
+        (:meth:`_snapshot_dirs_to_look_in`): where a VM teardown also looks
         for the VM's disk overlays.
 
         Raises:
-            ConfigError: one of them is not usable.
+            ConfigError: the value of one of them is not usable.
         """
-        configured = (self.cluster_disk_snapshot_dir(cluster_name)
-                      for cluster_name in (self.config.get('clusters') or {}))
-        return sorted({path for path in configured if path is not None})
+        return self._snapshot_dirs_to_look_in('disk_snapshot_dir')
+
+    def _snapshot_dirs_to_look_in(self, key: str) -> list[str]:
+        """
+        The directories the clusters of VMs set as *key*; none under a
+        runtime whose libvirt does not see them. No snapshot is taken into
+        one there (:meth:`validate_snapshot_dirs`), so what is in it is no
+        VM's of that libvirt, whatever its name says, and a teardown leaves
+        it alone (:meth:`_name_snapshot_dirs_not_looked_in`).
+
+        Raises:
+            ConfigError: the value of one of them is not usable.
+        """
+        paths = set(self._vm_snapshot_dirs(key).values())
+        return sorted(paths) if self._sees_snapshot_dirs() else []
+
+    def _vm_snapshot_dirs(self, key: str) -> dict[str, str]:
+        """
+        What each cluster of VMs that sets *key* sets it to, by the cluster's
+        name, under any runtime. A docker-compose cluster's is not read: its
+        snapshots are images, so a teardown has nothing to look for (the
+        verbs that make or snapshot a cluster refuse the key there,
+        :meth:`validate_snapshot_dirs`).
+
+        Raises:
+            ConfigError: the value of one of them is not usable.
+        """
+        return {
+            cluster_name: self._snapshot_dir_as_set(cluster_name, key)
+            for cluster_name, cluster in (self.config.get('clusters')
+                                          or {}).items()
+            if isinstance(cluster, dict) and cluster.get(key) is not None
+            and not self._is_compose_cluster(cluster_name)}
+
+    def _name_snapshot_dirs_not_looked_in(self) -> None:
+        """Warn of each snapshot directory a teardown does not look in, as
+        the runtime's libvirt does not see it
+        (:meth:`_snapshot_dirs_to_look_in`)."""
+        if self._sees_snapshot_dirs():
+            return
+        for key in ('memory_snapshot_dir', 'disk_snapshot_dir'):
+            for cluster_name, path in self._vm_snapshot_dirs(key).items():
+                self.logger.warning(
+                    f"clusters.{cluster_name}.{key}: not looking in {path}, "
+                    f"which the libvirt container of the "
+                    f"'{self._runtime_name}' runtime does not see: no VM "
+                    f"there has a snapshot in it")
 
     def _ensure_memory_snapshot_dir(self, path: str) -> set[tuple[int, int]]:
         """
@@ -712,6 +776,25 @@ class SnapshotsMixin:
         """
         self.validate_cluster_workdirs()
         self._select_vm_targets(cli_args)
+
+    def teardown_checks(self, cli_args) -> None:
+        """
+        ``deprovision``'s and ``destroy``'s refusals of the config alone,
+        made by the CLI before it starts the runtime, so before anything is
+        torn down: a cluster with no workdir (:meth:`vm_selection_checks`),
+        and a ``memory_snapshot_dir`` or ``disk_snapshot_dir`` that names no
+        directory. The teardown looks for the VMs' files in all of them, and
+        met one it could not use with some of the VMs or networks gone.
+
+        A directory only the runtime cannot see is not refused, as
+        ``snapshot take`` does: there is nothing of the VMs' in it to find.
+
+        Raises:
+            ConfigError: naming the cluster and the key.
+        """
+        self.vm_selection_checks(cli_args)
+        self._cluster_memory_snapshot_dirs()
+        self._cluster_disk_snapshot_dirs()
 
     def snapshot_take_checks(self, cli_args) -> None:
         """

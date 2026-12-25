@@ -98,6 +98,14 @@ class TestTheDirectory:
                                               "'docker-compose' runtime"):
             mgr.cluster_disk_snapshot_dir("cluster_1")
 
+    def test_a_teardown_does_not_look_in_it_under_a_container_runtime(
+            self, tmp_path):
+        mgr = _manager({"workdir": str(tmp_path),
+                        "disk_snapshot_dir": str(tmp_path / "o")},
+                       runtime="docker-compose")
+
+        assert mgr._cluster_disk_snapshot_dirs() == []
+
     def test_a_docker_compose_cluster_refuses_it(self, tmp_path):
         mgr = _manager({"workdir": str(tmp_path),
                         "disk_snapshot_dir": str(tmp_path / "o")})

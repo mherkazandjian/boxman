@@ -1456,7 +1456,7 @@ def _registered() -> bool:
 
 #: the sub-commands given sessions that act on no cluster's VMs by its
 #: workdir, or check it themselves (provision, up, update)
-_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "destroy", "import-image",
+_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "import-image",
                           "pxe-boot", "netlab")
 #: the others: each acts on the project's VMs, or on those it selects
 ACTING_ON_VMS = [argv for argv in SUB_COMMANDS_GIVEN_SESSIONS

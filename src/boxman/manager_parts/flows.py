@@ -835,6 +835,7 @@ class FlowsMixin:
         # Project-level provider settings (from conf.yml) always take
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
+        self._name_snapshot_dirs_not_looked_in()
 
         # Tear down the containerlab lab first so its veths release any
         # shared bridges before we touch libvirt state.

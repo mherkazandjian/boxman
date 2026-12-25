@@ -430,6 +430,10 @@ clusters:
   goes on only while the backing chains of the overlays only its snapshots
   recorded are as first read, less the layers it removed; one rebased or
   replaced since keeps everything from then on, and is named.
+- Under the docker runtime, whose libvirt does not see either directory,
+  `provision`, `up`, `update` and `snapshot take` refuse both keys, so no VM
+  there has a snapshot in one. A teardown does not look there, names the
+  directory in a warning, and goes on.
 - `storage df` and `storage compact` work from each VM's base disks in the
   workdir, as before: the overlays above them, beside the disk or in a
   `disk_snapshot_dir`, are not measured or compacted.

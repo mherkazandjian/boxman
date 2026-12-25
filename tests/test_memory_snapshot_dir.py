@@ -135,6 +135,16 @@ class TestTheDirectory:
         with pytest.raises(ConfigError, match="'docker-compose' runtime"):
             mgr.cluster_memory_snapshot_dir("cluster_1")
 
+    def test_a_teardown_does_not_look_in_it_under_a_container_runtime(
+            self, tmp_path):
+        """No take writes there, so what is in it is no VM's of the
+        container's."""
+        mgr = _manager({"workdir": str(tmp_path),
+                        "memory_snapshot_dir": str(tmp_path / "s")},
+                       runtime="docker-compose")
+
+        assert mgr._cluster_memory_snapshot_dirs() == []
+
     def test_a_container_runtime_without_it_keeps_the_workdir(self, tmp_path):
         mgr = _manager({"workdir": str(tmp_path)}, runtime="docker-compose")
 
