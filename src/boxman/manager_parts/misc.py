@@ -99,17 +99,17 @@ class MiscMixin:
                 for i, cell in enumerate(row):
                     col_widths[i] = max(col_widths[i], len(cell))
 
-            def fmt_row(cells, bold=False):
+            def fmt_row(cells, header=False):
                 parts = []
                 for i, cell in enumerate(cells):
                     parts.append(cell.ljust(col_widths[i]))
                 line = "  ".join(parts)
-                if bold:
+                if header:
                     return f"{bold}{line}{reset}"
                 return line
 
             out("")
-            out(fmt_row(headers, bold=True))
+            out(fmt_row(headers, header=True))
             out("  ".join("-" * w for w in col_widths))
             for row in rows:
                 out(fmt_row(row))

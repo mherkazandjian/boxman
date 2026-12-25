@@ -171,3 +171,18 @@ def test_list_json_prints_the_document_alone(tmp_path, printed, level):
         json.dumps(PROJECTS).replace("{conf}", conf))
     # what -vv logs goes to stderr
     assert all(line.startswith("[") for line in err.splitlines()), err
+
+
+def test_list_pretty_table_heads_its_columns(tmp_path, printed):
+    """The header row is the column names, in bold in colour; it began with
+    ``True``, the flag that asked for bold."""
+    conf = _register(tmp_path)
+    widths = (7, len(conf), 7, len("bprj__demo__bprj_c1_net1 (ip=192.168.50.1, br=virbr50)"))
+    header = "  ".join(name.ljust(width) for name, width in zip(
+        ("PROJECT", "CONFIG", "RUNTIME", "NETWORKS"), widths, strict=True))
+
+    assert _run_cli(["list", "--pretty", "table", "--color", "no"]) == 0
+    assert printed.readouterr().out.splitlines()[1] == header
+
+    assert _run_cli(["list", "--pretty", "table"]) == 0
+    assert printed.readouterr().out.splitlines()[1] == f"\033[1m{header}\033[0m"
