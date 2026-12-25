@@ -207,7 +207,10 @@ to `manager_parts/vms.py` and the function name instead.
    project has not), and the `netlab` verbs' (`_lab()`; `netlab ssh` only
    prints a command the lab decides, so it is a `Needs.PROJECT` verb, as
    `ssh` is, with nothing to start). A new config-only
-   check of `provision`, `up` or `update` is a line in its list. A check
+   check of `provision`, `up` or `update` is a line in its list. `up`'s
+   list is short, since a project already there is not held to what a clone
+   needs; where the runtime can hold no VM yet (`may_hold_vms()`), the `up`
+   provisions, and `up_checks()` makes `provision_checks()` instead. A check
    that asks the host stays in the verb, after the start: whether a file
    `provision` writes can be written (the start makes or repairs the
    workdirs), which VMs `update` adds.
@@ -328,8 +331,10 @@ capability goes into `IMPLIES`.
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
 the `name` property, and register it in `RUNTIMES` under that name, with any
 aliases. Override what differs from a runtime that runs commands on this
-host: the facts `shares_host_filesystem` and `runs_as_root`, and the hook
-`bind_project()`.
+host: the facts `shares_host_filesystem` and `runs_as_root`, the hook
+`bind_project()`, and `may_hold_vms()`, whether VMs of the project may be there
+as far as can be told before the start, running nothing (the docker runtime:
+not until its first start has made its data directory).
 
 Provider commands (`virsh`, `qemu-img`, …) must go through the runtime's
 wrapping, or they will silently run on the wrong side of the container

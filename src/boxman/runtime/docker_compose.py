@@ -665,6 +665,30 @@ class DockerComposeRuntime(RuntimeBase):
         return os.path.abspath(
             os.path.join(self._get_local_runtime_dir(), "data"))
 
+    def may_hold_vms(self) -> bool:
+        """
+        See :meth:`RuntimeBase.may_hold_vms`. The container's libvirt keeps
+        its VMs in :meth:`_data_dir`, which is made before the container is
+        first started (:meth:`_prepare_data_dir`): with no such directory it
+        never was. One that an older boxman kept beside the user's own
+        compose file counts too (:meth:`_assert_no_stranded_data_dir`), and
+        so does one that cannot be looked up.
+        """
+        places = [self._data_dir()]
+        own_compose = self.compose_file or os.environ.get("BOXMAN_COMPOSE_FILE")
+        if own_compose:
+            places.append(os.path.join(os.path.dirname(os.path.abspath(
+                os.path.expanduser(own_compose))), "data"))
+        for place in places:
+            try:
+                os.lstat(place)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+            return True
+        return False
+
     def _state_host_dir(self, subdir: str) -> str:
         """Host directory bind-mounted at one of the state trees."""
         return os.path.join(self._data_dir(), subdir)

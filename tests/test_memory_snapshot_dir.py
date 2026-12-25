@@ -27,7 +27,7 @@ pytestmark = pytest.mark.unit
 VM = "bprj__demo__bprj_cluster_1_node01"
 
 
-def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
+def _manager(cluster: dict, runtime: str = "local") -> BoxmanManager:
     mgr = BoxmanManager.__new__(BoxmanManager)
     mgr.config = {
         "project": "demo",
@@ -41,8 +41,8 @@ def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
     mgr.logger = MagicMock()
     mgr.cache = MagicMock()
     mgr.cache.projects = {}
-    if runtime is not None:
-        mgr._runtime_name = runtime
+    mgr.app_config = None
+    mgr.runtime = runtime
     return mgr
 
 

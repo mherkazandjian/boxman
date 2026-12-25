@@ -92,7 +92,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   file the generator refuses, …) does nothing first: no runtime container
   is started, no workdir is made, and no `boxman.yml` or cache directory is
   written. It leaves only `conf.rendered.yml` beside the conf, which a YAML
-  error points into.
+  error points into. One case comes later: what only `provision` asks of the
+  config (a clone's `base_image`, say) is asked of an `up` once libvirt has
+  said that no VM is there, unless the docker runtime was never started for
+  the project, where there can be none.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
