@@ -115,7 +115,8 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   which VMs a real `update` updated, left as they were and removed
   (`updated: …`, `no changes: …`, `removed N VM(s): …`); each network the
   reconcile of `up` or `update` created, updated, recreated or removed
-  (`network <name>: created`); the VM `import-image` imported.
+  (`network <name>: created`); the VM `import-image` imported; what
+  `pxe-boot` did, in one line at the end.
   The steps before it and the detail after it show from `-v`.
 - `--version` — print version and exit.
 

@@ -115,6 +115,9 @@ class ImagesMixin:
         if not session.start_vm(vm_name):
             raise ProvisionError(
                 f"pxe-boot: failed to start VM '{vm_name}'")
+        # what it did, said once at the end: printed by default
+        done = (f"pxe-boot: vm '{vm_name}' set to boot from the network "
+                f"([network, hd]) and running")
 
         if cli_args.expected_ip:
             ok = session.wait_for_ssh(
@@ -126,6 +129,7 @@ class ImagesMixin:
                     f"pxe-boot: timed out waiting for SSH on '{vm_name}' at "
                     f"{cli_args.expected_ip} after {cli_args.wait_timeout}s; "
                     f"the VM is left booting from the network")
+            done += f"; ssh answers at {cli_args.expected_ip}"
 
             if cli_args.restore_after:
                 self.logger.info(
@@ -134,6 +138,9 @@ class ImagesMixin:
                     raise ProvisionError(
                         f"pxe-boot: could not restore the boot order for "
                         f"'{vm_name}' — it will boot from the network again")
+                done += "; boot order back to [hd]"
+
+        self.logger.status(done)
 
     def create_templates(self, cli_args) -> None:
         """

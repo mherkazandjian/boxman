@@ -12,10 +12,13 @@ answer for fails the test.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import queue
+import re
 import shutil
+import socket
 import sys
 import time
 from collections.abc import Iterator
@@ -631,3 +634,33 @@ def test_import_image_says_which_vm_it_imported(tmp_path, printed, fake_shell, l
 
     _outcome(printed.readouterr().out, level, "Successfully imported VM 'vm1'")
     assert (dst / "vm1" / "disk.qcow2").exists()
+
+
+@pytest.mark.parametrize("args,line", [
+    ([], f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) "
+         f"and running"),
+    (["--expected-ip", "192.168.50.10", "--restore-after"],
+     f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) and "
+     f"running; ssh answers at 192.168.50.10; boot order back to [hd]"),
+], ids=["start", "wait-and-restore"])
+@LEVELS
+def test_pxe_boot_says_what_it_did(
+        tmp_path, printed, fake_shell, monkeypatch, level, args, line):
+    """node01 is shut off, and starts; the session says that itself."""
+    defined = []
+    fake_shell.on("virsh", "dumpxml", stdout=(
+        f"<domain><name>{VM}</name><os><type>hvm</type><boot dev='hd'/></os>"
+        f"</domain>"))
+    fake_shell.on("virsh", "define",
+                  does=lambda call: defined.append(Path(call.argv[-1]).read_text()))
+    fake_shell.on("virsh", "domstate", does=_in_turn("shut off", "running"))
+    fake_shell.on("virsh", "list")
+    fake_shell.on("virsh", "start")
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda *a, **k: contextlib.nullcontext())
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, *args, *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"vm {VM} started successfully", line)
+    assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == (
+        [["network", "hd"], ["hd"]] if args else [["network", "hd"]])
