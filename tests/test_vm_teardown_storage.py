@@ -2141,8 +2141,10 @@ class TestUnlistableDirectories:
 
         listed = disk_cleanup.boot_family_candidates(str(tmp_path), VM)
 
-        assert listed == disk_cleanup.boot_family_files(str(tmp_path), VM)
-        assert len(listed) == 8
+        assert listed == sorted(str(tmp_path / name) for name in (
+            f'{VM}.qcow2', f'{VM}.s1', f'{VM}.', f'{VM}.iso',
+            f'{VM}_snapshot_s1.raw', f'{VM}.link', f'{VM}.dir-link',
+            f'{VM}.dangling'))
         assert disk_cleanup.boot_family_candidates(
             str(tmp_path / 'missing'), VM) == []
 
