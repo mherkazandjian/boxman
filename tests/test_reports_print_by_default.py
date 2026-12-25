@@ -967,6 +967,38 @@ def test_destroy_runtime_says_when_there_is_nothing_to_do(
     _outcome(printed.readouterr().out, level, "nothing to do")
 
 
+@LEVELS
+def test_destroy_runtime_ends_by_saying_it_is_complete(
+        tmp_path, printed, fake_shell, level):
+    """After the plan, which is printed at every level."""
+    fake_shell.on("docker")
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell), "destroy-runtime", "-y",
+                     *level]) == 0
+
+    _ends(printed.readouterr().out, level, "destroy-runtime complete")
+    assert fake_shell.ran("docker", "compose", "down")
+    assert not (tmp_path / ".boxman").exists()
+
+
+@pytest.mark.parametrize("code,runtime_config,said", [
+    (2, "", "docker compose down --volumes --remove-orphans failed"),
+    (0, "runtime_config:\n  compose_file: /nowhere/docker-compose.yml\n",
+     "no compose file found — nothing to tear down"),
+], ids=["failed", "no-compose-file"])
+def test_a_runtime_not_torn_down_is_not_said_to_be(
+        tmp_path, printed, fake_shell, code, runtime_config, said):
+    fake_shell.on("docker")
+    fake_shell.on("docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell, runtime_config),
+                     "destroy-runtime", "-y", "-v"]) == code
+
+    out = printed.readouterr().out
+    assert said in out, out
+    assert "destroy-runtime complete" not in out, out
+
+
 def _drives(iso: str) -> str:
     """What ``virsh domblklist --details`` prints for node01, its CD-ROM
     drive holding *iso* (``-``: nothing)."""

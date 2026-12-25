@@ -956,6 +956,10 @@ class FlowsMixin:
             self._force_rmtree(boxman_dir)
         else:
             self.logger.info("no .boxman directory to remove")
+        # none: there was no compose file to tear down with, as the runtime
+        # has warned
+        if boxman_dir:
+            self.logger.status("destroy-runtime complete")
 
     @staticmethod
     def _safe_delete_target(path: str) -> str:
