@@ -920,7 +920,7 @@ class FlowsMixin:
         plan = runtime.plan_destroy_runtime()
 
         if not plan["actions"]:
-            self.logger.info("nothing to do")
+            self.logger.status("nothing to do")
             return
 
         # Display the plan
@@ -1477,7 +1477,7 @@ class FlowsMixin:
 
         if not (in_cache or ws_present or boxman_dir_present
                 or container_present or templates_present or compose_present):
-            self.logger.info(
+            self.logger.status(
                 f"nothing to do — project '{project_name or '?'}' "
                 f"is not registered, no workspace dir, no runtime "
                 f"state on disk")
@@ -1708,4 +1708,5 @@ class FlowsMixin:
         #    still in the cache and `boxman list` still shows what survived.
         self.unregister_from_cache()
 
-        self.logger.info("destroy complete")
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("destroy complete")

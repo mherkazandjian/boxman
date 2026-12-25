@@ -30,6 +30,7 @@ from boxman import config_cache, log
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_module
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _run_cli, in_german, virsh_in_english
 from fakes.shell import Answer
 from test_import_image_failures import _build_package
@@ -905,6 +906,65 @@ def test_up_of_containers_alone_says_so(tmp_path, printed, fake_shell, level):
 
     assert _run_cli(args) == 0
     _outcome(printed.readouterr().out, level, "infrastructure is up")
+
+
+@LEVELS
+def test_destroy_ends_by_saying_it_is_complete(
+        tmp_path, printed, fake_shell, level):
+    """After the plan, which is printed at every level; a second one has
+    nothing left to destroy, and says so."""
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    printed.readouterr()
+
+    assert _run_cli([*args, "destroy", "-y", *level]) == 0
+    _ends(printed.readouterr().out, level, "destroy complete")
+
+    assert _run_cli([*args, "destroy", "-y", *level]) == 0
+    _outcome(printed.readouterr().out, level,
+             "nothing to do — project 'demo' is not registered, no workspace "
+             "dir, no runtime state on disk")
+
+
+def test_a_destroy_that_failed_does_not_say_so(tmp_path, printed, fake_shell):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    fake_shell.on("env", "docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*args, "destroy", "-y", "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "destroy did not complete" in out, out
+    assert "destroy complete" not in out, out
+
+
+def _docker_conf(tmp_path: Path, fake_shell, runtime_config: str = "") -> list[str]:
+    """node01's project under the docker runtime, in whose container the
+    CLI makes its workdir: the arguments that load it."""
+    fake_shell.on("mkdir")
+    args = _conf(tmp_path)
+    (tmp_path / "boxman.yml").write_text(f"runtime: docker\n{runtime_config}")
+    return args
+
+
+@LEVELS
+def test_destroy_runtime_says_when_there_is_nothing_to_do(
+        tmp_path, printed, fake_shell, monkeypatch, level):
+    """A plan with no action in it, which ``plan_destroy_runtime()`` does
+    not make today."""
+    monkeypatch.setattr(DockerComposeRuntime, "plan_destroy_runtime",
+                        lambda self: {"actions": []})
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell), "destroy-runtime", "-y",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "nothing to do")
 
 
 def _drives(iso: str) -> str:
