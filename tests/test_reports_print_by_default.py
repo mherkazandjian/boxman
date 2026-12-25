@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import shutil
 import sys
 import time
 from collections.abc import Iterator
@@ -27,6 +28,7 @@ from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_module
 from boxman.providers.libvirt.session import LibVirtSession
 from conftest import _run_cli
+from test_import_image_failures import _build_package
 
 LEVELS = pytest.mark.parametrize(
     "level", [[], ["-v"], ["-vv"], ["-q"]],
@@ -608,3 +610,24 @@ def test_a_network_update_left_alone_is_not_said_to_be_done(
     out = printed.readouterr().out
     assert "Re-run with --recreate-networks to apply them" in out
     assert (f"network {NET}: skipped" in out.splitlines()) is (level == ["-v"])
+
+
+@LEVELS
+def test_import_image_says_which_vm_it_imported(tmp_path, printed, fake_shell, level):
+    """The disk it copied and the connection it defined it on are the
+    detail, from ``-v``."""
+    manifest = _build_package(tmp_path / "pkg")
+    dst = tmp_path / "dst"
+    fake_shell.on("virsh", "list", "--all", "--name", stdout="other-vm\n")
+    fake_shell.on("rsync", does=lambda call: shutil.copyfile(call.argv[3], call.argv[4]))
+    fake_shell.on("sha256sum", does=lambda call: f"dead  {call.argv[1]}\n")
+    fake_shell.on("virsh", "define")
+    app_conf = tmp_path / "boxman.yml"
+    app_conf.write_text("runtime: local\n")
+
+    assert _run_cli(["--boxman-conf", str(app_conf), "import-image",
+                     "--uri", f"file://{manifest}", "--name", "vm1",
+                     "--directory", str(dst), *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "Successfully imported VM 'vm1'")
+    assert (dst / "vm1" / "disk.qcow2").exists()

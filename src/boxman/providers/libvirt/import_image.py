@@ -109,6 +109,13 @@ class ImageImporter:
         if self.progress_callback:
             self.progress_callback(message)
 
+    def _log_status(self, message: str):
+        """Log what the import did, which a plain run prints, and optionally
+        call the progress callback."""
+        self.logger.status(message)
+        if self.progress_callback:
+            self.progress_callback(message)
+
     def _log_error(self, message: str):
         """Log an error message and optionally call the progress callback."""
         self.logger.error(message)
@@ -730,7 +737,7 @@ class ImageImporter:
             if meta_dir is not None:
                 shutil.rmtree(meta_dir, ignore_errors=True)
 
-        self._log_info(f"Successfully imported VM '{vm_name}'")
+        self._log_status(f"Successfully imported VM '{vm_name}'")
         self._log_info(f"  Disk image: {final_image_path}")
         self._log_info(f"  Connection URI: {self.uri}")
 
