@@ -781,11 +781,18 @@ class SnapshotsMixin:
         # docker-compose clusters first (cluster-scoped, D3). Failures are
         # isolated per cluster so a dc cluster that isn't up can't stop the
         # VMs of a mixed project from being snapshotted.
+        def _take_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_take_cluster(
+                    cname, cluster, cli_args.snapshot_name,
+                    getattr(cli_args, 'snapshot_descr', '') or ''):
+                return False
+            # one snapshot of the whole cluster: one line, as for a VM
+            self.logger.status(
+                f"snapshot ok: cluster {cname} / '{cli_args.snapshot_name}'")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'take',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_take_cluster(
-                cname, cluster, cli_args.snapshot_name,
-                getattr(cli_args, 'snapshot_descr', '') or ''))
+            cli_args, 'take', _take_cluster)
 
         if not vm_targets:
             if not dc_done:
@@ -1179,10 +1186,17 @@ class SnapshotsMixin:
 
         # docker-compose clusters (cluster-scoped, D3), failures isolated so
         # one cluster can't strand the others or the VMs.
+        def _delete_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_delete_cluster(
+                    cname, cluster, cli_args.snapshot_name):
+                return False
+            self.logger.status(
+                f"Snapshot {cli_args.snapshot_name} deleted for cluster "
+                f"{cname}")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'delete',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_delete_cluster(
-                cname, cluster, cli_args.snapshot_name))
+            cli_args, 'delete', _delete_cluster)
 
         targets = self._select_vm_targets(cli_args)
         if not targets:

@@ -1035,6 +1035,97 @@ def test_a_runtime_not_torn_down_is_not_said_to_be(
     assert "destroy-runtime complete" not in out, out
 
 
+SNAPSHOTS = {"s1": {"created": "2026-12-25T10:00:00+00:00", "description": "",
+                    "boxes": {"app": "boxman/demo_web_app:s1"}}}
+
+
+def _snapshots_of_web(tmp_path: Path) -> Path:
+    """The record of cluster web's snapshots, holding s1."""
+    record = tmp_path / "web" / "snapshots.json"
+    record.parent.mkdir()
+    record.write_text(json.dumps(SNAPSHOTS))
+    return record
+
+
+@LEVELS
+def test_control_start_says_which_compose_cluster_it_started(
+        tmp_path, printed, fake_shell, level):
+    fake_shell.on("env", "docker", "compose", "start")
+
+    assert _run_cli([*_compose_conf(tmp_path), "control", "start", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "cluster web started")
+
+
+@LEVELS
+def test_snapshot_take_says_which_compose_cluster_it_took_it_of(
+        tmp_path, printed, fake_shell, level):
+    """One line for the cluster, after the warning, at every level, that
+    its volumes are not in it."""
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    fake_shell.on("docker", "commit")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "take",
+                     "--name", "s1", *level]) == 0
+
+    out = "".join(line for line in printed.readouterr().out.splitlines(True)
+                  if not line.startswith("WARNING: "))
+    _outcome(out, level, "snapshot ok: cluster web / 's1'")
+    assert list(json.loads((tmp_path / "web/snapshots.json").read_text())) == ["s1"]
+
+
+@pytest.mark.parametrize("name", [["--name", "s1"], []], ids=["named", "latest"])
+@LEVELS
+def test_a_restore_says_which_snapshot_each_compose_cluster_is_on(
+        tmp_path, printed, fake_shell, level, name):
+    _snapshots_of_web(tmp_path)
+    fake_shell.on("docker")
+    fake_shell.on("env", "docker", "compose")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "restore", *name,
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "restored: cluster web to 's1'")
+    assert fake_shell.ran("env", "docker", "compose", "up", "--force-recreate")
+
+
+@LEVELS
+def test_snapshot_delete_says_which_compose_cluster_it_deleted_it_of(
+        tmp_path, printed, fake_shell, level):
+    record = _snapshots_of_web(tmp_path)
+    fake_shell.on("docker", "image", "rm")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "delete",
+                     "--name", "s1", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "Snapshot s1 deleted for cluster web")
+    assert json.loads(record.read_text()) == {}
+
+
+@pytest.mark.parametrize("args,refused,line", [
+    (["control", "start"], ["env", "docker", "compose", "start"],
+     "cluster web started"),
+    (["snapshot", "take", "--name", "s2"], ["docker", "commit"],
+     "snapshot ok: cluster"),
+    (["snapshot", "restore", "--name", "s1"], ["env", "docker", "compose", "up"],
+     "restored:"),
+    (["snapshot", "delete", "--name", "s1"], ["docker", "image", "rm"],
+     "deleted for"),
+], ids=["start", "take", "restore", "delete"])
+def test_what_docker_refused_is_not_said_to_be_done(
+        tmp_path, printed, fake_shell, args, refused, line):
+    _snapshots_of_web(tmp_path)
+    fake_shell.on("docker")
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    fake_shell.on(*refused, stderr="refused", code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), *args, "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "failed" in out and line not in out, out
+
+
 def _drives(iso: str) -> str:
     """What ``virsh domblklist --details`` prints for node01, its CD-ROM
     drive holding *iso* (``-``: nothing)."""

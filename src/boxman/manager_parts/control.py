@@ -150,8 +150,10 @@ class ControlMixin:
                 self.logger.info(
                     f"[{cluster_name}] --restore has no docker-compose "
                     f"equivalent; starting containers")
-            if not self._dc_session(cluster_name).start_cluster(
+            if self._dc_session(cluster_name).start_cluster(
                     cluster_name, cluster):
+                self.logger.status(f"cluster {cluster_name} started")
+            else:
                 failed.append(cluster_name)
                 self.logger.error(f"[{cluster_name}] start failed")
         self._raise_for_control_failures(failed, 'start')
