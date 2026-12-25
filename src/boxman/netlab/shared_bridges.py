@@ -57,6 +57,10 @@ BRIDGE_MIN_MTU = 68
 #: (``maxmtu 65535``).
 BRIDGE_MAX_MTU = 65535
 
+#: The host-wide switch ``disable_netfilter`` turns off; there while
+#: br_netfilter is loaded, and any user may read it.
+NF_CALL_IPTABLES = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
+
 
 def _validate_bridge_name(name: Any, entry_name: str) -> None:
     """Raise :class:`ConfigError` unless *name* is a usable bridge name.
@@ -313,6 +317,11 @@ def _settings(entry_name: str, entry: dict[str, Any]) -> _Settings:
     return _Settings(entry_name, bridge, mtu, stp_enabled, disable_netfilter)
 
 
+def _spelled(value: int | bool) -> str:
+    """A setting's value as a config spells it: ``on``, ``off``, ``9000``."""
+    return ('on' if value else 'off') if isinstance(value, bool) else str(value)
+
+
 def _all_settings(shared_networks: dict[str, dict[str, Any]]) -> list[_Settings]:
     """
     :func:`_settings` of every entry of *shared_networks* that is a mapping,
@@ -330,9 +339,6 @@ def _all_settings(shared_networks: dict[str, dict[str, Any]]) -> list[_Settings]
                for entry_name, entry in shared_networks.items()
                if isinstance(entry, dict)]
 
-    def said(value: int | bool) -> str:
-        return ('on' if value else 'off') if isinstance(value, bool) else str(value)
-
     first: dict[tuple[str, str], _Settings] = {}
     for settings in entries:
         differs = []
@@ -343,7 +349,8 @@ def _all_settings(shared_networks: dict[str, dict[str, Any]]) -> list[_Settings]
             other = first.setdefault((settings.bridge, key), settings)
             there = getattr(other, key)
             if there != here:
-                differs.append(f"{key!r} is {said(here)} here and {said(there)} "
+                differs.append(f"{key!r} is {_spelled(here)} here and "
+                               f"{_spelled(there)} "
                                f"in shared_networks[{other.entry!r}]")
         if differs:
             raise ConfigError(
@@ -502,7 +509,7 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
             f"rules) — drop 'disable_netfilter: true' unless you specifically "
             f"need the global disable."
         )
-        nf_path = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
+        nf_path = NF_CALL_IPTABLES
         if nf_path.exists():
             asked = ', '.join(f"shared_networks[{name!r}]"
                               for name, _bridge in globally_disabled)
@@ -514,6 +521,91 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
                 "If lab traffic is dropped, run `sudo modprobe br_netfilter` "
                 "and retry."
             )
+
+
+def _link_now(name: str) -> dict[str, int | bool | None] | None:
+    """What the link *name* has of the settings :func:`ensure` writes
+    (``up``, ``stp``, ``mtu``), None for one the output does not show; None
+    when there is no such link. Any user may ask (:func:`_bridge_exists`)."""
+    shown = run(f"ip -d link show dev {shlex.quote(name)}", warn=True, hide=True)
+    if not shown.ok:
+        return None
+    flags = re.search(r"<([^>]*)>", shown.stdout)
+    stp = re.search(r"\bstp_state (\d+)", shown.stdout)
+    mtu = re.search(r"\bmtu (\d+)", shown.stdout)
+    return {"up": "UP" in flags[1].split(",") if flags else None,
+            "stp": stp[1] != "0" if stp else None,
+            "mtu": int(mtu[1]) if mtu else None}
+
+
+def plan(shared_networks: dict[str, dict[str, Any]] | None) -> None:
+    """
+    Say what :func:`ensure` would do to the host, a line for each bridge it
+    would make or set, and do none of it: for ``update --dry-run``.
+
+    It asks the host only what any user may, so a preview wants no password.
+    Whether the accept rule is there takes root to ask: that line says so. A
+    thing :func:`ensure` starts to do to the host needs its line here.
+
+    Raises:
+        ConfigError: an entry :func:`validate` refuses.
+    """
+    wanted: dict[str, dict[str, int | bool]] = {}
+    accepting: list[str] = []
+    disabling: list[str] = []
+    for settings in _all_settings(shared_networks or {}):
+        want = wanted.setdefault(settings.bridge, {})
+        want.update({key: getattr(settings, key) for key in ("stp", "mtu")
+                     if getattr(settings, key) is not None})
+        bridges = disabling if settings.disable_netfilter else accepting
+        if repr(settings.bridge) not in bridges:
+            bridges.append(repr(settings.bridge))
+
+    def said(key: str, value: int | bool) -> str:
+        return ('up' if value else 'down') if key == "up" else _spelled(value)
+
+    for bridge, want in wanted.items():
+        now = _link_now(bridge)
+        if now is None:
+            # stp is written on a bridge boxman makes, whoever has an opinion
+            made = {"stp": False, **want}
+            log.status(
+                f"[dry-run] would create shared bridge {bridge!r} "
+                f"({', '.join(f'{k} {said(k, v)}' for k, v in made.items())})")
+            continue
+        changes = [
+            (said(key, value) if key == "up" else f"{key} {said(key, value)}")
+            + (f" (now {said(key, now[key])})" if now[key] is not None else "")
+            for key, value in {"up": True, "mtu": want.get("mtu"),
+                               "stp": want.get("stp")}.items()
+            if value is not None and value != now[key]]
+        if changes:
+            log.status(f"[dry-run] would set shared bridge {bridge!r}: "
+                       f"{', '.join(changes)}")
+        else:
+            log.info(f"[dry-run] shared bridge {bridge!r} is as the config "
+                     f"has it")
+
+    if accepting:
+        log.status(
+            f"[dry-run] would let bridged traffic through iptables on shared "
+            f"bridge(s) {', '.join(accepting)}, where the rule is not there "
+            f"yet (not looked up: that takes root)")
+    if disabling:
+        whose = f"for shared bridge(s) {', '.join(disabling)} (disable_netfilter)"
+        try:
+            value = NF_CALL_IPTABLES.read_text().strip()
+        except FileNotFoundError:
+            log.status(f"[dry-run] would not set bridge-nf-call-iptables, "
+                       f"{whose}: br_netfilter is not loaded")
+        except OSError:
+            log.status(f"[dry-run] would set the host-wide "
+                       f"bridge-nf-call-iptables to 0, {whose}")
+        else:
+            if value != "0":
+                log.status(f"[dry-run] would set the host-wide "
+                           f"bridge-nf-call-iptables to 0 (now {value}), "
+                           f"{whose}")
 
 
 def is_shared_bridge(name: str,

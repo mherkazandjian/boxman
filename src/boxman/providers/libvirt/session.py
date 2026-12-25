@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from multiprocessing import Lock, Process, Queue
 from multiprocessing.sharedctypes import RawArray
 from typing import Any
@@ -848,13 +849,17 @@ class LibVirtSession(SessionConfigMixin):
 
     def plan_network(self,
                      name: str = None,
-                     info: dict[str, Any] | None = None) -> dict[str, Any]:
+                     info: dict[str, Any] | None = None,
+                     bridges_to_come: Collection[str] = ()) -> dict[str, Any]:
         """
         Compare a configured network against its live libvirt definition.
 
         Args:
             name: the fully qualified network name
             info: the network block from the configuration
+            bridges_to_come: host bridges that will be there and up by the
+                time the plan is carried out, so are not asked for now (a
+                dry run makes none)
 
         Returns:
             A plan dict as described in
@@ -871,7 +876,8 @@ class LibVirtSession(SessionConfigMixin):
             assign_new_bridge=False,
             manager=self.manager)
         network.validate_definition()
-        network.validate_runtime_prerequisites()
+        if network.bridge_name not in bridges_to_come:
+            network.validate_runtime_prerequisites()
 
         empty = {'structural': [], 'host_ops': [], 'range_ops': [],
                  'attached_vms': [], 'actual': {}, 'inactive': False}

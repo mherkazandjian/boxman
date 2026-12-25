@@ -662,14 +662,16 @@ still add the prefix.
 A seccomp profile is a third, separate restriction: it filters the syscall
 itself, so granting the capability does not lift it.
 
-A command the host refuses ends the run in one line, exit 2: the entry, the
-command and what it printed. The bridges done so far stay.
-
 This is deliberately **not** governed by `provider.libvirt.use_sudo`. That
 setting answers a different question — whether *virsh* needs sudo — and `false`
 is the correct answer for a libvirt-group user whose `ip link` nonetheless needs
 root. The presence probe `ip link show` reads netlink and is never privileged, so
 a host running boxman unprivileged for read-only work still works.
+
+A command the host refuses ends the run in one line, exit 2: the entry, the
+command and what it printed. The bridges done so far stay.
+
+`boxman update --dry-run` makes and sets none of them: it says what it would do.
 
 > **That "boxman will not tear it down" is the only sense in which a shared
 > bridge is safe across projects.** Bridge names are global and not namespaced,

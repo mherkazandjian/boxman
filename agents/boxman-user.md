@@ -870,6 +870,12 @@ name br-lab type bridge` exited 2: RTNETLINK answers: Operation not permitted ``
 A first `up` has registered the project by then, so once the host allows it,
 run `up --force`.
 
+`update --dry-run` makes and sets no bridge. It says which it would create,
+what it would set on one that is there
+(`[dry-run] would set shared bridge 'br-lab': mtu 9000 (now 1500)`), and the
+bridges it would let through iptables; whether that rule is there already it
+does not look up, since that takes root.
+
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the
 settings it declares onto whatever bridge the name resolves to →
@@ -1647,7 +1653,8 @@ first `up` the project is not registered, so the corrected `up` needs no
   are kept, each named in a warning.
 - **`--dry-run`** prints the plan without applying it: the VMs it would
   add, update and remove, what would change on each, each network's plan,
-  and the install-only media it would eject. `-q` hides it.
+  what it would do to the shared bridges, and the install-only media it would
+  eject. `-q` hides it.
 
 ---
 

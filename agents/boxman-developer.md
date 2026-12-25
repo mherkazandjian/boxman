@@ -483,7 +483,10 @@ one on an argv, where `ps` and `/proc` show it.
   (`manager_parts/netlab.py`), which also refuses the block under the docker
   runtime. What the host answers (whether the bridge is made and set as
   asked) stays in `ensure()`, as a `NetworkError` naming the entry, the
-  command and what it printed (`_host_refusal()`).
+  command and what it printed (`_host_refusal()`). `plan()` says for
+  `update --dry-run` what `ensure()` would do, reading only: a thing `ensure()`
+  starts to do to the host needs its line there. A network on a shared bridge
+  is planned then as if the bridge were up (`plan_network(bridges_to_come=)`).
 - A network's name, a key of any cluster's `networks:` or of
   `shared_networks:`, is a string: `_check_network_keys()`
   (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean
