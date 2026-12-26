@@ -17,9 +17,11 @@ from boxman.providers.libvirt.disk_ownership import (
     ROLE_DATA,
     DiskRecord,
 )
+from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.virsh_edit import VirshEdit
 from boxman.providers.libvirt.virsh_parse import DomblkRow, parse_domblklist
 from boxman.providers.libvirt.vm_differ import VMStateDiffer
+from boxman.providers.libvirt.vm_teardown import VMTeardown
 from conftest import make_bare_manager
 from fakes.sessions import session_double
 from fakes.shell import FakeShell
@@ -821,9 +823,9 @@ class TestDestroyRemovedVm:
     @pytest.fixture(autouse=True)
     def _no_saved_inventory(self, monkeypatch):
         """The sample paths are the host's own; never write beside them."""
-        monkeypatch.setattr("boxman.manager_parts.vms.save_teardown_inventory",
+        monkeypatch.setattr("boxman.providers.libvirt.vm_teardown.save_teardown_inventory",
                             MagicMock(return_value=None))
-        monkeypatch.setattr("boxman.manager_parts.vms.save_teardown_locator",
+        monkeypatch.setattr("boxman.providers.libvirt.vm_teardown.save_teardown_locator",
                             MagicMock(return_value=None))
 
     def _make_manager(self):
@@ -835,19 +837,27 @@ class TestDestroyRemovedVm:
         mgr.provider.backing_chains.side_effect = (
             lambda sources: {s: [s] for s in sources})
         mgr.provider.disk_paths_in_use.return_value = {}
-        mgr._vm_disk_records = MagicMock(return_value=None)
+        mgr.provider.vm_disk_records.return_value = None
         return mgr
+
+    @staticmethod
+    def _teardown(mgr):
+        """The teardown the session builds, over *mgr*'s config."""
+        return VMTeardown(mgr.logger, mgr._cluster_workdirs,
+                          mgr._cluster_disk_snapshot_dirs,
+                          mgr._cluster_memory_snapshot_dirs,
+                          mgr._split_workdirs, mgr.collect_workdirs)
 
     def test_vm_disk_dirs_from_the_attached_disks(self):
         mgr = self._make_manager()
-        assert mgr._vm_disk_dirs('test-vm', [
+        assert self._teardown(mgr)._vm_disk_dirs('test-vm', [
             '/var/lib/libvirt/images/test-vm.qcow2',
             '/data/test-vm_disk01.qcow2']) == [
                 '/data', '/var/lib/libvirt/images']
 
     def test_vm_disk_dirs_handles_paths_with_spaces(self):
         mgr = self._make_manager()
-        assert mgr._vm_disk_dirs(
+        assert self._teardown(mgr)._vm_disk_dirs(
             'test-vm', ['/vm images/test-vm.qcow2']) == ['/vm images']
 
     def test_vm_disk_dirs_fallback_when_nothing_is_attached(self):
@@ -856,7 +866,7 @@ class TestDestroyRemovedVm:
         mgr = self._make_manager()
         mgr.collect_workdirs = MagicMock(return_value=['/fallback'])
 
-        assert mgr._vm_disk_dirs('test-vm', []) == ['/fallback']
+        assert self._teardown(mgr)._vm_disk_dirs('test-vm', []) == ['/fallback']
 
     def test_storage_is_inventoried_before_undefining(self, tmp_path):
         """domblklist, the ownership records and the chains describe the
@@ -874,7 +884,7 @@ class TestDestroyRemovedVm:
         mgr.provider.confirm_vm_absent.side_effect = [False, True]
         parent = MagicMock()
         parent.attach_mock(mgr.provider.vm_storage_devices, 'devices')
-        parent.attach_mock(mgr._vm_disk_records, 'disk_records')
+        parent.attach_mock(mgr.provider.vm_disk_records, 'disk_records')
         parent.attach_mock(mgr.provider.backing_chains, 'chains')
         parent.attach_mock(mgr.provider.destroy_vm, 'destroy_vm')
 
@@ -915,45 +925,45 @@ class TestDestroyRemovedVm:
         mgr._destroy_removed_vm('test-vm')
 
         assert not boot.exists()
-        mgr._vm_disk_records.assert_not_called()
+        mgr.provider.vm_disk_records.assert_not_called()
 
-    @patch("boxman.manager_parts.vms.VirshCommand")
+    @patch("boxman.providers.libvirt.session.VirshCommand")
     def test_vm_disk_records_read_from_the_domain_metadata(
             self, mock_virsh_cls):
-        mgr = self._make_manager()
-        del mgr._vm_disk_records
+        session = LibVirtSession(
+            config={'provider': {'libvirt': {'uri': 'qemu:///system'}}})
         mock_virsh_cls.return_value.execute.return_value = MagicMock(
             ok=True, stderr='',
             stdout=('<disks><disk name="disk01" target="vdb" role="data" '
                     'source="/ws/test-vm_disk01.qcow2"/></disks>'))
 
-        assert mgr._vm_disk_records(mgr.provider, 'test-vm') == [DiskRecord(
+        assert session.vm_disk_records('test-vm') == [DiskRecord(
             name='disk01', target='vdb', role=ROLE_DATA,
             source='/ws/test-vm_disk01.qcow2')]
 
-    @patch("boxman.manager_parts.vms.VirshCommand")
+    @patch("boxman.providers.libvirt.session.VirshCommand")
     def test_vm_disk_records_none_when_the_domain_has_none(
             self, mock_virsh_cls):
-        mgr = self._make_manager()
-        del mgr._vm_disk_records
+        session = LibVirtSession(
+            config={'provider': {'libvirt': {'uri': 'qemu:///system'}}})
         mock_virsh_cls.return_value.execute.return_value = MagicMock(
             ok=False, stdout='',
             stderr='error: metadata not found: Requested metadata element '
                    'is not present')
 
-        assert mgr._vm_disk_records(mgr.provider, 'test-vm') is None
+        assert session.vm_disk_records('test-vm') is None
 
-    @patch("boxman.manager_parts.vms.VirshCommand")
+    @patch("boxman.providers.libvirt.session.VirshCommand")
     def test_unreadable_vm_disk_records_raise(self, mock_virsh_cls):
         """Unreadable must not read as "no records": that would let a
         deprovision fall back to removing declared disks by name."""
-        mgr = self._make_manager()
-        del mgr._vm_disk_records
+        session = LibVirtSession(
+            config={'provider': {'libvirt': {'uri': 'qemu:///system'}}})
         mock_virsh_cls.return_value.execute.return_value = MagicMock(
             ok=True, stderr='', stdout='<disks><disk name="x"')
 
         with pytest.raises(ProvisionError):
-            mgr._vm_disk_records(mgr.provider, 'test-vm')
+            session.vm_disk_records('test-vm')
 
 
 # ---------------------------------------------------------------------------
@@ -987,7 +997,10 @@ class TestRemovedVmLeftoverDisks:
         mgr.provider.snapshot_files_in_use.return_value = {}
         mgr.provider.vm_storage_devices.return_value = device_rows(
             attached, media)
-        mgr._vm_disk_records = MagicMock(return_value=records)
+        mgr.provider.vm_disk_records.return_value = records
+        # the teardown logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        mgr.provider.logger = mgr.logger
         # standalone images by default: each chain is just the file itself
         mgr.provider.backing_chains.side_effect = (
             lambda sources: {str(s): [os.path.realpath(s)] for s in sources})

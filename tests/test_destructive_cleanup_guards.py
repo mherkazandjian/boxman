@@ -37,6 +37,7 @@ from boxman.providers.libvirt.disk_cleanup import (
     record_scan_failure,
 )
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.vm_teardown import VMTeardown
 from boxman.utils import retained_tree
 from conftest import make_bare_manager
 from fakes import libvirt_pools
@@ -257,14 +258,19 @@ class _TeardownGate:
     @pytest.fixture(autouse=True)
     def _removal(self, monkeypatch):
         self.remove = MagicMock(return_value=StorageOutcome())
-        monkeypatch.setattr("boxman.manager_parts.vms.remove_vm_storage",
-                            self.remove)
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.vm_teardown.remove_vm_storage",
+            self.remove)
+        # the teardown's inventory, which the session's teardown takes; a
+        # mock on the class is not bound, so it is called as the method is
+        self.capture = MagicMock()
+        monkeypatch.setattr(VMTeardown, "_capture_vm_storage", self.capture)
 
     def _base_manager(self):
         mgr = make_bare_manager({"project": "demo"})
         self.inventory = SimpleNamespace(saved_at=None, locator_at=None,
                                          memory_images={})
-        mgr._capture_vm_storage = MagicMock(return_value=self.inventory)
+        self.capture.return_value = self.inventory
         return mgr
 
 
@@ -314,7 +320,7 @@ class TestDestroyVmAndDisksGate(_TeardownGate):
         mgr, session = self._manager()
         session.confirm_vm_absent.return_value = True
         parent = MagicMock()
-        parent.attach_mock(mgr._capture_vm_storage, "capture")
+        parent.attach_mock(self.capture, "capture")
         parent.attach_mock(session.destroy_vm, "destroy_vm")
         self._run(mgr)
         assert [c[0] for c in parent.mock_calls][:2] == [
@@ -342,7 +348,7 @@ class TestDestroyRemovedVmGate(_TeardownGate):
         mgr = self._manager()
         mgr.provider.confirm_vm_absent.return_value = True
         parent = MagicMock()
-        parent.attach_mock(mgr._capture_vm_storage, "capture")
+        parent.attach_mock(self.capture, "capture")
         parent.attach_mock(mgr.provider.destroy_vm, "destroy_vm")
         mgr._destroy_removed_vm("bprj__demo__bprj_cluster_1_old01")
         assert [c[0] for c in parent.mock_calls][:2] == [

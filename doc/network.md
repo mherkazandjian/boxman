@@ -823,7 +823,7 @@ recreate)`).
 | Desired-vs-live diff and the reconcile plan (pure functions) | `src/boxman/providers/libvirt/net_reconcile.py` |
 | Reconcile orchestration, isolation self-healing, failure reporting | `src/boxman/manager_parts/networks.py` |
 | Name qualification and adapter resolution | `src/boxman/manager_parts/naming.py` |
-| Host Linux bridges for shared L2 | `src/boxman/netlab/shared_bridges.py` |
+| Host Linux bridges for shared L2 | `src/boxman/hostnet/shared_bridges.py` |
 | Network XML template | `src/boxman/assets/network.xml.j2` |
 | Adapter XML template | `src/boxman/assets/network_interface.xml.j2` |
 

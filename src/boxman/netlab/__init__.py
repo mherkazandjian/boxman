@@ -7,11 +7,11 @@ boxman Linux VM and an emulated switch can exchange LLDP, DHCP,
 dot1q-tagged frames, and the rest.
 """
 
+from boxman.hostnet.shared_bridges import ensure, is_shared_bridge, resolve_bridge
 from boxman.netlab.containerlab import (
     ContainerlabManager,
     ContainerlabNotInstalled,
 )
-from boxman.netlab.shared_bridges import ensure, is_shared_bridge, resolve_bridge
 
 __all__ = [
     "ContainerlabManager",
