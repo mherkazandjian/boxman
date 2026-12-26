@@ -32,6 +32,7 @@ from boxman.manager import BoxmanManager
 from boxman.manager_parts import workspace as workspace_module
 from boxman.providers.libvirt import disk_cleanup
 from boxman.scripts import app
+from boxman.utils import fs_safety
 from boxman.utils.env_loader import workspace_file_path
 from conftest import _run_cli, make_bare_manager
 from test_cluster_sessions import VM as PAIRS_VM
@@ -294,7 +295,7 @@ class TestABootDiskNoRuleDecided:
         boot = _file(workdir / f'{VM}.qcow2')
         inventory = _inventory(
             disk_sources=[str(boot)],
-            identities=disk_cleanup.file_identities([str(boot)]))
+            identities=fs_safety.file_identities([str(boot)]))
 
         outcome = disk_cleanup.remove_vm_storage(
             inventory, [str(workdir)], lambda: {})
@@ -307,7 +308,7 @@ class TestABootDiskNoRuleDecided:
         boot = _file(tmp_path / 'elsewhere' / f'{VM}.qcow2')
         inventory = _inventory(
             disk_sources=[str(boot)],
-            identities=disk_cleanup.file_identities([str(boot)]))
+            identities=fs_safety.file_identities([str(boot)]))
 
         outcome = disk_cleanup.remove_vm_storage(
             inventory, [str(tmp_path / 'wd')], lambda: {})
@@ -319,7 +320,7 @@ class TestABootDiskNoRuleDecided:
         boot = _file(workdir / f'{VM}.qcow2')
         inventory = _inventory(
             disk_sources=[str(boot)], boot_family=[str(boot)],
-            identities=disk_cleanup.file_identities([str(boot)]))
+            identities=fs_safety.file_identities([str(boot)]))
 
         outcome = disk_cleanup.remove_vm_storage(
             inventory, [str(workdir)], lambda: {})
@@ -335,7 +336,7 @@ class TestABootDiskNoRuleDecided:
         inventory = _inventory(
             disk_sources=[str(disk)], boot_family=[str(disk)],
             legacy_disks=[str(disk)],
-            identities=disk_cleanup.file_identities([str(disk)]))
+            identities=fs_safety.file_identities([str(disk)]))
 
         outcome = disk_cleanup.remove_vm_storage(
             inventory, [str(workdir)], lambda: {})
@@ -350,7 +351,7 @@ class TestABootDiskNoRuleDecided:
         inventory = _inventory(
             disk_sources=[str(other)],
             records_state=disk_cleanup.RECORDS_PRESENT, records=[],
-            identities=disk_cleanup.file_identities([str(other)]))
+            identities=fs_safety.file_identities([str(other)]))
 
         outcome = disk_cleanup.remove_vm_storage(
             inventory, [str(workdir)], lambda: {})

@@ -50,12 +50,14 @@ src/boxman/
     base.py            # RuntimeBase, the abstract runtime, and what a runtime may say of itself
     local.py           # commands run on the host (no-op wrapping)
     docker_compose.py  # commands wrapped with docker exec into a libvirt container
-  netlab/              # containerlab integration + host shared bridges
+  netlab/              # containerlab integration
+  hostnet/             # the host's own networking: the shared Linux bridges
   images/              # image code any VM provider can use: OCI pull/push, the ISO
                        # builder, cloud-init presets, cdroms: entry helpers (media.py)
   guest_identity.py    # clone identity: policies, hand-off keys, rename script, plan records
   utils/               # jinja env, references, io, shell, hostnames, HTTP download,
-                       # durations, descriptor-based tree removal (retained_tree.py)
+                       # durations, descriptor-based tree removal (retained_tree.py),
+                       # what to ask the filesystem before a removal (fs_safety.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
   image_cache.py       # base-image / ISO download cache
   task_runner.py       # `boxman run`: named tasks and --cmd, with the workspace env
@@ -313,8 +315,9 @@ provider today (the runtimes it runs under, the key its units are under, the
 config versions it is wired for, and the capabilities it has: a name goes into
 `capabilities` when the provider can do every verb that asks for it, not
 before). What a second VM provider would share with libvirt does not live in
-`providers/libvirt/`: image code is in `images/`, clone identity in
-`guest_identity.py`, and neither imports a provider package
+`providers/libvirt/`: image code is in `images/`, the host's bridges in
+`hostnet/`, the checks before a file is removed in `utils/fs_safety.py`, clone
+identity in `guest_identity.py`, and none of them imports a provider package
 (`tests/test_neutral_packages.py`). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
@@ -478,9 +481,11 @@ one on an argv, where `ps` and `/proc` show it.
   `ask_libvirt=False` and adds the checks between networks of one project;
   `validate_network_config()` asks it through the session
   (`validate_networks()`, behind `networks`). A check that needs the host
-  (a bridge another network holds) stays in `define_network()`.
+  (a bridge another network holds) stays in `define_network()`. The session's
+  network members are in `providers/libvirt/net_session.py`, a mixin
+  `LibVirtSession` composes.
 - A `shared_networks:` entry's key and value checks live in
-  `netlab/shared_bridges.py`: `validate()` is what `ensure()` refuses from
+  `hostnet/shared_bridges.py`: `validate()` is what `ensure()` refuses from
   the config alone, and `ensure()` reads every entry before it touches a
   bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
   compose generator reads for a box's macvlan: a reader that starts to read

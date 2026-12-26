@@ -40,8 +40,6 @@ from boxman.providers.libvirt.disk_cleanup import (
     RECORDS_UNREADABLE,
     StorageInventory,
     boot_family_candidates,
-    entry_exists,
-    file_identities,
     load_teardown_inventory,
     memory_image_candidates,
     memory_image_name,
@@ -64,6 +62,7 @@ from boxman.providers.libvirt.storage_pools import (
     workdir_pool_name,
 )
 from boxman.providers.libvirt.virsh_parse import LOCAL_SOURCE_TYPES
+from boxman.utils.fs_safety import entry_exists, file_identities
 from boxman.utils.hostnames import hostname_problem
 
 

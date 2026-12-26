@@ -15,13 +15,12 @@ import pytest
 
 from boxman.providers.libvirt.disk_cleanup import (
     StorageInventory,
-    file_identities,
     load_teardown_inventory,
     read_teardown_locator,
-    remove_if_unchanged,
     save_teardown_inventory,
     save_teardown_locator,
 )
+from boxman.utils.fs_safety import file_identities, remove_if_unchanged
 
 pytestmark = pytest.mark.unit
 
