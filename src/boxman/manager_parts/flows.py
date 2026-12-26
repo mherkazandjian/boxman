@@ -1310,11 +1310,12 @@ class FlowsMixin:
                 f"the way to it stay too")
 
     def _libvirt_sessions(self) -> dict[int, Any]:
-        """The libvirt session of every libvirt cluster, by ``id()``, each
-        once: clusters on one connection share one."""
+        """The session of every cluster whose provider has ``storage``
+        (libvirt's: its storage pools), by ``id()``, each once: clusters on
+        one connection share one."""
         sessions = {}
         for name in ((self.config or {}).get('clusters') or {}):
-            if self.provider_type_for_cluster(name) == 'libvirt':
+            if self.cluster_can(name, 'storage'):
                 session = self.session_for_cluster(name)
                 sessions[id(session)] = session
         return sessions
