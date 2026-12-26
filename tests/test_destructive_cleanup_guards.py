@@ -1540,8 +1540,9 @@ class TestDestroyRetiresPools:
         the absence probe is the real one (it runs no virsh)."""
         libvirt_pools.reset()
         self.virsh = FakePools()
-        monkeypatch.setattr("boxman.manager_parts.flows.VirshCommand",
-                            lambda provider_config=None: self.virsh)
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.storage_pools.VirshCommand",
+            lambda provider_config=None: self.virsh)
         yield
         deleted = [c for c in libvirt_pools.ISSUED
                    if c[0] == "pool-delete"]
@@ -1552,6 +1553,8 @@ class TestDestroyRetiresPools:
                           "cluster_1/vm.qcow2", "env.sh")
         mgr = _destroy_manager(workspace)
         del mgr._pools_on_trees           # the real one, on self.virsh
+        # the session reads and retires the pools, and says what it did
+        mgr.provider.logger = mgr.logger
         mgr.deprovision = MagicMock()
         mgr.destroy_compose_clusters = MagicMock()
         mgr.deprovision_files = MagicMock()

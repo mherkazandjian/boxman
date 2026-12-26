@@ -89,9 +89,12 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
         "vm": frozenset({"update_vm"}),
     },
     "storage": {
-        # storage df / trim / compact, and storage compress-snapshots
+        # storage df / trim / compact, storage compress-snapshots, and the
+        # storage pools on the trees destroy removes (``_libvirt_sessions``,
+        # ``manager_parts/flows.py``)
         "vm": frozenset({"storage", "vm_disk_paths", "compact_vm",
-                         "compress_snapshots_memory"}),
+                         "compress_snapshots_memory", "pools_on_trees",
+                         "retire_pools"}),
     },
     "images": {
         # ``ensure_templates_exist`` (``manager_parts/images.py``), whose

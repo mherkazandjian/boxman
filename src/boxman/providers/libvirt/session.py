@@ -1811,6 +1811,28 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         """
         return self._source_absent(path)
 
+    def pools_on_trees(self, trees: list[str]) -> list:
+        """
+        The storage pools of this connection on *trees*, read now, while
+        their targets still resolve
+        (:meth:`.storage_pools.PoolsOnTrees._pools_on_trees`): ``destroy``
+        reads them before it removes the trees. Never raises: none, after a
+        warning, when the pools cannot be read.
+        """
+        from .storage_pools import PoolsOnTrees
+        return PoolsOnTrees(self)._pools_on_trees(trees)
+
+    def retire_pools(self, pools: list) -> None:
+        """
+        Retire each of *pools* (:meth:`pools_on_trees`, read before
+        ``destroy`` removed their trees) whose directory is now confirmed
+        gone and that no domain names
+        (:meth:`.storage_pools.PoolsOnTrees._retire_pools_on_removed_dirs`).
+        Never raises: one not retired is named in a warning.
+        """
+        from .storage_pools import PoolsOnTrees
+        PoolsOnTrees(self)._retire_pools_on_removed_dirs(pools)
+
     def _read_backing_chain(self, reads: _ChainReads, source: str
                             ) -> tuple[list[dict] | None, str]:
         """

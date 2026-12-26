@@ -16,15 +16,8 @@ from boxman.exceptions import (
     ProvisionError,
     SSHAccessError,
 )
-from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.disk_cleanup import last_scan_failure
-from boxman.providers.libvirt.storage_pools import (
-    Pool,
-    domain_pool_refs,
-    pools_under,
-    read_pools,
-    retire_pool,
-)
+from boxman.providers.libvirt.storage_pools import Pool
 from boxman.utils.retained_tree import (
     InUse,
     RetainedTree,
@@ -1326,7 +1319,7 @@ class FlowsMixin:
         Step 2d of ``destroy``, once the in-use scan has passed: the storage
         pools on the trees steps 5 and 6 remove (the workspace, and the
         template directories with ``--templates``), on each libvirt session
-        of the project, once each (:func:`pools_under`). Read before the
+        of the project, once each (``pools_on_trees``). Read before the
         removal, since whether a pool's target is in a tree is told by where
         it resolves to, and a removed directory resolves nowhere.
 
@@ -1342,20 +1335,7 @@ class FlowsMixin:
         if not trees:
             return captured
         for key, session in self._libvirt_sessions().items():
-            pools = read_pools(
-                VirshCommand(provider_config=session.provider_config))
-            if pools is None:
-                self.logger.warning(
-                    f"could not read libvirt's storage pools, so none on "
-                    f"{', '.join(trees)} is removed along with it; find the "
-                    f"ones left on a directory that is gone with `boxman "
-                    f"storage pools --stale`, and remove them with `boxman "
-                    f"storage pools --prune POOL`, or by hand with "
-                    f"`{session.virsh_invocation('pool-destroy', 'POOL')}` "
-                    f"(if it is active), then "
-                    f"`{session.virsh_invocation('pool-undefine', 'POOL')}`")
-                continue
-            found = pools_under(pools, trees)
+            found = session.pools_on_trees(trees)
             if found:
                 captured[key] = (session, found)
         return captured
@@ -1363,55 +1343,15 @@ class FlowsMixin:
     def _retire_pools_on_removed_dirs(
             self, captured: dict[int, tuple[Any, list[Pool]]]) -> None:
         """
-        Step 6c of ``destroy``: retire each storage pool found on the trees
-        steps 5 and 6 removed (:meth:`_pools_on_trees`) whose target is now
-        confirmed gone (``LibVirtSession.path_absent``) and that no domain
-        names in a volume disk (:func:`domain_pool_refs`, read only once a
-        target is gone). The pool is stopped and undefined, never deleted
-        (:func:`retire_pool`), whatever its name: boxman's, or one
-        virt-install defined as ``<basename>-<n>`` because boxman's name for
-        it was taken by a pool on another directory (#277).
-
-        A pool whose directory stays is kept: a file another domain uses was
-        kept in it, and the in-use scan reads root-owned files through the
-        pool on their directory (#221). Nothing here fails ``destroy``: a
-        pool that is not retired is named in a warning, with the commands
-        that retire it by hand.
+        Step 6c of ``destroy``: on each session, retire the storage pools
+        :meth:`_pools_on_trees` found on the trees steps 5 and 6 removed
+        whose directory is now confirmed gone, and that no domain names
+        (``retire_pools``). Nothing here fails ``destroy``: a pool that is
+        not retired is named in a warning, with the commands that retire it
+        by hand.
         """
         for session, pools in captured.values():
-            gone = []
-            for pool in pools:
-                if session.path_absent(pool.target):
-                    gone.append(pool)
-                else:
-                    self.logger.info(
-                        f"kept storage pool {pool.name}: its directory "
-                        f"{pool.target} is not confirmed gone")
-            if not gone:
-                continue
-            virsh = VirshCommand(provider_config=session.provider_config)
-            refs = domain_pool_refs(virsh)
-            for pool in gone:
-                if refs is None:
-                    why = "which domains use it could not be read"
-                elif pool.name in refs:
-                    why = (f"{', '.join(refs[pool.name])} name(s) it in a "
-                           f"volume disk")
-                else:
-                    why = retire_pool(virsh, pool)
-                    if why is None:
-                        self.logger.info(
-                            f"removed storage pool {pool.name}: its "
-                            f"directory {pool.target} is gone")
-                        continue
-                self.logger.warning(
-                    f"left storage pool {pool.name} in place, although its "
-                    f"directory {pool.target} is gone: {why}. Once nothing "
-                    f"needs it, remove it with `boxman storage pools "
-                    f"--prune {pool.name}`, or by hand with "
-                    f"`{session.virsh_invocation('pool-destroy', pool.name)}`"
-                    f" (if it is active), then "
-                    f"`{session.virsh_invocation('pool-undefine', pool.name)}`")
+            session.retire_pools(pools)
 
     def destroy(self, cli_args):
         """
