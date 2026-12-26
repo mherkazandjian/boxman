@@ -393,6 +393,14 @@ class Verb:
             to work on it, one of :data:`boxman.providers.CAPABILITIES`;
             None for a handler that needs none. What follows from it is in
             :func:`_refuse_what_no_cluster_can_do`.
+        uses_workspace_files: The handler uses the files boxman keeps for
+            the project's VMs and containers: the ssh key pair,
+            ``ssh_config``, a compose cluster's ``docker-compose.yml`` and
+            ``snapshots.json``. Those a boxman before #294's fix left
+            elsewhere are copied where boxman now looks
+            (``adopt_files_left_by_split``) just before it runs, once
+            nothing has refused it; a handler that only shows things leaves
+            the workspace as it is.
     """
     needs: Needs
     project: str = 'required'
@@ -401,6 +409,7 @@ class Verb:
     extra: Callable | None = None
     providers: Callable = _providers_of_the_project
     capability: str | None = None
+    uses_workspace_files: bool = False
 
 
 #: The precheck of a verb that acts on the project's VMs, or on those
@@ -418,10 +427,11 @@ VERBS: dict[str, Verb] = {
     'inspect_image': Verb(Needs.NOTHING),
 
     # the project, with no runtime and no provider session
-    'ssh_session': Verb(Needs.PROJECT),
+    'ssh_session': Verb(Needs.PROJECT, uses_workspace_files=True),
     # (the docker-compose session it uses is created on demand)
-    'exec_container': Verb(Needs.PROJECT),
-    'run_task': Verb(Needs.PROJECT, precheck=_require_tasks),
+    'exec_container': Verb(Needs.PROJECT, uses_workspace_files=True),
+    'run_task': Verb(Needs.PROJECT, precheck=_require_tasks,
+                     uses_workspace_files=True),
 
     'show_conf': Verb(Needs.APP, extra=_merged_primary_provider),
 
@@ -440,27 +450,35 @@ VERBS: dict[str, Verb] = {
     # as it can, so that it still works when the runtime is broken or
     # unreachable.
     'destroy': Verb(Needs.SESSIONS,
-                    skip=frozenset({'reconcile', 'ensure_ready'})),
+                    skip=frozenset({'reconcile', 'ensure_ready'}),
+                    uses_workspace_files=True),
     'import_image': Verb(Needs.SESSIONS, project='none',
                          providers=_provider_of_the_image),
     # their checks of the config alone, made before the start
-    'provision': Verb(Needs.SESSIONS, precheck=BoxmanManager.provision_checks),
-    'up': Verb(Needs.SESSIONS, precheck=BoxmanManager.up_checks),
+    'provision': Verb(Needs.SESSIONS, precheck=BoxmanManager.provision_checks,
+                      uses_workspace_files=True),
+    'up': Verb(Needs.SESSIONS, precheck=BoxmanManager.up_checks,
+               uses_workspace_files=True),
     'update': Verb(Needs.SESSIONS, capability='update',
-                   precheck=BoxmanManager.update_checks),
-    'down': Verb(Needs.SESSIONS, precheck=_SELECTED),
-    'deprovision': Verb(Needs.SESSIONS, precheck=_SELECTED),
-    # the VMs --cluster and --vms select, checked before the start
+                   precheck=BoxmanManager.update_checks,
+                   uses_workspace_files=True),
+    'down': Verb(Needs.SESSIONS, precheck=_SELECTED, uses_workspace_files=True),
+    'deprovision': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                        uses_workspace_files=True),
+    # the VMs --cluster and --vms select, checked before the start; a compose
+    # cluster's snapshots are recorded in its snapshots.json
     'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots',
-                          precheck=BoxmanManager.snapshot_take_checks),
+                          precheck=BoxmanManager.snapshot_take_checks,
+                          uses_workspace_files=True),
     'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots',
-                          precheck=_SELECTED),
+                          precheck=_SELECTED, uses_workspace_files=True),
     'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains',
                          precheck=_SELECTED),
     'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots',
-                             precheck=_SELECTED),
+                             precheck=_SELECTED, uses_workspace_files=True),
     'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots',
-                            precheck=BoxmanManager.snapshot_delete_checks),
+                            precheck=BoxmanManager.snapshot_delete_checks,
+                            uses_workspace_files=True),
     'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains',
                               precheck=_SELECTED),
     'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains',
@@ -475,10 +493,15 @@ VERBS: dict[str, Verb] = {
                              precheck=_SELECTED),
     'storage_compress_snapshots': Verb(Needs.SESSIONS, capability='storage',
                                        precheck=_SELECTED),
-    'suspend_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
-    'resume_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
-    'save_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
-    'start_vm': Verb(Needs.SESSIONS, precheck=_SELECTED),
+    # a compose cluster is paused and started by its docker-compose.yml
+    'suspend_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                       uses_workspace_files=True),
+    'resume_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                      uses_workspace_files=True),
+    'save_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                    uses_workspace_files=True),
+    'start_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                     uses_workspace_files=True),
     'finish_install': Verb(Needs.SESSIONS, capability='install-media',
                            precheck=BoxmanManager.finish_install_targets),
     'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
@@ -716,6 +739,11 @@ def _run(args, verbosity: int) -> None:
 
     if verb.needs >= Needs.READY:
         _start_runtime(manager, verb)
+
+    if verb.uses_workspace_files and manager.config:
+        # nothing refused it: a project an earlier boxman laid out
+        # elsewhere gets its key pair and compose files where this one looks
+        manager.adopt_files_left_by_split()
 
     getattr(manager, args.handler)(args, **extra)
 

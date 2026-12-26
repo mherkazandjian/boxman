@@ -23,6 +23,12 @@ def workspace_file_path(path: str, workspace_path: str | None) -> str:
     ``env_file`` there, wherever they are started. A relative
     ``workspace.path`` is under the current directory, as boxman writes it;
     without one, so is a relative *path*.
+
+    With no *workspace_path* it is also the spelling of ``workspace.path``
+    and of each cluster's ``workdir`` themselves, which the config load
+    gives them (``_settle_workdir_spellings``): every root a path is
+    resolved under here, or by :func:`files_key_path`, is already absolute,
+    with ``..`` folded as written and not through a symlink.
     """
     path = os.path.expanduser(path)
     if workspace_path:

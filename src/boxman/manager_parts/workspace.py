@@ -4,7 +4,9 @@
 
 
 
+import contextlib
 import os
+import stat
 
 from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
@@ -14,11 +16,257 @@ from boxman.utils.env_loader import (
     workspace_file_path,
 )
 from boxman.utils.hostnames import ssh_alias
-from boxman.utils.io import write_files
+from boxman.utils.io import mkstemp_in, write_files
 from boxman.utils.retained_tree import identity
 
 
+def _as_opened(path: str) -> str:
+    """*path* as the kernel opens it, for a message only: its directory
+    with symlinks resolved, or as written if that cannot be told."""
+    try:
+        directory = os.path.realpath(os.path.dirname(path), strict=True)
+    except OSError:
+        return path
+    return os.path.join(directory, os.path.basename(path))
+
+
 class WorkspaceMixin:
+
+    def _settle_workdir_spellings(self, workspace: dict,
+                                  clusters: dict) -> None:
+        """
+        Respell ``workspace.path`` and each explicit cluster ``workdir`` in
+        the config once, as the config is loaded, so every writer and
+        teardown reads the same one: by the rule of the files ``workspace:``
+        names, :func:`~boxman.utils.env_loader.workspace_file_path`, with no
+        root -- ``~`` expanded, made absolute against the current directory,
+        and ``..`` folded as written, not through a symlink (#294 finding
+        4). Every path boxman derives from them, by that rule or
+        :func:`~boxman.utils.env_loader.files_key_path`, was already folded
+        so: the disks (``libvirt_disk_source``, virt-install's own paths),
+        the ``files:``, the pools and the tree ``destroy`` removes. Only the
+        SSH key pair, ``ssh_config``, the memory images and a docker-compose
+        cluster's files took the root as given, which the kernel resolves
+        through ``link/..`` to another directory. With no ``..`` after a
+        symlink the two name the same directory, and the spelling is kept.
+
+        Every spelling as written that differs from its new one is kept, by
+        the new one, and so is the one a workdir derived from
+        ``workspace.path`` had: a boxman before this fix wrote some files
+        by it, where the kernel resolves it (:meth:`_split_files`). Added to
+        what an earlier call kept: a second call finds the config settled
+        already, and has nothing to add.
+        """
+        as_written: dict[str, list[str]] | None = getattr(
+            self, '_workdirs_as_written', None)
+        if as_written is None:
+            as_written = self._workdirs_as_written = {}
+
+        def keep(spelled, path):
+            if path != spelled and path not in as_written.get(spelled, []):
+                as_written.setdefault(spelled, []).append(path)
+
+        def settle(path):
+            if not isinstance(path, str) or not path:
+                return path
+            spelled = workspace_file_path(path, None)
+            keep(spelled, path)
+            return spelled
+
+        written_ws = None
+        if isinstance(workspace, dict) and workspace.get('path'):
+            written_ws = workspace['path']
+            workspace['path'] = settle(written_ws)
+        for name, cluster in (clusters or {}).items():
+            if not isinstance(cluster, dict):
+                continue
+            if cluster.get('workdir'):
+                cluster['workdir'] = settle(cluster['workdir'])
+            elif isinstance(written_ws, str):
+                # derived from workspace.path in resolve_workspace_defaults
+                keep(os.path.join(workspace['path'], name),
+                     os.path.join(written_ws, name))
+
+    def _split_files(self) -> list[tuple[str, str, str, bool]]:
+        """
+        ``(directory, name, old directory, copied)`` for each file a boxman
+        before #294's fix wrote by a workdir's spelling as written, where
+        the kernel resolves it, when that is another directory than the one
+        boxman now uses. *copied*: the SSH key pair and ``ssh_config`` of
+        the VMs' clusters, and a docker-compose cluster's
+        ``docker-compose.yml`` and ``snapshots.json``, which a project still
+        needs (:meth:`adopt_files_left_by_split`); not a VM cluster's
+        ``global_authorized_keys``, public keys that the next ssh setup
+        writes again, which is only named. Everything else it wrote was
+        already spelled with ``..`` folded.
+        """
+        as_written = getattr(self, '_workdirs_as_written', None) or {}
+        ws_path = (self.config.get('workspace') or {}).get('path')
+        groups: list[tuple[str, list[str], bool]] = []
+        for cluster in self._vm_clusters.values():
+            key = cluster.get('admin_key_name', 'id_ed25519_boxman')
+            groups.append((ws_path or cluster.get('workdir'),
+                           [key, f"{key}.pub",
+                            cluster.get('ssh_config', 'ssh_config')], True))
+            groups.append((cluster.get('workdir'),
+                           ['global_authorized_keys'], False))
+        for cluster in self._compose_clusters.values():
+            groups.append((cluster.get('workdir'),
+                           ['docker-compose.yml', 'snapshots.json'], True))
+        found: list[tuple[str, str, str, bool]] = []
+        for directory, names, copied in groups:
+            for written in as_written.get(directory, []):
+                old_dir = os.path.expanduser(written)
+                if os.path.realpath(old_dir) == os.path.realpath(directory):
+                    continue
+                for fname in names:
+                    entry = (directory, fname, old_dir, copied)
+                    if entry not in found:
+                        found.append(entry)
+        return found
+
+    def _split_workdirs(self, clusters=None) -> list[str]:
+        """
+        Each VM cluster's workdir (of *clusters*, by name, if given) as a
+        boxman before #294's fix spelled it, where the kernel resolves that
+        to another directory than the one boxman now uses: it wrote the
+        memory images of snapshots there (``cluster_memory_snapshot_dir``
+        took the workdir as written), so a teardown looks there for them as
+        in a ``memory_snapshot_dir``, and ``snapshot prune`` scans it.
+        """
+        as_written = getattr(self, '_workdirs_as_written', None) or {}
+        found: list[str] = []
+        for name, cluster in self._vm_clusters.items():
+            if clusters is not None and name not in clusters:
+                continue
+            directory = cluster.get('workdir')
+            for written in as_written.get(directory, []):
+                old_dir = os.path.expanduser(written)
+                if (os.path.realpath(old_dir) != os.path.realpath(directory)
+                        and old_dir not in found):
+                    found.append(old_dir)
+        return found
+
+    def adopt_files_left_by_split(self) -> None:
+        """
+        Copy each file :meth:`_split_files` names into the directory boxman
+        now uses, where it is missing there, for a project an earlier boxman
+        made there -- that directory, or the workspace, holds the runtime
+        marker ``provision`` leaves (:attr:`RUNTIME_SENTINEL_FILENAME`); a
+        directory that is merely there may be a new project's, and the
+        other one another project's: its running VMs trust that key pair,
+        and a compose cluster is torn down by that file. A symlink there is
+        read through, as boxman used it.
+
+        Asked by the CLI for a verb that uses those files
+        (``Verb.uses_workspace_files``), once nothing has refused it: not at
+        load, so ``conf``, ``ps`` and a verb refused leave the workspace as
+        it is, and the notice is printed by the verb that makes the copy.
+
+        Copied, never moved: the original, outside the workspace, may be in
+        use; it stays, and is named at teardown
+        (:meth:`_name_files_left_by_split`). The copy is made under a
+        private name and published with ``link``, so a failed one is never
+        left under the file's name, and nothing already there is replaced.
+        """
+        ws_path = ((self.config or {}).get('workspace') or {}).get('path')
+
+        def made_here(path):
+            return bool(path) and os.path.isfile(
+                os.path.join(path, self.RUNTIME_SENTINEL_FILENAME))
+
+        for directory, name, old_dir, copied in self._split_files():
+            # the old one as the kernel opened it; the new one where boxman
+            # now writes it
+            new = workspace_file_path(name, directory)
+            old = os.path.join(old_dir, name)
+            if not copied or not (made_here(directory) or made_here(ws_path)):
+                continue
+            try:
+                os.lstat(new)
+                continue
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            try:
+                st = os.stat(old)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            staged = None
+            try:
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                with open(old, 'rb') as src:
+                    data = src.read()
+                # a name of its own, made here: only a file this call
+                # created is ever removed below
+                fd, staged = mkstemp_in(os.path.dirname(new),
+                                        prefix='.boxman-copy.')
+                with os.fdopen(fd, 'wb') as dst:
+                    os.fchmod(dst.fileno(), stat.S_IMODE(st.st_mode))
+                    dst.write(data)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                try:
+                    os.link(staged, new)
+                except FileExistsError:
+                    # another boxman published it meanwhile: nothing is
+                    # replaced, and nothing failed
+                    continue
+            except OSError as exc:
+                self.logger.warning(
+                    f"could not copy {old} to {new} ({exc.strerror or exc}): "
+                    f"an earlier boxman wrote it where the kernel resolves "
+                    f"the workdir as written, and boxman now uses "
+                    f"{directory}; copy it there by hand")
+                continue
+            finally:
+                if staged is not None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(staged)
+            # a link (a key pointing at the user's own) becomes key
+            # material of its own here, perhaps on another filesystem: said
+            linked = (f". It was a link to {os.path.realpath(old)}: the copy "
+                      f"is a file of its own, holding what that holds"
+                      if os.path.islink(old) else "")
+            self.logger.warning(
+                f"copied {old} ({_as_opened(old)}) to {new}: an earlier "
+                f"boxman wrote it where the kernel resolves the workdir as "
+                f"written, and boxman now uses {directory} (.. folded as "
+                f"written, #294). The original stays, and is named when the "
+                f"project is torn down{linked}")
+
+    def _name_files_left_by_split(self) -> list[str]:
+        """
+        The warnings naming each file :meth:`_split_files` names that is
+        still where an earlier boxman wrote it. They are named, not
+        removed: that directory is outside the workspace, and may be
+        another project's.
+        """
+        warnings = []
+        for directory, name, old_dir, _copied in self._split_files():
+            old = os.path.join(old_dir, name)
+            try:
+                os.lstat(old)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                warnings.append(
+                    f"could not tell whether {old} is there "
+                    f"({exc.strerror or exc}); an earlier boxman may have "
+                    f"written it there, where the kernel resolves the "
+                    f"workdir as written (boxman now uses {directory}); if "
+                    f"it is there and no other project uses it, remove it "
+                    f"by hand")
+                continue
+            warnings.append(
+                f"left {old} ({_as_opened(old)}) in place: an earlier boxman "
+                f"wrote it there, where the kernel resolves the workdir as "
+                f"written, and boxman now uses {directory} (.. folded as "
+                f"written); remove it by hand if no other project uses it")
+        return warnings
 
     def resolve_workspace_defaults(self) -> None:
         """
@@ -37,8 +285,9 @@ class WorkspaceMixin:
         """
         config = self.config
         workspace = config.get('workspace', {})
-        workspace_path = workspace.get('path', '')
         clusters = config.get('clusters', {})
+        self._settle_workdir_spellings(workspace, clusters)
+        workspace_path = workspace.get('path', '')
 
         # workspace-level files (written to workspace.path)
         ws_files = workspace.setdefault('files', {})
@@ -735,9 +984,9 @@ class WorkspaceMixin:
         """
         self.provision_files(missing_only=True)
         ws_path = self.config.get('workspace', {}).get('path', '')
-        for key in sorted({os.path.join(
-                os.path.expanduser(ws_path or cluster['workdir']),
-                cluster.get('admin_key_name', 'id_ed25519_boxman'))
+        for key in sorted({workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                ws_path or cluster['workdir'])
                 for cluster in self._vm_clusters.values()}):
             if not os.path.exists(key):
                 self.logger.warning(
@@ -785,12 +1034,11 @@ class WorkspaceMixin:
                 self._remove_files(files, rootdir=cluster['workdir'],
                                    scan=scan)
 
-            # Remove generated SSH keys
-            admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
-            ssh_key_files = {
-                admin_key_name: "",
-                f"{admin_key_name}.pub": "",
-            }
+            # Remove generated SSH keys, where ssh-keygen was asked to
+            # write them (workspace_file_path(), as ssh_config below)
+            admin_key = workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'), base_path)
+            ssh_key_files = {admin_key: "", f"{admin_key}.pub": ""}
             self._remove_files(ssh_key_files, rootdir=base_path, scan=scan)
 
             # Remove generated ssh_config
@@ -806,6 +1054,9 @@ class WorkspaceMixin:
                     log.info(f'removed empty directory {cluster_workdir}')
                 except OSError:
                     pass
+
+        for warning in self._name_files_left_by_split():
+            self.logger.warning(warning)
 
     @staticmethod
     def _spared(fpath: str, scan) -> bool:
