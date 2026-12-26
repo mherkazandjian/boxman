@@ -60,16 +60,6 @@ def ledger_scope(provider_config: dict | None) -> str:
         runtime, container, config.get("uri") or "qemu:///system") if part)
 
 
-def identity_of(path: str) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)`` of *path* itself, a link not followed; None when
-    it cannot be read."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
-
-
 @dataclass
 class PendingChain:
     """One record: the overlays a CD-ROM of *vm* read, top first, each with
