@@ -433,3 +433,46 @@ class TestTheSnapshotDirsAreTheSessions:
         libvirt.ensure_disk_snapshot_dir.assert_called_once()
         libvirt.snapshot_take.assert_called_once()
         assert mem.is_dir() and ov.is_dir()
+
+    def test_only_the_selected_clusters_directories_are_made(
+            self, tmp_path, monkeypatch):
+        """``--cluster`` takes no snapshot in the other cluster, so nothing
+        is made for it, and no storage pool is put on its directory."""
+        mgr = _manager({"workdir": str(tmp_path / "c1"),
+                        "memory_snapshot_dir": str(tmp_path / "mem1"),
+                        "disk_snapshot_dir": str(tmp_path / "ov1")})
+        mgr.config["clusters"]["cluster_2"] = {
+            "workdir": str(tmp_path / "c2"), "vms": {"node01": {}},
+            "memory_snapshot_dir": str(tmp_path / "mem2"),
+            "disk_snapshot_dir": str(tmp_path / "ov2")}
+        monkeypatch.setattr(BoxmanManager, "_run_parallel", _sync_run_parallel)
+        mgr.provider.snapshot_take.return_value = True
+        mgr.provider.validate_snapshot.return_value = (True, [])
+
+        mgr.snapshot_take(types.SimpleNamespace(
+            snapshot_name="s1", snapshot_descr="", vms="all",
+            cluster="cluster_1"))
+
+        assert (tmp_path / "mem1").is_dir() and (tmp_path / "ov1").is_dir()
+        assert not (tmp_path / "mem2").exists()
+        assert not (tmp_path / "ov2").exists()
+        mgr.provider.ensure_pool_on.assert_called_once_with(
+            str(tmp_path / "ov1"), POOL)
+
+    def test_the_pool_on_a_shared_directory_is_the_first_clusters(
+            self, tmp_path, monkeypatch):
+        """Two clusters, one ``disk_snapshot_dir``: one pool, named after
+        the first cluster that writes there."""
+        shared = {"disk_snapshot_dir": str(tmp_path / "ov")}
+        mgr = _manager({"workdir": str(tmp_path / "c1"), **shared})
+        mgr.config["clusters"]["cluster_2"] = {
+            "workdir": str(tmp_path / "c2"), "vms": {"node01": {}}, **shared}
+        monkeypatch.setattr(BoxmanManager, "_run_parallel", _sync_run_parallel)
+        mgr.provider.snapshot_take.return_value = True
+        mgr.provider.validate_snapshot.return_value = (True, [])
+
+        mgr.snapshot_take(types.SimpleNamespace(
+            snapshot_name="s1", snapshot_descr="", vms="all", cluster=None))
+
+        mgr.provider.ensure_pool_on.assert_called_once_with(
+            str(tmp_path / "ov"), POOL)
