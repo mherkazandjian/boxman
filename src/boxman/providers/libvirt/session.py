@@ -7,26 +7,22 @@ import re
 import shlex
 import signal
 import sys
-import tempfile
 import threading
 import time
-from collections.abc import Collection
 from multiprocessing import Lock, Process, Queue
 from multiprocessing.sharedctypes import RawArray
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from boxman import log
 from boxman.exceptions import (
     ConfigError,
     ImageImportError,
-    NetworkError,
     ProvisionError,
 )
 from boxman.utils.shell import interrupt_on_signals, stop_workers
 
 from ..session_base import SessionConfigMixin
-from . import net_reconcile, read_cache
+from . import read_cache
 from .cdrom import CDROMManager, cdroms_awaiting_boot, explicit_cdrom_targets
 from .clone_vm import CloneVM
 from .commands import LibVirtCommandBase, VirshCommand
@@ -43,7 +39,8 @@ from .guest_clock import DEFAULT_WAIT_S, WAIT_KEY, parse_wait, set_guest_clock
 from .import_image import ImageImporter
 from .install_media import InstallMediaOutcome, eject_finished_install_media
 from .iso_boot_vm import IsoBootVM
-from .net import Network, NetworkInterface
+from .net import NetworkInterface
+from .net_session import NetworkSessionMixin
 from .scan_pool import InOrder, OnceEach, scan_workers
 from .shared_folder import SharedFolderManager
 from .snapshot import SnapshotManager
@@ -544,7 +541,7 @@ class _ChainReads:
 _SHUT_OFF_STATES = frozenset({'shut off', 'shutoff'})
 
 
-class LibVirtSession(SessionConfigMixin):
+class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
     """
     Live session against the libvirt (KVM/QEMU) backend.
 
