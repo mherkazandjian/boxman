@@ -374,7 +374,10 @@ raising it again, and no bare `except:`, `except BaseException` or
 `contextlib.suppress(BaseException)` that does not either:
 `tests/test_utils_shell.py` checks src for them. `run_stoppable` is `run`
 with the command `exec`ed (`utils/http_download.py` runs curl with it), so
-pass it a single program and its arguments.
+pass it a single program and its arguments. The runner sees whether its
+command has ended with a `waitpid` of its own (`process_is_finished`), never
+`Popen.poll()` or `Popen.wait()`: a KeyboardInterrupt can leave the lock those
+take held, and `poll()` then says for good that the command is running.
 
 `main()` runs inside `interrupt_on_signals()`, which takes a SIGTERM, SIGHUP
 or SIGQUIT as a Ctrl-C (a further one moves the stop on); a signal ignored on

@@ -623,14 +623,29 @@ class _StoppingLocal(invoke.runners.Local):
 
     @property
     def process_is_finished(self) -> bool:
-        # with a pty, invoke reaps the command with a waitpid of its own, and
-        # another once it has been reaped raises: the stop and invoke both ask
-        if self.using_pty and getattr(self, "_reaped", False):
+        # not Popen.poll(), as invoke asks: a KeyboardInterrupt raised there
+        # just as it had taken its lock left the lock held, and every poll()
+        # after it said the command was still running. The stop of a command
+        # that had ended then waited out each of its graces, 17 seconds.
+        # This holds nothing; the runner's own thread alone asks it
+        if getattr(self, "_reaped", False):
             return True
-        finished = super().process_is_finished
+        pid = self.pid if self.using_pty else self.process.pid
+        try:
+            ended, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            # reaped by the look a KeyboardInterrupt cut short: the status is
+            # lost, and the run raises that KeyboardInterrupt. Or reaped
+            # without boxman, with SIGCHLD ignored: 0, as Popen has it
+            ended, status = pid, 0
+        if not ended:
+            return False
         if self.using_pty:
-            self._reaped = finished
-        return finished
+            self.status = status
+        else:
+            self.process.returncode = os.waitstatus_to_exitcode(status)
+        self._reaped = True
+        return True
 
     def send_interrupt(self, interrupt: KeyboardInterrupt) -> None:
         # invoke calls this from its wait for the command, and waits on

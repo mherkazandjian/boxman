@@ -1838,6 +1838,158 @@ print("ENDED", shell._under_way, flush=True)
         assert (out.split(), code) == (["FORKED", "1", "0", "ENDED", "0"], 0), err
 
 
+#: a child that runs ``boxman ps`` through ``main()`` over and over, the
+#: conf file its argument, with a virsh that sleeps; or, with no argument, a
+#: ``sleep`` with a pty, as no verb runs one. Each run has a Ctrl-C at
+#: the next line of the first look the runner takes at the command, as it
+#: waits for it (``wait``), as it stops it (``stop``: one more, during the
+#: stop a first began), or once it has ended (``ended``); the last run of
+#: each has it just after that look. It says how each run ended, the signals
+#: its command was sent, and whether boxman saw it end or gave up on it; the
+#: first it gave up on is the last it runs
+_A_CTRL_C_IN_EACH_LINE_OF_A_LOOK = """
+import os, sys, time
+from boxman.scripts.app import main
+from boxman.utils import shell
+Runner = shell._StoppingLocal
+Runner.TERM_TIMEOUT = Runner.KILL_TIMEOUT = 1
+real_look, real_start = Runner.process_is_finished.fget, Runner.start
+runners = []
+def start(self, command, *args):
+    assert " list " in command or self.using_pty, command
+    runners.append(self)
+    return real_start(self, command, *args)
+def sleeps(pid):
+    # only a program that is up takes every SIGINT: bash, as it starts, can
+    # lose one to a helper that a BASH_ENV file runs, and with a pty, the
+    # child has boxman's own handler until it execs
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with open(f"/proc/{pid}/cmdline") as cmdline:
+            if cmdline.read().startswith("sleep"):
+                return
+        time.sleep(0.001)
+    sys.exit("the command is not up")
+def interrupted_at(which, at):
+    seen, where, looked = 0, None, False
+    def line(frame, event, arg):
+        nonlocal seen, where
+        if event == "line":
+            seen += 1
+            if seen > at and where is None:
+                where = f"{frame.f_code.co_name}:{frame.f_lineno}"
+                signal.raise_signal(signal.SIGINT)
+        return line
+    def look(self):
+        nonlocal looked
+        if not looked and not self.interrupted:
+            sleeps(self.group)
+        if which == "stop" and not self.interrupted:
+            signal.raise_signal(signal.SIGINT)
+        if looked:
+            return real_look(self)
+        looked = True
+        if which == "ended":
+            os.killpg(self.group, signal.SIGKILL)
+            os.waitid(os.P_PID, self.group, os.WEXITED | os.WNOWAIT)
+        sys.settrace(lambda frame, event, arg: line)
+        try:
+            finished = real_look(self)
+        finally:
+            sys.settrace(None)
+        if where is None:
+            signal.raise_signal(signal.SIGINT)
+        return finished
+    Runner.process_is_finished = property(look)
+    runners.clear()
+    try:
+        if len(sys.argv) > 1:
+            main()
+        else:
+            # no fallback: invoke runs it without one where stdout is none
+            shell.run("exec sleep 60", pty=True, fallback=False, hide=True)
+        how = "RETURNED"
+    except KeyboardInterrupt:
+        how = "STOPPED"
+    [runner] = runners
+    assert runner.using_pty == (len(sys.argv) == 1)
+    gave_up = getattr(runner, "abandoned", False)
+    print(which, where, how, "GAVE-UP" if gave_up else "ENDED", *map(int, runner.sent), flush=True)
+    if gave_up:
+        sys.exit(1)
+    return where
+Runner.start = start
+if len(sys.argv) > 1:
+    sys.argv = ["boxman", "--conf", sys.argv[1], "ps", "-q"]
+for which in ("wait", "stop", "ended"):
+    at = 0
+    while interrupted_at(which, at):
+        at += 1
+"""
+
+
+class TestACtrlCInALookAtTheCommand:
+    """
+    The runner looks at its command a hundred times a second, and
+    ``Popen.poll()`` takes a lock to look. A KeyboardInterrupt raised once
+    it had the lock, and before the ``try`` that lets go of it, left it
+    held, and to every look after that the command was still running: the
+    stop of one that had ended at its SIGINT waited out the SIGINT's grace,
+    the SIGTERM's and the SIGKILL's, 17 seconds, and gave up on it.
+    """
+
+    @pytest.mark.parametrize("pty", [False, True], ids=["boxman-ps", "with-a-pty"])
+    def test_a_ctrl_c_at_any_line_of_a_look_leaves_the_commands_end_to_be_seen(
+            self, pty, tmp_path):
+        """With a pty, where invoke asks ``waitpid`` itself, the look after
+        one cut short as it reaped the command raised ChildProcessError."""
+        import signal
+
+        virsh = tmp_path / "virsh"
+        virsh.write_text("#!/bin/sh\nexec sleep 60\n")
+        virsh.chmod(0o755)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            "version: '1.0'\nproject: looks\n"
+            "provider:\n  libvirt:\n    uri: qemu:///system\n    use_sudo: false\n"
+            f"    virsh_cmd: {virsh}\n"
+            f"clusters:\n  c1:\n    workdir: {tmp_path / 'ws'}\n    vms:\n      node01: {{}}\n")
+        out, err, code = _interrupt(
+            tmp_path, _A_CTRL_C_IN_EACH_LINE_OF_A_LOOK, [] if pty else [conf], [])
+        runs = [line.split() for line in out.splitlines()]
+        assert "GAVE-UP" not in out, out
+        assert code == 0, (out, err)
+        # the first Ctrl-C has the command sent a SIGINT, one more moves on
+        # to the SIGTERM, and one that has ended is sent nothing
+        sent = {"wait": [str(int(signal.SIGINT))], "stop": [str(int(signal.SIGTERM))],
+                "ended": []}
+        for which, _where, *end in runs:
+            assert end == ["STOPPED", "ENDED", *sent[which]], out
+        # every kind of look had a Ctrl-C at several of its lines
+        for which in sent:
+            assert len([run for run in runs if run[0] == which]) > 3, out
+
+    @pytest.mark.parametrize("pty", ["", "pty"], ids=["without-a-pty", "with-a-pty"])
+    def test_how_the_command_ended_is_still_told(self, pty, tmp_path):
+        """And told again: a look at a command already reaped asks the
+        kernel no more, as its PID may be another command's by then."""
+        # in a child: with a pty, invoke forks the process it runs in, and
+        # sets up the pty on that one's own stdout, not on what pytest has there
+        out, err, code = _interrupt(tmp_path, """
+import sys
+from boxman.utils import shell
+runners, real_start = [], shell._StoppingLocal.start
+def start(self, *args):
+    runners.append(self)
+    return real_start(self, *args)
+shell._StoppingLocal.start = start
+for command in ("true", "exit 3", "kill -TERM $$"):
+    result = shell.run(command, hide=True, warn=True, pty=bool(sys.argv[1]), fallback=False)
+    print(result.exited, runners[-1].process_is_finished, runners[-1].returncode())
+""", [pty], [])
+        assert (out.splitlines(), code) == (["0 True 0", "3 True 3", "-15 True -15"], 0), err
+
+
 class TestWhatAStopInterrupts:
 
     def test_a_ledger_record_is_never_left_half_written(self, tmp_path):
