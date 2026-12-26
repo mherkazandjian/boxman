@@ -112,12 +112,13 @@ def _search_through(path: str, identities: set[tuple[int, int]],
 
 def _lists_not_read(reasons: list[str]) -> SnapshotError:
     """
-    The error a snapshot report ends with, once it has printed what it
-    could read: each of *reasons* (a VM and what virsh said), all on one
-    line, as virsh's own can take several.
+    The error a verb that reads the VMs' snapshots ends with, once it has
+    done, or printed, what it could: each of *reasons* (a VM or a file, and
+    what virsh or zstd said) once, all on one line, as virsh's own can take
+    several.
     """
-    return SnapshotError("; ".join(" ".join(reason.split())
-                                   for reason in reasons))
+    return SnapshotError("; ".join(dict.fromkeys(
+        " ".join(reason.split()) for reason in reasons)))
 
 
 class SnapshotsMixin:
@@ -864,11 +865,18 @@ class SnapshotsMixin:
         # docker-compose clusters first (cluster-scoped, D3). Failures are
         # isolated per cluster so a dc cluster that isn't up can't stop the
         # VMs of a mixed project from being snapshotted.
+        def _take_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_take_cluster(
+                    cname, cluster, cli_args.snapshot_name,
+                    getattr(cli_args, 'snapshot_descr', '') or ''):
+                return False
+            # one snapshot of the whole cluster: one line, as for a VM
+            self.logger.status(
+                f"snapshot ok: cluster {cname} / '{cli_args.snapshot_name}'")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'take',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_take_cluster(
-                cname, cluster, cli_args.snapshot_name,
-                getattr(cli_args, 'snapshot_descr', '') or ''))
+            cli_args, 'take', _take_cluster)
 
         if not vm_targets:
             if not dc_done:
@@ -917,7 +925,13 @@ class SnapshotsMixin:
             valid, errors = self.session_for_vm(full_vm_name).validate_snapshot(
                 full_vm_name, cli_args.snapshot_name)
             if valid:
-                self.logger.info(f"snapshot ok: {full_vm_name} / '{cli_args.snapshot_name}'")
+                # what the take did: printed by default, hidden by -q. Not
+                # for a VM whose take failed: an older snapshot of the name
+                # is what is valid there
+                if full_vm_name not in take_failures:
+                    self.logger.status(
+                        f"snapshot ok: {full_vm_name} / "
+                        f"'{cli_args.snapshot_name}'")
             else:
                 invalid.append(full_vm_name)
                 for err in errors:
@@ -1144,7 +1158,8 @@ class SnapshotsMixin:
                     self.logger.error(f"unrecoverable: {vm}: {fatal}")
                     unrecoverable[vm] = fatal
                 elif vm not in failures and ok:
-                    self.logger.info(f"restored: {vm} to '{snap}'")
+                    # once per VM, whichever round it was restored in
+                    self.logger.status(f"restored: {vm} to '{snap}'")
                 else:
                     self.logger.warning(f"failed: {vm} to '{snap}', will retry")
                     failed.append((vm, snap))
@@ -1255,10 +1270,17 @@ class SnapshotsMixin:
 
         # docker-compose clusters (cluster-scoped, D3), failures isolated so
         # one cluster can't strand the others or the VMs.
+        def _delete_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_delete_cluster(
+                    cname, cluster, cli_args.snapshot_name):
+                return False
+            self.logger.status(
+                f"Snapshot {cli_args.snapshot_name} deleted for cluster "
+                f"{cname}")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'delete',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_delete_cluster(
-                cname, cluster, cli_args.snapshot_name))
+            cli_args, 'delete', _delete_cluster)
 
         targets = self._select_vm_targets(cli_args)
         if not targets:
@@ -1278,7 +1300,7 @@ class SnapshotsMixin:
             deleted = self.session_for_cluster(_cluster_name).snapshot_delete(
                 full_vm_name, cli_args.snapshot_name)
             if deleted:
-                self.logger.info(
+                self.logger.status(
                     f"Snapshot {cli_args.snapshot_name} deleted for VM {full_vm_name}")
             else:
                 refused.append(full_vm_name)
@@ -1771,14 +1793,26 @@ class SnapshotsMixin:
         zstd-compress every snapshot's memory ``.raw`` file (or decompress
         with ``--decompress``). Use this retroactively on snapshots that
         were taken without ``--compress-memory``.
+
+        Raises:
+            SnapshotError: a VM's snapshots could not be read, or a file not
+                converted, naming each; the others are converted first.
         """
         decompress = getattr(cli_args, 'decompress', False)
         level = getattr(cli_args, 'level', 3)
         action = "decompress" if decompress else "compress"
+        failures: list[str] = []
         for full_vm_name, _c, _v, _workdir in self._select_vm_targets(cli_args):
             self.logger.info(f"storage {action}-snapshots: {full_vm_name}")
-            processed, total = self.session_for_vm(full_vm_name).compress_snapshots_memory(
-                full_vm_name, level=level, decompress=decompress)
-            self.logger.info(
-                f"  {action}ed {processed}/{total} snapshot memory file(s) "
-                f"for {full_vm_name}")
+            processed, total, failed = self.session_for_vm(
+                full_vm_name).compress_snapshots_memory(
+                    full_vm_name, level=level, decompress=decompress)
+            failures.extend(failed)
+            # what the verb did: printed by default, hidden by -q. Not 0/0
+            # of a VM whose files it could not find out
+            if total or not failed:
+                self.logger.status(
+                    f"{action}ed {processed}/{total} snapshot memory file(s) "
+                    f"for {full_vm_name}")
+        if failures:
+            raise _lists_not_read(failures)

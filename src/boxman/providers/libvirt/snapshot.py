@@ -1905,83 +1905,133 @@ class SnapshotManager:
     def compress_memory_file(self,
                              raw_path: str,
                              level: int = 3,
-                             threads: int = 0) -> bool:
+                             threads: int = 0,
+                             why: list[str] | None = None) -> bool:
         """
         zstd-compress *raw_path* in place to ``<raw_path>.zst`` (and remove
         the .raw on success — ``--rm``).
 
         Idempotent: if .raw is already gone and .raw.zst exists, returns True.
+        A failure returns False and is logged, or appended to *why* when
+        given, for a caller that says it itself.
         """
         zst_path = f"{raw_path}.zst"
         if not os.path.isfile(raw_path):
             if os.path.isfile(zst_path):
                 return True
-            self.logger.warning(f"memory file not found: {raw_path}")
+            if why is None:
+                self.logger.warning(f"memory file not found: {raw_path}")
+            else:
+                why.append(f"memory file not found: {raw_path}")
             return False
         if not self._is_zstd_available():
-            self.logger.error(
+            return self._not_converted(
                 "zstd not found in runtime — install zstd in the docker "
-                "image / host before using --compress-memory")
-            return False
+                "image / host to compress memory files", why)
         sudo = "sudo " if self.use_sudo else ""
         cmd = (f"{sudo}zstd -{level} -T{threads} --rm -q -f "
                f"-o '{zst_path}' '{raw_path}'")
         self.logger.info(f"compressing memory file {raw_path} (zstd -{level})")
         result = self.virsh.execute_shell(cmd, warn=True)
         if not result.ok:
-            self.logger.error(
-                f"zstd compress failed for {raw_path}: {result.stderr.strip()}")
-            return False
+            return self._not_converted(
+                f"zstd compress failed for {raw_path}: "
+                f"{result.stderr.strip() or 'zstd did not say why'}", why)
         return True
 
-    def compress_all_memory(self, vm_name: str, level: int = 3) -> tuple[int, int]:
+    def _not_converted(self, reason: str, why: list[str] | None) -> bool:
+        """False, for a memory file left as it was: *reason* logged, or
+        appended to *why* when the caller says it itself."""
+        if why is None:
+            self.logger.error(reason)
+        else:
+            why.append(reason)
+        return False
+
+    def compress_all_memory(self, vm_name: str, level: int = 3
+                            ) -> tuple[int, int, list[str]]:
         """
         Compress every snapshot's memory ``.raw`` file for *vm_name*.
 
-        Returns ``(compressed, total)`` — total counts snapshots that *had*
-        an uncompressed memory file at start; compressed counts ones we
-        successfully shrunk. Snapshots whose memory was already compressed
-        (or absent) are not counted.
+        Returns ``(compressed, total, failures)`` — total counts snapshots
+        that *had* an uncompressed memory file at start; compressed counts
+        ones we successfully shrunk. Snapshots whose memory was already
+        compressed (or absent) are not counted. *failures* says, each naming
+        the VM, the snapshot or the file, what could not be read or
+        compressed (:meth:`_recorded_memory_files`); the rest is still done.
         """
-        compressed = 0
-        candidates = 0
-        for snap in self.list_snapshots(vm_name):
-            mem_path = self._memory_path_from_xml(vm_name, snap['name'])
-            if not mem_path:
-                continue
-            if not os.path.isfile(mem_path):
-                continue  # already compressed or missing
-            candidates += 1
-            if self.compress_memory_file(mem_path, level=level):
-                compressed += 1
-        return compressed, candidates
+        images, failures = self._recorded_memory_files(vm_name)
+        candidates = [path for path in images if self._is_there(path, failures)]
+        compressed = [path for path in candidates
+                      if self.compress_memory_file(path, level=level,
+                                                   why=failures)]
+        return len(compressed), len(candidates), failures
 
-    def decompress_all_memory(self, vm_name: str) -> tuple[int, int]:
+    def decompress_all_memory(self, vm_name: str) -> tuple[int, int, list[str]]:
         """Inverse of :meth:`compress_all_memory`."""
-        decompressed = 0
-        candidates = 0
-        for snap in self.list_snapshots(vm_name):
-            mem_path = self._memory_path_from_xml(vm_name, snap['name'])
-            if not mem_path:
-                continue
-            if not os.path.isfile(f"{mem_path}.zst"):
-                continue
-            if os.path.isfile(mem_path):
-                continue  # already decompressed
-            candidates += 1
-            if self.decompress_memory_file(mem_path, keep_zst=False):
-                decompressed += 1
-        return decompressed, candidates
+        images, failures = self._recorded_memory_files(vm_name)
+        candidates = [path for path in images
+                      if self._is_there(f"{path}.zst", failures)
+                      and not self._is_there(path, failures)]
+        decompressed = [path for path in candidates
+                        if self.decompress_memory_file(path, keep_zst=False,
+                                                       why=failures)]
+        return len(decompressed), len(candidates), failures
+
+    def _recorded_memory_files(self, vm_name: str) -> tuple[list[str], list[str]]:
+        """
+        The memory file each snapshot of *vm_name* recorded, for those that
+        saved one, and why any of them could not be told: the list virsh did
+        not give, which is not an empty one, or a snapshot it did not show.
+        """
+        why: list[str] = []
+        try:
+            graph = self._read_snapshot_graph(vm_name, why)
+        except Exception as exc:
+            graph = None
+            why.append(str(exc) or type(exc).__name__)
+        if graph is None:
+            return [], [f"could not list the snapshots of vm {vm_name}: {why[0]}"]
+        images, failures = [], []
+        for name, info in graph.items():
+            reason = info.get('error')
+            if reason is None:
+                try:
+                    ET.fromstring(info['xml'])
+                except ET.ParseError as exc:
+                    reason = f"its XML does not parse: {exc}"
+            if reason is not None:
+                failures.append(
+                    f"could not read snapshot {name} of vm {vm_name}: {reason}")
+            elif path := self._memory_file_in(info['xml']):
+                images.append(path)
+        return images, failures
+
+    @staticmethod
+    def _is_there(path: str, failures: list[str]) -> bool:
+        """Whether *path* is a file. One that cannot be looked up is not
+        taken for one that is not there: it is added to *failures*."""
+        try:
+            return stat.S_ISREG(os.stat(path).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            failures.append(f"could not look up {path}: {exc.strerror or exc}")
+            return False
 
     def decompress_memory_file(self,
                                raw_path: str,
-                               keep_zst: bool = True) -> bool:
+                               keep_zst: bool = True,
+                               why: list[str] | None = None) -> bool:
         """
         Decompress ``<raw_path>.zst`` → ``<raw_path>``.
 
         ``keep_zst`` defaults to True because callers (snapshot_restore)
         typically want to re-compress after revert; storing both during
         the revert is a small price for cheap recompression.
+
+        A failure returns False and is logged, or appended to *why* when
+        given (:meth:`compress_memory_file`).
         """
         zst_path = f"{raw_path}.zst"
         if not os.path.isfile(zst_path):
@@ -1989,9 +2039,9 @@ class SnapshotManager:
         if os.path.isfile(raw_path):
             return True  # already decompressed
         if not self._is_zstd_available():
-            self.logger.error(
-                "zstd not found in runtime — cannot decompress memory file")
-            return False
+            return self._not_converted(
+                "zstd not found in runtime — cannot decompress memory file",
+                why)
         sudo = "sudo " if self.use_sudo else ""
         keep_flag = "-k " if keep_zst else ""
         cmd = (f"{sudo}zstd -d {keep_flag}-q -f "
@@ -1999,9 +2049,9 @@ class SnapshotManager:
         self.logger.info(f"decompressing memory file {zst_path}")
         result = self.virsh.execute_shell(cmd, warn=True)
         if not result.ok:
-            self.logger.error(
-                f"zstd decompress failed for {zst_path}: {result.stderr.strip()}")
-            return False
+            return self._not_converted(
+                f"zstd decompress failed for {zst_path}: "
+                f"{result.stderr.strip() or 'zstd did not say why'}", why)
         return True
 
     def get_latest_snapshot(self, vm_name: str) -> str | None:
@@ -2178,8 +2228,7 @@ class SnapshotManager:
         """
         :meth:`_snapshot_graph`, but ``None`` where it raises, with virsh's
         error appended to *why* when given, for a caller that says why
-        itself and goes on. Only the lenient :meth:`list_snapshots`
-        (``storage compress-snapshots``) takes it for no snapshots.
+        itself and goes on; none takes it for no snapshots.
         An entry whose dumpxml failed carries what virsh said as ``error``.
         """
         list_result = self.virsh.execute(
@@ -2344,35 +2393,30 @@ class SnapshotManager:
 
         return len(errors) == 0, errors
 
-    def list_snapshots(self, vm_name: str, strict: bool = False
-                       ) -> list[dict[str, str]] | None:
+    def list_snapshots(self, vm_name: str) -> list[dict[str, Any]] | None:
         """
-        List all snapshots for a vm.
+        List all snapshots for a vm, for a report.
 
         Args:
             vm_name: Name of the vm
-            strict: For a report: ``None``, with an error naming the cause,
-                when the snapshot list cannot be read (otherwise that reads
-                as an empty list); and an error naming each snapshot whose
-                description cannot be read, and why, which is then returned as
-                ``{'name': ..., 'unreadable': True}`` rather than left out,
-                so an incomplete list is never taken for a complete one.
 
         Returns:
-            list: List of snapshot info dictionaries
+            list: List of snapshot info dictionaries. One whose description
+            cannot be read is ``{'name': ..., 'unreadable': True}``, with an
+            error naming it and why, rather than left out, so an incomplete
+            list is never taken for a complete one. ``None``, with an error
+            naming the cause, when the snapshot list cannot be read.
         """
         try:
             # fetch the available snapshots and their descriptions
             why: list[str] = []
             graph = self._read_snapshot_graph(vm_name, why)
             if graph is None:
-                if strict:
-                    self.logger.error(
-                        f"could not list the snapshots of vm {vm_name}: "
-                        f"{why[0]}")
-                    return None
-                graph = {}
-            for name, info in graph.items() if strict else ():
+                self.logger.error(
+                    f"could not list the snapshots of vm {vm_name}: "
+                    f"{why[0]}")
+                return None
+            for name, info in graph.items():
                 if info['xml'] is None:
                     self.logger.error(
                         f"could not read snapshot {name} of vm {vm_name}: "
@@ -2383,11 +2427,10 @@ class SnapshotManager:
                 if info['xml'] is not None else
                 {'name': name, 'unreadable': True}
                 for name, info in graph.items()
-                if strict or info['xml'] is not None
             ]
         except Exception as exc:
             self.logger.error(f"error listing snapshots for vm {vm_name}: {exc}")
-            return None if strict else []
+            return None
 
     @staticmethod
     def _listed_snapshot_names(stdout: str) -> list[str]:

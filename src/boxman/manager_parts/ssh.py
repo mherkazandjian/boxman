@@ -261,10 +261,12 @@ class SSHMixin:
 
     def connect_info(self) -> None:
         """
-        Display connection information for all VMs in all clusters.
+        Display connection information for all VMs in all clusters, and for
+        the containers of the docker-compose ones.
 
         This method displays the VM names, hostnames, IP addresses, and
-        other connection details for all configured VMs.
+        other connection details for all configured VMs; and each
+        container's state, published ports and ``boxman exec`` command.
         """
         self.logger.status("=== vm connection information ===")
         ws_path = self.config.get('workspace', {}).get('path', '')
@@ -350,8 +352,7 @@ class SSHMixin:
         # docker-compose clusters: container status + published ports + the
         # exec entry point (containers are reached with `boxman exec`, not ssh).
         for cluster_name, cluster in self._compose_clusters.items():
-            self.logger.info(f"cluster: {cluster_name} (docker-compose)")
-            self.logger.info("-" * 60)
+            self.logger.status(f"cluster: {cluster_name} (docker-compose)")
             try:
                 status = {
                     r["service"]: r for r in
@@ -365,11 +366,11 @@ class SSHMixin:
                 row = status.get(box_name, {})
                 state = row.get("state", "not created")
                 health = f" ({row['health']})" if row.get("health") else ""
-                self.logger.info(f"container: {box_name}  [{state}{health}]")
+                self.logger.status(f"container: {box_name}  [{state}{health}]")
                 if row.get("ports"):
-                    self.logger.info(f"  published ports: {row['ports']}")
-                self.logger.info(f"  connect: boxman exec {cluster_name}.{box_name}")
-                self.logger.info("")
+                    self.logger.status(f"  published ports: {row['ports']}")
+                self.logger.status(f"  connect: boxman exec {cluster_name}.{box_name}")
+                self.logger.status("")
             self.logger.info("")
 
     #: Alias of the ProxyJump stanza written into ``ssh_config`` when the

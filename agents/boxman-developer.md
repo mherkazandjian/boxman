@@ -291,7 +291,9 @@ to `manager_parts/vms.py` and the function name instead.
 6. **Hook new subsystems into `up`'s existing-VM branch**, not just into
    `provision`. `up` is the primary entry point, and anything that only runs on
    a fresh provision silently stops reconciling for everyone with an existing
-   cluster.
+   cluster. `up()` is that work, `_bring_infrastructure_up()`, and then the
+   line `infrastructure is up`: whatever returns from it is taken for up, so a
+   branch that could not bring something up raises.
 
 ### A provider
 
@@ -723,7 +725,7 @@ its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
 `collapse ok`). A prompt's answer (`Aborted.`) is printed. A report never
 says it found nothing in a list it could not read: that is an error naming
 the cause, and the verb exits 2 once the rest is listed (`snapshot list`
-reads through `list_snapshots(strict=True)` and docker-compose's strict
+reads through `list_snapshots()` and docker-compose's strict
 record read). `snapshot log` reads through `list_snapshots_detailed()`,
 which raises `SnapshotError`; its logger is silent, so the one line it ends
 with names each VM it could not read and what virsh said. `storage df` ends
@@ -737,7 +739,9 @@ silences the log. Print the document with `print()`; never log it.
 
 The one line saying what a command did is `status`, so a plain run prints it
 and `-q` hides it: `control suspend`'s `vm <name> suspended`. The steps before
-it and the detail after it are `info`.
+it and the detail after it are `info`. A verb that ends with another one's
+work prints its own line, not both: `up` calls
+`provision(closing_line=False)`.
 
 The handler colours a level (`WARNING:`, `ERROR:`) only where it writes to a
 terminal: its formatter asks `colour_wanted()` of the handler's stream for

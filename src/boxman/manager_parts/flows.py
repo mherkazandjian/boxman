@@ -124,18 +124,26 @@ class FlowsMixin:
         if not self._get_project_vm_names() and not self._compose_clusters:
             raise ConfigError("no VMs defined in configuration")
 
-    def provision(self, cli_args):
+    def provision(self, cli_args, closing_line: bool = True):
         """Provision the project, then report every clone that degraded.
 
         The report sits in a ``finally`` because it matters most when the run
         does not finish cleanly: a batch where one clone failed and another
         merely kept its template's identity raises out of the clone step, and
         the degraded clone would otherwise never reach the closing summary.
+
+        Args:
+            cli_args: Parsed CLI arguments.
+            closing_line: Whether to end by saying it is complete. ``up``
+                passes False: it ends with a line of its own.
         """
         try:
             self._provision(cli_args)
         finally:
             self.report_clone_degradations()
+        if closing_line:
+            # what the verb did: printed by default, hidden by -q
+            self.logger.status("provision complete")
 
     def _provision(self, cli_args):
 
@@ -310,12 +318,19 @@ class FlowsMixin:
         except SSHAccessError as exc:
             ssh_failures = exc.failures
 
-        # display connection information (after ssh setup so connections are ready)
-        self.connect_info()
-
         # bring up docker-compose clusters (no-op for libvirt-only projects);
         # after libvirt VMs, mirroring the netlab hook's "extra infra last" order
-        self.provision_compose_clusters()
+        try:
+            self.provision_compose_clusters()
+        except Exception:
+            # the VMs are up: a cluster that is not must not cost the
+            # operator their connection information
+            self.connect_info()
+            raise
+
+        # display connection information (after ssh setup so connections are
+        # ready, and after the containers, which it shows the state of)
+        self.connect_info()
 
         # render and deploy the containerlab topology (no-op if not configured)
         self.deploy_netlab()
@@ -345,6 +360,18 @@ class FlowsMixin:
 
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
+
+        Whichever of these it did, it ends by saying the infrastructure is
+        up, as ``down`` ends by saying it is down.
+        """
+        self._bring_infrastructure_up(cli_args)
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("infrastructure is up")
+
+    def _bring_infrastructure_up(self, cli_args) -> None:
+        """
+        :meth:`up`'s work. It returns once the project is up, on every
+        branch; one that could not bring something up raises.
         """
         self.up_checks(cli_args)
         config = self.config
@@ -389,7 +416,7 @@ class FlowsMixin:
                 else:
                     self.logger.info(
                         "no existing project state found, running full provision...")
-                    self.provision(cli_args)
+                    self.provision(cli_args, closing_line=False)
                 return
 
         vm_states = self._get_vm_states()
@@ -399,7 +426,7 @@ class FlowsMixin:
         # --- Case 1: No VMs exist → full provision ---
         if not existing_names:
             self.logger.info("no existing VMs found, running full provision...")
-            self.provision(cli_args)
+            self.provision(cli_args, closing_line=False)
             return
 
         # --- Case 2: Partial state (some exist, some don't) ---
@@ -418,7 +445,7 @@ class FlowsMixin:
                     f"partial state detected (missing: {names_str}). "
                     f"Deprovisioning and re-provisioning (--force)..."
                 )
-                self.provision(cli_args)
+                self.provision(cli_args, closing_line=False)
                 return
 
         # --- Case 3: All VMs exist → check states ---
@@ -604,8 +631,6 @@ class FlowsMixin:
             raise ProvisionError(
                 f"{'; '.join(problems)}. The rest of the project was "
                 f"reconciled — see the preceding errors for the cause.")
-
-        self.logger.info("infrastructure is up")
 
     def _rewrite_ssh_config(self) -> list[str]:
         """Rewrite the ssh config for ``up``, returning its problems.
@@ -905,6 +930,9 @@ class FlowsMixin:
 
         self.unregister_from_cache()
 
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("deprovision complete")
+
     def destroy_runtime(self, cli_args):
         """
         Destroy the Docker Compose runtime environment and remove
@@ -923,7 +951,7 @@ class FlowsMixin:
         plan = runtime.plan_destroy_runtime()
 
         if not plan["actions"]:
-            self.logger.info("nothing to do")
+            self.logger.status("nothing to do")
             return
 
         # Display the plan
@@ -959,6 +987,10 @@ class FlowsMixin:
             self._force_rmtree(boxman_dir)
         else:
             self.logger.info("no .boxman directory to remove")
+        # none: there was no compose file to tear down with, as the runtime
+        # has warned
+        if boxman_dir:
+            self.logger.status("destroy-runtime complete")
 
     @staticmethod
     def _safe_delete_target(path: str) -> str:
@@ -1480,7 +1512,7 @@ class FlowsMixin:
 
         if not (in_cache or ws_present or boxman_dir_present
                 or container_present or templates_present or compose_present):
-            self.logger.info(
+            self.logger.status(
                 f"nothing to do — project '{project_name or '?'}' "
                 f"is not registered, no workspace dir, no runtime "
                 f"state on disk")
@@ -1711,4 +1743,5 @@ class FlowsMixin:
         #    still in the cache and `boxman list` still shows what survived.
         self.unregister_from_cache()
 
-        self.logger.info("destroy complete")
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("destroy complete")

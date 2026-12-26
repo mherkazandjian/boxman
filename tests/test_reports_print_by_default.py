@@ -30,9 +30,11 @@ from boxman import config_cache, log
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_module
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _run_cli, in_german, virsh_in_english
 from fakes.shell import Answer
 from test_import_image_failures import _build_package
+from test_libvirt_snapshot import _restoring, _RevertingLibvirt
 
 LEVELS = pytest.mark.parametrize(
     "level", [[], ["-v"], ["-vv"], ["-q"]],
@@ -615,6 +617,42 @@ def test_control_says_what_it_did_to_each_vm(
     _outcome(printed.readouterr().out, level, line)
 
 
+@LEVELS
+def test_control_start_says_a_vm_is_already_running(
+        tmp_path, printed, fake_shell, level):
+    fake_shell.on("virsh", "domstate", stdout="running\n")
+
+    assert _run_cli([*_conf(tmp_path), "control", "start", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"vm {VM} is already running")
+
+
+@pytest.mark.parametrize("verb", [["control", "start", "--restore"], ["up"]],
+                         ids=" ".join)
+@LEVELS
+def test_a_vm_brought_back_from_its_saved_state_is_said_to_be(
+        tmp_path, printed, fake_shell, monkeypatch, level, verb):
+    """Its session starts it, and ``virsh domstate`` says it runs. What
+    ``up`` prints after it is not this test's."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    states = iter(["managedsave"])
+    monkeypatch.setattr(BoxmanManager, "_get_vm_states",
+                        lambda self: {VM: next(states, "running")})
+    fake_shell.on(when=lambda call: True)
+    fake_shell.on("virsh", "list", "--with-managed-save", stdout=f"{VM}\n")
+    fake_shell.on("virsh", "domstate", stdout="running\n")
+    # its clock already reads the host's
+    fake_shell.on("virsh", "dumpxml", stdout=AGENT_CONNECTED)
+    fake_shell.on("virsh", "domtime", does=lambda call: f"Time: {int(time.time())}\n")
+
+    assert _run_cli([*_conf(tmp_path), *verb, *level]) == 0
+
+    printed_lines = printed.readouterr().out.splitlines()
+    assert printed_lines.count(f"vm {VM} is running") == (level != ["-q"])
+    assert fake_shell.ran("virsh", "start")
+
+
 COMPOSE = """\
 version: '2.0'
 project: demo
@@ -667,6 +705,665 @@ def test_a_compose_cluster_not_paused_is_not_said_to_be(
     out = printed.readouterr().out
     assert f"[web] {compose} failed" in out, out
     assert "cluster web" not in out, out
+
+
+class _Libvirt(_RevertingLibvirt):
+    """The libvirt double that takes, reverts to and deletes the snapshots
+    of one VM, node01."""
+    VM = VM
+
+
+@pytest.fixture
+def snapshots(tmp_path, monkeypatch) -> Iterator[_Libvirt]:
+    """node01, shut off, on a libvirt that does what is asked of its
+    snapshots; the workers run in turn here."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    (tmp_path / "c1").mkdir()
+    libvirt = _Libvirt(tmp_path / "c1", state="shut off")
+    execute, shell = _restoring(None, libvirt)
+    with execute, shell:
+        yield libvirt
+
+
+@LEVELS
+def test_snapshot_take_says_which_vm_it_took_it_of(
+        tmp_path, printed, snapshots, level):
+    """The one line naming the VM and the snapshot; that all of them were
+    verified, after it, is printed from ``-v``."""
+    assert _run_cli([*_conf(tmp_path), "snapshot", "take", "--name", "s1",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"snapshot ok: {VM} / 's1'")
+    assert list(snapshots.snapshots) == ["s1"]
+
+
+@pytest.mark.parametrize("verb,name", [
+    (["snapshot", "restore", "--name", "s1"], "s1"),
+    (["snapshot", "restore"], "s2"),
+    (["restore"], "s2"),
+], ids=["named", "latest", "restore"])
+@LEVELS
+def test_a_restore_says_which_snapshot_each_vm_is_on(
+        tmp_path, printed, snapshots, level, verb, name):
+    """With no ``--name`` it is the latest one, which only this line
+    names. What the revert warns of, at every level, is not this test's."""
+    snapshots.take("s1")
+    snapshots.take("s2")
+
+    assert _run_cli([*_conf(tmp_path), *verb, *level]) == 0
+
+    out = "".join(line for line in printed.readouterr().out.splitlines(True)
+                  if not line.startswith("WARNING: "))
+    _outcome(out, level, f"restored: {VM} to '{name}'")
+
+
+@LEVELS
+def test_snapshot_delete_says_which_vm_it_deleted_it_of(
+        tmp_path, printed, snapshots, level):
+    snapshots.take("s1")
+
+    assert _run_cli([*_conf(tmp_path), "snapshot", "delete", "--name", "s1",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"Snapshot s1 deleted for VM {VM}")
+    assert snapshots.snapshots == {}
+
+
+@pytest.fixture
+def two_vms(tmp_path, monkeypatch, fake_shell) -> list[str]:
+    """node01 and node02, neither holding saved state, each with a snapshot
+    s1 that is valid; the workers run in turn here. The arguments that load
+    them."""
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+    fake_shell.on("virsh", "list")
+    monkeypatch.setattr(LibVirtSession, "validate_snapshot",
+                        lambda *a: (True, []))
+    return _conf(tmp_path, vms="{node01: {}, node02: {}}")
+
+
+@pytest.mark.parametrize("level", [[], ["-v"]], ids=["default", "verbose"])
+def test_a_vm_whose_take_failed_is_not_said_to_have_it(
+        printed, two_vms, monkeypatch, level):
+    """The snapshot that is valid on node02 is an older one of the name."""
+    monkeypatch.setattr(LibVirtSession, "snapshot_take",
+                        lambda self, vm_name, **kw: vm_name == VM)
+
+    assert _run_cli([*two_vms, "snapshot", "take", "--name", "s1", *level]) == 2
+
+    out = printed.readouterr().out
+    assert out.count(f"snapshot ok: {VM} / 's1'\n") == 1, out
+    assert f"snapshot ok: {VM2}" not in out, out
+    assert f"take failed for {VM2}" in out, out
+
+
+def test_a_vm_restored_in_a_later_round_is_said_so_once(
+        printed, two_vms, monkeypatch):
+    rounds = []
+
+    def restore(self, vm_name, snapshot_name):
+        rounds.append(vm_name)
+        return vm_name == VM or rounds.count(VM2) == 2
+
+    monkeypatch.setattr(LibVirtSession, "snapshot_restore", restore)
+
+    assert _run_cli([*two_vms, "snapshot", "restore", "--name", "s1"]) == 0
+
+    assert rounds == [VM, VM2, VM2]
+    assert printed.readouterr().out.splitlines() == [
+        f"restored: {VM} to 's1'",
+        f"WARNING: failed: {VM2} to 's1', will retry",
+        f"restored: {VM2} to 's1'"]
+
+
+def test_a_snapshot_not_deleted_is_not_said_to_be(printed, two_vms, monkeypatch):
+    monkeypatch.setattr(LibVirtSession, "snapshot_delete",
+                        lambda self, vm_name, snapshot_name: vm_name == VM)
+
+    assert _run_cli([*two_vms, "snapshot", "delete", "--name", "s1"]) == 2
+
+    out = printed.readouterr().out
+    assert out.count(f"Snapshot s1 deleted for VM {VM}\n") == 1, out
+    assert f"deleted for VM {VM2}" not in out, out
+
+
+@pytest.mark.parametrize("args,done", [
+    ([], "compressed"), (["--decompress"], "decompressed")],
+    ids=["compress", "decompress"])
+@LEVELS
+def test_compress_snapshots_says_how_many_it_did(
+        tmp_path, printed, fake_shell, level, args, done):
+    """Of node01's two snapshots, one saved its memory."""
+    image = tmp_path / "s1.raw"
+    (tmp_path / ("s1.raw.zst" if args else "s1.raw")).write_bytes(b"memory")
+    fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n")
+    for name, memory in (
+            ("s1", f"<memory snapshot='external' file='{image}'/>"), ("s2", "")):
+        fake_shell.on(
+            "virsh", "snapshot-dumpxml", name,
+            stdout=f"<domainsnapshot><name>{name}</name>{memory}</domainsnapshot>")
+    fake_shell.on("command", "-v", "zstd")
+    fake_shell.on("zstd")
+
+    assert _run_cli([*_conf(tmp_path), "storage", "compress-snapshots", *args,
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level,
+             f"{done} 1/1 snapshot memory file(s) for {VM}")
+    assert len(fake_shell.runs("zstd", "-q")) == 1
+
+
+def _memory_of(fake_shell, tmp_path: Path, **snapshots: list[str]) -> None:
+    """The snapshots of node01 and node02 (``node01=["s1", ...]``), each with
+    its memory image on disk, ``<node>-<snapshot>.raw``; zstd is there."""
+    fake_shell.on("command", "-v", "zstd")
+    fake_shell.on("zstd")
+    for node, names in snapshots.items():
+        vm = f"bprj__demo__bprj_c1_{node}"
+        fake_shell.on("virsh", "snapshot-list", vm, stdout="\n".join(names) + "\n")
+        for name in names:
+            image = tmp_path / f"{node}-{name}.raw"
+            image.write_bytes(b"memory")
+            fake_shell.on(
+                "virsh", "snapshot-dumpxml", vm, name,
+                stdout=f"<domainsnapshot><name>{name}</name><memory "
+                       f"snapshot='external' file='{image}'/></domainsnapshot>")
+
+
+def _zstd_refuses(fake_shell, tmp_path):
+    image = tmp_path / "node01-s1.raw"
+    fake_shell.on("zstd", when=lambda call: str(image) in call.argv, code=1,
+                  stderr="zstd: error 70 : Write error :\nNo space left on device\n")
+    return f"zstd compress failed for {image}: zstd: error 70 : Write error : " \
+           f"No space left on device"
+
+
+def _zstd_is_missing(fake_shell, tmp_path):
+    fake_shell.on("command", "-v", "zstd", code=1)
+    return "zstd not found in runtime — install zstd in the docker image / " \
+           "host to compress memory files"
+
+
+def _list_is_refused(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-list", VM, code=1,
+                  stderr=f"error: failed to get domain '{VM}'\n\n")
+    return f"could not list the snapshots of vm {VM}: error: failed to get " \
+           f"domain '{VM}'"
+
+
+def _list_does_not_run(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-list", VM, raises=OSError("virsh: not found"))
+    return f"could not list the snapshots of vm {VM}: virsh: not found"
+
+
+def _snapshot_is_refused(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-dumpxml", VM, "s1", code=1,
+                  stderr="error: denied\n")
+    return f"could not read snapshot s1 of vm {VM}: error: denied"
+
+
+def _snapshot_does_not_parse(fake_shell, tmp_path):
+    fake_shell.on("virsh", "snapshot-dumpxml", VM, "s1", stdout="<domainsnapshot>")
+    return f"could not read snapshot s1 of vm {VM}: its XML does not parse: " \
+           f"no element found: line 1, column 16"
+
+
+def _image_cannot_be_looked_up(fake_shell, tmp_path):
+    """A link to itself: there, and no path through it can be followed."""
+    image = tmp_path / "node01-s1.raw"
+    image.unlink()
+    image.symlink_to(image)
+    return f"could not look up {image}: Too many levels of symbolic links"
+
+
+@pytest.mark.parametrize("level", [[], ["-q"]], ids=["default", "quiet"])
+@pytest.mark.parametrize("refusal,node01,node02", [
+    (_zstd_refuses, "1/2", "1/1"),
+    (_zstd_is_missing, "0/2", "0/1"),
+    (_list_is_refused, None, "1/1"),
+    (_list_does_not_run, None, "1/1"),
+    (_snapshot_is_refused, "1/1", "1/1"),
+    (_snapshot_does_not_parse, "1/1", "1/1"),
+    (_image_cannot_be_looked_up, "1/1", "1/1"),
+], ids=lambda value: getattr(value, "__name__", None))
+def test_a_compress_that_failed_in_part_ends_by_naming_what_did(
+        tmp_path, printed, fake_shell, level, refusal, node01, node02):
+    """node01's s1, or its list; the rest is compressed first. One error
+    line, exit 2, and no 0/0 for a VM whose images are not known."""
+    _memory_of(fake_shell, tmp_path, node01=["s1", "s2"], node02=["s1"])
+    error = refusal(fake_shell, tmp_path)
+
+    assert _run_cli([*_conf(tmp_path, vms="{node01: {}, node02: {}}"),
+                     "storage", "compress-snapshots", *level]) == 2
+
+    done = [f"compressed {count} snapshot memory file(s) for {vm}"
+            for vm, count in ((VM, node01), (VM2, node02)) if count]
+    assert printed.readouterr().out.splitlines() == [
+        *(done if not level else []), f"ERROR: {error}"]
+
+
+def test_a_decompress_that_failed_names_the_file(tmp_path, printed, fake_shell):
+    _memory_of(fake_shell, tmp_path, node01=["s1", "s2"])
+    for name in ("s1", "s2"):
+        (tmp_path / f"node01-{name}.raw").rename(tmp_path / f"node01-{name}.raw.zst")
+    image = tmp_path / "node01-s2.raw.zst"
+    fake_shell.on("zstd", when=lambda call: str(image) in call.argv, code=1)
+
+    assert _run_cli([*_conf(tmp_path), "storage", "compress-snapshots",
+                     "--decompress"]) == 2
+
+    assert printed.readouterr().out.splitlines() == [
+        f"decompressed 1/2 snapshot memory file(s) for {VM}",
+        f"ERROR: zstd decompress failed for {image}: zstd did not say why"]
+
+
+def _ends(out: str, level: list[str], line: str) -> None:
+    """*line* is the last one printed, and is printed once; ``-q`` does not
+    print it. What a command prints before it, a prompt's plan or the
+    connection information, is not looked at."""
+    if level == ["-q"]:
+        assert line not in out, out
+    else:
+        assert out.splitlines()[-1] == line, out
+        assert out.splitlines().count(line) == 1, out
+
+
+@pytest.fixture
+def bringing_up(tmp_path, monkeypatch, fake_shell):
+    """``up`` of node01, in the state it is given; every command boxman
+    runs works, its session brings the VM up, and no guest has an
+    address."""
+    fake_shell.on(when=lambda call: True)
+    for verb in ("start_vm", "resume_vm", "restore_vm"):
+        monkeypatch.setattr(LibVirtSession, verb, lambda *a, **k: True)
+    monkeypatch.setattr(BoxmanManager, "_run_parallel", _inline)
+    monkeypatch.setattr(time, "sleep", lambda *_: None)
+
+    def run(state: str | None, *args) -> int:
+        # running, once up has read the state it finds
+        states = _in_turn(state or "", "running")
+        monkeypatch.setattr(
+            BoxmanManager, "_get_vm_states",
+            lambda self: {VM: states(None).strip()} if state else {})
+        return _run_cli([*_conf(tmp_path), "up", *args])
+
+    return run
+
+
+@pytest.mark.parametrize("state", ["running", "shut off", "paused", "managedsave"])
+@LEVELS
+def test_up_ends_by_saying_the_infrastructure_is_up(
+        printed, bringing_up, level, state):
+    """A VM started, resumed, restored, or already running."""
+    assert bringing_up(state, *level) == 0
+
+    _ends(printed.readouterr().out, level, "infrastructure is up")
+
+
+@pytest.mark.parametrize("found,args", [
+    ([], []), ([VM], ["--force"])], ids=["no-vm", "one-of-two"])
+@LEVELS
+def test_an_up_that_provisions_ends_by_saying_so_too(
+        tmp_path, printed, monkeypatch, level, found, args):
+    """No VM is there, or not every one and it is told to start over:
+    ``up`` provisions, which raises if it could not. The line is ``up``'s,
+    not ``provision``'s, and there is one."""
+    provisioned = []
+    monkeypatch.setattr(BoxmanManager, "_provision",
+                        lambda self, cli_args: provisioned.append(True))
+    monkeypatch.setattr(BoxmanManager, "_get_vm_states",
+                        lambda self: dict.fromkeys(found, "running"))
+
+    assert _run_cli([*_conf(tmp_path, vms="{node01: {}, node02: {}}"), "up",
+                     *args, *level]) == 0
+
+    out = printed.readouterr().out
+    _ends(out, level, "infrastructure is up")
+    assert "provision complete" not in out, out
+    assert provisioned == [True]
+
+
+@pytest.mark.parametrize("state", ["running", "shut off"])
+def test_an_up_that_failed_does_not_say_so(
+        printed, bringing_up, monkeypatch, state):
+    """The VM is up; the ssh config, written last, could not be."""
+    monkeypatch.setattr(BoxmanManager, "_rewrite_ssh_config",
+                        lambda self: ["the ssh config could not be written"])
+
+    assert bringing_up(state, "-v") == 2
+
+    out = printed.readouterr().out
+    assert "the ssh config could not be written" in out, out
+    assert "infrastructure is up" not in out, out
+
+
+APP_UP = json.dumps({"Service": "app", "Name": "demo_web-app-1",
+                     "State": "running"}) + "\n"
+
+
+@LEVELS
+def test_up_of_containers_alone_says_so(tmp_path, printed, fake_shell, level):
+    """A first ``up`` provisions; the second finds the project there and
+    brings the cluster up again, of which a plain run said nothing."""
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    args = [*_compose_conf(tmp_path), "up", *level]
+
+    assert _run_cli(args) == 0
+    out = printed.readouterr().out
+    _ends(out, level, "infrastructure is up")
+    assert "provision complete" not in out, out
+
+    assert _run_cli(args) == 0
+    _outcome(printed.readouterr().out, level, "infrastructure is up")
+
+
+def _app_once_up(fake_shell, state: str, **up) -> None:
+    """Container app, which ``docker compose ps`` lists only once ``docker
+    compose up`` (answered *up*) has made it, in *state*."""
+    app = json.dumps({
+        "Service": "app", "Name": "demo_web-app-1", "State": state,
+        "Publishers": [{"PublishedPort": 8080, "TargetPort": 80}]}) + "\n"
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("env", "docker", "compose", "up", **up)
+    fake_shell.on(
+        "env", "docker", "compose", "ps",
+        does=lambda call: app if fake_shell.runs(
+            "env", "docker", "compose", "up") else "")
+
+
+CONTAINERS = """\
+=== vm connection information ===
+cluster: web (docker-compose)
+container: app  [{state}]
+  published ports: 8080->80
+  connect: boxman exec web.app
+
+"""
+
+
+@pytest.mark.parametrize("verb,line", [
+    ("provision", "provision complete"), ("up", "infrastructure is up")],
+    ids=["provision", "up"])
+@LEVELS
+def test_a_first_run_of_containers_alone_shows_them(
+        tmp_path, printed, fake_shell, level, verb, line):
+    """Under the header, which had nothing under it; as they are once they
+    are up, not before."""
+    _app_once_up(fake_shell, "running")
+
+    assert _run_cli([*_compose_conf(tmp_path), verb, *level]) == 0
+
+    out = printed.readouterr().out
+    shown = CONTAINERS.format(state="running")
+    if level == []:
+        assert out == f"{shown}{line}\n"
+    elif level == ["-q"]:
+        assert out == ""
+    else:
+        for row in shown.splitlines()[:-1]:
+            assert out.splitlines().count(row) == 1, out
+
+
+def test_a_cluster_that_did_not_come_up_is_shown_before_the_error(
+        tmp_path, printed, fake_shell):
+    """And so is what else the project has, a VM's address say."""
+    _app_once_up(fake_shell, "exited", stderr="unhealthy", code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), "provision"]) == 2
+
+    shown, _, error = printed.readouterr().out.rpartition("\n\n")
+    assert CONTAINERS.format(state="exited") in f"{shown}\n\n"
+    assert error.startswith("ERROR: ") and "web" in error, error
+
+
+@LEVELS
+def test_provision_ends_by_saying_it_is_complete(
+        tmp_path, printed, fake_shell, level):
+    """The project there already, ``--force`` takes it down first, which is
+    said as its own step: it is gone whatever becomes of the new one."""
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = [*_compose_conf(tmp_path), "provision", *level]
+
+    assert _run_cli(args) == 0
+    _ends(printed.readouterr().out, level, "provision complete")
+
+    assert _run_cli([*args, "--force"]) == 0
+    out = printed.readouterr().out
+    _ends(out, level, "provision complete")
+    assert out.splitlines().count("deprovision complete") == (level != ["-q"])
+
+
+def test_a_provision_that_failed_does_not_say_so(tmp_path, printed, fake_shell):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("env", "docker", "compose", "up", stderr="no such image", code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), "provision", "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "compose up failed" in out, out
+    assert "provision complete" not in out, out
+
+
+@LEVELS
+def test_deprovision_says_it_is_complete(tmp_path, printed, fake_shell, level):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    printed.readouterr()
+
+    assert _run_cli([*args, "deprovision", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "deprovision complete")
+    assert fake_shell.ran("env", "docker", "compose", "down")
+
+
+def test_a_deprovision_that_failed_does_not_say_so(tmp_path, printed, fake_shell):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    fake_shell.on("env", "docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*args, "deprovision", "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "deprovision did not complete" in out, out
+    assert "deprovision complete" not in out, out
+
+
+@LEVELS
+def test_destroy_ends_by_saying_it_is_complete(
+        tmp_path, printed, fake_shell, level):
+    """After the plan, which is printed at every level; a second one has
+    nothing left to destroy, and says so."""
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    printed.readouterr()
+
+    assert _run_cli([*args, "destroy", "-y", *level]) == 0
+    out = printed.readouterr().out
+    _ends(out, level, "destroy complete")
+    # one of its steps, which the line above covers
+    assert "deprovision complete" not in out, out
+
+    assert _run_cli([*args, "destroy", "-y", *level]) == 0
+    _outcome(printed.readouterr().out, level,
+             "nothing to do — project 'demo' is not registered, no workspace "
+             "dir, no runtime state on disk")
+
+
+def test_a_destroy_that_failed_does_not_say_so(tmp_path, printed, fake_shell):
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("docker", "compose")
+    fake_shell.on("virsh", "list")
+    args = _compose_conf(tmp_path)
+    assert _run_cli([*args, "up"]) == 0
+    fake_shell.on("env", "docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*args, "destroy", "-y", "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "destroy did not complete" in out, out
+    assert "destroy complete" not in out, out
+
+
+def _docker_conf(tmp_path: Path, fake_shell, runtime_config: str = "") -> list[str]:
+    """node01's project under the docker runtime, in whose container the
+    CLI makes its workdir: the arguments that load it."""
+    fake_shell.on("mkdir")
+    args = _conf(tmp_path)
+    (tmp_path / "boxman.yml").write_text(f"runtime: docker\n{runtime_config}")
+    return args
+
+
+@LEVELS
+def test_destroy_runtime_says_when_there_is_nothing_to_do(
+        tmp_path, printed, fake_shell, monkeypatch, level):
+    """A plan with no action in it, which ``plan_destroy_runtime()`` does
+    not make today."""
+    monkeypatch.setattr(DockerComposeRuntime, "plan_destroy_runtime",
+                        lambda self: {"actions": []})
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell), "destroy-runtime", "-y",
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "nothing to do")
+
+
+@LEVELS
+def test_destroy_runtime_ends_by_saying_it_is_complete(
+        tmp_path, printed, fake_shell, level):
+    """After the plan, which is printed at every level."""
+    fake_shell.on("docker")
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell), "destroy-runtime", "-y",
+                     *level]) == 0
+
+    _ends(printed.readouterr().out, level, "destroy-runtime complete")
+    assert fake_shell.ran("docker", "compose", "down")
+    assert not (tmp_path / ".boxman").exists()
+
+
+@pytest.mark.parametrize("code,runtime_config,said", [
+    (2, "", "docker compose down --volumes --remove-orphans failed"),
+    (0, "runtime_config:\n  compose_file: /nowhere/docker-compose.yml\n",
+     "no compose file found — nothing to tear down"),
+], ids=["failed", "no-compose-file"])
+def test_a_runtime_not_torn_down_is_not_said_to_be(
+        tmp_path, printed, fake_shell, code, runtime_config, said):
+    fake_shell.on("docker")
+    fake_shell.on("docker", "compose", "down", stderr="busy", code=1)
+
+    assert _run_cli([*_docker_conf(tmp_path, fake_shell, runtime_config),
+                     "destroy-runtime", "-y", "-v"]) == code
+
+    out = printed.readouterr().out
+    assert said in out, out
+    assert "destroy-runtime complete" not in out, out
+
+
+SNAPSHOTS = {"s1": {"created": "2026-12-25T10:00:00+00:00", "description": "",
+                    "boxes": {"app": "boxman/demo_web_app:s1"}}}
+
+
+def _snapshots_of_web(tmp_path: Path) -> Path:
+    """The record of cluster web's snapshots, holding s1."""
+    record = tmp_path / "web" / "snapshots.json"
+    record.parent.mkdir()
+    record.write_text(json.dumps(SNAPSHOTS))
+    return record
+
+
+@LEVELS
+def test_control_start_says_which_compose_cluster_it_started(
+        tmp_path, printed, fake_shell, level):
+    fake_shell.on("env", "docker", "compose", "start")
+
+    assert _run_cli([*_compose_conf(tmp_path), "control", "start", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "cluster web started")
+
+
+@LEVELS
+def test_snapshot_take_says_which_compose_cluster_it_took_it_of(
+        tmp_path, printed, fake_shell, level):
+    """One line for the cluster, after the warning, at every level, that
+    its volumes are not in it."""
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    fake_shell.on("docker", "commit")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "take",
+                     "--name", "s1", *level]) == 0
+
+    out = "".join(line for line in printed.readouterr().out.splitlines(True)
+                  if not line.startswith("WARNING: "))
+    _outcome(out, level, "snapshot ok: cluster web / 's1'")
+    assert list(json.loads((tmp_path / "web/snapshots.json").read_text())) == ["s1"]
+
+
+@pytest.mark.parametrize("name", [["--name", "s1"], []], ids=["named", "latest"])
+@LEVELS
+def test_a_restore_says_which_snapshot_each_compose_cluster_is_on(
+        tmp_path, printed, fake_shell, level, name):
+    _snapshots_of_web(tmp_path)
+    fake_shell.on("docker")
+    fake_shell.on("env", "docker", "compose")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "restore", *name,
+                     *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "restored: cluster web to 's1'")
+    assert fake_shell.ran("env", "docker", "compose", "up", "--force-recreate")
+
+
+@LEVELS
+def test_snapshot_delete_says_which_compose_cluster_it_deleted_it_of(
+        tmp_path, printed, fake_shell, level):
+    record = _snapshots_of_web(tmp_path)
+    fake_shell.on("docker", "image", "rm")
+
+    assert _run_cli([*_compose_conf(tmp_path), "snapshot", "delete",
+                     "--name", "s1", *level]) == 0
+
+    _outcome(printed.readouterr().out, level, "Snapshot s1 deleted for cluster web")
+    assert json.loads(record.read_text()) == {}
+
+
+@pytest.mark.parametrize("args,refused,line", [
+    (["control", "start"], ["env", "docker", "compose", "start"],
+     "cluster web started"),
+    (["snapshot", "take", "--name", "s2"], ["docker", "commit"],
+     "snapshot ok: cluster"),
+    (["snapshot", "restore", "--name", "s1"], ["env", "docker", "compose", "up"],
+     "restored:"),
+    (["snapshot", "delete", "--name", "s1"], ["docker", "image", "rm"],
+     "deleted for"),
+], ids=["start", "take", "restore", "delete"])
+def test_what_docker_refused_is_not_said_to_be_done(
+        tmp_path, printed, fake_shell, args, refused, line):
+    _snapshots_of_web(tmp_path)
+    fake_shell.on("docker")
+    fake_shell.on("env", "docker", "compose")
+    fake_shell.on("env", "docker", "compose", "ps", stdout=APP_UP)
+    fake_shell.on(*refused, stderr="refused", code=1)
+
+    assert _run_cli([*_compose_conf(tmp_path), *args, "-v"]) == 2
+
+    out = printed.readouterr().out
+    assert "failed" in out and line not in out, out
 
 
 def _drives(iso: str) -> str:

@@ -2486,7 +2486,8 @@ class LibVirtSession(SessionConfigMixin):
             # check if the vm is already running
             result = virsh.execute("domstate", vm_name, warn=True)
             if result.ok and "running" in result.stdout:
-                self.logger.info(f"vm {vm_name} is already running")
+                # the outcome, as "started successfully" below is
+                self.logger.status(f"vm {vm_name} is already running")
                 return True
 
             # a domain holding a managed save comes back from it on start,
@@ -3099,10 +3100,13 @@ class LibVirtSession(SessionConfigMixin):
     def compress_snapshots_memory(self,
                                   vm_name: str,
                                   level: int = 3,
-                                  decompress: bool = False) -> tuple[int, int]:
+                                  decompress: bool = False
+                                  ) -> tuple[int, int, list[str]]:
         """
         Compress (or decompress, if ``decompress=True``) every snapshot's
-        memory ``.raw`` file for *vm_name*. Returns ``(processed, total)``.
+        memory ``.raw`` file for *vm_name*. Returns ``(processed, total,
+        failures)``, *failures* saying what could not be read or converted
+        (:meth:`SnapshotManager.compress_all_memory`).
         """
         snapshot_mgr = SnapshotManager(self.provider_config)
         if decompress:
@@ -3123,7 +3127,7 @@ class LibVirtSession(SessionConfigMixin):
         """
         self.logger.info(f"list the snapshots for the vm: {vm_name}")
         snapshot_mgr = SnapshotManager(self.provider_config)
-        snapshots = snapshot_mgr.list_snapshots(vm_name, strict=True)
+        snapshots = snapshot_mgr.list_snapshots(vm_name)
         if snapshots is None:
             return None
         if not snapshots:
@@ -4292,7 +4296,8 @@ class LibVirtSession(SessionConfigMixin):
         """Confirm *vm_name* actually reached the running state."""
         verify = virsh.execute("domstate", vm_name, warn=True)
         if verify.ok and "running" in verify.stdout:
-            self.logger.info(f"vm {vm_name} is running")
+            # what a restore did: printed by default, hidden by -q
+            self.logger.status(f"vm {vm_name} is running")
             return True
         self.logger.error(
             f"vm {vm_name} did not reach the running state "

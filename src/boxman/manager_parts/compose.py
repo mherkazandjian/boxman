@@ -61,8 +61,10 @@ class ComposeMixin:
             try:
                 # -> bool: a restore the session refused reports False
                 # rather than raising (#164 FB-6).
-                if not self.session_for_cluster(cname).snapshot_restore_cluster(
+                if self.session_for_cluster(cname).snapshot_restore_cluster(
                         cname, cluster, snap):
+                    self.logger.status(f"restored: cluster {cname} to '{snap}'")
+                else:
                     failed.append(cname)
                     self.logger.error(f"[{cname}] snapshot restore failed")
             except Exception as exc:

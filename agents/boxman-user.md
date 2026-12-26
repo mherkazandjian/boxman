@@ -112,10 +112,28 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   VM, and the plan of the `--dry-run` of `update`, of `control
   finish-install`, of `snapshot collapse` and of `storage trim` / `compact` /
   `optimize`.
-- What a command did is printed by default too, and `-q` hides it: each VM
+- What a command did is printed by default too, and `-q` hides it: `up`
+  ends with `infrastructure is up` whatever it had to do, and `down` with
+  `infrastructure is down`; `provision` ends with `provision complete` and
+  `deprovision` with `deprovision complete`, which `--force` prints too once
+  the old project is down; the connection information `provision`, a first
+  `up`, and an `up` or `update` of VMs give before the end has each VM's
+  addresses and ssh command, and each container's state, published ports and
+  `boxman exec` command;
+  `destroy` ends with `destroy complete`, or with
+  `nothing to do — …` when nothing of the project is left, and
+  `destroy-runtime` with `destroy-runtime complete`; each VM
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`),
-  and each docker-compose cluster `control suspend` / `resume` paused or
-  unpaused as a whole (`cluster <name> suspended`);
+  or `control start` started, found running or brought back
+  (`vm <name> is already running`),
+  and each docker-compose cluster `control suspend` / `resume` / `start`
+  paused, unpaused or started as a whole (`cluster <name> suspended`);
+  the snapshot `snapshot take` took of each VM (`snapshot ok: <vm> / 's1'`),
+  `snapshot restore` put it back on (`restored: <vm> to 's1'`) or
+  `snapshot delete` deleted (`Snapshot s1 deleted for VM <vm>`), and the
+  same for each docker-compose cluster (`restored: cluster <name> to 's1'`);
+  how many of each VM's memory images `storage compress-snapshots` compressed
+  (`compressed 1/2 snapshot memory file(s) for <vm>`);
   what `control finish-install` ejected, or that nothing was left to eject;
   which VMs a real `update` updated, left as they were and removed
   (`updated: …`, `no changes: …`, `removed N VM(s): …`); each network the
@@ -1841,7 +1859,7 @@ qcow2 disks grow and do not shrink on their own.
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
 | `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. A VM whose snapshots virsh cannot list is refused, with virsh's reason, and nothing is run on it, not even a shutdown; the other VMs are compacted, then the command exits 2 (`--dry-run` too). |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |
-| `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. |
+| `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. A file that could not be, or a VM whose snapshots virsh cannot list, is named with the reason in one line at the end, exit 2; the rest is done first. |
 | `storage pools [--stale \| --prune [POOL ...]]` | List libvirt's storage pools, each with its target `there`, `gone` or `unknown`. `--prune` stops and forgets a directory pool whose target is gone and that no domain names; it deletes nothing on disk. ⚠ An NFS export that is not mounted reads as gone: mount it first, or name the pools to prune. |
 
 - **`discard='unmap'` is the default on every disk boxman creates**, so
