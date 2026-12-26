@@ -327,3 +327,20 @@ def test_the_double_runs_a_member_that_only_asks_the_session():
         double.update_vm(*args)
     body.assert_called_once()
     assert double.start_vm("vm01") is double.start_vm.return_value
+
+
+def test_the_double_runs_the_teardown_against_itself():
+    """``teardown_vm`` runs its own body too: the teardown is built with the
+    double's logger and the readers it is handed, in their order, and run
+    with the double as the session; its own call is recorded."""
+    double = session_double("libvirt")
+    readers = {name: object() for name in (
+        "cluster_workdirs", "cluster_disk_snapshot_dirs",
+        "cluster_memory_snapshot_dirs", "split_workdirs", "collect_workdirs")}
+    with patch("boxman.providers.libvirt.vm_teardown.VMTeardown") as body:
+        double.teardown_vm("full", ["/wd"], None, **readers)
+    body.assert_called_once_with(double.logger, *readers.values())
+    body.return_value._teardown_vm.assert_called_once_with(
+        double, "full", ["/wd"], None)
+    double.teardown_vm.assert_called_once_with("full", ["/wd"], None,
+                                               **readers)

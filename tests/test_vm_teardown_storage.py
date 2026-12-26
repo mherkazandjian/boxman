@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman import config_cache
-from boxman.exceptions import ProvisionError
+from boxman.exceptions import ConfigError, ProvisionError
 from boxman.providers.libvirt import disk_cleanup
 from boxman.providers.libvirt.disk_ownership import (
     ROLE_ADOPTED,
@@ -5165,3 +5165,56 @@ class TestOverlaysInADiskSnapshotDir:
             locked.chmod(0o755)
 
         assert not (boot.exists() or h.exists())
+
+
+class TestTheTeardownIsTheSessions:
+    """``_teardown_vm`` hands one VM's teardown to its session
+    (``teardown_vm``, ``providers/libvirt/vm_teardown.py``), with the
+    directories the project's config names as the manager's own calls that
+    read them, each made where the teardown needs it."""
+
+    def test_it_hands_the_vm_and_the_readers_to_its_session(self):
+        mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
+        session = session_double()
+        with patch('boxman.providers.libvirt.vm_teardown.VMTeardown') as body:
+            mgr._teardown_vm(session, VM, ['/wd'], ['/wd/data.qcow2'])
+        readers = (mgr._cluster_workdirs, mgr._cluster_disk_snapshot_dirs,
+                   mgr._cluster_memory_snapshot_dirs, mgr._split_workdirs,
+                   mgr.collect_workdirs)
+        session.teardown_vm.assert_called_once_with(
+            VM, ['/wd'], ['/wd/data.qcow2'], **dict(zip(
+                ('cluster_workdirs', 'cluster_disk_snapshot_dirs',
+                 'cluster_memory_snapshot_dirs', 'split_workdirs',
+                 'collect_workdirs'), readers, strict=True)))
+        body.assert_called_once_with(session.logger, *readers)
+        body.return_value._teardown_vm.assert_called_once_with(
+            session, VM, ['/wd'], ['/wd/data.qcow2'])
+
+    def test_a_disk_snapshot_dir_it_cannot_use_stops_it_before_the_inventory(
+            self, tmp_path):
+        """Read as the storage is inventoried: the domain stays defined, and
+        nothing is saved or removed."""
+        boot = _qcow2(tmp_path / f'{VM}.qcow2')
+        t = _Teardown(tmp_path, disks=[boot], records=[],
+                      disk_snapshot_dir='overlays')
+
+        with pytest.raises(ConfigError, match='disk_snapshot_dir'):
+            t.deprovision()
+
+        t.session.destroy_vm.assert_not_called()
+        assert boot.exists() and not _saved(tmp_path).exists()
+
+    def test_a_memory_snapshot_dir_it_cannot_use_is_met_once_the_domain_is_gone(
+            self, tmp_path):
+        """Read only as the storage is removed, as before the teardown was
+        the session's: the domain is undefined by then, and its storage is
+        kept with the inventory a retry decides with."""
+        boot = _qcow2(tmp_path / f'{VM}.qcow2')
+        t = _Teardown(tmp_path, disks=[boot], records=[],
+                      memory_snapshot_dir='snaps')
+
+        with pytest.raises(ConfigError, match='memory_snapshot_dir'):
+            t.deprovision()
+
+        t.session.destroy_vm.assert_called_once_with(VM)
+        assert boot.exists() and _saved(tmp_path).exists()
