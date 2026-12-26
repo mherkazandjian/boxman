@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass
 
 from boxman import config_cache
+from boxman.utils.fs_safety import identity_of
 from boxman.utils.io import mkstemp_in
 
 #: the version of the record format
@@ -58,16 +59,6 @@ def ledger_scope(provider_config: dict | None) -> str:
     container = config.get("runtime_container")
     return " ".join(part for part in (
         runtime, container, config.get("uri") or "qemu:///system") if part)
-
-
-def identity_of(path: str) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)`` of *path* itself, a link not followed; None when
-    it cannot be read."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
 
 
 @dataclass

@@ -14,7 +14,7 @@ import re
 
 import pytest
 
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
 from fakes.shell import Answer
 from test_network_config_first import GOOD, Lab, lab, write_shared  # noqa: F401
 

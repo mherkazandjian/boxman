@@ -16,10 +16,10 @@ from boxman import config_cache
 from boxman.providers.libvirt import pending_overlays
 from boxman.providers.libvirt.pending_overlays import (
     PendingOverlays,
-    identity_of,
     ledger_dir,
     ledger_scope,
 )
+from boxman.utils.fs_safety import identity_of
 
 pytestmark = pytest.mark.unit
 
