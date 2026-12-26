@@ -21,7 +21,8 @@ import pytest
 
 from boxman.exceptions import ProvisionError
 from boxman.providers.libvirt.session import LibVirtSession
-from conftest import _run_cli, make_bare_manager
+from boxman.utils.shell import ENGLISH
+from conftest import _run_cli, in_german, make_bare_manager, virsh_in_english
 from fakes.sessions import session_double
 from test_capabilities import COMPOSE, COMPOSE_NAMED, LIBVIRT, MIXED, TWO_VM_PROVIDERS, VIRTUALBOX
 
@@ -85,7 +86,21 @@ class TestPs:
              "state": "running", "virsh_id": "3", "virsh_name": VM1}],
             indent=2) + "\n"
         assert [call.command for call in fake_shell.calls] == [
-            "virsh -c qemu:///system list --all"] * 2
+            f"{ENGLISH} virsh -c qemu:///system list --all"] * 2
+
+    def test_a_german_hosts_libvirt_is_read_in_english(
+            self, tmp_path, monkeypatch, capsys, fake_shell):
+        """virsh speaks the host's language unless it is asked for English:
+        ``ps --json`` gave a script that looks for ``shut off`` the German
+        word instead."""
+        fake_shell.on("virsh", "list", "--all",
+                      stdout=table(("-", VM1, "shut off")))
+        fake_shell.on("virsh", "list", "--all",
+                      when=lambda call: not virsh_in_english(call),
+                      stdout=in_german(table(("-", VM1, "shut off"))))
+        assert ps(tmp_path, monkeypatch, capsys, LIBVIRT, "--json") == json.dumps([
+            {"id": 0, "cluster": "c1", "vm": "vm01", "provider": "libvirt",
+             "state": "shut off"}], indent=2) + "\n"
 
     def test_a_vm_libvirt_does_not_list_is_not_created(
             self, tmp_path, monkeypatch, capsys, fake_shell):
@@ -356,7 +371,7 @@ class TestTheLibvirtSessionsAnswer:
         assert _session().unit_states([VM1, VM2, "absent"]) == {
             VM1: ("3", "running"), VM2: ("-", "shut off")}
         assert [call.command for call in fake_shell.calls] == [
-            "virsh -c qemu:///system list --all"]
+            f"{ENGLISH} virsh -c qemu:///system list --all"]
 
     @pytest.mark.parametrize("spelled", ["shut off", "shutoff"])
     def test_a_managed_save_is_read_only_when_asked_for(self, fake_shell, spelled):

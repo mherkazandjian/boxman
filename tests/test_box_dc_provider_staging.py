@@ -19,6 +19,7 @@ from boxman.providers.libvirt.commands import (
     VirtCloneCommand,
     VirtInstallCommand,
 )
+from boxman.utils.shell import ENGLISH
 
 pytestmark = pytest.mark.unit
 
@@ -58,7 +59,7 @@ def test_the_identity_pass_of_its_clone_runs_under_sudo(
 
 def test_nothing_else_of_libvirt_does(provider_config):
     assert VirshCommand(provider_config).build_command("list") \
-        == "/usr/bin/virsh -c qemu:///system list"
+        == f"{ENGLISH} /usr/bin/virsh -c qemu:///system list"
     assert VirtCloneCommand(provider_config).build_command(name="stage01") \
         == "/usr/bin/virt-clone --name=stage01 --connect=qemu:///system"
     assert VirtInstallCommand(provider_config).tool_needs_sudo() is False

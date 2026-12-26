@@ -13,6 +13,7 @@ from boxman.exceptions import BoxmanError, ConfigError, ProvisionError
 from boxman.runtime import create_runtime
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
+from boxman.utils.shell import ENGLISH
 
 
 class TestCreateRuntime:
@@ -450,6 +451,9 @@ class TestDockerComposeRuntime:
 
         calls = [c.args[0] for c in mock_run.call_args_list]
         assert any("virsh version" in c for c in calls)
+        # the English locale is set in the container's shell, where virsh is
+        assert (f"docker exec --user root ctr1 bash -c '{ENGLISH} virsh "
+                f"version'") in calls
 
     def test_compose_file_from_env_var(self, tmp_path, monkeypatch):
         """BOXMAN_COMPOSE_FILE env var should be used when no explicit

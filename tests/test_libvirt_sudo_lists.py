@@ -29,6 +29,7 @@ from boxman.providers.libvirt.commands import (
     VirtInstallCommand,
     VirtSysprepCommand,
 )
+from boxman.utils.shell import ENGLISH
 
 pytestmark = pytest.mark.unit
 
@@ -56,6 +57,10 @@ WRITTEN = {
 SUDO = {"virsh": "sudo ", "virt-install": "sudo ", "virt-clone": "sudo ",
         "virt-sysprep": "sudo -n "}
 
+#: what the line starts with, before any ``sudo``: virsh's English locale
+FIRST = {"virsh": f"{ENGLISH} ", "virt-install": "", "virt-clone": "",
+         "virt-sysprep": ""}
+
 TOOLS = sorted(RUN)
 
 
@@ -64,8 +69,10 @@ def _ran(fake_shell, tool: str, **provider_config) -> str:
     fake_shell.on(tool)
     RUN[tool](provider_config)
     (call,) = fake_shell.calls
-    assert call.sudo is call.command.startswith("sudo ")
-    return call.command
+    assert call.command.startswith(FIRST[tool])
+    rest = call.command.removeprefix(FIRST[tool])
+    assert call.sudo is rest.startswith("sudo ")
+    return rest
 
 
 @pytest.mark.parametrize("tool", TOOLS)
@@ -126,21 +133,21 @@ class TestTheNameAToolGoesBy:
         VirshCommand({"use_sudo": True, "virsh_cmd": "/opt/libvirt/bin/virsh",
                       "sudo_skip_commands": ["virsh"]}).execute("list")
         assert fake_shell.commands == [
-            "/opt/libvirt/bin/virsh -c qemu:///system list"]
+            f"{ENGLISH} /opt/libvirt/bin/virsh -c qemu:///system list"]
 
     def test_its_own_name_when_the_binary_has_another(self, fake_shell):
         fake_shell.on("virsh-9")
         VirshCommand({"virsh_cmd": "/opt/bin/virsh-9",
                       "force_sudo_commands": ["virsh"]}).execute("list")
         assert fake_shell.commands == [
-            "sudo /opt/bin/virsh-9 -c qemu:///system list"]
+            f"{ENGLISH} sudo /opt/bin/virsh-9 -c qemu:///system list"]
 
     def test_the_first_word_of_its_command_too(self, fake_shell):
         fake_shell.on("virsh-9")
         VirshCommand({"virsh_cmd": "/opt/bin/virsh-9",
                       "force_sudo_commands": ["virsh-9"]}).execute("list")
         assert fake_shell.commands == [
-            "sudo /opt/bin/virsh-9 -c qemu:///system list"]
+            f"{ENGLISH} sudo /opt/bin/virsh-9 -c qemu:///system list"]
 
     def test_a_tool_does_not_go_by_another_tools_name(self):
         """What a shell command is decided by is its own first word, not the

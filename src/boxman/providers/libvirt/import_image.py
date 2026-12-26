@@ -23,7 +23,7 @@ from lxml import etree
 from boxman import log
 from boxman.exceptions import ImageImportError
 from boxman.utils.http_download import download_url
-from boxman.utils.shell import run
+from boxman.utils.shell import ENGLISH, run
 
 SUPPORTED_PROVIDERS = ("libvirt",)
 REQUIRED_MANIFEST_KEYS = ("xml_path", "image_path", "provider")
@@ -355,7 +355,7 @@ class ImageImporter:
         """
         try:
             result = run(
-                f"virsh -c {shlex.quote(self.uri)} list --all --name",
+                f"{ENGLISH} virsh -c {shlex.quote(self.uri)} list --all --name",
                 hide=True,
                 warn=True
             )
@@ -386,7 +386,7 @@ class ImageImporter:
             result = run(
                 # The XML path is derived from the VM name, which comes
                 # from the manifest's XML — not from boxman (#164 F1).
-                f"virsh -c {shlex.quote(self.uri)} define "
+                f"{ENGLISH} virsh -c {shlex.quote(self.uri)} define "
                 f"{shlex.quote(xml_path)}",
                 hide=True,
                 warn=True

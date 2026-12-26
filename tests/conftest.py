@@ -534,6 +534,31 @@ def domain_uuid(name: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"libvirt-domain:{name}"))
 
 
+#: what libvirt's German catalogue makes of the words of ``virsh list``,
+#: as a host with its translations installed prints them
+#: (/usr/share/locale/de/LC_MESSAGES/libvirt.mo)
+GERMAN = {"shut off": "ausgeschaltet", "running": "laufend",
+          "paused": "pausiert", "State": "Status"}
+
+
+def in_german(text: str) -> str:
+    """*text*, the words of :data:`GERMAN` in German."""
+    for english, german in GERMAN.items():
+        text = text.replace(english, german)
+    return text
+
+
+def virsh_in_english(call) -> bool:
+    """
+    Whether the fake shell's *call* reaches virsh in English: its line
+    sets ``LC_ALL=C.UTF-8`` for it and empties ``LANGUAGE``, which glibc
+    would otherwise translate by even then. A ``when=`` that is not this
+    answers a host whose libvirt speaks German.
+    """
+    return (call.assigned.get("LC_ALL") == "C.UTF-8"
+            and call.assigned.get("LANGUAGE") == "")
+
+
 def domain_listing(args: tuple, *domains: str | tuple[str, str]) -> str:
     """
     What ``virsh list`` prints for *domains* when called with *args*, as

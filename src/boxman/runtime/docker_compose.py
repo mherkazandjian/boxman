@@ -26,6 +26,7 @@ from boxman.exceptions import ProvisionError, RuntimeUnavailable
 from boxman.runtime.base import RuntimeBase
 from boxman.runtime.tar_stream import ArchiveError, extract_archive
 from boxman.utils.compose_names import sanitize_project_name
+from boxman.utils.shell import ENGLISH
 from boxman.utils.shell import run as _shell_run
 
 #: ``${VAR}``/``${VAR:-default}``/``$VAR`` in a compose value. The default
@@ -1709,7 +1710,7 @@ class DockerComposeRuntime(RuntimeBase):
         deadline = time.monotonic() + self.ready_timeout
         interval = 3
         while time.monotonic() < deadline:
-            check_cmd = self.wrap_command("virsh version")
+            check_cmd = self.wrap_command(f"{ENGLISH} virsh version")
             result = _shell_run(check_cmd, hide=True, warn=True)
             if result.ok:
                 self.logger.info("libvirtd is responsive inside the container")

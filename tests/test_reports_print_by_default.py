@@ -30,7 +30,7 @@ from boxman import config_cache, log
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import vms as vms_module
 from boxman.providers.libvirt.session import LibVirtSession
-from conftest import _run_cli
+from conftest import _run_cli, in_german, virsh_in_english
 from fakes.shell import Answer
 from test_import_image_failures import _build_package
 
@@ -883,6 +883,32 @@ def test_pxe_boot_says_what_it_did(
     assert [re.findall(r"<boot dev=.(\w+).", xml) for xml in defined] == (
         [["network", "hd"], ["hd"]] if "--restore-after" in args
         else [["network", "hd"]])
+
+
+@LEVELS
+def test_pxe_boot_reads_virsh_in_english_on_a_german_host(
+        tmp_path, printed, fake_shell, monkeypatch, level):
+    """node01 is shut off on a host whose libvirt speaks German: virsh says
+    ``ausgeschaltet`` unless boxman asks it in English. pxe-boot read that
+    as a VM that is not shut off, left it as it was and exited 0, its line
+    saying it ``is ausgeschaltet``; it starts it now, as on any host."""
+    defined = []
+    _node01(fake_shell, defined, ["shut off"], ["shut off", "running"])
+    not_english = lambda call: not virsh_in_english(call)  # noqa: E731
+    fake_shell.on("virsh", "list", "--all", when=not_english,
+                  stdout=in_german(_listed("shut off")))
+    fake_shell.on("virsh", "domstate", when=not_english, stdout="ausgeschaltet\n")
+    fake_shell.on("virsh", "start")
+    monkeypatch.setattr(socket, "create_connection",
+                        lambda *a, **k: contextlib.nullcontext())
+
+    assert _run_cli([*_conf(tmp_path), "pxe-boot", "--vm", VM, *level]) == 0
+
+    _outcome(printed.readouterr().out, level, f"vm {VM} started successfully",
+             f"pxe-boot: vm '{VM}' set to boot from the network ([network, hd]) "
+             f"and running")
+    assert _steps(fake_shell) == ["define", "start"]
+    assert all(virsh_in_english(call) for call in fake_shell.runs("virsh"))
 
 
 #: what ``virsh list --all`` prints with node01 running
