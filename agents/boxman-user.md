@@ -426,7 +426,7 @@ template time:
 | `boxman restore` | Shortcut for `snapshot restore` with no `--name`: every VM goes back to the snapshot it is on (see **Snapshots**). |
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
 | `boxman storage pools [--stale \| --prune [POOL ...] [--dry-run] [-y]]` | List libvirt's storage pools; `--prune` removes the ones left on directories that are gone. Needs no `conf.yml`, but reads one that is there. |
-| `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after] [--restart]` | Network-boot a VM: start it if it is shut off, or with `--restart` shut a running one down and start it; optionally poll SSH then restore boot order to `[hd]`. |
+| `boxman pxe-boot --vm <name> [--expected-ip IP] [--wait-timeout 600] [--restore-after] [--restart]` | Network-boot a VM: start it if it is shut off, or with `--restart` restart one that is running, paused or saved; optionally poll SSH then restore boot order to `[hd]`. |
 | `boxman netlab {deploy\|destroy\|inspect\|ssh <node> [--user U]}` | Containerlab subcommands (only when `containerlab:` is enabled; without it each ends in one line, exit 2). `netlab ssh` *prints* the ssh command — use `$(boxman netlab ssh sw1)`; it reads only `conf.yml`, so it reads no `boxman.yml` and starts no runtime, under `--runtime docker` either; a node the lab does not declare is refused the same way, as is any verb but `ssh` when `containerlab` or `docker` is not on `PATH`. A `containerlab inspect` or `destroy` that fails ends `netlab inspect` / `destroy` in one line with containerlab's own last line of stderr, exit 2; a lab that is not running (containerlab: no containers found) is nothing to destroy, exit 0. |
 | `boxman control finish-install [--vms a,b] [--cluster c] [--dry-run]` | Declare an ISO-boot VM's install done: eject its `install_only` media now, whatever its guest agent says or its state (live + config when running, config when shut off). Refuses a named VM without install-only media; no-op, with a message, when nothing is left. After it, `up`/`update` no longer treat the VM as installing. |
 | `boxman control {suspend\|resume\|save\|start [--restore]} [--vms a,b] [--cluster c]` | Lifecycle ops; all VMs unless scoped. `save` is a libvirt managed save that `start` restores on its own; it takes a running or paused VM (a paused one comes back running) and refuses a shut-off or already-saved one; `start --restore` is only for an external `<workdir>/<vm>.save` from an older boxman, and is deprecated: it warns, and goes away with those files in the release after the next one. On container clusters these map to `pause`/`unpause`/`start`; `save` has no equivalent and is skipped with a message. |
@@ -1249,15 +1249,19 @@ That sets boot order to `[network, hd]`, starts the VM if it is shut off,
 polls SSH at `--expected-ip`, and on success restores boot order to `[hd]`.
 With `--restart`, a VM that is running is shut down first, as
 `update --restart` does it (a clean shutdown, forced off if it has not shut
-off in time), then started, so it boots from the network now. One that does
-not shut down, or does not start again, ends in one line and exit 2.
+off in time), then started, so it boots from the network now. A paused VM
+(`control suspend`) is resumed first, and a saved one (`down`,
+`control save`) restored, so that it too shuts down cleanly. One that does
+not shut down, restore or start again ends in one line and exit 2, saying
+the state it is left in.
 
-Without `--restart`, a VM that is already running is not restarted.
-`pxe-boot` sets its order, which libvirt applies at its next start from shut
-off (not at a reboot), and its closing line says so, and how to boot it now:
-the same `pxe-boot` with `--restart`. With `--expected-ip` it refuses a
-running VM (exit 2) before it changes anything, since the ssh that answered
-would be the system already on it.
+Without `--restart`, a VM that is not shut off is left as it is: running,
+paused (libvirt will not start it), or saved (a start would restore the
+system on it). `pxe-boot` sets its order, which libvirt applies at its next
+cold boot (not at a reboot), and its closing line says so, and how to boot
+it now: the same `pxe-boot` with `--restart`. With `--expected-ip` it
+refuses such a VM (exit 2) before it changes anything, since the ssh that
+answered would be the system already on it.
 
 The libvirt network used for PXE must be the same network the PXE server's
 DHCP/TFTP/HTTP serves on.

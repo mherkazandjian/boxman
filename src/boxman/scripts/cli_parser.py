@@ -1095,10 +1095,10 @@ def parse_args():
         description=(
             "Set a VM's boot order to [network, hd], start it if it is shut\n"
             "off, and optionally poll for SSH availability after PXE\n"
-            "provisioning. A running VM is restarted only with --restart;\n"
-            "without it, its new boot order takes effect at its next start\n"
-            "from shut off (not at a reboot), and with --expected-ip it is\n"
-            "refused.\n"
+            "provisioning. A VM that is running, paused or saved (a start\n"
+            "would restore it) is restarted only with --restart; without it,\n"
+            "its new boot order takes effect at its next cold boot (not at a\n"
+            "reboot), and with --expected-ip it is refused.\n"
             "\n"
             "Requires a Cobbler (or compatible) PXE provisioning server on\n"
             "the same libvirt network as the VM.\n"
@@ -1144,9 +1144,10 @@ def parse_args():
         help=(
             'shut a running VM down and start it, so it boots from\n'
             'the network now: a clean shutdown, forced off if it has\n'
-            'not shut off in time, as update --restart does. Without\n'
-            'it, a running VM keeps running and its boot order takes\n'
-            'effect at its next start from shut off'
+            'not shut off in time, as update --restart does. A paused\n'
+            'VM is resumed and a saved one restored first. Without\n'
+            'it, such a VM is left as it is, and its boot order takes\n'
+            'effect at its next cold boot'
         )
     )
 

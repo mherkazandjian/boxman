@@ -92,27 +92,33 @@ class ImagesMixin:
 
         Designed to be used with a Cobbler PXE provisioning server.
 
-        A VM that is already running is restarted only with ``--restart``:
-        its order is set, then it is shut down as ``update --restart``
-        shuts one down (cleanly, forced off after the session's timeout)
-        and started, so it boots from the network now. Without the flag,
-        the order is set for its next start from shut off (libvirt keeps a
-        running domain's boot order until then; a reboot inside it does
-        not count), and the closing line says so, with the command that
-        boots it from the network now. With ``--expected-ip`` and no
-        ``--restart`` such a VM is refused before anything is changed:
-        nothing would boot from the network, and the ssh that answered
-        would be the system already on it.
+        Only a VM that is shut off is started: a start boots it from the
+        network. One in any other state its session can name is not:
+        running, paused (``control suspend``: a start is refused), or saved
+        (``down``, ``control save``: a start restores its managed save, and
+        the system on it comes back). Such a VM is restarted only with
+        ``--restart``: its order is set; a paused one is resumed and a saved
+        one restored, then it is shut down as ``update --restart`` shuts one
+        down (cleanly, forced off after the session's timeout) and started,
+        so it boots from the network now. Without the flag, the order is
+        set for its next cold boot (libvirt keeps a running domain's boot
+        order until then; a reboot inside it does not count), and the
+        closing line says so, with the command that boots it from the
+        network now. With ``--expected-ip`` and no ``--restart`` such a VM
+        is refused before anything is changed: nothing would boot from the
+        network, and the ssh that answered would be the system already on
+        it.
 
         Every failure here used to ``return False``, but ``app.py``'s
         dispatch discards the handler's return value, so ``boxman
         pxe-boot`` exited 0 on a failed boot-order change, a VM that
-        would not start, and an SSH timeout alike (#164 X3).
+        would not start, and an SSH timeout alike (#164 X3). A failed
+        start, or restart, says the state the VM is left in.
 
         Raises:
-            ProvisionError: on any of those, for a running VM that could
-                not be shut down or did not start again, and for a running
-                VM given ``--expected-ip`` without ``--restart``.
+            ProvisionError: on any of those, for a VM that could not be
+                shut down, restored or started again, and for a VM that is
+                not shut off given ``--expected-ip`` without ``--restart``.
         """
         vm_name = cli_args.vm
         # the session of the VM's cluster; a domain the config does not have
@@ -125,11 +131,39 @@ class ImagesMixin:
         # does not name, as above. One that cannot say is started as before.
         owner = self._vm_cluster_map().get(vm_name)
         clusters = [owner] if owner is not None else list(self._vm_clusters)
-        running = (bool(clusters)
-                   and all(self.cluster_can(name, 'units') for name in clusters)
-                   and session.unit_states([vm_name]).get(
-                       vm_name, ('', ''))[1] == 'running')
-        restart = running and cli_args.restart
+        can_say = bool(clusters) and all(
+            self.cluster_can(name, 'units') for name in clusters)
+
+        def state_of() -> str:
+            """Its state as virsh lists it, 'managedsave' for a shut-off
+            domain holding a managed save, '' for one not listed or when
+            its session cannot say."""
+            if not can_say:
+                return ''
+            return session.unit_states([vm_name], managed_save=True).get(
+                vm_name, ('', ''))[1]
+
+        def described(state: str) -> str:
+            return ("saved (a start would restore its managed save)"
+                    if state == 'managedsave' else state)
+
+        def left_in() -> str:
+            """What a failure says of the state it is left in. Asked again,
+            as it is the outcome; a query that fails does not take the
+            place of the failure it would describe."""
+            try:
+                now = state_of()
+            except BoxmanError:
+                now = ''
+            return (f"it is {described(now)}" if now
+                    else "its state could not be read")
+
+        state = state_of()
+        # not shut off: a start would not boot it from the network
+        booted = bool(state) and state not in self._SHUT_OFF_STATES
+        saved = state == 'managedsave'
+        what = described(state)
+        restart = booted and cli_args.restart
         again = ["boxman", "pxe-boot", "--vm", vm_name]
         if cli_args.expected_ip:
             again += ["--expected-ip", cli_args.expected_ip,
@@ -138,9 +172,9 @@ class ImagesMixin:
                 again.append("--restore-after")
         boot_now = (f"to boot it from the network now, run "
                     f"'{shlex.join([*again, '--restart'])}'")
-        if running and not restart and cli_args.expected_ip:
+        if booted and not restart and cli_args.expected_ip:
             raise ProvisionError(
-                f"pxe-boot: vm '{vm_name}' is running, and pxe-boot restarts "
+                f"pxe-boot: vm '{vm_name}' is {what}, and pxe-boot restarts "
                 f"it only with --restart, so it would not boot from the "
                 f"network and --expected-ip would reach the system already on "
                 f"it; nothing was changed: {boot_now}")
@@ -150,35 +184,51 @@ class ImagesMixin:
             raise ProvisionError(
                 f"pxe-boot: failed to set the boot order for '{vm_name}'")
 
-        if running and not restart:
+        if booted and not restart:
+            effect = ("at its next cold boot, not when its managed save is "
+                      "restored" if saved else
+                      "at its next start from shut off, not at a reboot")
             self.logger.status(
-                f"pxe-boot: vm '{vm_name}' is running and was not restarted: "
+                f"pxe-boot: vm '{vm_name}' is {what} and was not restarted: "
                 f"its boot order is set to [network, hd], which takes effect "
-                f"at its next start from shut off, not at a reboot; {boot_now}")
+                f"{effect}; {boot_now}")
             return
 
         if restart:
+            self.logger.info(
+                f"restarting VM '{vm_name}' to boot it from the network")
+            # brought back first, to be shut down cleanly as a running one
+            # is: a paused guest heeds no shutdown, and a saved one is not
+            # running. One that will not resume is forced off by the
+            # shutdown below once its timeout runs out.
+            if state == 'paused':
+                session.resume_vm(vm_name)
+            elif saved and not session.start_vm(vm_name):
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' holds a managed save that did "
+                    f"not restore, so it was not restarted: {left_in()}, its "
+                    f"boot order set to [network, hd], which takes effect at "
+                    f"its next cold boot")
             # as update --restart shuts one down: cleanly, forced off once
             # the session's timeout runs out. Checked before the start, as
             # start_vm() on a VM still running returns True
-            self.logger.info(
-                f"restarting VM '{vm_name}' to boot it from the network")
             if not session.shutdown_and_wait(vm_name):
                 raise ProvisionError(
-                    f"pxe-boot: vm '{vm_name}' is running and could not be "
-                    f"shut down, so it was not restarted: its boot order is "
-                    f"set to [network, hd], which takes effect at its next "
-                    f"start from shut off")
+                    f"pxe-boot: vm '{vm_name}' could not be shut down, so it "
+                    f"was not restarted: {left_in()}, its boot order set to "
+                    f"[network, hd], which takes effect at its next start "
+                    f"from shut off")
 
         self.logger.info(f"starting VM '{vm_name}'")
         if not session.start_vm(vm_name):
+            # it may have started, and come up paused: its state says
             if restart:
                 raise ProvisionError(
                     f"pxe-boot: vm '{vm_name}' was shut down to restart it and "
-                    f"did not start again: it is shut off, its boot order set "
+                    f"did not start again: {left_in()}, its boot order set "
                     f"to [network, hd]")
             raise ProvisionError(
-                f"pxe-boot: failed to start VM '{vm_name}'")
+                f"pxe-boot: failed to start VM '{vm_name}': {left_in()}")
         # what it did, said once at the end: printed by default
         done = (f"pxe-boot: vm '{vm_name}' set to boot from the network "
                 f"([network, hd]) and {'restarted' if restart else 'running'}")
