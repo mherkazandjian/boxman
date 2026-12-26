@@ -13,14 +13,19 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import stat
-import tempfile
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from boxman import log
+from boxman.utils.fs_safety import (
+    MOUNTINFO,
+    _directory_identities,
+    _may_exist,
+    mount_points,
+    remove_if_unchanged,
+)
 from boxman.utils.io import mkstemp_in
 
 from .disk_ownership import ROLE_DATA, DiskRecord

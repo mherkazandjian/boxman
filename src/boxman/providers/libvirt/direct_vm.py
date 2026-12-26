@@ -20,11 +20,11 @@ from boxman.exceptions import (
     PartialInstallError,
     ProvisionError,
 )
+from boxman.utils.fs_safety import remove_if_unchanged
 from boxman.utils.shell import run as _shell_run
 
 from .commands import VirshCommand, VirtInstallCommand, virt_install_path
 from .disk import create_image_exclusive, libvirt_disk_source
-from .disk_cleanup import remove_if_unchanged
 from .storage_pools import refresh_pools_holding
 from .virsh_parse import listed_domain_names
 

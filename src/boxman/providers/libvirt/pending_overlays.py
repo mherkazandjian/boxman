@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass
 
 from boxman import config_cache
+from boxman.utils.fs_safety import identity_of
 from boxman.utils.io import mkstemp_in
 
 #: the version of the record format
