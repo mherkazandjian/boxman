@@ -1082,7 +1082,8 @@ class DockerComposeSession(SessionConfigMixin):
 
     def _conf_dir(self) -> str:
         """Directory of the project ``conf.yml`` (for build-context resolution)."""
-        config_path = getattr(self.manager, "config_path", None)
+        context = self.project_context
+        config_path = context.config_path if context else None
         return os.path.dirname(os.path.abspath(config_path)) if config_path else os.getcwd()
 
     def _ensure_bind_dirs(
@@ -1144,12 +1145,13 @@ class DockerComposeSession(SessionConfigMixin):
         libvirt-in-a-container, a different axis). app.py fails fast at
         session build; this re-checks in case the session is driven directly.
 
-        With no manager attached (a bare direct-drive, e.g. in a unit test)
-        there is no runtime axis to enforce, so the ``getattr`` default of
-        ``"local"`` intentionally passes — the authoritative fail-fast is
-        app.py's session-build guardrail, which always has the manager.
+        With no project context (a bare direct-drive, e.g. in a unit test)
+        there is no runtime axis to enforce, so ``"local"`` intentionally
+        passes — the authoritative fail-fast is app.py's session-build
+        guardrail, which always has the runtime.
         """
-        runtime = getattr(self.manager, "runtime", "local")
+        context = self.project_context
+        runtime = context.runtime_name if context else "local"
         if runtime != "local":
             raise ConfigError(
                 f"cluster '{cluster_name}' uses the docker-compose provider, "

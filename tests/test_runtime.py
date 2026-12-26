@@ -1290,7 +1290,7 @@ class TestDockerComposeRuntimeBridgeConflict:
                 name='test_net',
                 info=info,
                 provider_config={},
-                manager=mgr,
+                project_context=mgr.project_context(),
             )
             network.bridge_name = 'virbr1'
 
@@ -1329,7 +1329,7 @@ class TestDockerComposeRuntimeBridgeConflict:
                 name='test_net',
                 info=info,
                 provider_config={},
-                manager=mgr,
+                project_context=mgr.project_context(),
             )
             network.bridge_name = 'virbr1'
 

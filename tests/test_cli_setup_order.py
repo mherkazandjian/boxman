@@ -43,6 +43,7 @@ import boxman.manager as manager_module
 from boxman.config_cache import BoxmanCache
 from boxman.exceptions import ConfigError, RuntimeUnavailable
 from boxman.manager import BoxmanManager
+from boxman.project_context import ProjectContext
 from boxman.providers import PROVIDERS
 from boxman.providers.libvirt.import_image import ImageImporter
 from boxman.providers.session_base import SessionConfigMixin
@@ -248,7 +249,7 @@ class Run:
         self.session_configs: list[dict] = []
         #: whether each session had been given its manager when it was asked
         #: to check its config
-        self.session_had_manager: list[bool] = []
+        self.session_had_context: list[bool] = []
         self.prompts: list[str] = []
         #: the exit status: 0 whether main() returned or exited 0
         self.status: int | None = None
@@ -388,8 +389,8 @@ class Run:
 
             def check():
                 self.steps.append("validate session")
-                self.session_had_manager.append(
-                    isinstance(session.manager, BoxmanManager))
+                self.session_had_context.append(
+                    isinstance(session.project_context, ProjectContext))
                 if how.session_refuses:
                     raise ConfigError("guest_clock_wait must be a number")
             session.validate_provider_config.side_effect = check
@@ -1386,15 +1387,15 @@ class TestWhichProvidersAreGivenASession:
         run = _run(tmp_path, "down", session_checks_itself=False)
         assert "validate session" not in run.steps
         (session,) = run.at_handler.sessions.values()
-        assert session.manager is run.at_handler.manager
+        assert session.project_context == run.at_handler.manager.project_context()
 
 
 class TestWhatASessionIsBuiltWith:
 
-    def test_it_is_given_its_manager_before_it_checks_its_config(
+    def test_it_is_told_its_project_before_it_checks_its_config(
             self, tmp_path):
         run = _run(tmp_path, "up")
-        assert run.session_had_manager == [True]
+        assert run.session_had_context == [True]
 
     def test_the_app_config_is_the_default_the_project_wins_the_runtime_is_added(
             self, tmp_path):

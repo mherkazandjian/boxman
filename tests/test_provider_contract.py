@@ -276,7 +276,7 @@ class TestTheSessionDouble:
         assert (double.use_sudo, double.uri) == (False, "x:///y")
         double.use_sudo = True
         assert double.provider_config == {"uri": "x:///y", "use_sudo": True}
-        assert double.manager is None
+        assert double.project_context is None
 
     def test_no_two_share_a_surface(self, name):
         one, other = session_double(name), session_double(name)

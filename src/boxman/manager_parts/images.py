@@ -431,7 +431,7 @@ class ImagesMixin:
         session = create_session(
             'libvirt', {**(self.config or {}),
                         'provider': {'libvirt': provider_config}})
-        session.manager = self
+        session.project_context = self.project_context()
         return session
 
     def _prepare_template(self, session, tpl_key: str, tpl_name: str,

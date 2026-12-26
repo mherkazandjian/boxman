@@ -28,6 +28,8 @@ Helpers (plain importable functions, not fixtures):
                        bypassed, so no config files are loaded) with an
                        in-memory config dict and a mocked logger, for unit
                        tests that exercise manager methods in isolation.
+    project_context   — what a session or a ``Network`` is told of its
+                       project, for a test with no manager to ask.
     _result           — what a mocked command returns: an ``invoke.Result``
                        stand-in with ``stdout``, ``stderr``, ``ok``,
                        ``failed`` and ``return_code``.
@@ -53,8 +55,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from boxman.config_cache import BoxmanCache
 from boxman.manager import BoxmanManager
+from boxman.project_context import ProjectContext
 from boxman.providers.libvirt import disk_cleanup, revert_locks, session
+from boxman.runtime import create_runtime
 from boxman.utils import shell as boxman_shell
 from fakes.shell import CALL_FAILED, fake_shell  # noqa: F401  (a fixture)
 
@@ -463,9 +468,10 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     The constructor is bypassed (``__new__`` only), so no config files are
     loaded and no provider/runtime is created; only the attributes unit
     tests rely on are populated: ``config``, ``config_path`` (None), a
-    mocked ``logger``, ``_netlab`` (None), and the ``local`` runtime a
-    manager starts with, under no app config. Callers set any further
-    attributes on the returned instance as needed.
+    mocked ``logger``, ``_netlab`` (None), the ``local`` runtime a manager
+    starts with, under no app config, and a projects cache, as the
+    constructor makes it (nothing is read or written until it is asked).
+    Callers set any further attributes on the returned instance as needed.
 
     *session*, when given, becomes the manager's session the way a test
     installs one by hand, ``mgr.provider = session``: the setter also
@@ -480,9 +486,27 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     mgr._netlab = None
     mgr.app_config = None
     mgr.runtime = 'local'
+    mgr.cache = BoxmanCache()
     if session is not None:
         mgr.provider = session
     return mgr
+
+
+def project_context(project: str | None = "demo", *,
+                    config_path: str | None = None,
+                    runtime_name: str = "local",
+                    cache: Any = None) -> ProjectContext:
+    """
+    The :class:`ProjectContext` a session or a ``Network`` is given, for a
+    test that has no manager to ask for one (``manager.project_context()``).
+
+    The runtime is a real one of that name. The cache is a mock unless one is
+    given: set what it holds with ``context.cache.projects = {...}``.
+    """
+    return ProjectContext(
+        project=project, config_path=config_path, runtime_name=runtime_name,
+        runtime=create_runtime(runtime_name),
+        cache=MagicMock(name="BoxmanCache") if cache is None else cache)
 
 
 # ---------------------------------------------------------------------------

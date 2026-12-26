@@ -42,7 +42,7 @@ from boxman.providers.libvirt.session import (
 )
 from boxman.utils import fs_safety
 from boxman.utils.shell import ENGLISH
-from conftest import _result, domain_listing, domain_uuid
+from conftest import _result, domain_listing, domain_uuid, project_context
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
 from fakes.shell import FakeShell
@@ -192,24 +192,21 @@ class TestUriAndUseSudoProperties:
 
 class TestUpdateProviderConfigWithRuntime:
 
-    def test_noop_when_manager_is_none(self):
+    def test_noop_without_a_project_context(self):
         s = _session({"uri": "qemu:///system"})
         s.update_provider_config_with_runtime()
         assert s.provider_config["uri"] == "qemu:///system"
 
-    def test_delegates_to_manager_and_applies_runtime_keys(self):
+    def test_the_projects_runtime_adds_its_keys_to_the_sessions_config(self):
         s = _session({"use_sudo": True})
-        manager = MagicMock()
-        # get_provider_config_with_runtime derives from the session's own
-        # config and adds runtime metadata on top
-        manager.get_provider_config_with_runtime.return_value = {
-            "use_sudo": True, "runtime": "docker-compose",
-        }
-        s.manager = manager
+        s.project_context = project_context(runtime_name="docker-compose")
+        s.project_context.runtime.project_name = "demo"
 
         s.update_provider_config_with_runtime()
-        # Runtime was applied
         assert s.provider_config["runtime"] == "docker-compose"
+        assert s.provider_config["runtime_container"] == (
+            s.project_context.runtime.container_name)
+        assert "demo" in s.provider_config["runtime_container"]
         assert s.provider_config["use_sudo"] is True
 
 
@@ -232,7 +229,7 @@ class TestBridgeTransitionPlanning:
             "uri": "qemu+ssh://hypervisor.example/system",
             "use_sudo": False,
         })
-        session.manager = MagicMock()
+        session.project_context = project_context()
         return session
 
     @staticmethod
