@@ -656,7 +656,9 @@ class VMsMixin:
                     outcomes[full] = outcome
                 if not outcome.held:
                     if declared_done:
-                        self.logger.info(
+                        # what finish-install did, or its dry run would do:
+                        # printed by default
+                        self.logger.status(
                             f"vm {label}: no install-only medium is left in "
                             f"its drives; nothing to eject")
                     # ejected by an earlier run, or by hand
@@ -680,12 +682,15 @@ class VMsMixin:
                 why = ("its install is declared done" if declared_done
                        else "its install is done")
                 if outcome.would_eject:
-                    self.logger.info(
+                    self.logger.status(
                         f"[dry-run] vm {label}: would eject its install-only "
                         f"media {held}, now that {why}")
                     continue
+                # what finish-install was asked to do is printed by default;
+                # for up, update and provision it is one step of theirs
+                ejected = self.logger.status if declared_done else self.logger.info
                 for target, source in outcome.ejected:
-                    self.logger.info(
+                    ejected(
                         f"vm {label}: ejected install-only medium {source} "
                         f"from {target}: {why}")
                 for target, source, reason in outcome.failed:
@@ -728,6 +733,25 @@ class VMsMixin:
         """
         self._update_sessions_with_runtime()
         dry_run = getattr(cli_args, 'dry_run', False)
+        chosen = self.finish_install_targets(cli_args)
+
+        # logged where they happen; raised here, together
+        failed = self.eject_install_media(chosen, dry_run=dry_run,
+                                          declared_done=True)
+        self._raise_for_control_failures(failed, 'finish-install')
+
+    def finish_install_targets(self, cli_args) -> list[str]:
+        """
+        The VMs ``control finish-install`` declares done: the selected ones
+        with install-only media. The CLI asks before it starts the runtime
+        (``Verb.precheck``): the config and the arguments alone decide.
+
+        Raises:
+            ConfigError: a named VM is unknown or has no install-only media,
+                or no selected VM has any (see :meth:`finish_install`).
+        """
+        # its VMs are selected by their clusters' workdirs
+        self.validate_cluster_workdirs()
         # a name no VM has is refused below, with the others
         targets = self._select_vm_targets(cli_args, refuse_unknown=False)
 
@@ -759,11 +783,7 @@ class VMsMixin:
             raise ConfigError(
                 "control finish-install: " + "; ".join(problems)
                 + " -- nothing was ejected")
-
-        # logged where they happen; raised here, together
-        failed = self.eject_install_media(chosen, dry_run=dry_run,
-                                          declared_done=True)
-        self._raise_for_control_failures(failed, 'finish-install')
+        return chosen
 
     def _forget_answer_iso(self, cluster: dict[str, Any],
                            vm_info: dict[str, Any], full_vm_name: str,
@@ -906,7 +926,8 @@ class VMsMixin:
         try:
             outcome = remove_vm_storage(
                 inventory, self._cluster_workdirs(), paths_in_use,
-                memory_dirs=self._cluster_memory_snapshot_dirs(),
+                memory_dirs=[*self._cluster_memory_snapshot_dirs(),
+                             *self._split_workdirs()],
                 recorded_in_use=lambda: session.snapshot_files_in_use(
                     overlays_too=bool(overlay_dirs)),
                 overlay_dirs=overlay_dirs)
@@ -1025,7 +1046,8 @@ class VMsMixin:
                     f"{full_vm_name}: left {path} in place because {why} — "
                     f"{what}; remove it by hand")
 
-        for memory_dir in self._cluster_memory_snapshot_dirs():
+        for memory_dir in [*self._cluster_memory_snapshot_dirs(),
+                           *self._split_workdirs()]:
             try:
                 found = memory_image_candidates(memory_dir, full_vm_name)
             except OSError as exc:
@@ -1085,7 +1107,8 @@ class VMsMixin:
                 disk_dirs = self._vm_disk_dirs(full_vm_name, [])
             saved = self._load_saved_inventory(full_vm_name, disk_dirs)
             if saved is not None:
-                return self._with_current_chains(session, saved)
+                return self._with_current_chains(
+                    session, self._with_boot_family_now(saved, disk_dirs))
             rows, exists = [], False
 
         disk_sources, media_sources = [], []
@@ -1470,6 +1493,33 @@ class VMsMixin:
                 self.logger.info(
                     f"{full_vm_name}: removed the teardown locator of "
                     f"{inventory}, which went with the workspace")
+
+    @staticmethod
+    def _with_boot_family_now(saved: StorageInventory,
+                              disk_dirs: list[str]) -> StorageInventory:
+        """
+        *saved*, with its boot-disk family listed again in *disk_dirs*, the
+        directories this retry looks in, for the files the first attempt
+        inventoried (by the path their identity was saved under).
+
+        A first attempt that kept the boot disk as outside every cluster
+        workdir -- the workdir edited after the VM was made -- saved a
+        family listed elsewhere. Once the workdir is corrected, the retry
+        finds the disk where it looks, and rule 1 decides it: against the
+        identity saved, the in-use scan and every other protection, as at a
+        first teardown. A file there the first attempt did not inventory is
+        not added, and a directory that cannot be listed adds nothing.
+        """
+        found = set(saved.boot_family)
+        for directory in disk_dirs:
+            try:
+                found.update(path for path in boot_family_candidates(
+                    directory, saved.vm_name) if path in saved.identities)
+            except OSError:
+                continue
+        if found == set(saved.boot_family):
+            return saved
+        return dataclasses.replace(saved, boot_family=sorted(found))
 
     def _with_current_chains(self, session,
                              saved: StorageInventory) -> StorageInventory:
@@ -2042,6 +2092,41 @@ class VMsMixin:
             result_queue, dry_run=dry_run, allow_restart=allow_restart,
             force_restart=force_restart, install_done=install_done)
 
+    def update_checks(self, cli_args=None) -> None:
+        """
+        What ``update`` refuses from the config alone, before anything is
+        reconciled: it can create direct-boot VMs, and its network
+        reconciliation runs before the old validation point, so a bad mac
+        was reported only after the networks had changed (#171 A3). The
+        CLI makes them before it starts the runtime (``Verb.precheck``);
+        ``update`` makes them when the CLI has not, once on a manager
+        (:meth:`_first_checks`). The answer media of the VMs it adds are
+        not among them: which VMs those are, the host says.
+        """
+        if not self._first_checks('update'):
+            return
+        self.validate_cluster_workdirs()
+        # update writes no files:, but it makes the VMs a refused key's
+        # provision and up would not have
+        self.validate_files_keys()
+        self.validate_direct_boot_config()
+        # a VM with no base_image, an ISO boot with no cdrom to boot: met
+        # only for a VM to add, once the networks were reconciled, and
+        # never by a dry run
+        try:
+            self.validate_base_images()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        self.validate_clone_identity_config()
+        # an ISO the runtime cannot see: met as a VM was cloned, once the
+        # networks were reconciled, or as a VM already there failing
+        self.validate_iso_runtime()
+        # a cdrom naming no isos: entry: the same, for every VM, and never
+        # by a dry run of a VM to add
+        self.validate_cdroms()
+        self.validate_snapshot_dirs()
+        self.validate_guest_os_config()
+
     def update(self, cli_args):
         """Apply config changes, then report every clone that degraded.
 
@@ -2071,18 +2156,7 @@ class VMsMixin:
         """
         config = self.config
 
-        # Before anything is reconciled: `update` can create direct-boot VMs,
-        # and its network reconciliation runs before the old validation point,
-        # so a bad mac was reported only after the networks had changed
-        # (#171 A3).
-        self.validate_cluster_workdirs()
-        # update writes no files:, but it makes the VMs a refused key's
-        # provision and up would not have
-        self.validate_files_keys()
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_snapshot_dirs()
-        self.validate_guest_os_config()
+        self.update_checks(cli_args)
         # A new VM installed unattended needs its password, its computer
         # name and its answer file now. Checked where it is built, that came
         # after the network reconcile, the template builds and the download
@@ -2092,6 +2166,8 @@ class VMsMixin:
                 set(self._get_project_vm_names())
                 - set(self._find_all_existing_project_vms()))
         dry_run = getattr(cli_args, 'dry_run', False)
+        # a dry run's plan is what it was asked to show: printed by default
+        plan = self.logger.status if dry_run else self.logger.info
         auto_accept = getattr(cli_args, 'yes', False)
         # Deliberately not `auto_accept or ...`: --yes answers the VM-removal
         # prompt, and someone passing it to avoid an interactive update has
@@ -2138,19 +2214,19 @@ class VMsMixin:
         removed_vm_names = all_existing_vms - expected_vms
 
         if not new_vm_names and not update_vm_names and not removed_vm_names:
-            self.logger.info("no VMs to add, update, or remove")
+            plan("no VMs to add, update, or remove")
             return
 
         # --- summary ---
         if new_vm_names:
             short = [n.split('_')[-1] for n in sorted(new_vm_names)]
-            self.logger.info(f"VM(s) to add: {', '.join(short)}")
+            plan(f"VM(s) to add: {', '.join(short)}")
         if update_vm_names:
             short = [n.split('_')[-1] for n in sorted(update_vm_names)]
-            self.logger.info(f"VM(s) to update: {', '.join(short)}")
+            plan(f"VM(s) to update: {', '.join(short)}")
         if removed_vm_names:
             short = [n.split('_')[-1] for n in sorted(removed_vm_names)]
-            self.logger.info(f"VM(s) to remove: {', '.join(short)}")
+            plan(f"VM(s) to remove: {', '.join(short)}")
 
         # --- confirmation for destructive removal ---
         if removed_vm_names and not dry_run and not auto_accept:
@@ -2176,7 +2252,7 @@ class VMsMixin:
         # --- handle new VMs ---
         if new_vm_names:
             if dry_run:
-                self.logger.info("[dry-run] would clone and configure new VMs")
+                self.logger.status("[dry-run] would clone and configure new VMs")
             else:
                 # expand any `base_image: oci://…` into implicit templates
                 # before resolving/cloning (the clone path needs a VM name).
@@ -2186,10 +2262,6 @@ class VMsMixin:
                 if not self.ensure_templates_exist():
                     raise ProvisionError(
                         "aborting: not every template could be created")
-                try:
-                    self.validate_base_images()
-                except ValueError as exc:
-                    raise ConfigError(str(exc)) from exc
 
                 self._clone_and_configure_new_vms(new_vm_names)
 
@@ -2240,10 +2312,11 @@ class VMsMixin:
                     if full not in update_vm_names:
                         continue
                     if full in media_failures:
-                        # This VM's media could not be resolved. Fail it on
-                        # its own rather than aborting the run — one bad ISO
-                        # reference should not stop every other VM from
-                        # reconciling.
+                        # This VM's media could not be had (a download, a
+                        # checksum; a name isos: lacks is refused first, by
+                        # update_checks). Fail it on its own rather than
+                        # aborting the run — one ISO should not stop every
+                        # other VM from reconciling.
                         skipped_media[vm_name] = media_failures[full]
                         continue
                     update_tasks.append(
@@ -2287,14 +2360,16 @@ class VMsMixin:
             dry_run_items = [n for n, r in results.items() if r['status'] == 'dry_run']
 
             if dry_run_items:
-                self.logger.info("--- dry-run summary ---")
+                self.logger.status("--- dry-run summary ---")
                 for vm_name in dry_run_items:
-                    self.logger.info(f"  {vm_name}: {results[vm_name]['details']}")
+                    self.logger.status(f"  {vm_name}: {results[vm_name]['details']}")
 
+            # what the update found or did, dry run or not: printed by
+            # default; what it changed on each VM is the detail
             if no_change:
-                self.logger.info(f"no changes: {', '.join(no_change)}")
+                self.logger.status(f"no changes: {', '.join(no_change)}")
             if updated:
-                self.logger.info(f"updated: {', '.join(updated)}")
+                self.logger.status(f"updated: {', '.join(updated)}")
                 for vm_name in updated:
                     self.logger.info(f"  {vm_name}: {results[vm_name]['details']}")
             if needs_restart:
@@ -2314,9 +2389,9 @@ class VMsMixin:
         # --- handle removed VMs ---
         if removed_vm_names:
             if dry_run:
-                self.logger.info("[dry-run] would destroy the following VMs:")
+                self.logger.status("[dry-run] would destroy the following VMs:")
                 for vm_name in sorted(removed_vm_names):
-                    self.logger.info(f"  {vm_name}")
+                    self.logger.status(f"  {vm_name}")
             else:
                 processes = [
                     (vm_name, self._destroy_removed_vm, (vm_name,))
@@ -2328,10 +2403,13 @@ class VMsMixin:
                     f"{label}: {reason}"
                     for label, reason in sorted(destroy_failures.items()))
 
-                short = [n.split('_')[-1] for n in sorted(removed_vm_names)]
-                self.logger.info(
-                    f"removed {len(removed_vm_names)} VM(s): "
-                    f"{', '.join(short)}")
+                # the ones that failed are named in the error the run ends
+                # with, not counted here
+                removed = sorted(set(removed_vm_names) - set(destroy_failures))
+                if removed:
+                    short = [n.split('_')[-1] for n in removed]
+                    self.logger.status(
+                        f"removed {len(removed)} VM(s): {', '.join(short)}")
 
         # regenerate SSH config and display connect info
         if not dry_run:

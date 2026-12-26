@@ -41,6 +41,7 @@ from boxman.providers.libvirt.session import (
     _enoent_probe,
     _ScanFailedError,
 )
+from boxman.utils.shell import ENGLISH
 from conftest import _result, domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
@@ -3267,7 +3268,8 @@ class _SnapshotHost:
         return None
 
     def run(self, command: str, **_kwargs) -> FakeResult:
-        argv = shlex.split(command)
+        # virsh -c <uri> <sub> ..., in the English locale boxman gives it
+        argv = shlex.split(command.removeprefix(f"{ENGLISH} "))
         sub, args = argv[3], tuple(argv[4:])
         hook = self.before.pop(sub, None)
         if hook is not None:

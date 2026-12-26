@@ -630,9 +630,9 @@ class TestATemplateWhoseCloudInitWasNotSeenToFinish:
         built: list = []
         stack, _unseen = self._building('one', built)
         with stack, patch("boxman.manager.BoxmanCache"), \
-                patch("boxman.scripts.app.load_boxman_config",
-                      return_value={'runtime': 'local',
-                                    'cache': {'enabled': False}}):
+                patch("boxman.scripts.app.read_boxman_config",
+                      return_value=({'runtime': 'local',
+                                     'cache': {'enabled': False}}, False)):
             code = _run_cli(["--conf", str(conf), "create-templates"])
 
         assert code == 2

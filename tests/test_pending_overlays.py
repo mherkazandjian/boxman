@@ -215,3 +215,38 @@ class TestSettling:
         ledger.settle(VM)
 
         assert len(ledger.chains("other01")) == 1
+
+
+class TestALinkIsKnownAsItself:
+    """A layer's identity is its own directory entry's: a symbolic link is
+    known as the link, never as the file it leads to. The removal acts on
+    the name, so what the name holds is what is recorded and compared."""
+
+    def test_a_layer_that_is_a_link_is_recorded_as_the_link(self, iso):
+        link = iso.with_name("nixos.2")
+        os.symlink(_overlay(iso, 1), link)
+        own, led_to = os.lstat(link), os.stat(link)
+        ledger = PendingOverlays()
+
+        ledger.record(VM, [([str(link)], str(iso))])
+
+        [chain] = ledger.chains(VM)
+        assert chain.identities == [(own.st_dev, own.st_ino)]
+        assert chain.identities != [(led_to.st_dev, led_to.st_ino)]
+
+    def test_a_link_put_at_the_name_drops_out_though_it_leads_to_the_overlay(
+            self, iso):
+        """The overlay moved, and a link to it put at its name: the name
+        holds an entry the restore did not record, which is not the
+        overlay's to settle as."""
+        top = _overlay(iso, 1)
+        ledger = PendingOverlays()
+        ledger.record(VM, [([top], str(iso))])
+        moved = iso.with_name("moved")
+        os.rename(top, moved)
+        os.symlink(moved, top)
+
+        ledger.settle(VM)
+
+        assert ledger.chains(VM) == []
+        assert os.path.islink(top) and moved.exists()

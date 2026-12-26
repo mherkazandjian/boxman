@@ -307,10 +307,9 @@ class SSHMixin:
                 # get ssh connection information
                 admin_user = self.ssh_user(cluster, vm_info, '<placeholder>')
                 base_path = ws_path or cluster.get('workdir', '~')
-                admin_key = os.path.expanduser(os.path.join(
-                    base_path,
-                    cluster.get('admin_key_name', 'id_ed25519_boxman')
-                ))
+                admin_key = workspace_file_path(
+                    cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                    base_path)
 
                 if self._no_route_from_the_host(cluster_name, vm_info):
                     # the one notice for such a VM, on every verb that ends
@@ -510,10 +509,9 @@ class SSHMixin:
             entries: list[dict] = []
 
             for cluster_name, cluster, base_path in clusters_in_group:
-                admin_priv_key = os.path.expanduser(os.path.join(
-                    base_path,
-                    cluster.get('admin_key_name', 'id_ed25519_boxman')
-                ))
+                admin_priv_key = workspace_file_path(
+                    cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                    base_path)
                 # without an admin_pass no verb adds a key to these VMs, so
                 # their warning must not promise one
                 keys = adding_keys and not _no_password(cluster.get('admin_pass'))
@@ -744,8 +742,9 @@ class SSHMixin:
         ws_path = self.config.get('workspace', {}).get('path', '')
         missed: dict[str, list[str]] = {}
         for cluster_name, cluster in self._vm_clusters.items():
-            key = os.path.join(os.path.expanduser(ws_path or cluster['workdir']),
-                               cluster.get('admin_key_name', 'id_ed25519_boxman'))
+            key = workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                ws_path or cluster['workdir'])
             if os.path.exists(key):
                 continue
             for vm_name, vm_info in cluster['vms'].items():
@@ -788,8 +787,10 @@ class SSHMixin:
             base_path = os.path.expanduser(ws_path or cluster['workdir'])
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
 
-            admin_priv_key = os.path.join(base_path, admin_key_name)
-            admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            # by the rule of the files the workspace names, as the teardown
+            # reads it: a '..' in the name folded as written
+            admin_priv_key = workspace_file_path(admin_key_name, base_path)
+            admin_pub_key = f"{admin_priv_key}.pub"
             if admin_priv_key in skip:
                 continue
 
@@ -835,7 +836,8 @@ class SSHMixin:
 
         Reads ``ssh.authorized_keys`` from :pyattr:`app_config` (the top-level
         ``boxman.yml``), resolves each entry via :pyfunc:`fetch_value`, and
-        returns a list of public-key strings.
+        returns a list of public-key strings. The load has made it a list of
+        strings (:func:`~boxman.manager_parts.config.checked_app_config`).
 
         Returns:
             List of resolved SSH public key strings.
@@ -950,9 +952,10 @@ class SSHMixin:
         for cluster_name, cluster in self._vm_clusters.items():
             base_path = os.path.expanduser(ws_path or cluster['workdir'])
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
-            admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            admin_priv_key = workspace_file_path(admin_key_name, base_path)
+            admin_pub_key = f"{admin_priv_key}.pub"
             admin_user = cluster.get('admin_user', 'admin')
-            if os.path.join(base_path, admin_key_name) in held:
+            if admin_priv_key in held:
                 continue
 
             targets = []
