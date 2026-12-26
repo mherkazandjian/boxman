@@ -144,7 +144,7 @@ live in `manager_parts/`:
 | `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
 | `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), the VM teardown's hand-over (one VM's teardown is the session's `teardown_vm()`, `providers/libvirt/vm_teardown.py`, given the readers of the directories the config names), clone-identity validation and the closing degradation summary |
-| `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs, `_select_vm_targets()` |
+| `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs (which VMs, the prompt, the parallel run, the exit code: one VM's collapse and compact are the session's `collapse_vm()` / `compact_vm()`, `providers/libvirt/storage_workers.py`, and the directories a take writes to are made by its `ensure_memory_snapshot_dir()` / `ensure_disk_snapshot_dir()`, `providers/libvirt/snapshot_dirs.py`), `_select_vm_targets()` |
 | `snapshot_prune.py` | `snapshot prune`: the prompt, the listing and the removal; what may go is decided in `providers/libvirt/snapshot_prune.py` |
 | `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`) |
 | `guest_os.py` | `os: windows`: its config checks, the answer ISO, the ssh user |
@@ -890,8 +890,10 @@ Never fire one off silently; ask, or run it in the background and say so.
   of each; assert that a session was asked nothing with
   `double.mock_calls == []`, not with `assert_not_called()` on a member its
   class may not have. A member whose body only asks the session itself
-  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm` and `teardown_vm`) runs on the
-  double: answer the members it asks, and read back what it asked.
+  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`, `teardown_vm`, `collapse_vm`,
+  `compact_vm`, `vm_disk_paths`, `ensure_memory_snapshot_dir` and
+  `ensure_disk_snapshot_dir`) runs on the double: answer the members it asks,
+  and read back what it asked.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
