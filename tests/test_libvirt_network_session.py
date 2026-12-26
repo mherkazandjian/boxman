@@ -12,6 +12,7 @@ and what it answers.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,16 @@ class TestPlanningADefinedNetwork:
         assert (plan["action"], plan["inactive"]) == ("live", True)
         assert (plan["structural"], plan["host_ops"], plan["range_ops"]) == (
             [], [], [])
+
+    def test_a_libvirt_that_cannot_be_asked_is_an_error_not_a_create(
+            self, fake_shell):
+        """No answer is not "no such network": planned as a ``create``, it
+        would be defined over the one that may be there."""
+        fake_shell.on("virsh", "net-list", "--all", "--name", code=1, stderr=(
+            "error: failed to connect to the hypervisor\n"))
+
+        assert _session().plan_network(
+            name=NAME, info=INFO)["action"] == "error"
 
 
 def _virsh(fake_shell, files: dict[str, str] | None = None
@@ -243,3 +254,53 @@ class TestApplyingALivePlan:
         assert any(
             message.startswith(f"network {NAME}: delete ip-dhcp-host failed")
             for message in _logged(captured_logs, logging.ERROR))
+
+
+class TestCheckingTheIsolation:
+
+    def test_a_check_says_drifted_and_changes_no_rule(self, fake_shell):
+        """``check_only`` is a dry run's: the rules are gone, as after a
+        host reboot, and it only says so."""
+        fake_shell.on("iptables", "-S", stdout=(
+            "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n"))
+
+        assert _session().reconcile_network_isolation(
+            name=NAME, info={**INFO, "mode": "route",
+                             "bridge": {"name": "virbr7"}},
+            check_only=True) == "drifted"
+
+        assert {tuple(call.argv) for call in fake_shell.calls} == {
+            ("iptables", "-S")}
+
+
+VM = "bprj__demo__bprj_c1_vm01"
+MAC = "52:54:00:17:17:02"
+
+
+class TestReattachingADomain:
+
+    def test_a_nic_still_there_after_its_detach_is_not_attached_again(
+            self, fake_shell, monkeypatch):
+        """``detach-device`` returns once the unplug is asked for, and this
+        guest never answers it: attached again, the mac would be refused as
+        a duplicate, so the domain is power-cycled instead."""
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+        states = iter(["running", "shut off"])
+        fake_shell.on("virsh", "domiflist", VM, stdout=(
+            " Interface   Type      Source     Model    MAC\n"
+            "-------------------------------------------------------\n"
+            f" vnet3       network   {NAME}   virtio   {MAC}\n\n"))
+        fake_shell.on("virsh", "domstate", VM,
+                      does=lambda _call: Answer(stdout=f"{next(states)}\n\n"))
+        fake_shell.on("virsh", "dumpxml", VM, stdout=(
+            "<domain><devices><interface type='network'>"
+            f"<mac address='{MAC}'/><source network='{NAME}'/>"
+            "</interface></devices></domain>\n"))
+        for command in ("detach-device", "shutdown", "start"):
+            fake_shell.on("virsh", command, VM)
+
+        assert _session().reattach_domain_network(VM, NAME) == "cold"
+
+        ran = [words[0] for words in _virsh(fake_shell)]
+        assert "attach-device" not in ran
+        assert ran[-3:] == ["shutdown", "domstate", "start"]
