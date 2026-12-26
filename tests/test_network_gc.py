@@ -24,6 +24,7 @@ from boxman.exceptions import NetworkError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.utils.shell import ENGLISH
 from fakes.libvirt_host import Result
 from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answered_by
@@ -401,6 +402,8 @@ class NetHost:
                 if argv[0] == "virsh" and argv[3] == sub]
 
     def run(self, command: str, **_kwargs):
+        # the English locale boxman gives virsh, before any sudo
+        command = command.removeprefix(f"{ENGLISH} ")
         if command.startswith("sudo "):
             command = command[len("sudo "):]
         argv = shlex.split(command)

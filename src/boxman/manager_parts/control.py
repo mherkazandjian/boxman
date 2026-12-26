@@ -54,13 +54,17 @@ class ControlMixin:
         failed = []
         for vm_name, _ in self._control_vm_targets(cli_args):
             if self.session_for_vm(vm_name).suspend_vm(vm_name):
-                self.logger.info(f"vm {vm_name} suspended")
+                # what the verb did: printed by default, hidden by -q
+                self.logger.status(f"vm {vm_name} suspended")
             else:
                 failed.append(vm_name)
                 self.logger.error(f"vm {vm_name} could not be suspended")
         for cluster_name, cluster in self._select_dc_clusters(cli_args):
-            if not self._dc_session(cluster_name).pause_cluster(
+            # one `docker compose pause` for the whole cluster: one line
+            if self._dc_session(cluster_name).pause_cluster(
                     cluster_name, cluster):
+                self.logger.status(f"cluster {cluster_name} suspended")
+            else:
                 failed.append(cluster_name)
                 self.logger.error(f"[{cluster_name}] pause failed")
         self._raise_for_control_failures(failed, 'suspend')
@@ -76,13 +80,15 @@ class ControlMixin:
         failed = []
         for vm_name, _ in self._control_vm_targets(cli_args):
             if self.session_for_vm(vm_name).resume_vm(vm_name):
-                self.logger.info(f"VM {vm_name} resumed")
+                self.logger.status(f"vm {vm_name} resumed")
             else:
                 failed.append(vm_name)
                 self.logger.error(f"vm {vm_name} could not be resumed")
         for cluster_name, cluster in self._select_dc_clusters(cli_args):
-            if not self._dc_session(cluster_name).unpause_cluster(
+            if self._dc_session(cluster_name).unpause_cluster(
                     cluster_name, cluster):
+                self.logger.status(f"cluster {cluster_name} resumed")
+            else:
                 failed.append(cluster_name)
                 self.logger.error(f"[{cluster_name}] unpause failed")
         self._raise_for_control_failures(failed, 'resume')
@@ -98,7 +104,9 @@ class ControlMixin:
 
         failed = []
         for vm_name, workdir in self._control_vm_targets(cli_args):
-            if not self.session_for_vm(vm_name).save_vm(vm_name, workdir):
+            if self.session_for_vm(vm_name).save_vm(vm_name, workdir):
+                self.logger.status(f"vm {vm_name} saved")
+            else:
                 failed.append(vm_name)
                 self.logger.error(
                     f"vm {vm_name} state could not be saved")

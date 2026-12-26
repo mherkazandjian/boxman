@@ -340,9 +340,10 @@ def parse_args():
 
     parser_list.add_argument(
         '--color',
-        default='yes',
-        choices=['yes', 'no'],
-        help='enable or disable colored output (default: yes)'
+        default='auto',
+        choices=['auto', 'yes', 'no'],
+        help='colored output: auto (the default) only when stdout is a '
+             'terminal, yes always, no never; --json is never colored'
     )
 
     #
@@ -1092,8 +1093,12 @@ def parse_args():
         'pxe-boot', parents=[common],
         help='set a VM to network-boot and optionally wait for SSH',
         description=(
-            "Set a VM's boot order to [network, hd], start it, and\n"
-            "optionally poll for SSH availability after PXE provisioning.\n"
+            "Set a VM's boot order to [network, hd], start it if it is shut\n"
+            "off, and optionally poll for SSH availability after PXE\n"
+            "provisioning. A VM that is running, paused or saved (a start\n"
+            "would restore it) is restarted only with --restart; without it,\n"
+            "its new boot order takes effect at its next cold boot (not at a\n"
+            "reboot), and with --expected-ip it is refused.\n"
             "\n"
             "Requires a Cobbler (or compatible) PXE provisioning server on\n"
             "the same libvirt network as the VM.\n"
@@ -1105,6 +1110,9 @@ def parse_args():
             "    # Boot from network and wait for SSH, then restore boot order\n"
             "    $ boxman pxe-boot --vm pxe-test01 --expected-ip 192.168.123.50 "
             "--restore-after\n"
+            "\n"
+            "    # Re-install a running VM: shut it down, boot it from network\n"
+            "    $ boxman pxe-boot --vm pxe-test01 --restart\n"
         ),
         formatter_class=RawTextHelpFormatter
     )
@@ -1128,6 +1136,19 @@ def parse_args():
         '--restore-after',
         action='store_true',
         help='restore boot order to [hd] after SSH becomes available'
+    )
+    parser_pxe.add_argument(
+        '--restart',
+        action='store_true',
+        # RawTextHelpFormatter: the lines are wrapped here
+        help=(
+            'shut a running VM down and start it, so it boots from\n'
+            'the network now: a clean shutdown, forced off if it has\n'
+            'not shut off in time, as update --restart does. A paused\n'
+            'VM is resumed and a saved one restored first. Without\n'
+            'it, such a VM is left as it is, and its boot order takes\n'
+            'effect at its next cold boot'
+        )
     )
 
     # ── netlab (containerlab) ────────────────────────────────────────

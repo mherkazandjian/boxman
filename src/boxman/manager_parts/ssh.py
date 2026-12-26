@@ -816,7 +816,8 @@ class SSHMixin:
 
         Reads ``ssh.authorized_keys`` from :pyattr:`app_config` (the top-level
         ``boxman.yml``), resolves each entry via :pyfunc:`fetch_value`, and
-        returns a list of public-key strings.
+        returns a list of public-key strings. The load has made it a list of
+        strings (:func:`~boxman.manager_parts.config.checked_app_config`).
 
         Returns:
             List of resolved SSH public key strings.

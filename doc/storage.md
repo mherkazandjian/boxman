@@ -65,7 +65,7 @@ Column meanings:
 | `VIRTUAL` | `qemu-img info --output=json` (`virtual-size`) | The guest-visible disk size |
 | `ALLOC` | `qemu-img info` (`actual-size`) | Bytes the qcow2 is consuming on the host |
 | `CHAIN` | `qemu-img info --backing-chain` | Length of the backing-file chain (1 = no overlays) |
-| `SNAPS` | `virsh snapshot-list --name` | Number of libvirt snapshots for the VM |
+| `SNAPS` | `virsh snapshot-list --name` | Number of libvirt snapshots for the VM; `?` when virsh cannot list them, and `df` then exits 2, naming the VM and virsh's reason after the table |
 | `SNAPMEM` | sum of `<vm>_snapshot_*.raw` and `*.raw.zst` sizes in the workdir, and of every memory image its snapshots recorded (in a `memory_snapshot_dir`, say), each file once | Total memory-dump on-disk per VM (shown on the boot disk row) |
 | `RECLAIM~` | `qemu-img measure --output=json` (`required`) vs `actual-size` | Estimated bytes recoverable by `compact` |
 
@@ -138,6 +138,12 @@ the backing-chain is collapsed and **all libvirt snapshots are dropped**.
 Boxman refuses these methods when snapshots exist unless you pass
 `--drop-snapshots` to opt in. `auto` quietly steers around this by
 choosing `sparsify` when snapshots are present.
+
+Both decide from the VM's snapshot count, read before anything is run on
+it. A VM whose snapshots virsh cannot list is refused, with virsh's
+reason: it is neither shut down nor compacted, whatever the method. The
+other VMs are compacted, and the command then exits 2. `--dry-run` fails
+the same way.
 
 ### Flags
 
@@ -319,6 +325,13 @@ Delete the other branch first (`boxman snapshot delete --name s2`), or
 collapse to a later snapshot of the VM's own line (`collapse --to s3`,
 once s4 is taken after it). `--dry-run` says the same before anything
 is touched, and the refusal leaves a running VM running.
+
+What a collapse drops, and what it removes once the head is rebased, is
+decided from the VM's snapshot list. A list virsh cannot give is not one
+with no snapshots in it. Before the rebase, the collapse is refused,
+naming the VM and what virsh said (`--dry-run` too). After it, the
+cleanup keeps every file it would have removed, each named in a warning,
+for `boxman snapshot prune` to remove once nothing uses it.
 
 ### Usage
 
@@ -887,6 +900,7 @@ boxman storage optimize --dry-run
 | `could not set the clock of … refused (… not currently supported …)` | A Linux guest without `/sbin/hwclock`, whose agent then refuses to set the time | In the guest: `sudo apt install util-linux-extra` (Debian, Ubuntu), then `sudo systemctl restart qemu-guest-agent`: the agent looks for `hwclock` once |
 | `compact` refuses with "snapshots present and --drop-snapshots not given" | Method `convert`/`convert-compressed` would flatten the chain | Either pass `--drop-snapshots`, or use `--method sparsify` (or default `auto`) which preserves the chain |
 | `compact` refuses with "vm … is running and --no-shutdown was passed" | You opted out of auto-shutdown but the VM is up | Drop `--no-shutdown`, or shut the VM down manually first |
+| `compact` fails with "could not list the snapshots of vm …: …; whether a compact would drop one cannot be told" | virsh could not list the VM's snapshots: libvirt is not reachable, or the domain is not defined | Fix what virsh's reason says (`virsh snapshot-list <vm>` shows it), then run `compact` again; nothing was done to that VM |
 | `virt-sparsify not found in the runtime` | `guestfs-tools` not installed in the active runtime | Install `guestfs-tools` with `dnf` (RHEL/Rocky) or `apt` (Debian/Ubuntu); or use `--method convert`; or switch to the docker runtime which already includes it |
 | `zstd not found in runtime` (during compress / decompress) | `zstd` missing on the host or in the runtime | Install zstd; the docker runtime image already includes it |
 | `could not read the backing chain of …, a disk of domain …` (every file kept) | The in-use scan cannot read that domain's disk: usually another user's VM, with its disk in a directory you may not read | Make the file readable, fix or undefine that domain, or set `use_sudo: true` ([The in-use scan](#the-in-use-scan)) |

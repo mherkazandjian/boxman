@@ -46,8 +46,11 @@ def _compose_only_manager(registered: bool = True) -> BoxmanManager:
     cache.projects = {'lab-project': {}} if registered else {}
     mgr.cache = cache
 
+    # what up acts with, and the check of the compose clusters' config,
+    # which no session makes here
     for name in ('ensure_shared_bridges', 'provision_compose_clusters',
-                 'ensure_netlab_up', 'reconcile_networks', 'provision'):
+                 'ensure_netlab_up', 'reconcile_networks', 'provision',
+                 'validate_compose_config'):
         setattr(mgr, name, MagicMock())
     return mgr
 

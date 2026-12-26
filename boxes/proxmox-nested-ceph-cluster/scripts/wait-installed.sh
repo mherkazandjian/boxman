@@ -12,7 +12,10 @@ mapfile -t nodes < <(site_nodes "$SITE")
 while :; do
     all_off=1 states=""
     for n in "${nodes[@]}"; do
-        s=$(virsh -c qemu:///system domstate "$(domain_name "$n")" 2>/dev/null || echo missing)
+        # in English, as boxman asks virsh: libvirt translates the state
+        # (`ausgeschaltet` on a German host), and LANGUAGE would translate
+        # it even under C.UTF-8
+        s=$(LC_ALL=C.UTF-8 LANGUAGE= virsh -c qemu:///system domstate "$(domain_name "$n")" 2>/dev/null || echo missing)
         states+="$n=$s  "
         [[ $s == "shut off" ]] || all_off=0
     done

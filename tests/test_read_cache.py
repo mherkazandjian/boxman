@@ -18,6 +18,7 @@ from boxman.providers.libvirt import read_cache
 from boxman.providers.libvirt.commands import LibVirtCommandBase, VirshCommand
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
+from boxman.utils.shell import ENGLISH
 from conftest import domain_listing
 from fakes.libvirt_host import Result
 from fakes.shell_doubles import shell_answered_by
@@ -43,7 +44,8 @@ class Shell:
             self.ran.append(command)
             if any(part in command for part in self.failing):
                 return Result(stderr="error: failed\n", code=1)
-            words = command.split()
+            # virsh -c <uri> <sub> ..., in the English locale it runs in
+            words = command.removeprefix(f"{ENGLISH} ").split()
             sub = words[3] if words[0] == "virsh" else None
             if sub is None or read_cache.kind(sub, tuple(words[4:]),
                                               {}) == read_cache.CHANGE:
@@ -323,7 +325,7 @@ class TestARestoreKeepsItsReads:
             if "snapshot-list" in command:
                 return Result(stdout="s1\ns2\n\n")
             if "snapshot-dumpxml" in command:
-                name = command.split()[5]
+                name = command.removeprefix(f"{ENGLISH} ").split()[5]
                 parent = ("<parent><name>s1</name></parent>"
                           if name == "s2" else "")
                 return Result(stdout=xml.format(name, parent))

@@ -15,8 +15,14 @@ import yaml
 
 import boxman
 from boxman import log
-from boxman.exceptions import BoxmanError, CapabilityError, ConfigError
+from boxman.exceptions import (
+    BoxmanError,
+    CapabilityError,
+    ConfigError,
+    ImageImportError,
+)
 from boxman.loggers.logger import (
+    set_color,
     set_quiet,
     set_verbosity,
     streams_kept,
@@ -24,6 +30,7 @@ from boxman.loggers.logger import (
     to_stderr,
 )
 from boxman.manager import BoxmanManager
+from boxman.manager_parts.config import checked_app_config
 from boxman.providers import (
     PROVIDERS,
     create_session,
@@ -152,32 +159,33 @@ def load_boxman_config(path: str) -> dict:
     If *path* points to the default location
     (``~/.config/boxman/boxman.yml``) and the file does not exist, a new
     file is created with sensible defaults (system paths for libvirt
-    tools, ``verbose: False``, ``use_sudo: False``).
+    tools, ``verbose: False``, ``use_sudo: False``). The CLI reads it with
+    :func:`read_boxman_config` instead, and writes the default once what the
+    config alone refuses has been refused.
 
-    For any other path a :class:`FileNotFoundError` is raised when the
-    file is missing.
+    Each block read as a mapping is checked, and an empty file or block
+    made ``{}``, by :func:`~boxman.manager_parts.config.checked_app_config`:
+    one that is something else is a :class:`ConfigError` naming *path* and
+    the block.
 
     :param path: The path to the configuration file
     :return: The configuration dictionary
+    :raises ConfigError: naming the file, for one that is not there (at any
+        other path), is not a file, or cannot be read. They were a
+        ``FileNotFoundError``, ``PermissionError`` or ``UnicodeDecodeError``
+        traceback, exit 1.
     """
     expanded = os.path.expanduser(path)
     default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
 
-    if not os.path.isfile(expanded):
+    if not os.path.exists(expanded):
         # Only auto-create when using the default location
         if os.path.abspath(expanded) == os.path.abspath(default_path):
-            os.makedirs(os.path.dirname(default_path), exist_ok=True)
-            config = _default_boxman_config()
-            with open(default_path, "w") as fobj:
-                yaml.dump(config, fobj, default_flow_style=False)
-            log.info(
-                f"created default boxman config at {default_path}"
-            )
-            return config
-        else:
-            raise FileNotFoundError(
-                f"boxman config not found: {expanded}"
-            )
+            return make_default_boxman_config()
+        raise ConfigError(f"boxman config not found: {expanded}")
+    if not os.path.isfile(expanded):
+        # a directory where it belongs, the default location included
+        raise ConfigError(f"boxman config {expanded} is not a file")
 
     # Render as Jinja2 template to resolve {{ env() }} etc.
     config_dir = os.path.dirname(os.path.abspath(expanded))
@@ -192,11 +200,46 @@ def load_boxman_config(path: str) -> dict:
         raise
     except jinja2.TemplateError as exc:
         raise template_config_error(exc, expanded) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # a file this user may not read, or one that is not text
+        raise ConfigError(
+            f"boxman config {expanded} cannot be read: "
+            f"{getattr(exc, 'strerror', None) or exc}") from exc
 
     try:
         config = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:
         raise yaml_config_error(exc, expanded) from exc
+    return checked_app_config(config, expanded)
+
+
+def read_boxman_config(path: str) -> tuple[dict, bool]:
+    """
+    boxman.yml at *path*, as :func:`load_boxman_config` loads it, with
+    nothing written: when nothing is at the default location, the default
+    config and True, for the caller to write once it knows the command goes
+    on (:func:`make_default_boxman_config`); otherwise the file's, and
+    False.
+
+    :raises ConfigError: as :func:`load_boxman_config` does.
+    """
+    expanded = os.path.expanduser(path)
+    default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
+    if (not os.path.exists(expanded)
+            and os.path.abspath(expanded) == os.path.abspath(default_path)):
+        return _default_boxman_config(), True
+    return load_boxman_config(expanded), False
+
+
+def make_default_boxman_config() -> dict:
+    """Write the default boxman.yml at its default location,
+    ``~/.config/boxman/boxman.yml``, and return it."""
+    default_path = os.path.expanduser("~/.config/boxman/boxman.yml")
+    os.makedirs(os.path.dirname(default_path), exist_ok=True)
+    config = _default_boxman_config()
+    with open(default_path, "w") as fobj:
+        yaml.dump(config, fobj, default_flow_style=False)
+    log.info(f"created default boxman config at {default_path}")
     return config
 
 
@@ -222,14 +265,16 @@ class Needs(enum.IntEnum):
     """
     #: a manager, with no project config
     NOTHING = 0
-    #: the project's ``conf.yml``, rendered and loaded
+    #: the project's ``conf.yml``, rendered and loaded; it must name its
+    #: project (``project:``)
     PROJECT = 1
     #: boxman.yml as well, and from it the name of the runtime
     APP = 2
     #: the runtime bound to the project, for a command that only looks
     RUNTIME = 3
     #: the runtime prepared for work: a workdir another runtime used is
-    #: asked about, the runtime is bound, given the workdirs, and started
+    #: asked about, the runtime is bound, given the workdirs, and started.
+    #: What the config alone can refuse is refused before the last two.
     READY = 4
     #: a session for every provider the project uses
     SESSIONS = 5
@@ -294,8 +339,8 @@ def _provider_of_the_image(manager: BoxmanManager, args,
             manifest, manifest_local_path = ImageImporter.load_manifest_from_uri(
                 args.manifest_uri)
         except ValueError as exc:
-            log.error(str(exc))
-            sys.exit(2)
+            # as the session says it, when --provider saves this look
+            raise ImageImportError(str(exc)) from exc
         provider_type = manifest['provider']
         # Stash the resolved local path so the session reuses it.
         args.manifest_local_path = manifest_local_path
@@ -329,18 +374,21 @@ class Verb:
             and asks this host's libvirt when it is not; ``'none'`` for one
             that has no project although it needs more than
             :attr:`Needs.NOTHING`.
-        refuses_empty_project: A project config with nothing in it ends the
-            command, exit 1.
         skip: The steps of :attr:`Needs.READY` the handler does without:
             ``'reconcile'``, the question about a workdir another runtime
             used, and ``'ensure_ready'``, starting the runtime.
-        precheck: Called with the manager and the arguments once the
-            project is loaded. Ends the command when the handler cannot run.
+        precheck: The handler's own refusals of the config and the
+            arguments: called with the manager and the arguments once every
+            step before the start has been taken (the sessions built, the
+            capability checked), before the default boxman.yml is written
+            and the runtime started. It makes, writes and runs nothing, so
+            a command it ends has acted on nothing. The handler may make the
+            same checks again; they give the same answer.
         extra: Called with the manager and the app config once the runtime
             is named. Returns keyword arguments for the handler.
         providers: Called with the manager, the arguments and the app config
-            once the runtime is ready. Returns the providers to build a
-            session for.
+            once the runtime is bound, before it is given the workdirs or
+            started. Returns the providers to build a session for.
         capability: What the provider of a cluster must have for the handler
             to work on it, one of :data:`boxman.providers.CAPABILITIES`;
             None for a handler that needs none. What follows from it is in
@@ -356,7 +404,6 @@ class Verb:
     """
     needs: Needs
     project: str = 'required'
-    refuses_empty_project: bool = False
     skip: frozenset[str] = frozenset()
     precheck: Callable | None = None
     extra: Callable | None = None
@@ -364,6 +411,11 @@ class Verb:
     capability: str | None = None
     uses_workspace_files: bool = False
 
+
+#: The precheck of a verb that acts on the project's VMs, or on those
+#: ``--cluster`` and ``--vms`` select: a cluster with no workdir, or a name
+#: the project does not have, is refused.
+_SELECTED = BoxmanManager.vm_selection_checks
 
 #: What each handler the CLI dispatches to is given, by the name the parser
 #: sets with ``set_defaults(handler='<name>')``: one row per handler. A
@@ -375,20 +427,17 @@ VERBS: dict[str, Verb] = {
     'inspect_image': Verb(Needs.NOTHING),
 
     # the project, with no runtime and no provider session
-    'ssh_session': Verb(Needs.PROJECT, refuses_empty_project=True,
-                        uses_workspace_files=True),
+    'ssh_session': Verb(Needs.PROJECT, uses_workspace_files=True),
     # (the docker-compose session it uses is created on demand)
-    'exec_container': Verb(Needs.PROJECT, refuses_empty_project=True,
-                           uses_workspace_files=True),
-    'run_task': Verb(Needs.PROJECT, refuses_empty_project=True,
-                     precheck=_require_tasks, uses_workspace_files=True),
+    'exec_container': Verb(Needs.PROJECT, uses_workspace_files=True),
+    'run_task': Verb(Needs.PROJECT, precheck=_require_tasks,
+                     uses_workspace_files=True),
 
-    'show_conf': Verb(Needs.APP, refuses_empty_project=True,
-                      extra=_merged_primary_provider),
+    'show_conf': Verb(Needs.APP, extra=_merged_primary_provider),
 
     # viewers: the same app config and runtime as the working verbs, so
     # that they look where those work
-    'ps': Verb(Needs.RUNTIME, refuses_empty_project=True),
+    'ps': Verb(Needs.RUNTIME),
     # libvirt's storage pools, with or without a project (#277)
     'storage_pools': Verb(Needs.RUNTIME, project='optional'),
 
@@ -405,41 +454,67 @@ VERBS: dict[str, Verb] = {
                     uses_workspace_files=True),
     'import_image': Verb(Needs.SESSIONS, project='none',
                          providers=_provider_of_the_image),
-    'provision': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'up': Verb(Needs.SESSIONS, uses_workspace_files=True),
+    # their checks of the config alone, made before the start
+    'provision': Verb(Needs.SESSIONS, precheck=BoxmanManager.provision_checks,
+                      uses_workspace_files=True),
+    'up': Verb(Needs.SESSIONS, precheck=BoxmanManager.up_checks,
+               uses_workspace_files=True),
     'update': Verb(Needs.SESSIONS, capability='update',
+                   precheck=BoxmanManager.update_checks,
                    uses_workspace_files=True),
-    'down': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'deprovision': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    # a compose cluster's snapshots are recorded in its snapshots.json
+    'down': Verb(Needs.SESSIONS, precheck=_SELECTED, uses_workspace_files=True),
+    'deprovision': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                        uses_workspace_files=True),
+    # the VMs --cluster and --vms select, checked before the start; a compose
+    # cluster's snapshots are recorded in its snapshots.json
     'snapshot_take': Verb(Needs.SESSIONS, capability='snapshots',
+                          precheck=BoxmanManager.snapshot_take_checks,
                           uses_workspace_files=True),
     'snapshot_list': Verb(Needs.SESSIONS, capability='snapshots',
-                          uses_workspace_files=True),
-    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains'),
+                          precheck=_SELECTED, uses_workspace_files=True),
+    'snapshot_log': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                         precheck=_SELECTED),
     'snapshot_restore': Verb(Needs.SESSIONS, capability='snapshots',
-                             uses_workspace_files=True),
+                             precheck=_SELECTED, uses_workspace_files=True),
     'snapshot_delete': Verb(Needs.SESSIONS, capability='snapshots',
+                            precheck=BoxmanManager.snapshot_delete_checks,
                             uses_workspace_files=True),
-    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains'),
-    'storage_df': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_trim': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_compact': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_optimize': Verb(Needs.SESSIONS, capability='storage'),
-    'storage_compress_snapshots': Verb(Needs.SESSIONS,
-                                       capability='storage'),
+    'snapshot_collapse': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                              precheck=_SELECTED),
+    'snapshot_prune': Verb(Needs.SESSIONS, capability='snapshot-chains',
+                           precheck=_SELECTED),
+    'storage_df': Verb(Needs.SESSIONS, capability='storage',
+                       precheck=_SELECTED),
+    'storage_trim': Verb(Needs.SESSIONS, capability='storage',
+                         precheck=_SELECTED),
+    'storage_compact': Verb(Needs.SESSIONS, capability='storage',
+                            precheck=_SELECTED),
+    'storage_optimize': Verb(Needs.SESSIONS, capability='storage',
+                             precheck=_SELECTED),
+    'storage_compress_snapshots': Verb(Needs.SESSIONS, capability='storage',
+                                       precheck=_SELECTED),
     # a compose cluster is paused and started by its docker-compose.yml
-    'suspend_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'resume_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'save_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'start_vm': Verb(Needs.SESSIONS, uses_workspace_files=True),
-    'finish_install': Verb(Needs.SESSIONS, capability='install-media'),
+    'suspend_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                       uses_workspace_files=True),
+    'resume_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                      uses_workspace_files=True),
+    'save_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                    uses_workspace_files=True),
+    'start_vm': Verb(Needs.SESSIONS, precheck=_SELECTED,
+                     uses_workspace_files=True),
+    'finish_install': Verb(Needs.SESSIONS, capability='install-media',
+                           precheck=BoxmanManager.finish_install_targets),
     'pxe_boot': Verb(Needs.SESSIONS, capability='install-media'),
-    'netlab_deploy': Verb(Needs.SESSIONS),
-    'netlab_destroy': Verb(Needs.SESSIONS),
-    'netlab_inspect': Verb(Needs.SESSIONS),
-    'netlab_ssh': Verb(Needs.SESSIONS),
+    # the lab the project has, checked before the start
+    'netlab_deploy': Verb(Needs.SESSIONS,
+                          precheck=BoxmanManager.netlab_deploy_checks),
+    'netlab_destroy': Verb(Needs.SESSIONS,
+                           precheck=BoxmanManager.netlab_checks),
+    'netlab_inspect': Verb(Needs.SESSIONS,
+                           precheck=BoxmanManager.netlab_checks),
+    # prints a node's ssh command, which the lab and the arguments decide:
+    # the project, with no runtime and no provider session, as for ssh
+    'netlab_ssh': Verb(Needs.PROJECT),
 }
 
 #: Names of the :class:`BoxmanManager` methods the CLI may dispatch to: the
@@ -536,6 +611,10 @@ def _main():
         _verbosity = resolve_verbosity(args)
         set_verbosity(_verbosity)
 
+    # The logger colours a level (ERROR:, WARNING:) only where it writes to
+    # a terminal, as `list` colours its rows; `list --color` sets both.
+    set_color(getattr(args, 'color', 'auto'))
+
     if args.version:
         print(f'v{boxman.metadata.version}')
         sys.exit(0)
@@ -578,8 +657,10 @@ def _run(args, verbosity: int) -> None:
     level after another, and call it.
 
     A step that cannot be taken ends the command: it raises a
-    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports, or
-    logs the reason and exits there and then.
+    :class:`~boxman.exceptions.BoxmanError`, which :func:`main` reports.
+    None logs its reason and exits where it is met: ``snapshot log``
+    silences the log for its whole run, and only :func:`main` lets the
+    error through again.
 
     After a handler that is given no sessions the command ends here, with
     ``SystemExit(0)``. A handler given sessions returns, and :func:`main`
@@ -596,19 +677,26 @@ def _run(args, verbosity: int) -> None:
     # looked for, or created.
     conf = _project_conf(args, verb)
     manager = BoxmanManager(config=conf)
-    if verb.refuses_empty_project and not manager.config:
-        log.error("no project config found (conf.yml)")
-        sys.exit(1)
-    if verb.precheck is not None:
-        verb.precheck(manager, args)
+    if conf is not None and manager.config.get('project') in (None, ''):
+        # The name of every VM, network and cache entry of the project
+        # starts with it. Without one the verbs ended in a KeyError
+        # traceback, or named them for None; an empty file, [] or {} was
+        # "no project config found", exit 1, on five of them.
+        raise ConfigError(
+            f"{os.path.abspath(conf)} names no project: add a line "
+            f"'project: <name>'")
 
     # APP: the same load/merge/inject path for every verb, so that a viewer
     # honors boxman.yml (uri, sudo lists) and the resolved runtime as the
     # working verbs do.
     boxman_config = None
     extra = {}
+    make_default = False
     if verb.needs >= Needs.APP:
-        boxman_config = load_boxman_config(os.path.expanduser(args.boxman_conf))
+        _refuse_a_runtime_with_no_project(args, verb, conf)
+        # Nothing at the default location is the default config, which is
+        # written once the steps below have refused what they refuse.
+        boxman_config, make_default = read_boxman_config(args.boxman_conf)
         if verb.needs >= Needs.READY and verbosity >= 3:
             _echo_provider_commands(boxman_config)
         # make the app-level (boxman.yml) available to the manager
@@ -618,7 +706,7 @@ def _run(args, verbosity: int) -> None:
             extra = verb.extra(manager, boxman_config)
 
     if verb.needs >= Needs.READY:
-        _ready_runtime(manager, args, verb)
+        _bind_runtime(manager, args, verb)
     elif verb.needs >= Needs.RUNTIME and conf is not None:
         # RUNTIME: scope the runtime to this project, as the working verbs
         # do, so a viewer targets the right container. Without a project
@@ -626,11 +714,31 @@ def _run(args, verbosity: int) -> None:
         manager.runtime_instance.bind_project(args.conf, manager.config)
 
     if verb.needs >= Needs.SESSIONS:
-        _build_sessions(manager, boxman_config,
-                        verb.providers(manager, args, boxman_config))
+        # Before the runtime is given the workdirs or started: a provider
+        # that does not run under it (the docker-compose provider and
+        # virtualbox need 'local'), one boxman does not know and a session
+        # that refuses its config are refused before anything is made or
+        # started there. A ConfigError, which main() says.
+        provider_types = verb.providers(manager, args, boxman_config)
+        for provider_type in provider_types:
+            ensure_provider_runs_under(provider_type, manager.runtime)
+        _build_sessions(manager, boxman_config, provider_types)
 
     if verb.capability is not None:
+        # the providers' specs and the arguments decide: before the start
         _refuse_what_no_cluster_can_do(manager, args, verb.capability)
+
+    if verb.precheck is not None:
+        # the handler's own refusals of the config and the arguments: under
+        # the docker runtime they came once the container was started
+        verb.precheck(manager, args)
+
+    # Nothing the config alone refuses is left: the command goes on.
+    if make_default:
+        make_default_boxman_config()
+
+    if verb.needs >= Needs.READY:
+        _start_runtime(manager, verb)
 
     if verb.uses_workspace_files and manager.config:
         # nothing refused it: a project an earlier boxman laid out
@@ -664,25 +772,40 @@ def _echo_provider_commands(boxman_config: dict) -> None:
             _pcfg['verbose'] = True
 
 
+def _refuse_a_runtime_with_no_project(args, verb: Verb, conf: str | None) -> None:
+    """
+    A handler that works with or without a project, run without one, asks
+    boxman.yml's libvirt provider on the local runtime; under the docker
+    runtime libvirt is a project's container, so it needs that project's
+    conf.yml (#277). Only the command line names another runtime for it,
+    so this is decided before boxman.yml is read, or made.
+
+    Raises:
+        ConfigError: The conf.yml that is not there is the error, as it is
+            for every verb that needs one (load_config): no runtime is
+            unreachable and no provider lacks a capability.
+    """
+    if (verb.project == 'optional' and conf is None
+            and args.runtime not in (None, 'local')):
+        raise ConfigError(
+            f"no project config found ({args.conf}): under the "
+            f"'{args.runtime}' runtime libvirt runs in a project's "
+            f"container, so run this beside that project's conf.yml")
+
+
 def _runtime_name(args, verb: Verb, conf: str | None, boxman_config: dict) -> str:
     """The runtime's name as it was given: the CLI flag overrides
-    boxman.yml's default."""
+    boxman.yml's default. A handler run without the project it may have
+    is on the local runtime (:func:`_refuse_a_runtime_with_no_project`)."""
     if verb.project == 'optional' and conf is None:
-        # Without a conf.yml the handler asks boxman.yml's libvirt provider
-        # on the local runtime; under the docker runtime libvirt is a
-        # project's container, so it needs that project's conf.yml (#277).
-        if args.runtime not in (None, 'local'):
-            log.error(
-                f"no project config found ({args.conf}): under the "
-                f"'{args.runtime}' runtime libvirt runs in a project's "
-                f"container, so run this beside that project's conf.yml")
-            sys.exit(2)
         return 'local'
     return args.runtime or boxman_config.get('runtime', DEFAULT_RUNTIME)
 
 
-def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
-    """READY: prepare the runtime for a handler that works in it."""
+def _bind_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
+    """READY, its first half: a workdir another runtime used is asked
+    about, and the runtime is bound to the project, for a handler that works
+    in it. Nothing is made, written or started."""
     # If any workdir on disk was previously owned by a different
     # runtime, prompt the user to switch to a runtime-specific path
     # before we lock it into the bind-mount list.
@@ -708,12 +831,17 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
     # neither of those asks to destroy a running guest, so reading
     # the flag alone would let a snapshot overwrite authorise it
     # (#164 FB-2 review).
-    runtime_instance = manager.runtime_instance
-    runtime_instance.bind_project(
+    manager.runtime_instance.bind_project(
         args.conf, manager.config,
         allow_recreate=(args.handler in FORCE_AUTHORISES_RECREATE
                         and bool(getattr(args, 'force', False))))
 
+
+def _start_runtime(manager: BoxmanManager, verb: Verb) -> None:
+    """READY, its second half, once what the config alone can refuse has
+    been: the workdirs brought to where commands run, and the runtime
+    started."""
+    runtime_instance = manager.runtime_instance
     if not runtime_instance.shares_host_filesystem:
         # Collect every workdir from the project config (clusters and
         # templates) and pass them to the runtime so they can be
@@ -727,7 +855,7 @@ def _ready_runtime(manager: BoxmanManager, args, verb: Verb) -> None:
 
     if 'ensure_ready' not in verb.skip:
         # ensure the runtime environment is up and ready before proceeding
-        manager.runtime_instance.ensure_ready()
+        runtime_instance.ensure_ready()
 
 
 def _clusters_the_arguments_select(manager: BoxmanManager, args) -> list[str] | None:
@@ -819,16 +947,11 @@ def _refuse_what_no_cluster_can_do(manager: BoxmanManager, args,
 def _build_sessions(manager: BoxmanManager, boxman_config: dict,
                     provider_types: list[str]) -> None:
     """SESSIONS: build a session for each of *provider_types* via the
-    registry, and register it with the manager."""
+    registry, and register it with the manager. Each runs under the
+    runtime: :func:`_run` has refused one that does not. Building one makes
+    nothing and runs nothing, so the runtime is bound and not yet started:
+    the container it injects is the project's."""
     for _ptype in provider_types:
-        # A provider that does not run under the resolved runtime (the
-        # docker-compose provider and virtualbox need 'local') is refused
-        # before its session is built. Fail fast with a clean message.
-        try:
-            ensure_provider_runs_under(_ptype, manager.runtime)
-        except ConfigError as exc:
-            log.error(str(exc))
-            sys.exit(2)
         # Enrich the project config with runtime-aware provider
         # settings — for EVERY provider type, so app-level
         # (boxman.yml) settings serve as DEFAULTS and project-level
@@ -855,9 +978,8 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
             session = create_session(_ptype, session_config)
         except ValueError as exc:
             # a provider the registry does not know, named with the ones
-            # it does
-            log.error(str(exc))
-            sys.exit(2)
+            # it does: the project config names it
+            raise ConfigError(str(exc)) from exc
         session.manager = manager
         # before any command runs: a bad guest_clock_wait met after a
         # revert could only be ignored (#275). Every session has the

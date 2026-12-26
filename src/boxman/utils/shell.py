@@ -48,6 +48,19 @@ import invoke
 #: the signals :func:`interrupt_on_signals` takes as a Ctrl-C
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
+#: What a command line puts before a program whose output boxman reads as
+#: English text (virsh's states, labels and tables), so that it answers in
+#: English whatever language the host and the user speak. ``C.UTF-8`` keeps
+#: a name that is not ASCII as it is, where plain ``C`` would escape it; a
+#: host without that locale is left in C, which is English too. An empty
+#: ``LANGUAGE``, as gettext reads one unset: glibc 2.34 still translates
+#: under ``LC_ALL=C.UTF-8`` when ``LANGUAGE`` names a language (Ubuntu sets
+#: it), and ignores it only in plain C. Shell assignments, before any
+#: ``sudo``: a sudoers rule names the program by its path, which ``sudo
+#: env ...`` would not be, and sudo keeps both through its default
+#: ``env_check``, values without ``%`` or ``/``.
+ENGLISH = "LC_ALL=C.UTF-8 LANGUAGE="
+
 
 class _Flag:
     """

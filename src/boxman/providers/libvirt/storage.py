@@ -24,6 +24,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from boxman import log
+from boxman.exceptions import SnapshotError
 from boxman.loggers.logger import is_verbose
 
 from .commands import LibVirtCommandBase, VirshCommand
@@ -108,9 +109,23 @@ class StorageManager:
             return {}
 
     def count_snapshots(self, vm_name: str) -> int:
+        """
+        How many snapshots ``virsh snapshot-list`` gives for *vm_name*.
+
+        A list virsh could not give is not one with no snapshot in it:
+        ``storage df`` would show it as 0, and a compact, which decides
+        from the count whether flattening the chain would drop a snapshot,
+        would flatten it.
+
+        Raises:
+            SnapshotError: the list could not be read; the message names
+                the VM and what virsh said.
+        """
         result = self.virsh.execute("snapshot-list", vm_name, "--name", warn=True)
         if not result.ok:
-            return 0
+            raise SnapshotError(
+                f"could not list the snapshots of vm {vm_name}: "
+                f"{(result.stderr or '').strip() or 'virsh snapshot-list failed'}")
         return len([line for line in result.stdout.splitlines() if line.strip()])
 
     def has_discard_unmap(self, vm_name: str) -> bool:

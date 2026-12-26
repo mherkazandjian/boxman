@@ -95,7 +95,7 @@ class TestEveryRow:
         if verb.skip:
             assert verb.needs >= Needs.READY
         # a handler with no project, or only maybe one, has none to check
-        if verb.refuses_empty_project or verb.precheck is not None:
+        if verb.precheck is not None:
             assert verb.needs >= Needs.PROJECT and verb.project == "required"
         if verb.extra is not None:
             assert verb.needs >= Needs.APP

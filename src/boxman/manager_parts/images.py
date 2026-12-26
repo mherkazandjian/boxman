@@ -92,13 +92,33 @@ class ImagesMixin:
 
         Designed to be used with a Cobbler PXE provisioning server.
 
+        Only a VM that is shut off is started: a start boots it from the
+        network. One in any other state its session can name is not:
+        running, paused (``control suspend``: a start is refused), or saved
+        (``down``, ``control save``: a start restores its managed save, and
+        the system on it comes back). Such a VM is restarted only with
+        ``--restart``: its order is set; a paused one is resumed and a saved
+        one restored, then it is shut down as ``update --restart`` shuts one
+        down (cleanly, forced off after the session's timeout) and started,
+        so it boots from the network now. Without the flag, the order is
+        set for its next cold boot (libvirt keeps a running domain's boot
+        order until then; a reboot inside it does not count), and the
+        closing line says so, with the command that boots it from the
+        network now. With ``--expected-ip`` and no ``--restart`` such a VM
+        is refused before anything is changed: nothing would boot from the
+        network, and the ssh that answered would be the system already on
+        it.
+
         Every failure here used to ``return False``, but ``app.py``'s
         dispatch discards the handler's return value, so ``boxman
         pxe-boot`` exited 0 on a failed boot-order change, a VM that
-        would not start, and an SSH timeout alike (#164 X3).
+        would not start, and an SSH timeout alike (#164 X3). A failed
+        start, or restart, says the state the VM is left in.
 
         Raises:
-            ProvisionError: on any of those.
+            ProvisionError: on any of those, for a VM that could not be
+                shut down, restored or started again, and for a VM that is
+                not shut off given ``--expected-ip`` without ``--restart``.
         """
         vm_name = cli_args.vm
         # the session of the VM's cluster; a domain the config does not have
@@ -106,15 +126,112 @@ class ImagesMixin:
         # default session, which may be docker-compose's
         session = self.session_for_vm(vm_name)
 
+        # its state is its session's to say (units): the session of the
+        # cluster the config has it in, or of the VM clusters for a domain it
+        # does not name, as above. One that cannot say is started as before.
+        owner = self._vm_cluster_map().get(vm_name)
+        clusters = [owner] if owner is not None else list(self._vm_clusters)
+        can_say = bool(clusters) and all(
+            self.cluster_can(name, 'units') for name in clusters)
+
+        def state_of() -> str:
+            """Its state as virsh lists it, 'managedsave' for a shut-off
+            domain holding a managed save, '' for one not listed or when
+            its session cannot say."""
+            if not can_say:
+                return ''
+            return session.unit_states([vm_name], managed_save=True).get(
+                vm_name, ('', ''))[1]
+
+        def described(state: str) -> str:
+            return ("saved (a start would restore its managed save)"
+                    if state == 'managedsave' else state)
+
+        def left_in() -> str:
+            """What a failure says of the state it is left in. Asked again,
+            as it is the outcome; a query that fails does not take the
+            place of the failure it would describe."""
+            try:
+                now = state_of()
+            except BoxmanError:
+                now = ''
+            return (f"it is {described(now)}" if now
+                    else "its state could not be read")
+
+        state = state_of()
+        # not shut off: a start would not boot it from the network
+        booted = bool(state) and state not in self._SHUT_OFF_STATES
+        saved = state == 'managedsave'
+        what = described(state)
+        restart = booted and cli_args.restart
+        again = ["boxman", "pxe-boot", "--vm", vm_name]
+        if cli_args.expected_ip:
+            again += ["--expected-ip", cli_args.expected_ip,
+                      "--wait-timeout", str(cli_args.wait_timeout)]
+            if cli_args.restore_after:
+                again.append("--restore-after")
+        boot_now = (f"to boot it from the network now, run "
+                    f"'{shlex.join([*again, '--restart'])}'")
+        if booted and not restart and cli_args.expected_ip:
+            raise ProvisionError(
+                f"pxe-boot: vm '{vm_name}' is {what}, and pxe-boot restarts "
+                f"it only with --restart, so it would not boot from the "
+                f"network and --expected-ip would reach the system already on "
+                f"it; nothing was changed: {boot_now}")
+
         self.logger.info(f"setting boot order to [network, hd] for '{vm_name}'")
         if not session.set_boot_order(vm_name, ['network', 'hd']):
             raise ProvisionError(
                 f"pxe-boot: failed to set the boot order for '{vm_name}'")
 
+        if booted and not restart:
+            effect = ("at its next cold boot, not when its managed save is "
+                      "restored" if saved else
+                      "at its next start from shut off, not at a reboot")
+            self.logger.status(
+                f"pxe-boot: vm '{vm_name}' is {what} and was not restarted: "
+                f"its boot order is set to [network, hd], which takes effect "
+                f"{effect}; {boot_now}")
+            return
+
+        if restart:
+            self.logger.info(
+                f"restarting VM '{vm_name}' to boot it from the network")
+            # brought back first, to be shut down cleanly as a running one
+            # is: a paused guest heeds no shutdown, and a saved one is not
+            # running. One that will not resume is forced off by the
+            # shutdown below once its timeout runs out.
+            if state == 'paused':
+                session.resume_vm(vm_name)
+            elif saved and not session.start_vm(vm_name):
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' holds a managed save that did "
+                    f"not restore, so it was not restarted: {left_in()}, its "
+                    f"boot order set to [network, hd], which takes effect at "
+                    f"its next cold boot")
+            # as update --restart shuts one down: cleanly, forced off once
+            # the session's timeout runs out. Checked before the start, as
+            # start_vm() on a VM still running returns True
+            if not session.shutdown_and_wait(vm_name):
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' could not be shut down, so it "
+                    f"was not restarted: {left_in()}, its boot order set to "
+                    f"[network, hd], which takes effect at its next start "
+                    f"from shut off")
+
         self.logger.info(f"starting VM '{vm_name}'")
         if not session.start_vm(vm_name):
+            # it may have started, and come up paused: its state says
+            if restart:
+                raise ProvisionError(
+                    f"pxe-boot: vm '{vm_name}' was shut down to restart it and "
+                    f"did not start again: {left_in()}, its boot order set "
+                    f"to [network, hd]")
             raise ProvisionError(
-                f"pxe-boot: failed to start VM '{vm_name}'")
+                f"pxe-boot: failed to start VM '{vm_name}': {left_in()}")
+        # what it did, said once at the end: printed by default
+        done = (f"pxe-boot: vm '{vm_name}' set to boot from the network "
+                f"([network, hd]) and {'restarted' if restart else 'running'}")
 
         if cli_args.expected_ip:
             ok = session.wait_for_ssh(
@@ -126,6 +243,7 @@ class ImagesMixin:
                     f"pxe-boot: timed out waiting for SSH on '{vm_name}' at "
                     f"{cli_args.expected_ip} after {cli_args.wait_timeout}s; "
                     f"the VM is left booting from the network")
+            done += f"; ssh answers at {cli_args.expected_ip}"
 
             if cli_args.restore_after:
                 self.logger.info(
@@ -134,6 +252,9 @@ class ImagesMixin:
                     raise ProvisionError(
                         f"pxe-boot: could not restore the boot order for "
                         f"'{vm_name}' — it will boot from the network again")
+                done += "; boot order back to [hd]"
+
+        self.logger.status(done)
 
     def create_templates(self, cli_args) -> None:
         """
@@ -577,18 +698,20 @@ class ImagesMixin:
 
         Returns ``(ok, reason)``. An ISO-boot VM must declare a first cdrom that
         either references a known ``isos:`` entry or carries an explicit local
-        ``source:``.
+        ``source:``. A source wins over a name, which is then only a label,
+        as :meth:`_inject_resolved_iso` reads the entry: looked at first, the
+        name refused the documented ``{name: installer, source: ...}``.
         """
         cdroms = vm_info.get('cdroms')
         if not cdroms:
             return False, "boot_order starts with 'cdrom' but no 'cdroms:' are defined"
         first = cdroms[0]
+        if isinstance(first, dict) and first.get('source'):
+            return True, ""  # explicit local source, nothing to resolve
         if isinstance(first, str):
             name = first
         elif isinstance(first, dict) and first.get('name'):
             name = first['name']
-        elif isinstance(first, dict) and first.get('source'):
-            return True, ""  # explicit local source, nothing to resolve
         else:
             return False, f"first cdroms entry {first!r} has neither a name nor a source"
         if name not in iso_names:
@@ -778,7 +901,7 @@ class ImagesMixin:
 
         The direct-boot network and mac rules need no filesystem, no libvirt
         and no templates, yet they only ran from :meth:`validate_base_images`,
-        which sits after template creation -- and in ``update`` after the
+        which sat after template creation -- and in ``update`` after the
         networks had been reconciled. So a typo'd mac was reported only once a
         template had been built or a network changed, and "exit 2 before any
         virt-install" held solely for a project that needed no template work
@@ -850,6 +973,13 @@ class ImagesMixin:
         - ``network``-boot (PXE) VMs need neither.
         - direct-boot (``cdrom``/``network``) VMs may pin a NIC ``mac`` under
           ``networks:``; it must be well-formed and unique.
+
+        Configuration only: an ``oci://`` value, or a template's name, is a
+        ``base_image`` as written, before it is pulled or built. So it is
+        one of ``provision``'s and ``update``'s checks
+        (:meth:`provision_checks`, :meth:`update_checks`), made before the
+        runtime is started; ``update``'s for every VM, as its other checks
+        are, not only the ones it adds.
 
         Raises ``ValueError`` aggregating every problem found.
         """
@@ -1262,10 +1392,11 @@ class ImagesMixin:
         Refuse a VM that boots from an ``isos:`` entry under a containerized
         runtime, before the command does anything.
 
-        :meth:`_resolve_isos` refuses the same thing, but ``provision`` only
-        reaches it from :meth:`clone_vms` -- after templates were built and
-        networks defined. Applies the same filter: only ``isos:`` entries some
-        VM's ``cdroms:`` names.
+        :meth:`_resolve_isos` refuses the same thing, but ``provision`` and
+        ``update`` only reach it as they clone a VM -- after templates were
+        built and networks defined -- and ``update`` for a VM already there
+        as that VM's failure. Applies the same filter: only ``isos:`` entries
+        some VM's ``cdroms:`` names.
 
         Raises:
             ConfigError: the runtime is not ``local`` and a VM names one.
@@ -1280,6 +1411,68 @@ class ImagesMixin:
                     needed |= self._cdrom_iso_names(vm_info)
         if needed & isos_conf.keys():
             self._refuse_iso_boot_under_container_runtime()
+
+    def validate_cdroms(self) -> None:
+        """
+        Refuse a ``cdroms:`` entry that names no ``isos:`` entry, or one
+        that gives no ``uri``, before the command does anything, for every
+        VM.
+
+        Each entry is read as :meth:`_inject_resolved_iso` reads it: a
+        ``source:`` is the medium (a name beside it is a label), and
+        anything else names an ``isos:`` entry, a mapping with a ``uri``
+        (:meth:`_resolve_isos`, :meth:`_iso_paths_from_cache`). Only the
+        name of an ISO boot's first entry was checked up front
+        (:meth:`validate_base_images`, which comes first and says it in the
+        boot's words). Any other entry -- a cloned VM's, an ISO boot's
+        second -- and an ``isos:`` entry with no ``uri`` were met as the VM
+        was made (:meth:`_resolve_iso_config`): by ``provision`` once the project
+        was registered, so the corrected provision needed ``--force``; by
+        ``update`` once the networks were reconciled, as that VM's failure
+        for one already there, and not by a dry run. Configuration only:
+        whether a source is there, or an ISO can be fetched, is the host's
+        to say.
+
+        Raises:
+            ConfigError: naming each VM and entry.
+        """
+        isos_conf = self.config.get("isos") or {}
+        if not isinstance(isos_conf, dict):
+            return  # validate_direct_boot_config reports the shape
+        problems = []
+        for cluster_name, cluster in (self.config.get("clusters") or {}).items():
+            for vm_name, vm_info in (cluster.get("vms") or {}).items():
+                cdroms = vm_info.get("cdroms") or []
+                if not isinstance(cdroms, list):
+                    continue  # and this one
+                for i, entry in enumerate(cdroms):
+                    where = f"{cluster_name}.vms.{vm_name}.cdroms[{i}]"
+                    if isinstance(entry, dict) and entry.get("source"):
+                        continue
+                    if isinstance(entry, str):
+                        name = entry
+                    elif isinstance(entry, dict) and entry.get("name"):
+                        name = entry["name"]
+                    else:
+                        problems.append(
+                            f"{where} is {entry!r}, which names no iso and "
+                            f"gives no source")
+                        continue
+                    if not isinstance(name, str) or name not in isos_conf:
+                        problems.append(
+                            f"{where} names the iso {name!r}, which isos: "
+                            f"does not declare")
+                    elif not (isinstance(isos_conf[name], dict)
+                              and isos_conf[name].get("uri")):
+                        # what _resolve_isos() and _iso_paths_from_cache()
+                        # need of it to fetch it, or find it in the cache
+                        problems.append(
+                            f"{where} names the iso {name!r}, whose isos: "
+                            f"entry gives no uri")
+        if problems:
+            raise ConfigError(
+                "invalid cdroms configuration: " + "; ".join(problems)
+                + " (a cdrom names an isos: entry, or gives its source:)")
 
     def _resolve_isos(self, names: set | None = None) -> dict[str, str]:
         """Download and cache ISOs declared in the ``isos:`` config section.

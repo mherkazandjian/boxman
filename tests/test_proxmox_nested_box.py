@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from boxman.utils.jinja_env import create_jinja_env
-from conftest import make_bare_manager
+from conftest import german_host_env, german_virsh, make_bare_manager
 
 pytestmark = pytest.mark.unit
 
@@ -208,6 +208,41 @@ pssh() {
     esac
 }
 """
+
+
+#: lib.sh for wait-installed.sh: a site of two nodes, logging to stdout
+_WAIT_STUB_LIB = """set -euo pipefail
+SITE=host1
+site_nodes() { printf '%s\\n' pve1 pve2; }
+domain_name() { echo "lab_$1"; }
+log() { echo "log: $*"; }
+die() { echo "die: $*"; exit 1; }
+"""
+
+
+def test_wait_installed_reads_virsh_in_english_on_a_german_host(tmp_path):
+    """
+    The install is over when libvirt says the nodes are ``shut off``. On a
+    host whose language is German virsh said ``ausgeschaltet``, and the
+    script waited out its whole timeout and then failed. One poll (a
+    timeout of 0) sees them installed now.
+    """
+    work = tmp_path / "scripts"
+    work.mkdir()
+    shutil.copy(os.path.join(BOX, "scripts", "wait-installed.sh"), work)
+    (work / "lib.sh").write_text(_WAIT_STUB_LIB)
+    bindir = tmp_path / "bin"
+    log = german_virsh(bindir, {"domstate": ("shut off\n\n", "ausgeschaltet\n\n")})
+
+    proc = subprocess.run(
+        ["bash", "./wait-installed.sh", "0"], cwd=work, timeout=60,
+        capture_output=True, text=True, env=german_host_env(bindir))
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "log: all host1 nodes installed (shut off)" in proc.stdout
+    assert log.read_text().splitlines() == [
+        "C.UTF-8||-c qemu:///system domstate lab_pve1",
+        "C.UTF-8||-c qemu:///system domstate lab_pve2"]
 
 
 def _run_ceph_bootstrap(tmp_path, mode: str = "normal", storage: str = "",

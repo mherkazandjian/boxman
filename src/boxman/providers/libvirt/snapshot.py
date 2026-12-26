@@ -2171,11 +2171,36 @@ class SnapshotManager:
         :meth:`_parse_snapshot_xml` (``description`` / ``parent`` /
         ``creation_time``, when present) plus the raw ``xml`` (``None``
         when the dumpxml failed, so callers can skip those entries).
+
+        Raises:
+            SnapshotError: ``snapshot-list`` failed, naming the VM and what
+                virsh said: a list that could not be read is not an empty
+                one.
+        """
+        why: list[str] = []
+        graph = self._read_snapshot_graph(vm_name, why)
+        if graph is None:
+            raise SnapshotError(
+                f"could not list the snapshots of vm {vm_name}: {why[0]}")
+        return graph
+
+    def _read_snapshot_graph(self, vm_name: str,
+                             why: list[str] | None = None
+                             ) -> dict[str, dict] | None:
+        """
+        :meth:`_snapshot_graph`, but ``None`` where it raises, with virsh's
+        error appended to *why* when given, for a caller that says why
+        itself and goes on. Only the lenient :meth:`list_snapshots`
+        (``storage compress-snapshots``) takes it for no snapshots.
+        An entry whose dumpxml failed carries what virsh said as ``error``.
         """
         list_result = self.virsh.execute(
             "snapshot-list", vm_name, "--name", warn=True)
         if not list_result.ok:
-            return {}
+            if why is not None:
+                why.append((list_result.stderr or "").strip()
+                           or "virsh snapshot-list failed")
+            return None
 
         graph: dict[str, dict] = {}
         # exact names, newline-delimited: see _strict_overlay_inventory
@@ -2188,6 +2213,9 @@ class SnapshotManager:
             info = (self._parse_snapshot_xml(xml_text)
                     if xml_text is not None else {})
             info['xml'] = xml_text
+            if xml_text is None:
+                info['error'] = ((xml_result.stderr or "").strip()
+                                 or "virsh snapshot-dumpxml failed")
             graph[name] = info
         return graph
 
@@ -2201,6 +2229,11 @@ class SnapshotManager:
         (:meth:`_holds_no_memory`). Calls ``snapshot-list`` once, then
         ``snapshot-dumpxml`` once per snapshot — everything else is parsed
         out of the XML via :meth:`_parse_snapshot_xml`.
+
+        Raises:
+            SnapshotError: ``snapshot-list`` failed, naming the VM and what
+                virsh said: a list that could not be read is not an empty
+                one.
         """
         parsed = self._snapshot_graph(vm_name)
         if not parsed:
@@ -2323,33 +2356,59 @@ class SnapshotManager:
 
         return len(errors) == 0, errors
 
-    def list_snapshots(self, vm_name: str) -> list[dict[str, str]]:
+    def list_snapshots(self, vm_name: str, strict: bool = False
+                       ) -> list[dict[str, str]] | None:
         """
         List all snapshots for a vm.
 
         Args:
             vm_name: Name of the vm
+            strict: For a report: ``None``, with an error naming the cause,
+                when the snapshot list cannot be read (otherwise that reads
+                as an empty list); and an error naming each snapshot whose
+                description cannot be read, and why, which is then returned as
+                ``{'name': ..., 'unreadable': True}`` rather than left out,
+                so an incomplete list is never taken for a complete one.
 
         Returns:
             list: List of snapshot info dictionaries
         """
         try:
             # fetch the available snapshots and their descriptions
-            graph = self._snapshot_graph(vm_name)
+            why: list[str] = []
+            graph = self._read_snapshot_graph(vm_name, why)
+            if graph is None:
+                if strict:
+                    self.logger.error(
+                        f"could not list the snapshots of vm {vm_name}: "
+                        f"{why[0]}")
+                    return None
+                graph = {}
+            for name, info in graph.items() if strict else ():
+                if info['xml'] is None:
+                    self.logger.error(
+                        f"could not read snapshot {name} of vm {vm_name}: "
+                        f"{info['error']}; left out of the list")
             return [
                 {'name': name, 'description': info.get('description', ''),
                  'disk_only': self._holds_no_memory(info)}
+                if info['xml'] is not None else
+                {'name': name, 'unreadable': True}
                 for name, info in graph.items()
-                if info['xml'] is not None
+                if strict or info['xml'] is not None
             ]
         except Exception as exc:
             self.logger.error(f"error listing snapshots for vm {vm_name}: {exc}")
-            return []
+            return None if strict else []
 
     def _get_snapshot_overlay_files(self, vm_name: str) -> dict[str, str]:
         """
         Return a mapping of snapshot_name -> set of overlay file paths
         for every external snapshot on *vm_name*.
+
+        Raises:
+            SnapshotError: the snapshot list could not be read
+                (:meth:`_snapshot_graph`).
         """
         overlays: dict[str, list[str]] = {}
         for snap, info in self._snapshot_graph(vm_name).items():
@@ -2397,10 +2456,10 @@ class SnapshotManager:
         chain order — refusing on any gap rather than skipping it.
 
         The permissive helpers behind the display verbs skip whatever they
-        cannot read: :meth:`_snapshot_graph` returns ``{}`` when the list
-        command fails and records ``xml=None`` for a dumpxml that failed,
-        and :meth:`_get_snapshot_overlay_files` then ``continue``s past
-        those entries and past XML that will not parse. That is the right
+        cannot read: :meth:`_snapshot_graph` records ``xml=None`` for a
+        dumpxml that failed, and :meth:`_get_snapshot_overlay_files` then
+        ``continue``s past those entries and past XML that will not parse
+        (a list that cannot be read raises). That is the right
         shape for drawing a table and the wrong one for deciding what a
         revert is about to delete: a snapshot missing from the inventory
         is a snapshot whose overlay nothing backs up, and
@@ -4368,12 +4427,23 @@ class SnapshotManager:
     def _snapshot_tree(self, vm_name: str) -> dict[str, str | None] | None:
         """
         ``{snapshot: parent}`` for every snapshot of *vm_name*, None as the
-        parent of one built on none -- or None, said why, when a snapshot
-        cannot be read. A collapse or a delete decides from it what it
-        drops, and one left out of it could be built on one of those.
+        parent of one built on none -- or None, said why, when the list or
+        a snapshot cannot be read. A collapse or a delete decides from it
+        what it drops, and the cleanup after a collapse what it may remove
+        (:meth:`_settle_target`): one left out of it could be built on one
+        of those, or record one. A list virsh could not give is not one
+        with nothing in it: taken for that, the cleanup kept only the heads.
         """
+        why: list[str] = []
+        graph = self._read_snapshot_graph(vm_name, why)
+        if graph is None:
+            self.logger.error(
+                f"could not list the snapshots of vm {vm_name}: "
+                f"{' '.join(why[0].split())}; nothing shows what is built on "
+                f"them")
+            return None
         parents: dict[str, str | None] = {}
-        for name, info in self._snapshot_graph(vm_name).items():
+        for name, info in graph.items():
             try:
                 if info['xml'] is None:
                     raise ET.ParseError("its snapshot-dumpxml failed")
@@ -4850,7 +4920,7 @@ class SnapshotManager:
         drop_set, kept = plan
 
         if not drop_set:
-            self.logger.info(
+            self.logger.status(
                 f"no snapshot is built on '{target_name}' on vm {vm_name}; "
                 f"nothing to collapse")
             return True
@@ -4865,7 +4935,7 @@ class SnapshotManager:
         keeps = self._collapse_keeps(vm_name, kept, disks)
 
         if dry_run:
-            self.logger.info(
+            self.logger.status(
                 f"[dry-run] {vm_name}: would drop {len(drop_set)} snapshot(s) "
                 f"({drop_set}), the line from '{target_name}' to the one the "
                 f"VM runs on; would keep {kept}")
@@ -4876,7 +4946,7 @@ class SnapshotManager:
                 new_base, same, why = self._collapse_base(
                     vm_name, target_name, disk_target, source)
                 if same:
-                    self.logger.info(
+                    self.logger.status(
                         f"[dry-run]   {source} is the overlay of "
                         f"'{target_name}' itself; nothing to rebase")
                 elif new_base is None:
@@ -4890,14 +4960,14 @@ class SnapshotManager:
                         f"be told where qemu-img runs; the collapse would "
                         f"stop here")
                 else:
-                    self.logger.info(
+                    self.logger.status(
                         f"[dry-run]   would rebase {source} onto {new_base}")
                     stranded = self._stranded_overlay(
                         vm_name, target_name, disk_target, new_base)
                     if stranded:
                         moved[disk_target] = (source, stranded)
                         retiring.append(stranded)
-                        self.logger.info(
+                        self.logger.status(
                             f"[dry-run]   '{target_name}' would record "
                             f"{source} as its overlay of {disk_target}, in "
                             f"place of {stranded}")
@@ -4916,10 +4986,10 @@ class SnapshotManager:
                     told.add(overlay)
                     reason = self._collapse_keep_reason(overlay, keeps)
                     if reason:
-                        self.logger.info(
+                        self.logger.status(
                             f"[dry-run]   would keep {overlay}: {reason}")
                     else:
-                        self.logger.info(f"[dry-run]   would remove {overlay}")
+                        self.logger.status(f"[dry-run]   would remove {overlay}")
             retiring = [p for p in dict.fromkeys(retiring)
                         if p not in told and os.path.isfile(p)]
             # what is left once the target records the heads (_settle_target)
@@ -4930,7 +5000,7 @@ class SnapshotManager:
             ) if retiring else None
             for path in retiring:
                 reason = self._collapse_keep_reason(path, settled)
-                self.logger.info(
+                self.logger.status(
                     f"[dry-run]   would keep {path}: {reason}" if reason
                     else f"[dry-run]   would remove {path}, merged into the "
                          f"head")

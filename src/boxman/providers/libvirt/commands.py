@@ -8,6 +8,7 @@ from boxman import log
 from boxman.exceptions import ConfigError, ProvisionError
 from boxman.runtime import RUNTIMES
 from boxman.runtime.docker_compose import docker_exec_wrap
+from boxman.utils.shell import ENGLISH
 from boxman.utils.shell import run as _shell_run
 
 from . import read_cache
@@ -474,6 +475,20 @@ class VirshCommand(LibVirtCommandBase):
 
         Returns:
             Complete command string ready for execution
+
+        The line starts with :data:`~boxman.utils.shell.ENGLISH`, before
+        any ``sudo``, so that virsh answers in English on every host: boxman
+        reads its states, labels and tables as English text, which a host
+        with libvirt's translations installed turned into its own language
+        (a shut-off VM was ``ausgeschaltet``, and read as not shut off).
+        """
+        return f"{ENGLISH} {self.shown(cmd, *args, **kwargs)}"
+
+    def shown(self, cmd: str, *args, **kwargs) -> str:
+        """
+        :meth:`build_command`'s line without the locale it starts with: the
+        command an operator copies from boxman's advice, who reads virsh in
+        their own language.
         """
         # the virsh command with connection URI, then the actual virsh
         # subcommand

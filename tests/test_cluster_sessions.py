@@ -113,6 +113,8 @@ class Libvirt:
     def __init__(self, workdir: str, domains: dict[str, str] | None = None):
         self.workdir = workdir
         self.domains = dict(domains or {})
+        #: the domains that hold a managed save, which a start restores
+        self.saved: set[str] = set()
         #: the domain XML each ``virsh define`` was given
         self.defined: list[str] = []
         #: domain -> the cloud-init seed ISO in its cdrom drive
@@ -139,7 +141,9 @@ class Libvirt:
         missing = Answer(stderr=f"error: failed to get domain '{name}'",
                          code=1)
         if sub == "list":
-            if "--all" in rest:
+            if "--with-managed-save" in rest:
+                names = sorted(self.saved)
+            elif "--all" in rest:
                 names = sorted(self.domains)
             elif "--inactive" in rest or "--state-shutoff" in rest:
                 names = sorted(n for n, s in self.domains.items()
@@ -154,7 +158,7 @@ class Libvirt:
                     f" {i}    {n}   {self.domains[n]}"
                     for i, n in enumerate(names, 1)])
         if sub in ("domstate", "domifaddr", "domiflist", "dumpxml", "dominfo", "domblklist", "domfstrim",
-                   "start", "destroy", "undefine") and name not in self.domains:
+                   "start", "shutdown", "resume", "destroy", "undefine") and name not in self.domains:
             return missing
         if sub == "domstate":
             return self.domains[name] + "\n"
@@ -196,7 +200,15 @@ class Libvirt:
             return ""
         if sub == "start":
             self.domains[name] = "running"
+            self.saved.discard(name)
             return f"Domain '{name}' started\n"
+        if sub == "resume":
+            self.domains[name] = "running"
+            return f"Domain '{name}' resumed\n"
+        if sub == "shutdown":
+            # a guest that heeds it, at once
+            self.domains[name] = "shut off"
+            return f"Domain '{name}' is being shutdown\n"
         if sub == "destroy":
             self.domains[name] = "shut off"
             return ""
@@ -299,6 +311,111 @@ class TestPxeBoot:
         assert re.findall(r"<boot dev=.(\w+).", host.defined[0]) == [
             "network", "hd"]
         assert host.domains[domain] == "running"
+        assert _virsh_uris(fake_shell) == {URI}
+
+    @pytest.mark.parametrize("domain", [VM, "pxe-test01"],
+                             ids=["its-vm", "a-domain-it-does-not-name"])
+    def test_leaves_a_running_one_running(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project,
+            domain):
+        """Its cluster's session says it is running, whichever provider
+        ``provider:`` names first: its order is set for its next start, it
+        is not started, and the line names that session's URI."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {domain: "running"})
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project,
+                    "pxe-boot", "--vm", domain) == 0
+
+        assert len(host.defined) == 1
+        assert re.findall(r"<boot dev=.(\w+).", host.defined[0]) == [
+            "network", "hd"]
+        assert fake_shell.runs("virsh", "start") == []
+        assert _virsh_uris(fake_shell) == {URI}
+        said = [record.getMessage() for record in captured_logs.records
+                if record.levelno == 25]
+        assert said[-1].startswith(
+            f"pxe-boot: vm '{domain}' is running and was not restarted: ")
+        assert said[-1].endswith(
+            f"run 'boxman pxe-boot --vm {domain} --restart'")
+        assert fake_shell.runs("virsh", "shutdown") == []
+
+    @pytest.mark.parametrize("domain", [VM, "pxe-test01"],
+                             ids=["its-vm", "a-domain-it-does-not-name"])
+    def test_restarts_a_running_one_with_restart(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project,
+            domain):
+        """With --restart, its cluster's session shuts it down and starts
+        it, whichever provider ``provider:`` names first: each virsh it
+        runs connects to libvirt's URI."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {domain: "running"})
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project,
+                    "pxe-boot", "--vm", domain, "--restart") == 0
+
+        assert len(host.defined) == 1
+        assert re.findall(r"<boot dev=.(\w+).", host.defined[0]) == [
+            "network", "hd"]
+        assert len(fake_shell.runs("virsh", "shutdown", domain)) == 1
+        assert len(fake_shell.runs("virsh", "start", domain)) == 1
+        assert host.domains[domain] == "running"
+        assert _virsh_uris(fake_shell) == {URI}
+        said = [record.getMessage() for record in captured_logs.records
+                if record.levelno == 25]
+        assert said[-1] == (
+            f"pxe-boot: vm '{domain}' set to boot from the network "
+            f"([network, hd]) and restarted")
+
+    @pytest.mark.parametrize("restart", [False, True],
+                             ids=["left-paused", "restart"])
+    def test_a_paused_one_is_not_started(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project,
+            restart):
+        """A paused VM (``control suspend``) is one a start would not boot,
+        whichever provider ``provider:`` names first: without --restart it
+        is left paused, with a running VM's advice; with it, its session
+        resumes it, shuts it down and starts it, through libvirt's URI."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {VM: "paused"})
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project, "pxe-boot", "--vm", VM,
+                    *(["--restart"] if restart else [])) == 0
+
+        steps = [word for call in fake_shell.runs("virsh") for word in call.argv
+                 if word in ("resume", "shutdown", "start")]
+        said = [record.getMessage() for record in captured_logs.records
+                if record.levelno == 25]
+        assert _virsh_uris(fake_shell) == {URI}
+        if restart:
+            assert steps == ["resume", "shutdown", "start"]
+            assert host.domains[VM] == "running"
+            assert said[-1] == (
+                f"pxe-boot: vm '{VM}' set to boot from the network "
+                f"([network, hd]) and restarted")
+        else:
+            assert steps == []
+            assert host.domains[VM] == "paused"
+            assert said[-1].startswith(
+                f"pxe-boot: vm '{VM}' is paused and was not restarted: ")
+
+    def test_restores_a_saved_one_before_its_restart(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, project):
+        """A saved VM (``down``, ``control save``) lists as shut off; a
+        start restores it. With --restart its session restores it, shuts it
+        down and starts it again, so it boots from the network."""
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {VM: "shut off"})
+        host.saved.add(VM)
+        fake_shell.on("virsh", does=host.virsh)
+
+        assert _run(tmp_path, monkeypatch, project,
+                    "pxe-boot", "--vm", VM, "--restart") == 0
+
+        steps = [word for call in fake_shell.runs("virsh") for word in call.argv
+                 if word in ("resume", "shutdown", "start")]
+        assert steps == ["start", "shutdown", "start"]
+        assert host.domains[VM] == "running"
+        assert host.saved == set()
         assert _virsh_uris(fake_shell) == {URI}
 
 

@@ -483,6 +483,49 @@ class TestListSnapshots:
         with patch.object(sm.virsh, "execute", return_value=_result(ok=False)):
             assert sm.list_snapshots("vm01") == []
 
+    def test_the_lenient_list_still_sees_a_failed_list_as_empty(
+            self, sm: SnapshotManager, fake_shell):
+        """``storage compress-snapshots`` reads a failed list as an empty
+        one, and so compresses nothing; every other reader tells the two
+        apart: the report's list, the graph (below), and the tree a
+        collapse or a delete decides from (``TestSnapshotTree``)."""
+        fake_shell.on("virsh", "snapshot-list", code=1)
+        assert sm.list_snapshots("vm01") == []
+
+    @pytest.mark.parametrize("stderr,said", [
+        ("error: failed to get domain 'vm01'\n", "error: failed to get domain 'vm01'"),
+        ("", "virsh snapshot-list failed"),
+    ], ids=["virsh-says-why", "virsh-says-nothing"])
+    def test_the_graph_of_a_list_virsh_could_not_give_is_an_error(
+            self, sm: SnapshotManager, fake_shell, stderr, said):
+        """Not ``{}``, a VM with no snapshots: for ``snapshot log``, and
+        the overlay files read from it."""
+        fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr)
+        for reader in (sm._snapshot_graph, sm._get_snapshot_overlay_files):
+            with pytest.raises(SnapshotError) as exc:
+                reader("vm01")
+            assert str(exc.value) == f"could not list the snapshots of vm vm01: {said}"
+
+    def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
+            self, sm: SnapshotManager, fake_shell):
+        fake_shell.on("virsh", "snapshot-list", raises=OSError("virsh: not found"))
+        assert sm.list_snapshots("vm01") == []
+        assert sm.list_snapshots("vm01", strict=True) is None
+
+    def test_only_the_strict_list_carries_what_it_could_not_read(
+            self, sm: SnapshotManager, fake_shell):
+        fake_shell.on("virsh", "snapshot-list", stdout="s1\ns2\n")
+        fake_shell.on("virsh", "snapshot-dumpxml", code=1, stderr="error: denied\n",
+                      when=lambda call: call.argv[-1] == "s1")
+        fake_shell.on("virsh", "snapshot-dumpxml",
+                      stdout="<domainsnapshot><name>s2</name><state>running</state>"
+                             "<description>s2 kept</description></domainsnapshot>",
+                      when=lambda call: call.argv[-1] == "s2")
+        kept = {"name": "s2", "description": "s2 kept", "disk_only": False}
+        assert sm.list_snapshots("vm01") == [kept]
+        assert sm.list_snapshots("vm01", strict=True) == [
+            {"name": "s1", "unreadable": True}, kept]
+
 
 class TestMemoryImages:
     """The memory file libvirt recorded for each snapshot that saved the
@@ -2445,10 +2488,13 @@ class TestListSnapshotsDetailed:
                           return_value=_result(stdout="\n")):
             assert sm.list_snapshots_detailed("vm01") == []
 
-    def test_failure_returns_empty_list(self, sm: SnapshotManager):
+    def test_a_list_virsh_could_not_give_is_an_error(self, sm: SnapshotManager):
+        """Not an empty list: ``snapshot log`` would say a VM has none."""
         with patch.object(sm.virsh, "execute",
                           return_value=_result(ok=False, stderr="boom")):
-            assert sm.list_snapshots_detailed("vm01") == []
+            with pytest.raises(SnapshotError,
+                               match="^could not list the snapshots of vm vm01: boom$"):
+                sm.list_snapshots_detailed("vm01")
 
     def test_orders_by_chain_oldest_first_with_depth(self, sm: SnapshotManager):
         # Listed by virsh out of order → topo sort restores chain.
@@ -2822,6 +2868,20 @@ class TestSnapshotTree:
              patch.object(sm.logger, "error") as error:
             assert sm._snapshot_tree("vm01") is None
         assert "snap2" in str(error.call_args.args[0])
+
+    @pytest.mark.parametrize("stderr,said", [
+        ("error: failed to connect\nerror: no socket\n",
+         "error: failed to connect error: no socket"),
+        ("", "virsh snapshot-list failed")], ids=["virsh-says-why", "virsh-says-nothing"])
+    def test_a_list_virsh_could_not_give_is_no_tree(self, sm, fake_shell, stderr, said):
+        """Not ``{}``, a VM with no snapshots: the cleanup after a collapse
+        took that for one with nothing left to record what it removed."""
+        fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr)
+        with patch.object(sm.logger, "error") as error:
+            assert sm._snapshot_tree("vm01") is None
+        error.assert_called_once_with(
+            f"could not list the snapshots of vm vm01: {said}; nothing shows "
+            f"what is built on them")
 
     TREE = {"s1": None, "s2": "s1", "s4": "s2", "s3": "s1", "s5": "s3"}
 
@@ -3688,7 +3748,8 @@ class TestCollapseKeepsTheLiveDisk:
         with patch.object(sm.virsh, "execute", side_effect=virsh), \
              patch.object(sm.virsh, "execute_shell",
                           side_effect=_shell_that_runs()), \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             assert sm.collapse_to("vm01", "s1", dry_run=True) is True
             assert sm.collapse_to("vm01", "s1",
                                   recorded_in_use=_nothing_else_records) is True
@@ -3718,7 +3779,8 @@ class TestCollapseKeepsTheLiveDisk:
 
         with patch.object(sm.virsh, "execute", side_effect=virsh), \
              patch.object(sm.virsh, "execute_shell", side_effect=shell), \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             assert sm.collapse_to("vm01", "s1", dry_run=True) is False
 
         assert not any("would remove" in str(c.args[0])
@@ -3759,7 +3821,8 @@ class TestCollapseKeepsTheLiveDisk:
              patch.object(sm.virsh, "execute_shell",
                           side_effect=_shell_that_runs()), \
              patch.object(sm, "_qemu_img_rebase", return_value=True), \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             assert sm.collapse_to("vm01", "s1",
                                   recorded_in_use=_nothing_else_records) is True
 
@@ -3776,7 +3839,8 @@ class TestCollapseKeepsTheLiveDisk:
                          {"vda": str(overlays["s1"])}, memory)
 
         with patch.object(sm.virsh, "execute", side_effect=virsh), \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             assert sm.collapse_to("vm01", "s1", dry_run=True) is True
 
         lines = [str(c.args[0]) for c in info.call_args_list]
@@ -3925,7 +3989,8 @@ class TestCollapseKeepsTheLiveDisk:
         with patch.object(sm.virsh, "execute", side_effect=virsh), \
              patch.object(sm.virsh, "execute_shell",
                           side_effect=_shell_that_runs(calls)), \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             assert sm.collapse_to("vm01", "s1", dry_run=True) is True
 
         # nothing but the read-only identity and presence checks
@@ -5671,7 +5736,8 @@ class TestACollapseInASnapshotTree:
         execute, shell = _restoring(sm, vm)
         with execute, shell, \
              patch.object(sm.logger, "error") as error, \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             done = sm.collapse_to(vm.VM, target, dry_run=dry_run,
                                   recorded_in_use=vm.recorded)
         return (done, " ".join(str(c.args[0]) for c in error.call_args_list),
@@ -5973,7 +6039,8 @@ class TestADeleteAfterACollapse:
         execute, shell = _restoring(sm, vm)
         with execute, shell, \
              patch.object(sm.logger, "warning") as warning, \
-             patch.object(sm.logger, "info") as info:
+             patch.object(sm.logger, "info") as info, \
+             patch.object(sm.logger, "status", info):
             done = sm.collapse_to(vm.VM, target, dry_run=dry_run,
                                   recorded_in_use=vm.recorded)
         if running:
