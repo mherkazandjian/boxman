@@ -35,6 +35,83 @@ from boxman.utils.retained_tree import (
 
 class FlowsMixin:
 
+    #: the verbs whose checks of the config alone this manager has made
+    #: (:meth:`_first_checks`)
+    _checks_made: frozenset[str] = frozenset()
+
+    def _first_checks(self, verb: str) -> bool:
+        """
+        Whether *verb*'s checks of the config alone are yet to be made on
+        this manager; from now on they are. The CLI makes them before it
+        starts the runtime (``Verb.precheck``), and the verb then finds
+        them made: made twice, a warning they give (a VM key that is no
+        hostname, under ``clone_hostname: auto``) was said twice.
+        """
+        if verb in self._checks_made:
+            return False
+        self._checks_made = self._checks_made | {verb}
+        return True
+
+    def provision_checks(self, cli_args=None) -> None:
+        """
+        What ``provision`` refuses from the config alone, before anything
+        is made: they need nothing built, so a typo'd mac or an
+        unresolvable network costs nothing -- no forced deprovision, no
+        template build, no virt-install (#171 A3). The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``provision``
+        makes them when the CLI has not (``up`` on a project that is not
+        there), once on a manager (:meth:`_first_checks`).
+
+        Not among them: whether the files it writes can be written
+        (:meth:`validate_workspace_files`), which the host says once the
+        runtime's start has made the workdirs, or repaired them
+        (``prepare_runtime_workdirs``).
+        """
+        if not self._first_checks('provision'):
+            return
+        self.validate_cluster_workdirs()
+        self.validate_direct_boot_config()
+        # a VM with no base_image to clone from, an ISO boot with no cdrom
+        # to boot: met once the project was registered and its templates
+        # built, so the corrected provision needed --force
+        try:
+            self.validate_base_images()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        self.validate_clone_identity_config()
+        self.validate_network_config()
+        self.validate_iso_runtime()
+        # a cdrom naming no isos: entry, beside an ISO boot's first: met as
+        # its VM was cloned, once the project was registered
+        self.validate_cdroms()
+        self.validate_snapshot_dirs()
+        # os: windows, and the answer ISOs of the VMs this run installs: a
+        # password Windows would refuse at OOBE stops the run here, not a
+        # guest at a prompt nobody answers
+        self.validate_guest_os_config()
+        self.validate_answer_media()
+        self.validate_netlab_config()
+        self.validate_files_keys()
+        self.validate_compose_config()
+
+    def up_checks(self, cli_args=None) -> None:
+        """
+        What ``up`` refuses from the config alone, before anything is made:
+        ``provision`` makes these checks itself (:meth:`provision_checks`),
+        but a project already there never reaches them. The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``up`` makes them
+        when the CLI has not, once on a manager (:meth:`_first_checks`).
+        """
+        if not self._first_checks('up'):
+            return
+        self.validate_cluster_workdirs()
+        self.validate_snapshot_dirs()
+        self.validate_netlab_config()
+        self.validate_files_keys()
+        self.validate_network_config()
+        # a project already there brings its docker-compose clusters up too
+        self.validate_compose_config()
+
     def provision(self, cli_args):
         """Provision the project, then report every clone that degraded.
 
@@ -57,22 +134,9 @@ class FlowsMixin:
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
 
-        # Config-only checks first: they need nothing built, and running them
-        # here means a typo'd mac or an unresolvable network costs nothing --
-        # no forced deprovision, no template build, no virt-install (#171 A3).
-        self.validate_cluster_workdirs()
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_network_config()
-        self.validate_iso_runtime()
-        self.validate_snapshot_dirs()
-        # os: windows, and the answer ISOs of the VMs this run installs: a
-        # password Windows would refuse at OOBE stops the run here, not a
-        # guest at a prompt nobody answers
-        self.validate_guest_os_config()
-        self.validate_answer_media()
-        self.validate_netlab_config()
-        self.validate_files_keys()
+        self.provision_checks(cli_args)
+        # whether the files it writes can be written is the host's to say,
+        # once the runtime's start has made the workdirs, or repaired them
         self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
@@ -137,11 +201,6 @@ class FlowsMixin:
             if not self.ensure_templates_exist():
                 raise ProvisionError(
                     "aborting: not every template could be created")
-
-        try:
-            self.validate_base_images()
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
 
         self.provision_files()
 
@@ -275,13 +334,7 @@ class FlowsMixin:
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
         """
-        # provision makes these checks itself, but a project already there
-        # never reaches them
-        self.validate_cluster_workdirs()
-        self.validate_snapshot_dirs()
-        self.validate_netlab_config()
-        self.validate_files_keys()
-        self.validate_network_config()
+        self.up_checks(cli_args)
         config = self.config
         expected_vms = self._get_project_vm_names()
 
@@ -636,7 +689,7 @@ class FlowsMixin:
         vm_list = self._control_vm_targets(cli_args)
 
         if not vm_list and not self._compose_clusters:
-            self.logger.info("no VMs found in configuration")
+            self.logger.status("no VMs found in configuration")
             return
 
         use_suspend = getattr(cli_args, 'suspend', False)
@@ -661,7 +714,7 @@ class FlowsMixin:
                 self.logger.info(f"suspending VM '{vm_name}'...")
                 if not self.session_for_vm(vm_name).suspend_vm(vm_name):
                     raise ProvisionError(f"could not suspend vm '{vm_name}'")
-                self.logger.info(f"VM '{vm_name}' suspended")
+                self.logger.status(f"VM '{vm_name}' suspended")
 
             processes = [
                 (vm_name, _suspend, (vm_name,))
@@ -675,14 +728,15 @@ class FlowsMixin:
                 # Not "to <workdir>": the memory image belongs to libvirt
                 # now, under /var/lib/libvirt/qemu/save (#164 FB-3).
                 if state == 'paused':
-                    self.logger.info(
+                    # by default: it does not come back paused, as it was
+                    self.logger.status(
                         f"VM '{vm_name}' is paused; saving it, and the next "
                         f"'up' brings it back running")
                 self.logger.info(f"saving VM '{vm_name}' state...")
                 if not self.session_for_vm(vm_name).save_vm(vm_name, workdir):
                     raise ProvisionError(
                         f"could not save vm '{vm_name}' to '{workdir}'")
-                self.logger.info(f"VM '{vm_name}' state saved")
+                self.logger.status(f"VM '{vm_name}' state saved")
 
             processes = [
                 (vm_name, _save, (vm_name, workdir, states.get(vm_name)))
@@ -713,7 +767,7 @@ class FlowsMixin:
                 f"{'; '.join(problems)} — see the preceding errors for "
                 f"the cause.")
 
-        self.logger.info("infrastructure is down")
+        self.logger.status("infrastructure is down")
 
     def _already_down(self, vm_name: str, state: str | None,
                       use_suspend: bool) -> bool:
@@ -737,7 +791,7 @@ class FlowsMixin:
             what = 'suspended'
         else:
             return False
-        self.logger.info(
+        self.logger.status(
             f"VM '{vm_name}' is already {what}; leaving it as it is")
         return True
 

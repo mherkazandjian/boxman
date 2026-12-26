@@ -23,7 +23,7 @@ from lxml import etree
 from boxman import log
 from boxman.exceptions import ImageImportError
 from boxman.utils.http_download import download_url
-from boxman.utils.shell import run
+from boxman.utils.shell import ENGLISH, run
 
 SUPPORTED_PROVIDERS = ("libvirt",)
 REQUIRED_MANIFEST_KEYS = ("xml_path", "image_path", "provider")
@@ -106,6 +106,13 @@ class ImageImporter:
     def _log_info(self, message: str):
         """Log an info message and optionally call the progress callback."""
         self.logger.info(message)
+        if self.progress_callback:
+            self.progress_callback(message)
+
+    def _log_status(self, message: str):
+        """Log what the import did, which a plain run prints, and optionally
+        call the progress callback."""
+        self.logger.status(message)
         if self.progress_callback:
             self.progress_callback(message)
 
@@ -348,7 +355,7 @@ class ImageImporter:
         """
         try:
             result = run(
-                f"virsh -c {shlex.quote(self.uri)} list --all --name",
+                f"{ENGLISH} virsh -c {shlex.quote(self.uri)} list --all --name",
                 hide=True,
                 warn=True
             )
@@ -379,7 +386,7 @@ class ImageImporter:
             result = run(
                 # The XML path is derived from the VM name, which comes
                 # from the manifest's XML — not from boxman (#164 F1).
-                f"virsh -c {shlex.quote(self.uri)} define "
+                f"{ENGLISH} virsh -c {shlex.quote(self.uri)} define "
                 f"{shlex.quote(xml_path)}",
                 hide=True,
                 warn=True
@@ -730,7 +737,7 @@ class ImageImporter:
             if meta_dir is not None:
                 shutil.rmtree(meta_dir, ignore_errors=True)
 
-        self._log_info(f"Successfully imported VM '{vm_name}'")
+        self._log_status(f"Successfully imported VM '{vm_name}'")
         self._log_info(f"  Disk image: {final_image_path}")
         self._log_info(f"  Connection URI: {self.uri}")
 

@@ -104,7 +104,7 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
         # ``manager_parts/vms.py``)
         "vm": frozenset({
             "set_boot_order", "restore_boot_order", "wait_for_ssh",
-            "eject_install_media"}),
+            "shutdown_and_wait", "eject_install_media"}),
     },
     "units": {
         # which VMs exist and their states, for up, the teardown's

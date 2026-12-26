@@ -120,7 +120,7 @@ BAD = {
     "a-mode-boxman-has-not": (
         "      mgmt:\n        mode: open\n",
         "network c1/mgmt: unsupported forward mode 'open'; supported modes: "
-        "bridge, nat, route"),
+        "bridge, isolated, nat, route"),
     "bridge-mode-without-a-bridge": (
         "      mgmt:\n        mode: bridge\n",
         "network c1/mgmt: mode 'bridge' requires an existing Linux bridge "
@@ -566,11 +566,9 @@ def test_shared_networks_under_the_docker_runtime(lab, monkeypatch):
     assert lab.boxman("--runtime", "docker", "up") == 2
 
     assert lab.errors() == [DOCKER_REFUSAL]
-    assert started == ["docker-compose"]
-    # the runtime's own preparation, before any handler: its workdirs
-    # made in the container
-    assert all(call.container and call.argv[:2] == ["mkdir", "-p"]
-               for call in lab.shell.calls)
+    # up's checks of the config come before the runtime is started
+    assert started == []
+    assert lab.shell.calls == []
     assert lab.built == []
     assert not lab.registered()
 

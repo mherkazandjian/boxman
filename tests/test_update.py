@@ -1792,6 +1792,7 @@ class TestMemballoonUpdateSummary:
             'clusters': {
                 'cluster_1': {
                     'workdir': '/tmp/ws/c1',
+                    'base_image': 'tpl',
                     'vms': {'node01': {'memballoon': {'autodeflate': True}}},
                 },
             },

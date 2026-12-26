@@ -457,10 +457,13 @@ boxman snapshot list
 ```
 
 ```
-VM      Snapshot      Creation Time             State
-------  -----------   ----------------------    --------
-node01  clean-state   2025-01-15T14:23:45+00    shutoff
+vm: node01 (cluster cluster_1)
+  Snapshot: clean-state - Description: boxman snapshot 2025-01-15T14:23:45
 ```
+
+The description defaults to `boxman snapshot <UTC time>`; `-m "..."` gives your own. A VM
+with none would show `(no snapshots)`. For the history of every VM at once, as a graph,
+`boxman snapshot log`.
 
 This captures the **entire VM state** -- disk, memory, running processes -- all of it.
 

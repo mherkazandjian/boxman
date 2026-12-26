@@ -307,10 +307,19 @@ class SSHMixin:
                 # get ssh connection information
                 admin_user = self.ssh_user(cluster, vm_info, '<placeholder>')
                 base_path = ws_path or cluster.get('workdir', '~')
-                admin_key = os.path.expanduser(os.path.join(
-                    base_path,
-                    cluster.get('admin_key_name', 'id_ed25519_boxman')
-                ))
+                admin_key = workspace_file_path(
+                    cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                    base_path)
+
+                if self._no_route_from_the_host(cluster_name, vm_info):
+                    # the one notice for such a VM, on every verb that ends
+                    # here: no wait, no key, no ssh_config entry
+                    self.logger.status(
+                        "  connect via ssh: not from this host, every "
+                        "adapter is on a mode: isolated network, which the "
+                        "host has no address on")
+                    self.logger.status("")
+                    continue
 
                 self.logger.status("  connect via ssh:")
                 # show direct connection if ip is available; the paths are
@@ -500,10 +509,9 @@ class SSHMixin:
             entries: list[dict] = []
 
             for cluster_name, cluster, base_path in clusters_in_group:
-                admin_priv_key = os.path.expanduser(os.path.join(
-                    base_path,
-                    cluster.get('admin_key_name', 'id_ed25519_boxman')
-                ))
+                admin_priv_key = workspace_file_path(
+                    cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                    base_path)
                 # without an admin_pass no verb adds a key to these VMs, so
                 # their warning must not promise one
                 keys = adding_keys and not _no_password(cluster.get('admin_pass'))
@@ -528,6 +536,16 @@ class SSHMixin:
                         'why_none': None,
                     }
                     entries.append(entry)
+
+                    if self._no_route_from_the_host(cluster_name, vm_info):
+                        # whatever its state: the host has no route to it,
+                        # and connect_info says so where the others' ssh
+                        # lines are
+                        self.logger.info(
+                            f"no SSH config entry for the vm {vm_name}: "
+                            f"every adapter of it is on a mode: isolated "
+                            f"network")
+                        continue
 
                     state = (None if vm_states is None
                              else vm_states.get(full_vm_name, 'not defined'))
@@ -724,8 +742,9 @@ class SSHMixin:
         ws_path = self.config.get('workspace', {}).get('path', '')
         missed: dict[str, list[str]] = {}
         for cluster_name, cluster in self._vm_clusters.items():
-            key = os.path.join(os.path.expanduser(ws_path or cluster['workdir']),
-                               cluster.get('admin_key_name', 'id_ed25519_boxman'))
+            key = workspace_file_path(
+                cluster.get('admin_key_name', 'id_ed25519_boxman'),
+                ws_path or cluster['workdir'])
             if os.path.exists(key):
                 continue
             for vm_name, vm_info in cluster['vms'].items():
@@ -768,8 +787,10 @@ class SSHMixin:
             base_path = os.path.expanduser(ws_path or cluster['workdir'])
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
 
-            admin_priv_key = os.path.join(base_path, admin_key_name)
-            admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            # by the rule of the files the workspace names, as the teardown
+            # reads it: a '..' in the name folded as written
+            admin_priv_key = workspace_file_path(admin_key_name, base_path)
+            admin_pub_key = f"{admin_priv_key}.pub"
             if admin_priv_key in skip:
                 continue
 
@@ -815,7 +836,8 @@ class SSHMixin:
 
         Reads ``ssh.authorized_keys`` from :pyattr:`app_config` (the top-level
         ``boxman.yml``), resolves each entry via :pyfunc:`fetch_value`, and
-        returns a list of public-key strings.
+        returns a list of public-key strings. The load has made it a list of
+        strings (:func:`~boxman.manager_parts.config.checked_app_config`).
 
         Returns:
             List of resolved SSH public key strings.
@@ -884,9 +906,11 @@ class SSHMixin:
 
         A VM boxman expects to reach is running and not in *unreachable*:
         the VMs the verb did not wait for, because a network recreate could
-        not reconnect them or provision could not start them. The others
-        are skipped and are not failures -- write_ssh_config has already
-        warned, once, about a VM that is not running.
+        not reconnect them or provision could not start them. Nor is one
+        whose every adapter is on a ``mode: isolated`` network, which the
+        host has no route to. The others are skipped and are not failures
+        -- write_ssh_config has already warned, once, about a VM that is not
+        running.
 
         Every way this used to report "not all successful", classified
         (#223):
@@ -928,20 +952,28 @@ class SSHMixin:
         for cluster_name, cluster in self._vm_clusters.items():
             base_path = os.path.expanduser(ws_path or cluster['workdir'])
             admin_key_name = cluster.get('admin_key_name', 'id_ed25519_boxman')
-            admin_pub_key = os.path.join(base_path, f"{admin_key_name}.pub")
+            admin_priv_key = workspace_file_path(admin_key_name, base_path)
+            admin_pub_key = f"{admin_priv_key}.pub"
             admin_user = cluster.get('admin_user', 'admin')
-            if os.path.join(base_path, admin_key_name) in held:
+            if admin_priv_key in held:
                 continue
 
             targets = []
             left_out = []
-            windows = 0
+            windows = no_route = 0
             for vm_name, vm_info in cluster['vms'].items():
                 full_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
                 label = f"{cluster_name}/{vm_name}"
                 state = (None if vm_states is None
                          else vm_states.get(full_vm_name, 'not defined'))
-                if self.is_windows(vm_info):
+                if self._no_route_from_the_host(cluster_name, vm_info):
+                    # by its config, not a failure: connect_info says why
+                    no_route += 1
+                    self.logger.info(
+                        f"not adding the ssh key to vm {label}: it has no "
+                        f"adapter the host can reach (every one is on a "
+                        f"mode: isolated network)")
+                elif self.is_windows(vm_info):
                     # sshd reads administrators_authorized_keys for an
                     # administrator, not the ~/.ssh/authorized_keys
                     # ssh-copy-id writes: the copy would succeed and still
@@ -960,7 +992,7 @@ class SSHMixin:
                 else:
                     targets.append((vm_name, vm_info, full_vm_name, label))
 
-            if windows and not targets and not left_out:
+            if (windows or no_route) and not targets and not left_out:
                 # nothing here for ssh-copy-id, so no admin_pass is missing
                 continue
 

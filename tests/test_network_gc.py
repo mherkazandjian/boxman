@@ -24,6 +24,7 @@ from boxman.exceptions import NetworkError
 from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.utils.shell import ENGLISH
 from fakes.libvirt_host import Result
 from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answered_by
@@ -261,14 +262,6 @@ class TestTheModeComesFromTheLiveNetwork:
             f"{PREFIX}gone": "failed"}
         mgr.provider.remove_network.assert_not_called()
 
-    def test_a_definition_without_a_forward_mode_stops_the_removal(self):
-        mgr = self._orphaned()
-        mgr.provider.live_network_state.return_value = {
-            "mode": None, "bridge_name": "virbr2"}
-        results = mgr._prune_orphaned_networks(prune=True)
-        assert results == {f"{PREFIX}gone": "failed"}
-        mgr.provider.remove_network.assert_not_called()
-
     def test_a_routed_definition_without_a_bridge_stops_the_removal(self):
         """Its isolation chains are named after the bridge; without one the
         teardown would find nothing and report success."""
@@ -401,6 +394,8 @@ class NetHost:
                 if argv[0] == "virsh" and argv[3] == sub]
 
     def run(self, command: str, **_kwargs):
+        # the English locale boxman gives virsh, before any sudo
+        command = command.removeprefix(f"{ENGLISH} ")
         if command.startswith("sudo "):
             command = command[len("sudo "):]
         argv = shlex.split(command)

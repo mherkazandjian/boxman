@@ -26,6 +26,7 @@ replaced.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import inspect
 import logging
 import os
@@ -65,6 +66,14 @@ tasks:
   hello:
     description: say hello
     command: echo hello
+# a lab for the netlab verbs' own checks; netlab ssh is given "value" for the
+# node it requires
+containerlab:
+  lab_name: lab1
+  topology:
+    nodes:
+      value:
+        kind: linux
 clusters:
   c1:
     workdir: {ws}/c1
@@ -80,7 +89,13 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
+      # an install to declare done, for finish-install's own check
+      vm02:
+        boot_order: [cdrom, hd]
+        cdroms:
+          - source: /nowhere/install.iso
+            install_only: true
 """
 _BLOCK = "  libvirt:\n    use_sudo: false\n"
 NO_TASKS = LIBVIRT.replace(
@@ -97,6 +112,8 @@ TWO_PROVIDERS = LIBVIRT.replace(
 A_CLUSTERS_OWN_PROVIDER = LIBVIRT.replace(
     "  c1:\n", "  c1:\n    provider: virtualbox\n")
 NO_PROVIDER_SECTION = LIBVIRT.replace("provider:\n" + _BLOCK, "")
+#: a project config that does not name its project
+NO_PROJECT_NAME = LIBVIRT.replace("project: pairs\n", "")
 #: ``libvirt:`` with nothing under it
 AN_EMPTY_BLOCK = LIBVIRT.replace(_BLOCK, "  libvirt:\n")
 #: ``provider:`` with nothing under it
@@ -117,7 +134,6 @@ UNKNOWN_PROVIDER = (
     "virtualbox)")
 UNKNOWN_RUNTIME = (
     "unknown runtime 'podman', supported: local, docker, docker-compose")
-NO_PROJECT_CONFIG = "no project config found (conf.yml)"
 NO_TASKS_SECTION = ("no 'tasks' section found in conf.yml. Define tasks or "
                     "use --cmd for ad-hoc commands.")
 #: the keys every merged provider block ends with
@@ -296,6 +312,13 @@ class Run:
         self._patch.setattr(
             owner, name, staticmethod(entered) if static else entered)
 
+    def _recorded(self, label: str, check):
+        """*check*, recording *label* when it is entered."""
+        def entered(*args, **kwargs):
+            self.steps.append(label)
+            return check(*args, **kwargs)
+        return entered
+
     def _spies(self, handler: str) -> None:
         spy, how = self._spy, self._how
         # building the manager
@@ -304,19 +327,13 @@ class Run:
             "manager()" if config is None else "manager(conf)")
         spy(BoxmanManager, "load_config", "render conf")
         spy(BoxmanManager, "resolve_workspace_defaults", "workspace defaults")
-        spy(BoxmanCache, "__init__", "cache dir")
+        # the projects cache's handler, which makes nothing
+        spy(BoxmanCache, "__init__", "cache")
 
-        # the app config
-        load = app.load_boxman_config
-
-        def read_app_config(path):
-            self.steps.append("read app config")
-            existed = os.path.isfile(os.path.expanduser(path))
-            config = load(path)
-            if not existed:
-                self.steps.append("app config created")
-            return config
-        self._patch.setattr(app, "load_boxman_config", read_app_config)
+        # the app config: read, and the default written when nothing is
+        # where it belongs, once the checks the config decides are passed
+        spy(app, "read_boxman_config", "read app config")
+        spy(app, "make_default_boxman_config", "app config created")
         spy(BoxmanManager, "load_app_config", "load_app_config")
 
         # the runtime
@@ -382,6 +399,13 @@ class Run:
         spy(BoxmanManager, "register_session",
             lambda manager, provider, session: f"register session {provider}")
 
+        # the handler's own checks of the config and the arguments, made
+        # where they are recorded
+        for name, row in app.VERBS.items():
+            if row.precheck is not None:
+                self._patch.setitem(app.VERBS, name, dataclasses.replace(
+                    row, precheck=self._recorded("precheck", row.precheck)))
+
         # the verb
         def verb(manager, *args, **kwargs):
             self.at_handler = types.SimpleNamespace(
@@ -415,8 +439,13 @@ class Case:
     argv: tuple[str, ...]
 
 
+#: what a handler refuses to go without that the parser does not require
+NEEDS = {"snapshot_delete": ("--name", "value")}
+
+
 def _every_sub_command() -> list[Case]:
-    """Each leaf of the parser, with the arguments it requires."""
+    """Each leaf of the parser, with the arguments it requires, and those
+    its handler does (:data:`NEEDS`)."""
     argv, sys.argv = sys.argv, ["boxman"]
     try:
         parser = cli_parser.parse_args()
@@ -438,8 +467,9 @@ def _every_sub_command() -> list[Case]:
                              if action.dest == "manifest_uri" else "value")
                     required += ([action.option_strings[0], value]
                                  if action.option_strings else [value])
-            cases.append(Case(" ".join(path), sub._defaults["handler"],
-                              (*path, *required)))
+            handler = sub._defaults["handler"]
+            cases.append(Case(" ".join(path), handler,
+                              (*path, *required, *NEEDS.get(handler, ()))))
             return
         seen = set()
         for action in groups:
@@ -475,7 +505,7 @@ SESSIONS = (
     "storage_compress_snapshots",
     "suspend_vm", "resume_vm", "save_vm", "finish_install", "start_vm",
     "pxe_boot",
-    "netlab_deploy", "netlab_destroy", "netlab_inspect", "netlab_ssh",
+    "netlab_deploy", "netlab_destroy", "netlab_inspect",
 )
 
 #: handler -> the shape of its setup (see :func:`steps_of`)
@@ -486,6 +516,8 @@ SHAPE = {
     "run_task": "project",
     "ssh_session": "project",
     "exec_container": "project",
+    # it prints a command the lab and its arguments decide
+    "netlab_ssh": "project",
     "show_conf": "conf",
     "ps": "viewer",
     "storage_pools": "viewer",
@@ -498,18 +530,28 @@ SHAPE = {
 
 #: shapes that need no conf.yml
 WITHOUT_A_PROJECT = ("nothing", "import-image")
-#: the handlers that refuse a project config with nothing in it
-REFUSE_AN_EMPTY_PROJECT = ("run_task", "ssh_session", "exec_container", "ps",
-                           "show_conf")
 
-PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache dir"]
-NO_PROJECT = ["manager()", "cache dir"]
+
+def names_no_project(run) -> str:
+    """What every verb that loads the project config says of one that does
+    not name its project."""
+    return f"{run.conf} names no project: add a line 'project: <name>'"
+
+PROJECT = ["manager(conf)", "render conf", "workspace defaults", "cache"]
+NO_PROJECT = ["manager()", "cache"]
+
+
+def guards_of(*providers: str) -> list[str]:
+    """The steps that ask whether each of *providers* runs under the
+    runtime: all of them, before the runtime is given the workdirs or
+    started."""
+    return [f"guard {provider}" for provider in providers]
 
 
 def sessions_of(*providers: str) -> list[str]:
     """The steps that build one session for each of *providers*."""
     return [step for provider in providers for step in (
-        f"guard {provider}", "provider config", f"create session {provider}",
+        "provider config", f"create session {provider}",
         "validate session", f"register session {provider}")]
 
 
@@ -524,47 +566,52 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     """
     shape = SHAPE[case.handler]
     docker = runtime != "local"
+    # the handler's own checks, once every other check is made
+    pre = ["precheck"] if app.VERBS[case.handler].precheck is not None else []
     if shape == "nothing":
         return [*NO_PROJECT, "handler"]
     if shape == "project":
-        return [*PROJECT, "handler"]
-    app_config = ["read app config", *(["app config created"] if created else []),
-                  "load_app_config", f"runtime = {runtime}"]
+        return [*PROJECT, *pre, "handler"]
+    app_config = ["read app config", "load_app_config", f"runtime = {runtime}"]
+    # written once the steps that refuse what the config decides are passed
+    made = ["app config created"] if created else []
     make = f"create runtime {runtime}"
     if shape == "conf":
         # the runtime is made by asking it for the provider config, and is
         # never bound to the project
-        return [*PROJECT, *app_config, "provider config", make,
+        return [*PROJECT, *app_config, "provider config", make, *made,
                 "handler(merged_provider)"]
     if shape == "viewer":
-        return [*PROJECT, *app_config, make, "bind project", "handler"]
+        return [*PROJECT, *app_config, make, "bind project", *made, "handler"]
 
     # the working path: bound for work, its workdirs brought to where
     # commands run
     recreate = case.handler in ("provision", "up") and "--force" in case.argv
     bind = f"bind project (allow_recreate={recreate})"
     mounts = ["collect workdirs", "prepare workdirs"] if docker else []
-    sessions = sessions_of(provider)
+    guards, sessions = guards_of(provider), sessions_of(provider)
     if shape == "destroy-runtime":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "handler"]
+                *made, *mounts, "handler"]
     if shape == "create-templates":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", "handler"]
+                *made, *mounts, "ensure_ready", "handler"]
     if shape == "sessions":
         return [*PROJECT, *app_config, make, "reconcile workdirs", bind,
-                *mounts, "ensure_ready", *sessions, "handler"]
+                *guards, *sessions, *pre, *made, *mounts, "ensure_ready",
+                "handler"]
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *mounts, *sessions, "handler"]
+        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *made,
+                *mounts, "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)
     manifest = [] if "--provider" in case.argv else ["load manifest"]
     return [*NO_PROJECT, *app_config, make, "reconcile workdirs", bind,
-            *(["collect workdirs"] if docker else []), "ensure_ready",
-            *manifest, *sessions_of("libvirt"), "handler"]
+            *manifest, *guards_of("libvirt"), *sessions_of("libvirt"), *made,
+            *(["collect workdirs"] if docker else []), "ensure_ready", "handler"]
 
 
 def until(steps: list[str], step: str) -> list[str] | None:
@@ -625,7 +672,8 @@ def no_conf(case, run):
 
 def no_conf_under_the_docker_runtime(case, run):
     if case.handler == "storage_pools":
-        return Outcome([*NO_PROJECT, "read app config", "load_app_config"], 2, [
+        # before boxman.yml is read, or made: only --runtime decides it
+        return Outcome(NO_PROJECT, 2, [
             f"no project config found ({run.conf}): under the 'docker' "
             f"runtime libvirt runs in a project's container, so run this "
             f"beside that project's conf.yml"])
@@ -636,20 +684,21 @@ def no_conf_under_the_docker_runtime(case, run):
 
 
 def an_empty_conf(case, run):
-    if SHAPE[case.handler] in WITHOUT_A_PROJECT:
-        return _ok(case, run)
-    # ODDITY 4: a traceback
-    return Outcome(["manager(conf)", "render conf", "workspace defaults"],
-                   None, raised=AttributeError)
+    # the empty mapping, as the load takes it (ODDITY 4, a traceback, fixed)
+    return a_conf_that_is_an_empty_mapping(case, run)
 
 
 def a_conf_that_is_an_empty_mapping(case, run):
-    if case.handler in REFUSE_AN_EMPTY_PROJECT:
-        # ODDITY 2: `ps --json` is told nothing
-        return Outcome(PROJECT, 1, [] if case.name == "ps --json"
-                       else [NO_PROJECT_CONFIG])
-    # ODDITY 5: every other verb goes on
-    return _ok(case, run)
+    # it names no project (ODDITIES 2 and 5, fixed)
+    return a_conf_that_names_no_project(case, run)
+
+
+def a_conf_that_names_no_project(case, run):
+    if SHAPE[case.handler] in WITHOUT_A_PROJECT:
+        return _ok(case, run)
+    # refused once it is loaded, before boxman.yml is looked at; `storage
+    # pools` too, which loads the conf.yml beside it
+    return Outcome(PROJECT, 2, [names_no_project(run)])
 
 
 def an_invalid_conf(case, run):
@@ -663,7 +712,7 @@ def an_invalid_conf(case, run):
 
 def a_conf_without_tasks(case, run):
     if case.handler == "run_task":
-        return Outcome(PROJECT, 2, [NO_TASKS_SECTION])
+        return Outcome([*PROJECT, "precheck"], 2, [NO_TASKS_SECTION])
     return _ok(case, run)
 
 
@@ -671,8 +720,8 @@ def no_app_config_at_the_path_given(case, run):
     stopped = until(steps_of(case), "read app config")
     if stopped is None:
         return _ok(case, run)
-    # ODDITY 3: a traceback
-    return Outcome(stopped, None, raised=FileNotFoundError)
+    # ODDITY 3, a traceback, fixed
+    return Outcome(stopped, 2, [f"boxman config not found: {run.app_config}"])
 
 
 def no_app_config_at_the_default_path(case, run):
@@ -699,9 +748,8 @@ def a_provider_that_is_refused(case, run):
     stopped = until(steps_of(case, "docker", "virtualbox"), "guard virtualbox")
     if stopped is None:
         return _ok(case, run, "docker", provider="virtualbox")
-    # ODDITY 1: `snapshot log` is told nothing
-    return Outcome(stopped, 2, [] if case.handler == "snapshot_log"
-                   else [VIRTUALBOX_REFUSED])
+    # `snapshot log` is told too (ODDITY 1, fixed)
+    return Outcome(stopped, 2, [VIRTUALBOX_REFUSED])
 
 
 def a_provider_nothing_registers(case, run):
@@ -709,9 +757,8 @@ def a_provider_nothing_registers(case, run):
                     "create session warpdrive")
     if stopped is None:
         return _ok(case, run, provider="warpdrive")
-    # ODDITY 1: `snapshot log` is told nothing
-    return Outcome(stopped, 2, [] if case.handler == "snapshot_log"
-                   else [UNKNOWN_PROVIDER])
+    # `snapshot log` is told too (ODDITY 1, fixed)
+    return Outcome(stopped, 2, [UNKNOWN_PROVIDER])
 
 
 def a_session_that_refuses_its_config(case, run):
@@ -749,6 +796,8 @@ SCENARIOS = {
     "an empty conf.yml": ({"conf": ""}, an_empty_conf),
     "a conf.yml that is an empty mapping": (
         {"conf": "{}\n"}, a_conf_that_is_an_empty_mapping),
+    "a conf.yml that names no project": (
+        {"conf": NO_PROJECT_NAME}, a_conf_that_names_no_project),
     "an invalid conf.yml": ({"conf": "project: [unclosed\n"}, an_invalid_conf),
     "a conf.yml without tasks": ({"conf": NO_TASKS}, a_conf_without_tasks),
     "no app config at the path given": (
@@ -824,13 +873,14 @@ class TestEverySubCommandInEveryScenario:
     @every_case()
     def test_what_is_left_on_disk(self, tmp_path, case, scenario):
         """Each file appears at a step of its own: the rendered copy when the
-        conf is rendered, the cache directory when the manager is built, the
-        default app config when it is asked for and is not there."""
+        conf is rendered, the default app config when it is asked for and is
+        not there. The cache directory is made by no step: only when the
+        projects cache is written, which the setup never does."""
         setup, _ending = SCENARIOS[scenario]
         run = Run(tmp_path, list(case.argv), case.handler, **setup)
         cache = run.home / ".config" / "boxman" / "cache"
 
-        assert cache.is_dir() is ("cache dir" in run.steps)
+        assert not cache.exists()
         assert run.rendered.is_file() is (
             "render conf" in run.steps and run.conf.is_file())
         assert run.default_app_config.is_file() is (
@@ -1125,8 +1175,8 @@ class TestViewersThatQuietTheLog:
 
     @pytest.mark.parametrize("name", ["snapshot log", "ps --json"])
     def test_a_failure_that_is_raised_is_still_said(self, tmp_path, name):
-        """Unlike the failures of oddities 1 and 2, which are logged where
-        they are met."""
+        """As the failures of oddity 1 are, now that they are raised rather
+        than logged where they are met."""
         run = _run(tmp_path, name, conf=None)
         assert (run.status, run.errors) == (
             2, [f"project config not found: {run.conf}"])
@@ -1140,13 +1190,13 @@ class TestRunWithoutTasks:
         case = Case("run", "run_task", ("run", *more))
         run = Run(tmp_path, list(case.argv), case.handler, conf=NO_TASKS)
         assert (run.ending, run.errors) == ("exit 0", [])
-        assert run.steps == [*PROJECT, "handler"]
+        assert run.steps == [*PROJECT, "precheck", "handler"]
 
-    def test_is_refused_after_the_empty_project_check(self, tmp_path):
-        """An empty mapping has no tasks either; it is the project that is
-        said to be missing."""
+    def test_is_refused_after_the_project_name_check(self, tmp_path):
+        """An empty mapping has no tasks either; it is the project's name
+        that is said to be missing."""
         run = _run(tmp_path, "run", conf="{}\n")
-        assert (run.status, run.errors) == (1, [NO_PROJECT_CONFIG])
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
 
 
 class TestStoragePoolsWithoutAProject:
@@ -1185,19 +1235,23 @@ class TestStoragePoolsWithoutAProject:
         assert run.at_handler.runtime == "docker"
         assert "bind project" in run.steps
 
-    def test_with_a_project_that_is_an_empty_mapping_it_goes_on(self, tmp_path):
-        """It is not one of the five verbs of oddity 5."""
+    def test_with_a_project_that_is_an_empty_mapping_it_is_refused(self, tmp_path):
+        """It went on, as it was not one of the five verbs of oddity 5. It
+        loads the conf.yml beside it, which names no project."""
         run = _run(tmp_path, "storage pools", conf="{}\n")
-        assert (run.status, run.errors) == (0, [])
-        assert "bind project" in run.steps
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
+        assert run.steps == PROJECT
 
 
 class TestImportImage:
 
-    def test_the_manifest_is_read_once_the_runtime_is_started(self, tmp_path):
+    def test_the_manifest_is_read_before_the_runtime_is_started(self, tmp_path):
+        """Its provider is asked whether it runs under the runtime, and a
+        manifest that cannot be read is refused, before the runtime is
+        started."""
         run = _run(tmp_path, "import-image")
-        assert run.steps.index("ensure_ready") < run.steps.index("load manifest")
         assert run.steps.index("load manifest") < run.steps.index("guard libvirt")
+        assert run.steps.index("guard libvirt") < run.steps.index("ensure_ready")
 
     def test_where_the_manifest_was_fetched_to_is_handed_on(self, tmp_path):
         """So the session does not fetch it a second time."""
@@ -1302,8 +1356,10 @@ class TestWhichProvidersAreGivenASession:
         assert run.steps == [
             *PROJECT, "read app config", "load_app_config", "runtime = local",
             "create runtime local", "reconcile workdirs",
-            "bind project (allow_recreate=False)", "ensure_ready",
-            *sessions_of("libvirt", "virtualbox"), "handler"]
+            "bind project (allow_recreate=False)",
+            *guards_of("libvirt", "virtualbox"),
+            *sessions_of("libvirt", "virtualbox"), "precheck", "ensure_ready",
+            "handler"]
         assert list(run.at_handler.sessions) == ["libvirt", "virtualbox"]
 
     def test_and_the_provider_of_a_cluster_that_names_its_own(self, tmp_path):
@@ -1314,16 +1370,20 @@ class TestWhichProvidersAreGivenASession:
         run = _run(tmp_path, "up", conf=NO_PROVIDER_SECTION)
         assert run.built == [("libvirt", {"runtime": "local", **SUDO_LISTS})]
 
-    def test_the_first_one_refused_stops_the_rest(self, tmp_path):
+    def test_one_refused_stops_them_all(self, tmp_path):
+        """Each is asked whether it runs under the runtime before any
+        session is built."""
         run = _run(tmp_path, "up", conf=TWO_PROVIDERS,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        assert [provider for provider, _block in run.built] == ["libvirt"]
-        assert run.steps[-1] == "guard virtualbox"
+        assert run.built == []
+        assert run.steps[-2:] == ["guard libvirt", "guard virtualbox"]
 
     def test_a_session_with_no_check_of_its_config_is_registered_unchecked(
             self, tmp_path):
-        run = _run(tmp_path, "up", session_checks_itself=False)
+        # up's own checks ask the libvirt session to check the networks,
+        # which a session with only the config surface cannot
+        run = _run(tmp_path, "down", session_checks_itself=False)
         assert "validate session" not in run.steps
         (session,) = run.at_handler.sessions.values()
         assert session.manager is run.at_handler.manager
@@ -1424,74 +1484,71 @@ class TestOddities:
     the change that fixes one flips its test.
     """
 
-    @pytest.mark.parametrize("conf, where", [
-        (VIRTUALBOX, "guard virtualbox"),
-        (WARPDRIVE, "create session warpdrive")],
+    @pytest.mark.parametrize("conf, where, said", [
+        (VIRTUALBOX, "guard virtualbox", VIRTUALBOX_REFUSED),
+        (WARPDRIVE, "create session warpdrive", UNKNOWN_PROVIDER)],
         ids=["a-refused-provider", "an-unknown-provider"])
-    def test_oddity_1_snapshot_log_fails_without_a_word(
-            self, tmp_path, conf, where):
+    def test_oddity_1_fixed_snapshot_log_says_why_it_builds_no_session(
+            self, tmp_path, conf, where, said):
         """`snapshot log` silences the log before its setup, and these two
-        failures are logged and exited on the spot: exit 2, nothing said.
-        `snapshot list` on the same project is told why."""
+        failures were logged and exited on the spot: exit 2, nothing said.
+        They are raised now, and main() says them, as `snapshot list` on
+        the same project is told."""
         flags = ("--runtime", "docker") if conf is VIRTUALBOX else ()
-        silent = _run(tmp_path / "log", "snapshot log", conf=conf, flags=flags)
-        assert (silent.status, silent.errors) == (2, [])
-        assert silent.steps[-1] == where
-        assert silent.level_after == logging.CRITICAL + 1
+        told = _run(tmp_path / "log", "snapshot log", conf=conf, flags=flags)
+        assert (told.status, told.errors) == (2, [said])
+        assert told.steps[-1] == where
 
-        told = _run(tmp_path / "list", "snapshot list", conf=conf, flags=flags)
-        assert told.status == 2
-        assert told.errors == [
-            VIRTUALBOX_REFUSED if conf is VIRTUALBOX else UNKNOWN_PROVIDER]
+        listed = _run(tmp_path / "list", "snapshot list", conf=conf,
+                      flags=flags)
+        assert (listed.status, listed.errors) == (2, [said])
 
-    def test_oddity_2_ps_json_fails_without_a_word_on_an_empty_mapping(
+    def test_oddity_2_fixed_ps_json_says_that_an_empty_mapping_names_no_project(
             self, tmp_path):
-        """`ps --json` silences the log around all of its work, the check
-        for an empty project included: exit 1, nothing said. Plain `ps`
-        says it."""
+        """`ps --json` silences the log around all of its work, and the
+        check for an empty project logged its refusal there: exit 1, nothing
+        said. The refusal is raised now, and said as plain `ps` says it."""
         silent = _run(tmp_path / "json", "ps --json", conf="{}\n")
-        assert (silent.status, silent.errors) == (1, [])
+        assert (silent.status, silent.errors) == (2, [names_no_project(silent)])
 
         told = _run(tmp_path / "plain", "ps", conf="{}\n")
-        assert (told.status, told.errors) == (1, [NO_PROJECT_CONFIG])
+        assert (told.status, told.errors) == (2, [names_no_project(told)])
 
     @pytest.mark.parametrize("name", ["up", "ps", "conf", "storage pools"])
-    def test_oddity_3_an_app_config_missing_where_it_was_named_is_a_traceback(
+    def test_oddity_3_fixed_an_app_config_missing_where_it_was_named_is_one_line(
             self, tmp_path, name):
-        """Not one line and exit 2: a FileNotFoundError out of main()."""
+        """It was a FileNotFoundError out of main(), exit 1. It is a
+        ConfigError now: one line naming the path, exit 2."""
         run = _run(tmp_path, name, app_config=None)
-        assert run.status is None
-        assert type(run.raised) is FileNotFoundError
-        assert str(run.raised) == f"boxman config not found: {run.app_config}"
-        assert run.errors == []
+        assert (run.status, run.raised) == (2, None)
+        assert run.errors == [f"boxman config not found: {run.app_config}"]
 
     @pytest.mark.parametrize("conf", ["", "# nothing but a comment\n"],
                              ids=["empty", "only-a-comment"])
-    def test_oddity_4_an_empty_conf_is_a_traceback(self, tmp_path, conf):
-        """Not one line and exit 2: an AttributeError out of main(), after
-        the rendered copy has been written."""
+    def test_oddity_4_fixed_an_empty_conf_is_an_empty_mapping(self, tmp_path, conf):
+        """It was an AttributeError out of main(), after the rendered copy
+        had been written. The load takes it for the empty mapping now, which
+        goes as oddity 5 says: it names no project, and `up` refuses it."""
         run = _run(tmp_path, "up", conf=conf)
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == "'NoneType' object has no attribute 'get'"
-        assert run.errors == []
+        assert (run.status, run.errors) == (2, [names_no_project(run)])
+        assert run.at_handler is None
         assert run.rendered.is_file()
 
     @every_case()
-    def test_oddity_5_an_empty_mapping_is_refused_by_five_verbs_and_taken_by_the_rest(
+    def test_oddity_5_fixed_every_verb_that_loads_a_project_refuses_an_empty_mapping(
             self, tmp_path, case):
-        """`run`, `ssh`, `exec`, `ps` and `conf` say there is no project
-        config, naming conf.yml whatever the file is called, and exit 1.
-        Every other verb carries on to its handler with an empty project."""
+        """`run`, `ssh`, `exec`, `ps` and `conf` said there was no project
+        config, naming conf.yml whatever the file was called, and exited 1;
+        every other verb carried on to its handler with an empty project.
+        Every verb that loads the project config now refuses it, naming the
+        file and the key it lacks, exit 2."""
         run = Run(tmp_path, list(case.argv), case.handler, conf="{}\n")
-        if case.handler in REFUSE_AN_EMPTY_PROJECT:
-            # oddity 2 is why `ps --json` does not say it
-            assert (run.status, run.errors) == (
-                1, [] if case.name == "ps --json" else [NO_PROJECT_CONFIG])
-            assert run.at_handler is None
-        else:
+        if SHAPE[case.handler] in WITHOUT_A_PROJECT:
             assert (run.status, run.errors) == (0, [])
             assert run.at_handler is not None
+        else:
+            assert (run.status, run.errors) == (2, [names_no_project(run)])
+            assert run.at_handler is None
 
     def test_oddity_6_conf_shows_a_container_no_session_is_given(
             self, tmp_path):
@@ -1508,46 +1565,45 @@ class TestOddities:
         assert block["runtime_container"] == "boxman-libvirt-pairs"
 
     @pytest.mark.parametrize("name", ["up", "snapshot list", "destroy"])
-    def test_oddity_7_a_provider_is_refused_only_after_the_runtime_is_readied(
+    def test_oddity_7_fixed_a_provider_is_refused_before_the_runtime_is_readied(
             self, tmp_path, name):
-        """The docker runtime has been made, bound, given its workdirs and,
-        for all but `destroy`, started, by the time virtualbox is told it
-        does not run under it."""
+        """The docker runtime had been made, bound, given its workdirs and,
+        for all but `destroy`, started, by the time virtualbox was told it
+        does not run under it. It is made and bound, which does nothing,
+        and virtualbox is refused there."""
         run = _run(tmp_path, name, conf=VIRTUALBOX,
                    flags=("--runtime", "docker"))
         assert (run.status, run.errors) == (2, [VIRTUALBOX_REFUSED])
-        before = run.steps[:run.steps.index("guard virtualbox")]
-        assert "prepare workdirs" in before
-        assert ("ensure_ready" in before) is (name != "destroy")
+        assert run.steps[-1] == "guard virtualbox"
+        assert run.steps[-2].startswith("bind project")
+        assert "prepare workdirs" not in run.steps
+        assert "ensure_ready" not in run.steps
         assert run.built == []
 
-    def test_oddity_8_conf_is_a_traceback_on_a_provider_block_left_empty(
+    def test_oddity_8_fixed_a_provider_block_left_empty_is_an_empty_block(
             self, tmp_path):
-        """``libvirt:`` with nothing under it. A session is built with an
-        empty block for it; `conf` reads the block as it is and fails."""
+        """``libvirt:`` with nothing under it. `conf` read the block as it
+        was and failed with an AttributeError; the load makes it the empty
+        mapping now. A session is built with an empty block for it, as
+        before."""
         shown = _run(tmp_path / "conf", "conf", conf=AN_EMPTY_BLOCK)
-        assert shown.status is None
-        assert type(shown.raised) is AttributeError
-        assert str(shown.raised) == "'NoneType' object has no attribute 'get'"
-        assert shown.steps[-1] == "create runtime local"
+        assert (shown.status, shown.errors) == (0, [])
 
         built = _run(tmp_path / "up", "up", conf=AN_EMPTY_BLOCK)
         assert built.status == 0
         assert built.built == [("libvirt", {"runtime": "local", **SUDO_LISTS})]
 
-    @pytest.mark.parametrize("name, lacks, last", [
-        ("conf", "get", "create runtime local"),
-        ("up", "keys", "ensure_ready")])
-    def test_oddity_9_a_provider_section_left_empty_is_a_traceback(
-            self, tmp_path, name, lacks, last):
-        """``provider:`` with nothing under it, where leaving the section
-        out altogether means libvirt."""
+    @pytest.mark.parametrize("name", ["conf", "up"])
+    def test_oddity_9_fixed_a_provider_section_left_empty_is_libvirt(
+            self, tmp_path, name):
+        """``provider:`` with nothing under it was an AttributeError out of
+        `conf` and `up`; the load makes it the empty mapping now, which
+        means libvirt, as leaving the section out altogether does."""
         run = _run(tmp_path, name, conf=AN_EMPTY_PROVIDER_SECTION)
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == (
-            f"'NoneType' object has no attribute '{lacks}'")
-        assert run.steps[-1] == last
+        assert (run.status, run.errors) == (0, [])
+        left_out = _run(tmp_path / "left-out", name, conf=LIBVIRT.replace(
+            "provider:\n" + _BLOCK, ""))
+        assert (run.steps, run.built) == (left_out.steps, left_out.built)
 
     @pytest.mark.parametrize("conf", [AN_EMPTY_BLOCK, AN_EMPTY_PROVIDER_SECTION],
                              ids=["block", "section"])
@@ -1555,27 +1611,28 @@ class TestOddities:
     def test_an_unknown_runtime_is_said_before_oddities_8_and_9_are_met(
             self, tmp_path, name, conf):
         """The runtime is made before the project's provider block is
-        read, so of the two faults this is the one reported."""
+        read. Oddities 8 and 9 are fixed, so it is the one fault these
+        projects have left, and it is reported."""
         run = _run(tmp_path, name, conf=conf, app_config="runtime: podman\n")
         assert (run.status, run.errors) == (2, [UNKNOWN_RUNTIME])
 
-    @pytest.mark.parametrize("name, flags, lacks, last", [
-        ("up", (), "get", "guard libvirt"),
-        ("up", ("-vvv",), "items", "read app config"),
-        ("import-image --provider", (), "get", "guard libvirt"),
-        ("conf", (), "get", "runtime = local")],
+    @pytest.mark.parametrize("name, flags", [
+        ("up", ()), ("up", ("-vvv",)), ("import-image --provider", ()),
+        ("conf", ())],
         ids=["up", "up-vvv", "import-image", "conf"])
-    def test_oddity_10_an_app_config_with_providers_left_empty_is_a_traceback(
-            self, tmp_path, name, flags, lacks, last):
-        """``providers:`` with nothing under it in boxman.yml, where leaving
-        it out altogether means no provider has settings there."""
+    def test_oddity_10_fixed_an_app_config_with_providers_left_empty_has_none(
+            self, tmp_path, name, flags):
+        """``providers:`` with nothing under it in boxman.yml was an
+        AttributeError out of main(), where leaving it out altogether means
+        no provider has settings there. The app config's load makes it the
+        empty section now, which goes as leaving it out does."""
         run = _run(tmp_path, name, flags=flags,
                    app_config="runtime: local\nproviders:\n")
-        assert run.status is None
-        assert type(run.raised) is AttributeError
-        assert str(run.raised) == (
-            f"'NoneType' object has no attribute '{lacks}'")
-        assert run.steps[-1] == last
+        assert (run.status, run.raised, run.errors) == (0, None, [])
+        left_out = _run(tmp_path / "left-out", name, flags=flags,
+                        app_config="runtime: local\n")
+        assert (run.steps, run.built) == (left_out.steps, left_out.built)
+        assert run.at_handler.app_config == {"runtime": "local", "providers": {}}
 
     @pytest.mark.parametrize("name", ["ps", "storage pools", "create-templates"])
     def test_which_the_verbs_that_build_no_session_never_meet(
@@ -1584,12 +1641,12 @@ class TestOddities:
         run = _run(tmp_path, name, app_config="runtime: local\nproviders:\n")
         assert (run.status, run.raised) == (0, None)
 
-    def test_and_for_conf_it_is_met_before_an_unknown_runtime_is(
-            self, tmp_path):
-        """Of oddity 10: the section is read before the runtime is made."""
+    def test_and_conf_then_says_an_unknown_runtime(self, tmp_path):
+        """Of oddity 10: `conf` reads the section before the runtime is
+        made, and failed there, saying nothing of the runtime. With it
+        fixed, the runtime is the one fault left, and it is said."""
         run = _run(tmp_path, "conf", app_config="runtime: podman\nproviders:\n")
-        assert type(run.raised) is AttributeError
-        assert run.errors == []
+        assert (run.status, run.raised, run.errors) == (2, None, [UNKNOWN_RUNTIME])
 
 
 # ---------------------------------------------------------------------------
@@ -1612,7 +1669,8 @@ class TestNothingOfTheUsersIsTouched:
     def test_a_run_puts_back_what_it_replaced(self, tmp_path):
         def state():
             return (BoxmanManager.up, app.create_session,
-                    app.load_boxman_config, os.getcwd(), list(sys.argv),
+                    app.read_boxman_config, app.make_default_boxman_config,
+                    os.getcwd(), list(sys.argv),
                     {name: os.environ.get(name) for name in CONF_ENVIRONMENT})
         before = state()
         _run(tmp_path, "up")

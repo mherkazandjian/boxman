@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
+from boxman.exceptions import SnapshotError
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.storage import StorageManager, vm_disk_paths
 from conftest import _result
@@ -113,9 +114,19 @@ class TestCountSnapshots:
                           return_value=_result(stdout="snap1\nsnap2\n\n")):
             assert sm.count_snapshots("vm01") == 2
 
-    def test_zero_on_failure(self, sm: StorageManager):
-        with patch.object(sm.virsh, "execute", return_value=_result(ok=False)):
-            assert sm.count_snapshots("vm01") == 0
+    @pytest.mark.parametrize("stderr,cause", [
+        ("error: failed to get domain 'vm01'\n", "error: failed to get domain 'vm01'"),
+        ("", "virsh snapshot-list failed"),
+    ], ids=["virsh-says-why", "virsh-says-nothing"])
+    def test_a_list_virsh_could_not_give_is_an_error(self, sm: StorageManager,
+                                                     stderr, cause):
+        """Never 0, which storage df would show as no snapshot and a
+        compact would take for a chain it may flatten."""
+        with patch.object(sm.virsh, "execute",
+                          return_value=_result(ok=False, stderr=stderr)):
+            with pytest.raises(SnapshotError) as exc:
+                sm.count_snapshots("vm01")
+        assert str(exc.value) == f"could not list the snapshots of vm vm01: {cause}"
 
 
 class TestHasDiscardUnmap:
