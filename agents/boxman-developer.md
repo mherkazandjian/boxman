@@ -143,7 +143,7 @@ live in `manager_parts/`:
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
 | `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
 | `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
-| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
+| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), the VM teardown's hand-over (one VM's teardown is the session's `teardown_vm()`, `providers/libvirt/vm_teardown.py`, given the readers of the directories the config names), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs, `_select_vm_targets()` |
 | `snapshot_prune.py` | `snapshot prune`: the prompt, the listing and the removal; what may go is decided in `providers/libvirt/snapshot_prune.py` |
 | `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`) |
@@ -308,7 +308,7 @@ no-ops unless the provider overrides them (libvirt checks its
 `guest_clock_wait` values in the second, before any command runs). The rest
 follows from how the provider manages a cluster: one VM at a time, like
 libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
-`destroy_vm` and the rest); as a whole, like docker-compose, means the cluster
+`teardown_vm` and the rest); as a whole, like docker-compose, means the cluster
 verbs (`up_cluster`, `down_cluster` and the rest). Then register a
 `ProviderSpec` in `PROVIDERS`: a lazy factory, and what is true of the
 provider today (the runtimes it runs under, the key its units are under, the
@@ -667,14 +667,15 @@ fails must read as "stop", never as "nothing there".
   "absent" when libvirt is unreachable. For files, only `FileNotFoundError`
   from `lstat` means absent — `os.path.exists()` / `isdir()` answer False for a
   path they cannot look up.
-- A VM teardown removes files only through `remove_vm_storage()`
-  (`providers/libvirt/disk_cleanup.py`), which admits them from an inventory
-  taken before undefining and keeps anything another domain uses. libvirt is
-  never asked to delete a VM's storage. A disk under the VM's own names that
-  no rule admits is kept and named (rule 2c), never kept in silence; a retry
-  with the saved inventory lists the boot-disk family again where it looks
-  now (`_with_boot_family_now()`), for the files that inventory holds, so a
-  corrected `workdir` lets rule 1 decide them.
+- A VM teardown (the session's `teardown_vm()`,
+  `providers/libvirt/vm_teardown.py`) removes files only through
+  `remove_vm_storage()` (`providers/libvirt/disk_cleanup.py`), which admits
+  them from an inventory taken before undefining and keeps anything another
+  domain uses. libvirt is never asked to delete a VM's storage. A disk under
+  the VM's own names that no rule admits is kept and named (rule 2c), never
+  kept in silence; a retry with the saved inventory lists the boot-disk
+  family again where it looks now (`_with_boot_family_now()`), for the files
+  that inventory holds, so a corrected `workdir` lets rule 1 decide them.
 - Extra disks boxman attaches are recorded in the domain's `<metadata>`
   (`disk_ownership.py`); detach decisions read that record, never "attached
   but not declared".
@@ -889,8 +890,8 @@ Never fire one off silently; ask, or run it in the background and say so.
   of each; assert that a session was asked nothing with
   `double.mock_calls == []`, not with `assert_not_called()` on a member its
   class may not have. A member whose body only asks the session itself
-  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`) runs on the double: answer the
-  members it asks, and read back what it asked.
+  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm` and `teardown_vm`) runs on the
+  double: answer the members it asks, and read back what it asked.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
