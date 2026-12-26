@@ -348,3 +348,52 @@ def test_the_double_runs_the_teardown_against_itself():
         double, "full", ["/wd"], None)
     double.teardown_vm.assert_called_once_with("full", ["/wd"], None,
                                                **readers)
+
+
+def test_the_double_runs_the_storage_workers_against_itself():
+    """``collapse_vm`` and ``compact_vm`` run their own bodies: each worker
+    is given the double's provider config and the VM's arguments, in their
+    order; each call is recorded."""
+    double = session_double("libvirt")
+    vm = ("full", "/wd", {"disks": []})
+    collapse = tuple(object() for _ in range(3))
+    compact = tuple(object() for _ in range(4))
+    with patch("boxman.providers.libvirt.storage_workers.StorageWorkers") as body:
+        double.collapse_vm(*vm, *collapse)
+        double.compact_vm(*vm, *compact)
+    body._collapse_one_vm.assert_called_once_with(
+        double.provider_config, *vm, *collapse)
+    body._compact_one_vm.assert_called_once_with(
+        double.provider_config, *vm, *compact)
+    double.collapse_vm.assert_called_once_with(*vm, *collapse)
+    double.compact_vm.assert_called_once_with(*vm, *compact)
+
+
+def test_the_double_reaches_vm_disk_paths_where_it_is_defined(monkeypatch):
+    """``vm_disk_paths`` imports ``storage.vm_disk_paths`` when it is
+    called, so a patch there reaches it, on the double too."""
+    double = session_double("libvirt")
+    monkeypatch.setattr("boxman.providers.libvirt.storage.vm_disk_paths",
+                        lambda workdir, vm, info: [workdir, vm, info])
+    assert double.vm_disk_paths("/wd", "full", {"a": 1}) == [
+        "/wd", "full", {"a": 1}]
+
+
+def test_the_double_runs_the_snapshot_dirs_against_itself():
+    """The two snapshot directory members build the moved code with the
+    double's logger and what they are handed, and run it."""
+    double = session_double("libvirt")
+    config, readers, sessions = object(), object(), object()
+    with patch("boxman.providers.libvirt.snapshot_dirs.SnapshotDirs") as body:
+        made = double.ensure_memory_snapshot_dir("/mem", config=config)
+        double.ensure_disk_snapshot_dir(
+            "/ov", "c1", {(1, 2)}, config=config,
+            cluster_memory_snapshot_dirs=readers, session_for_cluster=sessions)
+    assert body.call_args_list == [
+        call(double.logger, config),
+        call(double.logger, config, readers, sessions)]
+    assert made is body.return_value._ensure_memory_snapshot_dir.return_value
+    body.return_value._ensure_memory_snapshot_dir.assert_called_once_with(
+        "/mem")
+    body.return_value._ensure_disk_snapshot_dir.assert_called_once_with(
+        "/ov", "c1", {(1, 2)})

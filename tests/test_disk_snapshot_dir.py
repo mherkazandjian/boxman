@@ -380,3 +380,56 @@ class TestTake:
 
         mgr.provider.snapshot_take.assert_not_called()
         assert not (tmp_path / "ov").exists()
+
+
+class TestTheSnapshotDirsAreTheSessions:
+    """``snapshot take`` hands each snapshot directory to the session of a
+    selected cluster that writes to it, with the project's config, and the
+    manager's reader of the memory_snapshot_dirs and its session of a
+    cluster as the calls, not their values. The session (the double runs
+    the bodies) makes them as the manager did."""
+
+    def test_each_one_goes_to_its_clusters_session_with_what_it_reads(
+            self, tmp_path, monkeypatch):
+        mem, ov = tmp_path / "mem", tmp_path / "ov"
+        mgr = _manager({"workdir": str(tmp_path / "c1"),
+                        "memory_snapshot_dir": str(mem),
+                        "disk_snapshot_dir": str(ov)})
+
+        _take(mgr, monkeypatch)
+
+        session = mgr.provider
+        session.ensure_memory_snapshot_dir.assert_called_once_with(
+            str(mem), config=mgr.config)
+        made = os.stat(mem)
+        session.ensure_disk_snapshot_dir.assert_called_once_with(
+            str(ov), "cluster_1", {(made.st_dev, made.st_ino)},
+            config=mgr.config,
+            cluster_memory_snapshot_dirs=mgr._cluster_memory_snapshot_dirs,
+            session_for_cluster=mgr.session_for_cluster)
+        assert stat.S_IMODE(os.stat(mem).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(ov).st_mode) == 0o711
+        session.ensure_pool_on.assert_called_once_with(str(ov), POOL)
+
+    def test_the_clusters_session_when_another_provider_is_named_first(
+            self, tmp_path, monkeypatch):
+        """With docker-compose named first in ``provider:``, the default
+        session is docker-compose's, which has no such member: the VM
+        cluster's directories are still made by its own session."""
+        mem, ov = tmp_path / "mem", tmp_path / "ov"
+        mgr = _manager({"workdir": str(tmp_path / "c1"),
+                        "memory_snapshot_dir": str(mem),
+                        "disk_snapshot_dir": str(ov)})
+        libvirt = mgr.provider
+        mgr._provider = session_double("docker-compose")
+        monkeypatch.setattr(BoxmanManager, "_run_parallel", _sync_run_parallel)
+        libvirt.snapshot_take.return_value = True
+        libvirt.validate_snapshot.return_value = (True, [])
+
+        mgr.snapshot_take(types.SimpleNamespace(
+            snapshot_name="s1", snapshot_descr="", vms="all", cluster=None))
+
+        libvirt.ensure_memory_snapshot_dir.assert_called_once()
+        libvirt.ensure_disk_snapshot_dir.assert_called_once()
+        libvirt.snapshot_take.assert_called_once()
+        assert mem.is_dir() and ov.is_dir()
