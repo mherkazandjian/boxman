@@ -645,6 +645,15 @@ fails must read as "stop", never as "nothing there".
   locks of `providers/libvirt/revert_locks.py`: libvirt names the overlays by
   image and whole second, so two at once were given one file (#303). The turn
   is taken before the guest is paused.
+- A snapshot list a destructive step decides from is read strictly: one virsh
+  could not give is never a VM with no snapshots. `storage compact` counts
+  through `count_snapshots()`, which raises for one, before anything is run on
+  the VM, and refuses that VM with virsh's reason. `SnapshotManager._snapshot_tree()`
+  returns None for one, naming it: a collapse, and the delete of an external
+  snapshot, refuse, and the cleanup after a collapse removes nothing. The
+  docker-compose `snapshot take` reads its cluster's `snapshots.json` strictly
+  (`_read_snapshots(strict=True)`), before it commits and again before it
+  writes the record: one it cannot read refuses the take.
 
 ### Logging
 
@@ -655,7 +664,17 @@ before or after the subcommand and the two are reconciled by
 `resolve_verbosity()`, with a `BOXMAN_VERBOSITY` env fallback; `-q` only after
 it. A message that a user must act on is a warning or error; progress
 narration is info or lower; a normal state, such as a machine that has not
-provisioned anything yet, is neither.
+provisioned anything yet, is neither. What a verb was asked to show is
+`status`, so a plain run prints it and `-q` hides it: a report's rows and
+its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
+`collapse ok`). A prompt's answer (`Aborted.`) is printed. A report never
+says it found nothing in a list it could not read: that is an error naming
+the cause, and the verb exits 2 once the rest is listed (`snapshot list`
+reads through `list_snapshots(strict=True)` and docker-compose's strict
+record read). `snapshot log` reads through `list_snapshots_detailed()`,
+which raises `SnapshotError`; its logger is silent, so the one line it ends
+with names each VM it could not read and what virsh said. `storage df` ends
+the same way, through `count_snapshots()`, its `SNAPS` cell `?`.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:

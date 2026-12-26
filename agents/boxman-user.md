@@ -104,11 +104,11 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   unrecognised-argument error). `BOXMAN_VERBOSITY=2` sets a default that any
   explicit flag overrides. `exec` takes neither after it: write
   `boxman -v exec …`.
-- ⚠ **Some reports need `-v`.** `snapshot list`, `storage df`, and the
-  `--dry-run` of `snapshot collapse` and of `storage trim` / `compact` /
-  `optimize` log what they have to say at info level: without `-v` they exit
-  0 having printed no plan. Add `-v`, and do not read the silence as "nothing
-  to do". `update --dry-run` prints its plan without it, and `-q` hides it.
+- The default output also holds the report a command was asked for, which
+  `-q` hides: `list`, `snapshot list`, `storage df`, what `down` did to each
+  VM, and the plan of the `--dry-run` of `update`, of `control
+  finish-install`, of `snapshot collapse` and of `storage trim` / `compact` /
+  `optimize`.
 - What a command did is printed by default too, and `-q` hides it: each VM
   `control suspend` / `resume` / `save` acted on (`vm <name> suspended`),
   and each docker-compose cluster `control suspend` / `resume` paused or
@@ -404,7 +404,7 @@ template time:
 | Command | Purpose |
 |---|---|
 | `boxman up [--force] [--rebuild-templates] [--recreate-networks] [--prune-networks] [-y]` | **Primary entry point.** Provisions if absent, restarts shut-off/saved/paused VMs, no-ops if already running. Reconciles shared bridges, libvirt networks, containerlab and container clusters every call, and writes any workspace file that is missing (never one that is there). A saved VM is restored from its managed save, not cold-booted; a shut-off VM with an *external* `<workdir>/<vm>.save` left by an older boxman makes `up` refuse — use `control start --restore`, or delete the file. `--force` deprovisions first. A network removed from `conf.yml` is only reported; `--prune-networks` removes it, never while guests are attached (see *Reconciliation*). |
-| `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is, which a line says at `-v`; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
+| `boxman down [--suspend]` | Save (default: libvirt managed save, which the next `up` / `control start` restores) or `--suspend` (pause) all VMs, and tear down containerlab. Networks and disks remain. A VM libvirt cannot save (PCI passthrough) is a failure, never silently shut down. A VM already shut off, or saved by an earlier `down` (or paused, under `--suspend`), is left as it is, with a line saying so; a paused VM is saved and comes back running. Only a VM `down` tried and failed to bring down fails the run. |
 | `boxman provision [--force] [--rebuild-templates]` | Full provision from scratch. Refuses if state exists unless `--force`. |
 | `boxman update [--dry-run] [-y] [--restart] [--force-restart] [--recreate-networks]` | Non-destructive reconcile: add new VMs, hot-scale CPU/memory, add/grow/detach disks, attach/detach shared folders and cdroms, remove orphaned VMs, plus the network reconcile. Runs the network pass even when no VM changed. A change that cannot reach a running guest is written to the persistent config and the VM reported as needing a restart; `--restart` lets `update` power-cycle it (`-y` does not imply it). |
 | `boxman deprovision [--cleanup]` | Tear down VMs and networks. `--cleanup` also removes generated files and SSH keys, and the folders they leave empty inside the workspace or a cluster's workdir: a generated file elsewhere (an absolute `workspace.inventory:`, `env_file`, `ansible_config`) goes, its folders stay. A file of `workspace.extra_env_files` is never removed. If anything survives, exits 2 and keeps the cache entry and generated files so a re-run can finish. |
@@ -421,7 +421,7 @@ template time:
 | `boxman image push <ref> --qcow2 <path> [--metadata vmimage.json]` | Push a qcow2 to an OCI registry via `oras`. |
 | `boxman image inspect <ref>` | Print an OCI image's manifest, `kind`, and `vmimage.json` metadata without downloading the disk. |
 | `boxman snapshot take [--name N] [-m DESC] [--vms a,b] [--cluster c] [--compress-memory] [--force]` | Snapshot in parallel (default name = UTC timestamp). A running or paused VM's saves memory and disks, a shut-off VM's is disk-only, and a VM `boxman down` saved is refused (run `boxman up` first). `--force` (aliases `--overwrite`/`--replace`) clears a colliding name and re-takes. |
-| `boxman snapshot {list\|log\|restore\|delete\|collapse}` | List (needs `-v`) / git-log-style graph / restore / delete / merge-newer-into-head. |
+| `boxman snapshot {list\|log\|restore\|delete\|collapse}` | List / git-log-style graph / restore / delete / merge-newer-into-head. |
 | `boxman snapshot prune [--vms a,b] [--cluster c] [--kind overlay,memory,preserve] [--min-age 1h] [--all] [--dry-run] [-y] [PATH ...]` | Remove the snapshot files no snapshot records and no domain uses, after a prompt that lists them (each removable / kept (why) / unknown; only removable ones go). `--dry-run` only lists; `PATH ...` removes just those, all or nothing. Exits 2 when a scan fails, a PATH is refused, or a removal fails. |
 | `boxman restore` | Shortcut for `snapshot restore` with no `--name`: every VM goes back to the snapshot it is on (see **Snapshots**). |
 | `boxman storage {df\|trim\|compact\|optimize\|compress-snapshots}` | qcow2 space reclaim and snapshot-memory compression. |
@@ -1426,13 +1426,17 @@ first `up` the project is not registered, so the corrected `up` needs no
   `docker commit` captures the writable layer only, so a restore rolls the
   container filesystem back and leaves volume data untouched. Back volumes up
   separately. A restore is a point-in-time recreate, **not a pin**: a later
-  `boxman up` regenerates from `conf.yml`.
+  `boxman up` regenerates from `conf.yml`. A `snapshots.json` that cannot be
+  read (truncated, not a mapping, unreadable) is never taken for one with no
+  snapshot: `snapshot take` refuses before it commits anything, rather than
+  write it again with the new snapshot alone.
 
 | Symptom | Cause |
 |---|---|
 | `requires runtime 'local'` | The provider was used under the `docker` **runtime**; refused before the runtime container is started. |
 | `'docker compose' … not available` | Compose v2 plugin missing, or docker needs `use_sudo: true`. |
 | `snapshot 'x' already exists` | Names are single-use; delete first. Names differing only by punctuation collide too. |
+| `refusing to take snapshot 'x': the record of the cluster's snapshots cannot be read` | `snapshots.json` is truncated, not a mapping, or unreadable; the error before it names the file and why. Fix the file (each snapshot's images are still tagged `boxman/<project>_<cluster>_<box>:<name>`), then take again. |
 | `No python interpreters found` | Ansible module against a minimal image. |
 | `no containers to snapshot` | The cluster is not up. |
 | Container state lost after `up` | `up` runs `docker compose up -d --wait`, which keeps an unchanged container but recreates one whose config or image changed — and the first `up` after a `snapshot restore` reverts every box to its declared image. A recreated container's filesystem comes from the image; persist data in a volume. |
@@ -1629,13 +1633,18 @@ first `up` the project is not registered, so the corrected `up` needs no
   (not a number ≥ 0) is refused before any command runs. Disk-only snapshots
   boot fresh and need nothing. On Linux the agent needs `/sbin/hwclock`
   (`util-linux-extra` on Debian/Ubuntu, then restart `qemu-guest-agent`).
-- `snapshot list` is the raw libvirt list, and prints only with `-v`;
-  `snapshot log [-n N] [--reverse] [--json] [--no-graph]` is a git-log-style
-  aggregated view with an ASCII graph and a `← current` marker. Prefer `log`
-  for a human overview. Both mark a snapshot that saved no memory `(disk
-  only)`, `log` as `(disk only: vm1,vm2)` when only some VMs' are, since
-  restoring it leaves those VMs shut off; `log --json` lists them in
-  `disk_only_for`.
+- `snapshot list` lists each VM's snapshots under `vm: <name> (cluster <c>)`
+  (a docker-compose cluster's under `cluster: <name> (docker-compose)`); a VM
+  or cluster with none prints `(no snapshots)`. A list, or a snapshot, that
+  cannot be read is an error naming it and the cause, never `(no snapshots)`:
+  the rest is still listed, then the command exits 2. `snapshot log [-n N]
+  [--reverse] [--json] [--no-graph]` is a git-log-style aggregated view with
+  an ASCII graph and a `← current` marker. Prefer `log` for a human overview.
+  A VM whose list cannot be read has no row in it: the other VMs' rows are
+  printed, then one line names each such VM and what virsh said, exit 2.
+  Both mark a snapshot that saved no memory `(disk only)`, `log` as `(disk
+  only: vm1,vm2)` when only some VMs' are, since restoring it leaves those
+  VMs shut off; `log --json` lists them in `disk_only_for`.
 - `snapshot delete --name N` deletes a named snapshot, and its memory image in
   both forms (`.raw`, `.raw.zst`) unless another snapshot records that image.
   It refuses when the VM's snapshots cannot be read. A libvirt before 9.0
@@ -1648,7 +1657,11 @@ first `up` the project is not registered, so the corrected `up` needs no
   `N` and older stay revertable. After a restore and a take the snapshots
   branch; a collapse refuses while another branch is built on `N` (it would
   drop it unmerged): delete that branch first. Offline-only: it auto-shuts running VMs down unless
-  `--no-shutdown`, which skips them instead.
+  `--no-shutdown`, which skips them instead. Without `-y` it asks first; any
+  answer but `y` prints `Aborted.` and changes nothing (exit 0). A VM whose
+  snapshot list virsh cannot give is refused, naming it and what virsh said,
+  exit 2; a list lost after the merge keeps every file the cleanup could not
+  check, each named in a warning, for `snapshot prune`.
 - `snapshot prune` removes what snapshots left behind that no snapshot
   records and no domain uses: overlays a restore put back (the warning "no
   snapshot of it records them any more" names them and points at prune), a
@@ -1678,9 +1691,9 @@ qcow2 disks grow and do not shrink on their own.
 
 | Command | What it does |
 |---|---|
-| `storage df -v` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** Prints nothing without `-v`. |
+| `storage df` | Per-VM table: virtual size, allocated, chain depth, snapshot count and memory, estimated reclaimable space. **Start here.** A snapshot count virsh cannot list shows `?`; after the table, one line names each such VM and what virsh said, exit 2. |
 | `storage trim [--dry-run]` | `fstrim` inside running guests via qemu-guest-agent. Needs disks with `discard='unmap'`. |
-| `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. |
+| `storage compact [--method auto\|sparsify\|convert\|convert-compressed] [--no-shutdown] [--drop-snapshots] [--dry-run]` | Shrink the qcow2 on the host. `auto` sparsifies when snapshots exist, else converts. Chain-flattening methods refuse to run with snapshots unless `--drop-snapshots`. A VM whose snapshots virsh cannot list is refused, with virsh's reason, and nothing is run on it, not even a shutdown; the other VMs are compacted, then the command exits 2 (`--dry-run` too). |
 | `storage optimize [--skip-trim] [--skip-compact] …` | Orchestrator: trim in-guest, then compact on the host. The one-shot "reclaim everything". |
 | `storage compress-snapshots [--level L] [--decompress]` | Retroactively zstd-(de)compress existing snapshot memory files. |
 | `storage pools [--stale \| --prune [POOL ...]]` | List libvirt's storage pools, each with its target `there`, `gone` or `unknown`. `--prune` stops and forgets a directory pool whose target is gone and that no domain names; it deletes nothing on disk. ⚠ An NFS export that is not mounted reads as gone: mount it first, or name the pools to prune. |
@@ -1895,13 +1908,6 @@ image to a disk that has moved on. Use it with `boxman control start --restore
 it, and support for these files, will be removed in the release after the next
 one, so do one or the other before then.
 
-### `snapshot list`, `storage df` or a `--dry-run` prints nothing, and exits 0
-
-The output of `snapshot list`, `storage df` and the `--dry-run` of
-`snapshot collapse` and `storage trim` / `compact` / `optimize` is at info
-level, below the default. Add `-v`. For snapshots, `boxman snapshot log`
-prints without it. `update --dry-run` prints its plan by default.
-
 ### `refusing to take snapshot '<name>': a VM that holds managed saved state …`
 
 `boxman down` (or `control save`) saved one of the selected VMs, and a
@@ -2092,7 +2098,7 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 | "Validate this conf.yml" | `boxman conf` renders Jinja, parses YAML and dumps the merged config. |
 | "Run a one-off command on all hosts" | Define a `tasks:` entry → `boxman run <task>`, or `boxman run --cmd 'ansible all -m shell -a "<cmd>"'`. |
 | "I broke the template, recreate it" | `boxman create-templates --force`. |
-| "Reclaim disk" | `boxman storage df -v`, then `boxman storage optimize`. |
+| "Reclaim disk" | `boxman storage df`, then `boxman storage optimize`. |
 | "See / prune snapshot history" | `boxman snapshot log`; `boxman snapshot collapse --to <name>`. |
 | "Which snapshot files are left over / can I delete these overlays?" | `boxman snapshot prune --dry-run` to list them, `boxman snapshot prune` to remove the removable ones after a prompt (`--min-age 0` for files changed in the last hour, while no snapshot command runs). |
 | "Turn up the logging" | `-v` / `-vv` / `-vvv` either side of the subcommand, or `BOXMAN_VERBOSITY=2`. `-q` (after the subcommand) for warnings only. |
@@ -2141,9 +2147,11 @@ Upgrade boxman so `passlib` is present, and recreate the template.
 - `boxman conf --json | jq .` — same, machine-readable. Every `--json` mode
   (`list`, `ps`, `conf`, `snapshot log`) prints only the JSON document on
   stdout, an empty one when there is nothing to show (`snapshot log --json`
-  with no snapshot prints `[]`, and the text `snapshot log` prints `no
-  snapshots found`); its log lines, warnings and errors go to stderr, so read
-  the exit code for failure.
+  with no snapshot prints `[]`, and the text `snapshot log` prints
+  `(no snapshots)`, as `snapshot list` does for a VM with none); its log
+  lines, warnings and errors go to stderr, so read
+  the exit code for failure. `snapshot log --json` with a VM whose list
+  cannot be read prints the rows of the rest, and exits 2.
 - `cat <workspace.path>/ssh_config` — the real SSH aliases.
 - `cat <workspace.path>/env.sh` — what `boxman ssh` will source.
 - `boxman ps -p` — states plus provider info.

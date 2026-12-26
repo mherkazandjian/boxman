@@ -24,6 +24,7 @@ from typing import Any
 from boxman.exceptions import (
     ConfigError,
     ProvisionError,
+    SnapshotError,
 )
 from boxman.providers.docker_compose.compose_generator import (
     NET_PROVENANCE_KEY,
@@ -347,6 +348,11 @@ class DockerComposeSession(SessionConfigMixin):
         instead (libvirt rejects a duplicate domain-snapshot name too). If a
         commit fails partway, the images already written for *this* take are
         removed again, so a failed take leaves nothing behind.
+
+        The record of the cluster's snapshots is read strictly, before the
+        commits and again before it is written: one that cannot be read
+        refuses the take, or undoes it, rather than be written again with
+        this snapshot alone.
         """
         self._require_local_runtime(cluster_name)
         project = self._compose_project(cluster_name)
@@ -383,7 +389,16 @@ class DockerComposeSession(SessionConfigMixin):
                 f"[{cluster_name}] no containers to snapshot for "
                 f"'{snapshot_name}' — is the cluster up?"
             )
-        meta = self._read_snapshots(cluster_name, cluster_cfg)
+        # read again, strictly, as _reject_existing_snapshot did: written
+        # again, a record that cannot be read now would hold this one alone
+        meta = self._read_snapshots(cluster_name, cluster_cfg, strict=True)
+        if meta is None:
+            self._rollback_commits(cluster_name, runner, tags, snapshot_name)
+            raise SnapshotError(
+                f"[{cluster_name}] snapshot '{snapshot_name}' not taken: the "
+                f"record of the cluster's snapshots cannot be read now (the "
+                f"error above says why), and written again it would hold this "
+                f"one alone; its images were removed again")
         meta[snapshot_name] = {
             "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "description": description or "",
@@ -394,9 +409,11 @@ class DockerComposeSession(SessionConfigMixin):
 
     def snapshot_list_cluster(
         self, cluster_name: str, cluster_cfg: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Recorded snapshots for the cluster (name → metadata)."""
-        return self._read_snapshots(cluster_name, cluster_cfg)
+    ) -> dict[str, Any] | None:
+        """Recorded snapshots for the cluster (name → metadata), or ``None``
+        when the record is there and cannot be read (an error says why): a
+        report must not take it for a cluster with none."""
+        return self._read_snapshots(cluster_name, cluster_cfg, strict=True)
 
     def snapshot_delete_cluster(
         self, cluster_name: str, cluster_cfg: dict[str, Any], snapshot_name: str
@@ -533,8 +550,23 @@ class DockerComposeSession(SessionConfigMixin):
         to the same tag (``v:1`` and ``v-1`` both → ``v-1``), which would
         silently overwrite the earlier snapshot's image while both metadata
         entries survived.
+
+        A record that cannot be read refuses it too, before anything is
+        committed. Taken for none, it let the take re-point a tag of a
+        snapshot it holds, and then write it again with the new one alone.
+
+        Raises:
+            ConfigError: the name, or its tag, is taken.
+            SnapshotError: the record cannot be read (an error names the
+                file and the cause).
         """
-        meta = self._read_snapshots(cluster_name, cluster_cfg)
+        meta = self._read_snapshots(cluster_name, cluster_cfg, strict=True)
+        if meta is None:
+            raise SnapshotError(
+                f"[{cluster_name}] refusing to take snapshot "
+                f"'{snapshot_name}': the record of the cluster's snapshots "
+                f"cannot be read (the error above says why), and a take "
+                f"writes it again; nothing was committed")
         existing = meta.get(snapshot_name)
         if existing:
             raise ConfigError(
@@ -579,19 +611,34 @@ class DockerComposeSession(SessionConfigMixin):
             self._workdir(cluster_cfg, cluster_name), "snapshots.json")
 
     def _read_snapshots(
-        self, cluster_name: str, cluster_cfg: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, cluster_name: str, cluster_cfg: dict[str, Any],
+        strict: bool = False,
+    ) -> dict[str, Any] | None:
+        """The cluster's record of its snapshots; ``{}`` when there is none.
+        A record that cannot be read is ``{}`` too, with a warning, unless
+        *strict*: then ``None``, with an error naming the cause."""
         path = self._snapshot_meta_path(cluster_name, cluster_cfg)
         if not os.path.isfile(path):
             return {}
         try:
             with open(path) as fobj:
                 data = json.load(fobj)
-            return data if isinstance(data, dict) else {}
         except (OSError, ValueError) as exc:
+            if strict:
+                self.logger.error(
+                    f"[{cluster_name}] could not read {path}: {exc}")
+                return None
             self.logger.warning(
                 f"[{cluster_name}] could not read {path}: {exc}")
             return {}
+        if isinstance(data, dict):
+            return data
+        if strict:
+            self.logger.error(
+                f"[{cluster_name}] could not read {path}: it holds a "
+                f"{type(data).__name__}, not a mapping of snapshots")
+            return None
+        return {}
 
     def _save_snapshots(
         self, cluster_name: str, cluster_cfg: dict[str, Any], meta: dict[str, Any]

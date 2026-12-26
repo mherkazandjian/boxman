@@ -437,7 +437,7 @@ class TestSnapshotLogText:
 
         assert _run_cli(["--conf", str(conf), "snapshot", "log"]) == 0
 
-        assert printed.readouterr().out == "no snapshots found\n"
+        assert printed.readouterr().out == "(no snapshots)\n"
 
     def test_the_json_of_no_snapshot_is_only_the_list(
             self, project, printed):  # noqa: F811
