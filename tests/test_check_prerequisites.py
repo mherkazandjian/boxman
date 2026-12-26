@@ -9,10 +9,14 @@ left out -- no libvirt/subprocess/host calls.
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
+
+from conftest import german_virsh, net_info
 
 _SCRIPT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -368,6 +372,52 @@ def test_present_clone_sanitizer_is_ok(monkeypatch):
 
     assert result.status == checker.OK
     assert result.fix is None
+
+
+#: the installer runs on the system python of the hosts it checks: 3.9 on
+#: EL9. It is run under this python, and under a 3.9 where one is installed.
+_PYTHON_3_9 = shutil.which("python3.9")
+PYTHONS = pytest.mark.parametrize("python", [
+    sys.executable,
+    pytest.param(_PYTHON_3_9, marks=pytest.mark.skipif(
+        _PYTHON_3_9 is None, reason="no python3.9 here")),
+], ids=["this python", "python3.9"])
+
+
+@PYTHONS
+def test_a_german_hosts_active_default_network_is_reported_active(
+        tmp_path, python):
+    """
+    On a host whose libvirt speaks German, ``virsh net-info`` said ``Aktiv:
+    ja``, and the installer warned that the active default network "exists
+    but is inactive" and offered to start it. It asks virsh in English now,
+    and keeps the rest of its environment (virsh is found by ``PATH``).
+    """
+    bindir = tmp_path / "bin"
+    log = german_virsh(bindir, {"net-info": net_info(active=True)})
+    proc = subprocess.run(
+        [python, "-I", _SCRIPT, "--runtime", "local", "--check-only"],
+        env={"PATH": str(bindir), "HOME": str(tmp_path),
+             "LANG": "de_DE.UTF-8", "LANGUAGE": "de_DE:de"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+
+    lines = proc.stdout.splitlines()
+    (at,) = [n for n, line in enumerate(lines)
+             if line.endswith("] Default libvirt network")]
+    assert lines[at:at + 2] == [
+        "[ OK ] Default libvirt network",
+        "       'default' NAT network is active"], proc.stdout
+    calls = log.read_text().splitlines()
+    assert "C.UTF-8||-c qemu:///system net-info default" in calls
+    assert all(call.startswith("C.UTF-8||") for call in calls), calls
+
+
+def test_the_installer_still_parses_as_python_3_9():
+    """Its grammar is 3.9's, checked on any python (:data:`PYTHONS` runs
+    it under a 3.9 only where one is installed)."""
+    import ast
+    with open(_SCRIPT) as fobj:
+        ast.parse(fobj.read(), feature_version=(3, 9))
 
 
 # --------------------------------------------------------------------------- #

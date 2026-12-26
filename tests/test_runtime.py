@@ -5,6 +5,7 @@ Tests for boxman.runtime – runtime factory, wrapping, and config injection.
 import os
 import shlex
 import stat
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +15,8 @@ from boxman.runtime import create_runtime
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
 from boxman.utils.shell import ENGLISH
+from conftest import german_host_env, german_virsh, net_info
+from test_ssh_access import _entrypoint_function, needs_bash
 
 
 class TestCreateRuntime:
@@ -1430,3 +1433,40 @@ class TestTempDirIsMounted:
         rt = DockerComposeRuntime(config={"runtime_container": "ctr1"})
         dirs = rt._collect_bind_mount_dirs("/srv/project")
         assert dirs.count("/tmp") == 1
+
+
+@needs_bash
+class TestTheContainersDefaultNetwork:
+    """
+    entrypoint.sh starts libvirt's default network when ``virsh net-info``
+    says it is inactive. In a container set to German virsh said ``Aktiv:
+    nein``, and the network was left down. It reads net-info in English now.
+    """
+
+    def _start(self, tmp_path, active, start_code=0):
+        """Run start_default_network in a container set to German; return
+        its exit code and the virsh calls, each ``LC_ALL|LANGUAGE|args``."""
+        bindir = tmp_path / "bin"
+        log = german_virsh(bindir, {"net-info": net_info(active),
+                                    "net-start": ("", "", start_code)})
+        script = (_entrypoint_function("start_default_network")
+                  + "start_default_network\n")
+        proc = subprocess.run(["bash", "-c", script], timeout=60,
+                              capture_output=True, text=True,
+                              env=german_host_env(bindir))
+        return proc.returncode, log.read_text().splitlines()
+
+    def test_an_inactive_network_is_started_in_a_container_set_to_german(
+            self, tmp_path):
+        assert self._start(tmp_path, active=False) == (0, [
+            "C.UTF-8||net-info default",
+            "unset|de_DE:de|net-start default"])
+
+    def test_an_active_network_is_left_alone(self, tmp_path):
+        assert self._start(tmp_path, active=True) == (0, [
+            "C.UTF-8||net-info default",
+            "unset|de_DE:de|net-info default"])
+
+    def test_a_start_that_fails_is_reported(self, tmp_path):
+        code, calls = self._start(tmp_path, active=False, start_code=1)
+        assert (code, calls[-1]) == (1, "unset|de_DE:de|net-start default")

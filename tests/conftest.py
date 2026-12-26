@@ -548,6 +548,84 @@ def in_german(text: str) -> str:
     return text
 
 
+def net_info(active: bool) -> tuple[str, str]:
+    """
+    What ``virsh net-info default`` prints for a network that is *active*
+    or not: in English, and on a host whose language is German (libvirt's
+    own catalogue, ``de/LC_MESSAGES/libvirt.mo``).
+    """
+    rows = [("Name:", "Name:", "default"),
+            ("UUID:", "UUID:", "0c1b2a3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"),
+            ("Active:", "Aktiv:", ("yes", "ja") if active else ("no", "nein")),
+            ("Persistent:", "Bleibend:", ("yes", "ja")),
+            ("Autostart:", "Automatischer Start:", ("yes", "ja")),
+            ("Bridge:", "Brücke:", "virbr0")]
+
+    def table(german: bool) -> str:
+        lines = []
+        for english, translated, value in rows:
+            if isinstance(value, tuple):
+                value = value[german]
+            label = translated if german else english
+            lines.append(f"{label:<15} {value}")
+        return "\n".join(lines) + "\n\n"
+    return table(False), table(True)
+
+
+def german_host_env(bindir: Path) -> dict[str, str]:
+    """
+    This process's environment as a host whose language is German gives it
+    (``LANG`` and ``LANGUAGE`` German, no ``LC_*``), with *bindir* first on
+    ``PATH``: for a script boxman ships, run with :func:`german_virsh`.
+    """
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("LC_")}
+    env.update(LANG="de_DE.UTF-8", LANGUAGE="de_DE:de",
+               PATH=os.pathsep.join([str(bindir), os.environ["PATH"]]))
+    return env
+
+
+def german_virsh(bindir: Path, answers: dict) -> Path:
+    """
+    A stand-in ``virsh`` in *bindir*, for a script boxman ships that runs
+    virsh itself. It answers as virsh does on a host whose language is
+    German, unless glibc would give it English: ``LC_ALL=C``, or
+    ``LC_ALL=C.UTF-8`` with ``LANGUAGE`` empty or unset (glibc still
+    translates by ``LANGUAGE`` under C.UTF-8). *answers* maps a sub-command
+    to its ``(english, german)`` output, or ``(english, german, exit
+    code)``; any other prints nothing. Returns the file each call is logged
+    to, one line each: ``LC_ALL|LANGUAGE|arguments``, ``unset`` for a
+    variable that is not set. Put *bindir* first on the script's ``PATH``
+    (:func:`german_host_env`).
+    """
+    bindir.mkdir(parents=True, exist_ok=True)
+    log = bindir / "virsh.log"
+    arms = []
+    for sub, (english, german, *code) in answers.items():
+        arms.append(
+            f"    {shlex.quote(sub)})\n"
+            f"        if [ $lang = en ]; then printf '%s' {shlex.quote(english)}\n"
+            f"        else printf '%s' {shlex.quote(german)}; fi\n"
+            f"        exit {code[0] if code else 0} ;;\n")
+    stand_in = bindir / "virsh"
+    stand_in.write_text(
+        "#!/bin/sh\n"
+        'case "${LC_ALL-}" in\n'
+        "    C|POSIX) lang=en ;;\n"
+        '    C.UTF-8|C.utf8) if [ -n "${LANGUAGE-}" ]; then lang=de;'
+        " else lang=en; fi ;;\n"
+        "    *) lang=de ;;\n"
+        "esac\n"
+        "printf '%s|%s|%s\\n' \"${LC_ALL-unset}\" \"${LANGUAGE-unset}\" \"$*\""
+        f" >>{shlex.quote(str(log))}\n"
+        "while [ $# -gt 0 ]; do\n"
+        '    case "$1" in -c|--connect) shift 2 ;; -*) shift ;; *) break ;; esac\n'
+        "done\n"
+        'case "${1-}" in\n' + "".join(arms) + "esac\n")
+    stand_in.chmod(0o755)
+    return log
+
+
 def virsh_in_english(call) -> bool:
     """
     Whether the fake shell's *call* reaches virsh in English: its line

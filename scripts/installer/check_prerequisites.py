@@ -579,10 +579,11 @@ def have(cmd):
     return shutil.which(cmd) is not None
 
 
-def run_capture(args, timeout=20):
+def run_capture(args, timeout=20, env=None):
     """Run a command, capturing merged stdout/stderr. Never raises.
 
     Returns (returncode, text).  rc 127 => not found, 124 => timed out.
+    *env*, when given, is the command's whole environment.
     """
     try:
         proc = subprocess.run(
@@ -591,6 +592,7 @@ def run_capture(args, timeout=20):
             stderr=subprocess.STDOUT,
             text=True,
             timeout=timeout,
+            env=env,
         )
         return proc.returncode, proc.stdout or ""
     except FileNotFoundError:
@@ -599,6 +601,23 @@ def run_capture(args, timeout=20):
         return 124, ""
     except Exception as exc:  # pragma: no cover - defensive
         return 1, str(exc)
+
+
+#: What a virsh whose output these checks read is run with, so that it
+#: answers in English whatever language the host speaks: libvirt translates
+#: its labels and values, and on a German host an active default network
+#: was "Aktiv: ja", read as inactive. LANGUAGE is emptied too: glibc still
+#: translates by it under C.UTF-8. boxman runs its own virsh so
+#: (boxman.utils.shell.ENGLISH); this script imports nothing of boxman's.
+ENGLISH = {"LC_ALL": "C.UTF-8", "LANGUAGE": ""}
+
+
+def virsh_capture(*args):
+    """:func:`run_capture` of ``virsh -c qemu:///system <args>``, in
+    English (:data:`ENGLISH`)."""
+    env = dict(os.environ)
+    env.update(ENGLISH)
+    return run_capture(["virsh", "-c", "qemu:///system"] + list(args), env=env)
 
 
 def user_group_names():
@@ -1078,7 +1097,7 @@ class Doctor:
 
         if tools.status == OK or have("virsh"):
             def libvirt_conn():
-                rc, out = run_capture(["virsh", "-c", "qemu:///system", "list", "--all"])
+                rc, out = virsh_capture("list", "--all")
                 if rc == 0:
                     return OK, "virsh can reach qemu:///system", None
                 reason = out.strip().splitlines()[-1] if out.strip() else "connection failed"
@@ -1124,7 +1143,7 @@ class Doctor:
 
         if have("virsh"):
             def default_net():
-                rc, out = run_capture(["virsh", "-c", "qemu:///system", "net-info", "default"])
+                rc, out = virsh_capture("net-info", "default")
                 if rc != 0:
                     fix = Fix("define, start and autostart the default NAT network",
                               commands=[
@@ -1458,15 +1477,13 @@ class Doctor:
             if not have("virsh"):
                 return SKIP, "needs virsh to inspect", None
 
-            rc, out = run_capture(
-                ["virsh", "-c", "qemu:///system", "net-list", "--name"])
+            rc, out = virsh_capture("net-list", "--name")
             if rc != 0:
                 return SKIP, "cannot list libvirt networks", None
 
             networks = []
             for name in [n.strip() for n in out.splitlines() if n.strip()]:
-                rc, xml = run_capture(
-                    ["virsh", "-c", "qemu:///system", "net-dumpxml", name])
+                rc, xml = virsh_capture("net-dumpxml", name)
                 if rc != 0:
                     continue
                 forward = re.search(r"<forward\b[^>]*>", xml)
