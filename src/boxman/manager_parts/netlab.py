@@ -73,6 +73,21 @@ class NetlabMixin:
         # all. shared_bridges decides from the process's own euid.
         shared_bridges.ensure(shared)
 
+    def plan_shared_bridges(self) -> None:
+        """Say what :meth:`ensure_shared_bridges` would do to the host, and
+        do none of it: ``update --dry-run``."""
+        shared = (self.config or {}).get('shared_networks')
+        if not shared:
+            return
+        self.validate_shared_networks()
+        shared_bridges.plan(shared)
+
+    def _shared_bridge_names(self) -> set[str]:
+        """The host bridges :meth:`ensure_shared_bridges` makes and brings
+        up."""
+        shared = (self.config or {}).get('shared_networks') or {}
+        return {entry['bridge'] for entry in shared.values()}
+
     def deploy_netlab(self) -> None:
         """Render and deploy the containerlab topology, if configured.
 

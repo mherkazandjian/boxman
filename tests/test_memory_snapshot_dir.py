@@ -27,7 +27,7 @@ pytestmark = pytest.mark.unit
 VM = "bprj__demo__bprj_cluster_1_node01"
 
 
-def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
+def _manager(cluster: dict, runtime: str = "local") -> BoxmanManager:
     mgr = BoxmanManager.__new__(BoxmanManager)
     mgr.config = {
         "project": "demo",
@@ -41,8 +41,8 @@ def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
     mgr.logger = MagicMock()
     mgr.cache = MagicMock()
     mgr.cache.projects = {}
-    if runtime is not None:
-        mgr._runtime_name = runtime
+    mgr.app_config = None
+    mgr.runtime = runtime
     return mgr
 
 
@@ -134,6 +134,16 @@ class TestTheDirectory:
 
         with pytest.raises(ConfigError, match="'docker-compose' runtime"):
             mgr.cluster_memory_snapshot_dir("cluster_1")
+
+    def test_a_teardown_does_not_look_in_it_under_a_container_runtime(
+            self, tmp_path):
+        """No take writes there, so what is in it is no VM's of the
+        container's."""
+        mgr = _manager({"workdir": str(tmp_path),
+                        "memory_snapshot_dir": str(tmp_path / "s")},
+                       runtime="docker-compose")
+
+        assert mgr._cluster_memory_snapshot_dirs() == []
 
     def test_a_container_runtime_without_it_keeps_the_workdir(self, tmp_path):
         mgr = _manager({"workdir": str(tmp_path)}, runtime="docker-compose")

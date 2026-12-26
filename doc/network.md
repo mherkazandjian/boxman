@@ -668,12 +668,19 @@ is the correct answer for a libvirt-group user whose `ip link` nonetheless needs
 root. The presence probe `ip link show` reads netlink and is never privileged, so
 a host running boxman unprivileged for read-only work still works.
 
+A command the host refuses ends the run in one line, exit 2: the entry, the
+command and what it printed. The bridges done so far stay.
+
+`boxman update --dry-run` makes and sets none of them: it says what it would do.
+
 > **That "boxman will not tear it down" is the only sense in which a shared
 > bridge is safe across projects.** Bridge names are global and not namespaced,
 > and every run re-writes the settings it declares onto whatever bridge the name
 > resolves to, so two projects that declare the same bridge differently get
 > last-run-wins.
-> Every project sharing a bridge must agree on its settings.
+> Every project sharing a bridge must agree on its settings. Two entries of one
+> project that name one bridge and set it differently are refused before
+> anything is made.
 
 A setting you *do* declare is written on every run, so it is the declarations
 that collide — not the omissions:

@@ -92,7 +92,10 @@ boxman [--conf conf.yml] [--boxman-conf <path>] [--runtime {local,docker,docker-
   file the generator refuses, …) does nothing first: no runtime container
   is started, no workdir is made, and no `boxman.yml` or cache directory is
   written. It leaves only `conf.rendered.yml` beside the conf, which a YAML
-  error points into.
+  error points into. One case comes later: what only `provision` asks of the
+  config (a clone's `base_image`, say) is asked of an `up` once libvirt has
+  said that no VM is there, unless the docker runtime was never started for
+  the project, where there can be none.
 - `--runtime` — **where** provider commands run. `local` (default) = libvirt on
   the host; `docker` = libvirt inside a container. `docker-compose` is an
   accepted alias for `docker`. Overrides `runtime:` in the app config.
@@ -551,7 +554,8 @@ read the generated `ssh_config`.
   `deprovision` and `destroy` do not check: a project provisioned with such a
   key by an earlier boxman is still torn down, and the file goes.
 - **A cluster needs a `workdir`**, its own or `<workspace.path>/<cluster>`.
-  With neither, `provision`, `up` and `update` refuse it by name.
+  With neither, `provision`, `up`, `update`, `deprovision` and `destroy`
+  refuse it by name.
 - **How `workspace.path` is read.** It and each cluster `workdir` are read
   once, as the project loads: `~` expanded, a relative path made absolute
   against the directory boxman is started in (not the conf's folder), and
@@ -851,12 +855,26 @@ does not take (`stpp:`, `brdige:`; it takes the eight above), no `bridge:`, a
 bridge name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a
 number or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no
 integer from 68 to 65535 (what a Linux bridge takes), an `stp` or
-`disable_netfilter` neither on nor off. One line naming the entry, exit 2,
+`disable_netfilter` neither on nor off, two entries of the project that name
+one bridge and set its `mtu`, `stp` or `disable_netfilter` differently (leave
+the key out of one, or give both the same). One line naming the entry, exit 2,
 nothing run
 (`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
 on a first `up` no cache entry and no template, so the `up` after the fix
 needs no `--force`. What only the host answers (whether it makes the bridge
-and sets it as asked) is found when the bridge is made.
+and sets it as asked) is found when the bridge is made: no `CAP_NET_ADMIN`, a
+`sudo` that wants a password, a link of that name that is no bridge. That is
+one line too, exit 2, naming the entry, the command and what it printed:
+`` shared_networks['lab1']: could not set up bridge 'br-lab': `sudo ip link add
+name br-lab type bridge` exited 2: RTNETLINK answers: Operation not permitted ``.
+A first `up` has registered the project by then, so once the host allows it,
+run `up --force`.
+
+`update --dry-run` makes and sets no bridge. It says which it would create,
+what it would set on one that is there
+(`[dry-run] would set shared bridge 'br-lab': mtu 9000 (now 1500)`), and the
+bridges it would let through iptables; whether that rule is there already it
+does not look up, since that takes root.
 
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the
@@ -1635,7 +1653,8 @@ first `up` the project is not registered, so the corrected `up` needs no
   are kept, each named in a warning.
 - **`--dry-run`** prints the plan without applying it: the VMs it would
   add, update and remove, what would change on each, each network's plan,
-  and the install-only media it would eject. `-q` hides it.
+  what it would do to the shared bridges, and the install-only media it would
+  eject. `-q` hides it.
 
 ---
 
@@ -1673,7 +1692,11 @@ first `up` the project is not registered, so the corrected `up` needs no
   it, and only from a cluster workdir or `memory_snapshot_dir`: after the
   key is changed or unset, one left anywhere else is kept and named in a
   warning, to remove by hand. Local runtime only: a container runtime
-  refuses it up front (`provision`, `up`, `update`, `snapshot take`).
+  refuses it up front (`provision`, `up`, `update`, `snapshot take`), so no
+  VM there has a snapshot in it; `deprovision` and `destroy` under one do not
+  look in it, say so in a warning, and go on. A value that is no absolute (or
+  `~/…`) path they refuse, in one line before anything is torn down; so with
+  `disk_snapshot_dir`.
 - A cluster's disk overlays go to its `disk_snapshot_dir` when it sets one
   (same path rules; made `0711` on first use, the directories made on the
   way searchable, since QEMU opens the overlays as another user), else
@@ -1907,9 +1930,9 @@ the file to a cluster's `files:`.
 
 A cluster's disks, files and generated files go in its `workdir`, which
 defaults to `<workspace.path>/<cluster>`. With neither, every command that
-acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, and the
-`snapshot`, `restore`, `storage` and `control` commands) stops here, before
-doing anything.
+acts on its VMs (`provision`, `up`, `update`, `down`, `deprovision`, `destroy`,
+and the `snapshot`, `restore`, `storage` and `control` commands) stops here,
+before doing anything.
 
 ### `<path> is a list; it must be a mapping: …` (or `is a string (…)`, `is a number (…)`, `is empty`)
 

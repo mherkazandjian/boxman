@@ -451,6 +451,7 @@ VERBS: dict[str, Verb] = {
     # unreachable.
     'destroy': Verb(Needs.SESSIONS,
                     skip=frozenset({'reconcile', 'ensure_ready'}),
+                    precheck=BoxmanManager.teardown_checks,
                     uses_workspace_files=True),
     'import_image': Verb(Needs.SESSIONS, project='none',
                          providers=_provider_of_the_image),
@@ -463,7 +464,7 @@ VERBS: dict[str, Verb] = {
                    precheck=BoxmanManager.update_checks,
                    uses_workspace_files=True),
     'down': Verb(Needs.SESSIONS, precheck=_SELECTED, uses_workspace_files=True),
-    'deprovision': Verb(Needs.SESSIONS, precheck=_SELECTED,
+    'deprovision': Verb(Needs.SESSIONS, precheck=BoxmanManager.teardown_checks,
                         uses_workspace_files=True),
     # the VMs --cluster and --vms select, checked before the start; a compose
     # cluster's snapshots are recorded in its snapshots.json

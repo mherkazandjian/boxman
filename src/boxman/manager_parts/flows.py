@@ -101,16 +101,28 @@ class FlowsMixin:
         but a project already there never reaches them. The CLI makes them
         before it starts the runtime (``Verb.precheck``); ``up`` makes them
         when the CLI has not, once on a manager (:meth:`_first_checks`).
+
+        ``provision`` has checks a project already there is not held to:
+        what a clone needs, say. Whether it is there, only its libvirt can
+        tell, once the runtime is started; but a runtime that was never
+        started has no VM (:meth:`RuntimeBase.may_hold_vms`), so this ``up``
+        provisions, and ``provision``'s checks, these among them, are made
+        now.
         """
         if not self._first_checks('up'):
             return
-        self.validate_cluster_workdirs()
-        self.validate_snapshot_dirs()
-        self.validate_netlab_config()
-        self.validate_files_keys()
-        self.validate_network_config()
-        # a project already there brings its docker-compose clusters up too
-        self.validate_compose_config()
+        if self.runtime_instance.may_hold_vms():
+            self.validate_cluster_workdirs()
+            self.validate_snapshot_dirs()
+            self.validate_netlab_config()
+            self.validate_files_keys()
+            self.validate_network_config()
+            # a project already there brings its docker-compose clusters up too
+            self.validate_compose_config()
+        else:
+            self.provision_checks(cli_args)
+        if not self._get_project_vm_names() and not self._compose_clusters:
+            raise ConfigError("no VMs defined in configuration")
 
     def provision(self, cli_args):
         """Provision the project, then report every clone that degraded.
@@ -339,7 +351,8 @@ class FlowsMixin:
         expected_vms = self._get_project_vm_names()
 
         if not expected_vms:
-            # No libvirt VMs. A docker-compose-only project still has work to do.
+            # No libvirt VMs. A docker-compose-only project still has work to
+            # do; a project with neither, up_checks() refuses.
             if self._compose_clusters:
                 # A first run (project not yet registered) must go through full
                 # provision() — cache registration, provision_files() (cluster
@@ -378,7 +391,6 @@ class FlowsMixin:
                         "no existing project state found, running full provision...")
                     self.provision(cli_args)
                 return
-            raise ConfigError("no VMs defined in configuration")
 
         vm_states = self._get_vm_states()
         existing_names = set(vm_states.keys())
@@ -823,6 +835,7 @@ class FlowsMixin:
         # Project-level provider settings (from conf.yml) always take
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
+        self._name_snapshot_dirs_not_looked_in()
 
         # Tear down the containerlab lab first so its veths release any
         # shared bridges before we touch libvirt state.

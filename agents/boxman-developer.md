@@ -204,10 +204,16 @@ to `manager_parts/vms.py` and the function name instead.
    anything; the verb calls its list too, made once on a manager by
    `_first_checks()`), `vm_selection_checks()` for a verb that acts on the
    VMs `--cluster` / `--vms` select (a cluster with no workdir, a name the
-   project has not), and the `netlab` verbs' (`_lab()`; `netlab ssh` only
+   project has not), `teardown_checks()` for `deprovision` and `destroy` (that,
+   and a snapshot directory that names none: what a teardown reads of the
+   config it must not meet with half of the project gone), and the `netlab`
+   verbs' (`_lab()`; `netlab ssh` only
    prints a command the lab decides, so it is a `Needs.PROJECT` verb, as
    `ssh` is, with nothing to start). A new config-only
-   check of `provision`, `up` or `update` is a line in its list. A check
+   check of `provision`, `up` or `update` is a line in its list. `up`'s
+   list is short, since a project already there is not held to what a clone
+   needs; where the runtime can hold no VM yet (`may_hold_vms()`), the `up`
+   provisions, and `up_checks()` makes `provision_checks()` instead. A check
    that asks the host stays in the verb, after the start: whether a file
    `provision` writes can be written (the start makes or repairs the
    workdirs), which VMs `update` adds.
@@ -328,8 +334,10 @@ capability goes into `IMPLIES`.
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
 the `name` property, and register it in `RUNTIMES` under that name, with any
 aliases. Override what differs from a runtime that runs commands on this
-host: the facts `shares_host_filesystem` and `runs_as_root`, and the hook
-`bind_project()`.
+host: the facts `shares_host_filesystem` and `runs_as_root`, the hook
+`bind_project()`, and `may_hold_vms()`, whether VMs of the project may be there
+as far as can be told before the start, running nothing (the docker runtime:
+not until its first start has made its data directory).
 
 Provider commands (`virsh`, `qemu-img`, …) must go through the runtime's
 wrapping, or they will silently run on the wrong side of the container
@@ -468,11 +476,17 @@ one on an argv, where `ps` and `/proc` show it.
   the config alone, and `ensure()` reads every entry before it touches a
   bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
   compose generator reads for a box's macvlan: a reader that starts to read
-  another key adds it there. `validate_network_config()` runs it first, for
+  another key adds it there. Entries that name one bridge must agree on what
+  they set of it (`_all_settings()`): a key that sets the bridge goes into
+  that comparison. `validate_network_config()` runs it first, for
   any project, through `validate_shared_networks()`
   (`manager_parts/netlab.py`), which also refuses the block under the docker
   runtime. What the host answers (whether the bridge is made and set as
-  asked) stays in `ensure()`.
+  asked) stays in `ensure()`, as a `NetworkError` naming the entry, the
+  command and what it printed (`_host_refusal()`). `plan()` says for
+  `update --dry-run` what `ensure()` would do, reading only: a thing `ensure()`
+  starts to do to the host needs its line there. A network on a shared bridge
+  is planned then as if the bridge were up (`plan_network(bridges_to_come=)`).
 - A network's name, a key of any cluster's `networks:` or of
   `shared_networks:`, is a string: `_check_network_keys()`
   (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean

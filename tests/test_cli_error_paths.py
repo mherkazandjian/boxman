@@ -1456,7 +1456,7 @@ def _registered() -> bool:
 
 #: the sub-commands given sessions that act on no cluster's VMs by its
 #: workdir, or check it themselves (provision, up, update)
-_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "destroy", "import-image",
+_NOT_BY_THEIR_WORKDIRS = ("provision", "up", "update", "import-image",
                           "pxe-boot", "netlab")
 #: the others: each acts on the project's VMs, or on those it selects
 ACTING_ON_VMS = [argv for argv in SUB_COMMANDS_GIVEN_SESSIONS
@@ -1479,6 +1479,13 @@ def starts(tmp_path, monkeypatch):
     monkeypatch.setattr(DockerComposeRuntime, "ensure_ready",
                         lambda self: started.append(self.container_name))
     return started
+
+
+def _was_started(tmp_path: Path) -> None:
+    """The docker runtime of the project in *tmp_path* has been started: its
+    start makes its data directory first, and its libvirt keeps its state
+    there."""
+    (tmp_path / ".boxman" / "runtime" / "docker" / "data").mkdir(parents=True)
 
 
 class TestWhatTheConfigRefusesIsRefusedFirst:
@@ -1715,6 +1722,91 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert not ws.exists()
         assert not (tmp_path / ".boxman").exists()
 
+    @pytest.mark.parametrize("check", sorted({**CONFIG_CHECKS,
+                                              **DOCKER_CONFIG_CHECKS}))
+    def test_a_first_up_under_the_docker_runtime_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, check):
+        """A first up provisions, so it makes provision's checks too: it
+        made those that up on a project that is there does not once the
+        container had been started, the workdirs made for it, and its
+        libvirt had said that no VM was there. A runtime never started has
+        none: that is told before the start, and nothing is run."""
+        changes, said, _verbs = {**CONFIG_CHECKS, **DOCKER_CONFIG_CHECKS}[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "up"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(ws=ws)]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+        assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("started", [False, True],
+                             ids=["never-started", "started-before"])
+    def test_an_up_with_no_vm_to_bring_up_starts_nothing(
+            self, tmp_path, fake_shell, captured_logs, starts, started):
+        """The config has none: up said it once the runtime was started."""
+        if started:
+            _was_started(tmp_path)
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        text = _with([], ws)
+        conf.write_text(text[:text.index("    vms:\n")])
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", "docker",
+                                  "up"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == ["no VMs defined in configuration"]
+        assert fake_shell.calls == []
+        assert starts == []
+        assert not ws.exists()
+
+    def test_a_first_up_makes_provisions_checks_once(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """What one of them warns of is said once, not again when the up
+        comes to provision."""
+        fake_shell.on(when=lambda call: True)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with([("      vm01:\n        hostname: vm01\n",
+                                "      vm_01:\n")], tmp_path / "ws"))
+
+        _run_cli(["--conf", str(conf), "--runtime", "docker", "up"])
+
+        assert starts == ["boxman-libvirt-pairs"]
+        assert _registered()
+        assert len([record for record in captured_logs.records
+                    if "has no hostname:" in record.getMessage()]) == 1
+
+    def test_an_up_of_a_runtime_that_was_started_asks_it_first(
+            self, tmp_path, monkeypatch, fake_shell, captured_logs, starts):
+        """Its libvirt may have the VMs, and only it can tell: up on a
+        project that is there does not ask for what a clone needs, so
+        provision's checks wait for the listing, as under the local
+        runtime."""
+        _was_started(tmp_path)
+        domain = "bprj__pairs__bprj_c1_vm01"
+        fake_shell.on(when=lambda call: True)
+        fake_shell.on("virsh", "list", "--all", "--name", stdout=f"{domain}\n")
+        fake_shell.on("virsh", "list", "--all",
+                      stdout=f" Id   Name   State\n----\n 1    {domain}   running\n")
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        monkeypatch.delenv("GATEWAYHOST", raising=False)
+        changes, _said, _verbs = CONFIG_CHECKS["a-vm-with-no-base-image"]
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, tmp_path / "ws"))
+
+        assert _run_cli(["--conf", str(conf), "--runtime", "docker", "up"]) == 0
+
+        assert _errors(captured_logs) == []
+        assert starts == ["boxman-libvirt-pairs"]
+
     @pytest.mark.parametrize("there, dry_run", [
         (False, True), (True, False), (True, True)],
         ids=["a-vm-to-add-dry-run", "a-vm-that-is-there",
@@ -1876,7 +1968,7 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         """up on a project whose VMs are all there clones nothing, so it
         does not ask for a base_image: only a first up, which provisions,
         does, with provision's other checks (once the listing has said
-        nothing is there)."""
+        nothing is there, unless the runtime was never started)."""
         domain = "bprj__pairs__bprj_c1_vm01"
         fake_shell.on(when=lambda call: True)
         fake_shell.on("virsh", "list", "--all", "--name", stdout=f"{domain}\n")

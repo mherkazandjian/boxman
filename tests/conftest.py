@@ -463,7 +463,8 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     The constructor is bypassed (``__new__`` only), so no config files are
     loaded and no provider/runtime is created; only the attributes unit
     tests rely on are populated: ``config``, ``config_path`` (None), a
-    mocked ``logger`` and ``_netlab`` (None). Callers set any further
+    mocked ``logger``, ``_netlab`` (None), and the ``local`` runtime a
+    manager starts with, under no app config. Callers set any further
     attributes on the returned instance as needed.
 
     *session*, when given, becomes the manager's session the way a test
@@ -477,6 +478,8 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     mgr.config_path = None
     mgr.logger = MagicMock()
     mgr._netlab = None
+    mgr.app_config = None
+    mgr.runtime = 'local'
     if session is not None:
         mgr.provider = session
     return mgr

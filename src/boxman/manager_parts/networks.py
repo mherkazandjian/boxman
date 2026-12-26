@@ -177,6 +177,9 @@ class NetworksMixin:
             dry_run=dry_run, prune=prune)
         # a dry run's plan is what it was asked to show: printed by default
         say = self.logger.status if dry_run else self.logger.info
+        # the shared bridges are up by now, unless this is a dry run: a
+        # network on one is planned as it will be then
+        bridges_to_come = self._shared_bridge_names() if dry_run else set()
 
         for cluster_name, cluster in self.config['clusters'].items():
             if not self._has_networks(cluster_name):
@@ -191,7 +194,8 @@ class NetworksMixin:
 
                 try:
                     plan = session.plan_network(
-                        name=full_name, info=network_info)
+                        name=full_name, info=network_info,
+                        bridges_to_come=bridges_to_come)
                 except (ConfigError, ValueError) as exc:
                     # the network block itself does not validate (a bad dhcp
                     # reservation, say). Report it against the network it came

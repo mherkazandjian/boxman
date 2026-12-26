@@ -22,14 +22,18 @@ explicit user action, not a side effect of ``boxman destroy``.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+import invoke
 
 from boxman import log
-from boxman.exceptions import ConfigError
+from boxman.exceptions import ConfigError, NetworkError
 from boxman.utils.shell import run
 
 #: Valid Linux bridge names: shell-safe characters only, and at most 15
@@ -52,6 +56,10 @@ BRIDGE_MIN_MTU = 68
 #: header's total length holds), the ``max_mtu`` the kernel gives a bridge
 #: (``maxmtu 65535``).
 BRIDGE_MAX_MTU = 65535
+
+#: The host-wide switch ``disable_netfilter`` turns off; there while
+#: br_netfilter is loaded, and any user may read it.
+NF_CALL_IPTABLES = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
 
 
 def _validate_bridge_name(name: Any, entry_name: str) -> None:
@@ -156,6 +164,29 @@ def _bridge_exists(name: str) -> bool:
     return result.ok
 
 
+@contextlib.contextmanager
+def _host_refusal(what: str) -> Iterator[None]:
+    """
+    Say a command of the block the host refuses in one line: *what* boxman
+    could not do, the command, and what it printed. No CAP_NET_ADMIN, a
+    ``sudo`` that wants a password, a link of that name that is no bridge:
+    only the host can tell, so :func:`validate` cannot, and each ended in an
+    ``UnexpectedExit`` traceback.
+
+    Raises:
+        NetworkError: from the command's own error.
+    """
+    try:
+        yield
+    except invoke.exceptions.UnexpectedExit as exc:
+        result = exc.result
+        said = "; ".join(line.strip() for line in (result.stderr or "").splitlines()
+                         if line.strip())
+        raise NetworkError(
+            f"{what}: `{result.command}` exited {result.exited}: "
+            f"{said or 'no error output'}") from exc
+
+
 def _run_sudo(cmd: str, needs_sudo: bool = True) -> None:
     """Run a root-required command, raising on failure."""
     run(f"{_sudo_prefix(needs_sudo)}{cmd}", hide=True)
@@ -220,12 +251,19 @@ def _ensure_scoped_accept(bridge: str, needs_sudo: bool = True) -> None:
         _ensure_iptables_rule("DOCKER-USER", body, needs_sudo=needs_sudo)
 
 
-def _settings(entry_name: str,
-              entry: dict[str, Any]) -> tuple[str, int | None, bool | None, bool]:
+class _Settings(NamedTuple):
+    """What an entry asks of its bridge. None is a key it does not have: it
+    has no opinion on it."""
+    entry: str
+    bridge: str
+    mtu: int | None
+    stp: bool | None
+    disable_netfilter: bool | None
+
+
+def _settings(entry_name: str, entry: dict[str, Any]) -> _Settings:
     """What the entry *entry_name* asks of its bridge, read and checked from
-    the config alone: the bridge's name, its ``mtu`` and ``stp`` (None: left
-    as they are), and ``disable_netfilter``. A key outside
-    :data:`ENTRY_KEYS` is refused.
+    the config alone. A key outside :data:`ENTRY_KEYS` is refused.
 
     Raises:
         ConfigError: naming the entry and the key or the value.
@@ -275,14 +313,58 @@ def _settings(entry_name: str,
     disable_netfilter = (
         _normalise_bool(entry["disable_netfilter"], entry_name,
                         'disable_netfilter')
-        if "disable_netfilter" in entry else False)
-    return bridge, mtu, stp_enabled, disable_netfilter
+        if "disable_netfilter" in entry else None)
+    return _Settings(entry_name, bridge, mtu, stp_enabled, disable_netfilter)
+
+
+def _spelled(value: int | bool) -> str:
+    """A setting's value as a config spells it: ``on``, ``off``, ``9000``."""
+    return ('on' if value else 'off') if isinstance(value, bool) else str(value)
+
+
+def _all_settings(shared_networks: dict[str, dict[str, Any]]) -> list[_Settings]:
+    """
+    :func:`_settings` of every entry of *shared_networks* that is a mapping,
+    in order. Two entries may name one bridge, but not set it differently:
+    a bridge has one ``mtu``, so whichever entry came last won, and said
+    nothing. An entry without the key has no opinion, as between projects
+    (:func:`ensure`); the keys of a docker network (``subnet``, ...) are each
+    entry's own.
+
+    Raises:
+        ConfigError: for the first entry with a key or a value it cannot
+            have, or that sets its bridge otherwise than an earlier one.
+    """
+    entries = [_settings(entry_name, entry)
+               for entry_name, entry in shared_networks.items()
+               if isinstance(entry, dict)]
+
+    first: dict[tuple[str, str], _Settings] = {}
+    for settings in entries:
+        differs = []
+        for key in ("mtu", "stp", "disable_netfilter"):
+            here = getattr(settings, key)
+            if here is None:
+                continue
+            other = first.setdefault((settings.bridge, key), settings)
+            there = getattr(other, key)
+            if there != here:
+                differs.append(f"{key!r} is {_spelled(here)} here and "
+                               f"{_spelled(there)} "
+                               f"in shared_networks[{other.entry!r}]")
+        if differs:
+            raise ConfigError(
+                f"shared_networks[{settings.entry!r}]: bridge "
+                f"{settings.bridge!r} is another entry's too, and they set it "
+                f"differently: {', '.join(differs)} (give both the same, or "
+                f"set it in one)")
+    return entries
 
 
 def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     """Check every entry of *shared_networks* from the config alone, running
     nothing: the keys and values :func:`ensure` refuses before it touches a
-    bridge.
+    bridge, and two entries that set one bridge differently.
 
     ``validate_network_config()`` runs it with the other config-only checks
     of ``provision``, ``up`` and ``update``. Found by :func:`ensure` alone,
@@ -295,14 +377,44 @@ def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     file's structure, not a value.
 
     Raises:
-        ConfigError: for the first entry with a value :func:`ensure` refuses,
-            in its words.
+        ConfigError: for the first entry :func:`ensure` refuses, in its
+            words.
     """
-    if not isinstance(shared_networks, dict):
-        return
-    for entry_name, entry in shared_networks.items():
-        if isinstance(entry, dict):
-            _settings(entry_name, entry)
+    if isinstance(shared_networks, dict):
+        _all_settings(shared_networks)
+
+
+def _set_up_bridge(bridge: str, mtu: int | None, stp_enabled: bool | None,
+                   needs_sudo: bool) -> None:
+    """Make *bridge* if it is not there, bring it up, and give it the
+    settings its entry declares (:func:`ensure`)."""
+    qbridge = shlex.quote(bridge)
+
+    created = not _bridge_exists(bridge)
+    if created:
+        log.info(f"creating shared bridge {bridge!r}")
+        _run_sudo(f"ip link add name {qbridge} type bridge",
+                  needs_sudo=needs_sudo)
+    else:
+        log.info(f"shared bridge {bridge!r} already present")
+
+    _run_sudo(f"ip link set dev {qbridge} up", needs_sudo=needs_sudo)
+
+    if mtu is not None:
+        _run_sudo(f"ip link set dev {qbridge} mtu {mtu}", needs_sudo=needs_sudo)
+
+    # Shared bridge names are global and not namespaced, so writing the
+    # default on every run is not a no-op: a project that never mentions
+    # `stp` would switch it off for every other project sharing the
+    # bridge. Write it only when this project has an opinion -- or when
+    # boxman just created the bridge and it needs a defined initial
+    # state. `mtu` above is guarded for the same reason.
+    if stp_enabled is not None:
+        _run_sudo(f"ip link set dev {qbridge} type bridge stp_state "
+                  f"{1 if stp_enabled else 0}", needs_sudo=needs_sudo)
+    elif created:
+        _run_sudo(f"ip link set dev {qbridge} type bridge stp_state 0",
+                  needs_sudo=needs_sudo)
 
 
 def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
@@ -321,7 +433,8 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     whichever bridge the name resolves to, so two projects declaring the same
     bridge differently get last-run-wins. What *is* guaranteed across projects
     is that boxman never tears a shared bridge down; agreeing on the settings
-    is the callers' problem. Omitting a key is how an entry stays out of a
+    is the callers' problem. Within one project they must agree
+    (:func:`_all_settings`). Omitting a key is how an entry stays out of a
     co-tenant's way -- ``stp: false`` is an opinion, no ``stp`` key at all is
     not. ``disable_netfilter`` escapes even that, being a host-global sysctl
     nothing here restores.
@@ -354,6 +467,12 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     ``subnet``/``gateway``/``ip_range``/``compose_extra`` may also be
     present; those are consumed by the docker-compose generator (macvlan
     IPAM), not here. Any other key is refused (:data:`ENTRY_KEYS`).
+
+    Raises:
+        ConfigError: an entry :func:`validate` refuses, before any bridge is
+            touched.
+        NetworkError: the host refused a command (:func:`_host_refusal`).
+            The bridges done so far stay; the next run goes over them again.
     """
     if not shared_networks:
         return
@@ -365,50 +484,24 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
 
     # Every entry read before any bridge is touched: a bad second entry was
     # found once the first one's bridge was made and up.
-    entries = [_settings(entry_name, entry)
-               for entry_name, entry in shared_networks.items()]
+    entries = _all_settings(shared_networks)
 
-    globally_disabled: list[str] = []
-    for bridge, mtu, stp_enabled, disable_netfilter in entries:
-        qbridge = shlex.quote(bridge)
-
-        created = not _bridge_exists(bridge)
-        if created:
-            log.info(f"creating shared bridge {bridge!r}")
-            _run_sudo(f"ip link add name {qbridge} type bridge",
-                      needs_sudo=needs_sudo)
-        else:
-            log.info(f"shared bridge {bridge!r} already present")
-
-        _run_sudo(f"ip link set dev {qbridge} up", needs_sudo=needs_sudo)
-
-        if mtu is not None:
-            _run_sudo(f"ip link set dev {qbridge} mtu {mtu}", needs_sudo=needs_sudo)
-
-        # Shared bridge names are global and not namespaced, so writing the
-        # default on every run is not a no-op: a project that never mentions
-        # `stp` would switch it off for every other project sharing the
-        # bridge. Write it only when this project has an opinion -- or when
-        # boxman just created the bridge and it needs a defined initial
-        # state. `mtu` above is guarded for the same reason.
-        if stp_enabled is not None:
-            _run_sudo(f"ip link set dev {qbridge} type bridge stp_state "
-                      f"{1 if stp_enabled else 0}", needs_sudo=needs_sudo)
-        elif created:
-            _run_sudo(f"ip link set dev {qbridge} type bridge stp_state 0",
-                      needs_sudo=needs_sudo)
-
-        # Decision D8: default to scoped per-bridge accept rules; the
-        # host-global sysctl disable is an explicit opt-in.
-        if disable_netfilter:
-            globally_disabled.append(bridge)
-        else:
-            _ensure_scoped_accept(bridge, needs_sudo=needs_sudo)
+    globally_disabled: list[tuple[str, str]] = []
+    for entry_name, bridge, mtu, stp_enabled, disable_netfilter in entries:
+        with _host_refusal(f"shared_networks[{entry_name!r}]: could not set "
+                           f"up bridge {bridge!r}"):
+            _set_up_bridge(bridge, mtu, stp_enabled, needs_sudo)
+            # Decision D8: default to scoped per-bridge accept rules; the
+            # host-global sysctl disable is an explicit opt-in.
+            if disable_netfilter:
+                globally_disabled.append((entry_name, bridge))
+            else:
+                _ensure_scoped_accept(bridge, needs_sudo=needs_sudo)
 
     if globally_disabled:
         log.warning(
             f"disable_netfilter: true set for shared bridge(s) "
-            f"{', '.join(repr(b) for b in globally_disabled)} — setting the "
+            f"{', '.join(repr(b) for _name, b in globally_disabled)} — setting the "
             f"host-global bridge-nf-call-iptables=0. This weakens docker/k8s "
             f"bridge filtering HOST-WIDE, is reverted by any reboot "
             f"(br_netfilter defaults the sysctl to 1 on load) and by kubelet "
@@ -416,15 +509,103 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
             f"rules) — drop 'disable_netfilter: true' unless you specifically "
             f"need the global disable."
         )
-        nf_path = Path("/proc/sys/net/bridge/bridge-nf-call-iptables")
+        nf_path = NF_CALL_IPTABLES
         if nf_path.exists():
-            _set_sysfs(str(nf_path), "0", needs_sudo=needs_sudo)
+            asked = ', '.join(f"shared_networks[{name!r}]"
+                              for name, _bridge in globally_disabled)
+            with _host_refusal(f"{asked}: could not apply disable_netfilter"):
+                _set_sysfs(str(nf_path), "0", needs_sudo=needs_sudo)
         else:
             log.warning(
                 "br_netfilter not loaded; skipping bridge-nf-call-iptables=0. "
                 "If lab traffic is dropped, run `sudo modprobe br_netfilter` "
                 "and retry."
             )
+
+
+def _link_now(name: str) -> dict[str, int | bool | None] | None:
+    """What the link *name* has of the settings :func:`ensure` writes
+    (``up``, ``stp``, ``mtu``), None for one the output does not show; None
+    when there is no such link. Any user may ask (:func:`_bridge_exists`)."""
+    shown = run(f"ip -d link show dev {shlex.quote(name)}", warn=True, hide=True)
+    if not shown.ok:
+        return None
+    flags = re.search(r"<([^>]*)>", shown.stdout)
+    stp = re.search(r"\bstp_state (\d+)", shown.stdout)
+    mtu = re.search(r"\bmtu (\d+)", shown.stdout)
+    return {"up": "UP" in flags[1].split(",") if flags else None,
+            "stp": stp[1] != "0" if stp else None,
+            "mtu": int(mtu[1]) if mtu else None}
+
+
+def plan(shared_networks: dict[str, dict[str, Any]] | None) -> None:
+    """
+    Say what :func:`ensure` would do to the host, a line for each bridge it
+    would make or set, and do none of it: for ``update --dry-run``.
+
+    It asks the host only what any user may, so a preview wants no password.
+    Whether the accept rule is there takes root to ask: that line says so. A
+    thing :func:`ensure` starts to do to the host needs its line here.
+
+    Raises:
+        ConfigError: an entry :func:`validate` refuses.
+    """
+    wanted: dict[str, dict[str, int | bool]] = {}
+    accepting: list[str] = []
+    disabling: list[str] = []
+    for settings in _all_settings(shared_networks or {}):
+        want = wanted.setdefault(settings.bridge, {})
+        want.update({key: getattr(settings, key) for key in ("stp", "mtu")
+                     if getattr(settings, key) is not None})
+        bridges = disabling if settings.disable_netfilter else accepting
+        if repr(settings.bridge) not in bridges:
+            bridges.append(repr(settings.bridge))
+
+    def said(key: str, value: int | bool) -> str:
+        return ('up' if value else 'down') if key == "up" else _spelled(value)
+
+    for bridge, want in wanted.items():
+        now = _link_now(bridge)
+        if now is None:
+            # stp is written on a bridge boxman makes, whoever has an opinion
+            made = {"stp": False, **want}
+            log.status(
+                f"[dry-run] would create shared bridge {bridge!r} "
+                f"({', '.join(f'{k} {said(k, v)}' for k, v in made.items())})")
+            continue
+        changes = [
+            (said(key, value) if key == "up" else f"{key} {said(key, value)}")
+            + (f" (now {said(key, now[key])})" if now[key] is not None else "")
+            for key, value in {"up": True, "mtu": want.get("mtu"),
+                               "stp": want.get("stp")}.items()
+            if value is not None and value != now[key]]
+        if changes:
+            log.status(f"[dry-run] would set shared bridge {bridge!r}: "
+                       f"{', '.join(changes)}")
+        else:
+            log.info(f"[dry-run] shared bridge {bridge!r} is as the config "
+                     f"has it")
+
+    if accepting:
+        log.status(
+            f"[dry-run] would let bridged traffic through iptables on shared "
+            f"bridge(s) {', '.join(accepting)}, where the rule is not there "
+            f"yet (not looked up: that takes root)")
+    if disabling:
+        whose = f"for shared bridge(s) {', '.join(disabling)} (disable_netfilter)"
+        try:
+            value = NF_CALL_IPTABLES.read_text().strip()
+        except FileNotFoundError:
+            log.status(f"[dry-run] would not set bridge-nf-call-iptables, "
+                       f"{whose}: br_netfilter is not loaded")
+        except OSError:
+            log.status(f"[dry-run] would set the host-wide "
+                       f"bridge-nf-call-iptables to 0, {whose}")
+        else:
+            if value != "0":
+                log.status(f"[dry-run] would set the host-wide "
+                           f"bridge-nf-call-iptables to 0 (now {value}), "
+                           f"{whose}")
 
 
 def is_shared_bridge(name: str,

@@ -1036,7 +1036,7 @@ class TestReconcileNetworksValidationFailures:
     ):
         m = self._mgr_with_two_networks(tmp_path)
 
-        def plan_network(name, info):
+        def plan_network(name, info, bridges_to_come=()):
             if info.get('mode') == 'bridge':
                 raise error
             return {'action': 'none'}

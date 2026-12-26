@@ -603,8 +603,8 @@ def steps_of(case: Case, runtime: str = "local", provider: str = "libvirt",
     if shape == "destroy":
         # no question about the workdir it is about to remove, and the
         # runtime is its own to start
-        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *made,
-                *mounts, "handler"]
+        return [*PROJECT, *app_config, make, bind, *guards, *sessions, *pre,
+                *made, *mounts, "handler"]
     assert shape == "import-image", shape
     # no project: nothing to mount, and the provider is the manifest's (or
     # the one named on the command line, which saves the look)

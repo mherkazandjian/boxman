@@ -1161,6 +1161,69 @@ class TestBoxmanManagerRuntimeIntegration:
         mgr.runtime_instance.ensure_ready()  # must not raise
 
 
+class TestMayHoldVms:
+    """What a runtime can tell of the project's VMs before it is started,
+    running nothing: ``up`` makes provision's checks of the config then,
+    when there can be none."""
+
+    @pytest.fixture(autouse=True)
+    def nothing_runs(self, tmp_path, monkeypatch, fake_shell):
+        """No command is answered, so one that runs fails the test."""
+        monkeypatch.delenv("BOXMAN_COMPOSE_FILE", raising=False)
+        monkeypatch.chdir(tmp_path)
+
+    @staticmethod
+    def _of(project, **config):
+        runtime = DockerComposeRuntime(config=config)
+        project.mkdir(exist_ok=True)
+        runtime.bind_project(str(project / "conf.yml"), {"project": "p"})
+        return runtime
+
+    def test_the_local_runtime_cannot_tell(self):
+        assert LocalRuntime().may_hold_vms()
+
+    def test_one_never_started_holds_none(self, tmp_path):
+        assert not self._of(tmp_path / "prj").may_hold_vms()
+
+    def test_assets_put_there_are_no_start(self, tmp_path):
+        """destroy's plan deploys them, whatever is answered to it."""
+        runtime = self._of(tmp_path / "prj")
+        assert runtime.get_compose_file_path()
+
+        assert (tmp_path / "prj" / ".boxman" / "runtime" / "docker").is_dir()
+        assert not runtime.may_hold_vms()
+
+    def test_one_whose_start_made_its_data_directory_may(self, tmp_path):
+        runtime = self._of(tmp_path / "prj")
+        runtime._prepare_data_dir()
+
+        assert runtime.may_hold_vms()
+
+    @pytest.mark.parametrize("by", ["config", "environment"])
+    def test_data_kept_beside_the_users_compose_file_counts(
+            self, tmp_path, monkeypatch, by):
+        """Where an older boxman kept it: the start says to move it."""
+        mine = tmp_path / "mine" / "docker-compose.yml"
+        (mine.parent / "data").mkdir(parents=True)
+        if by == "environment":
+            monkeypatch.setenv("BOXMAN_COMPOSE_FILE", str(mine))
+        runtime = self._of(tmp_path / "prj", **(
+            {"compose_file": str(mine)} if by == "config" else {}))
+
+        assert runtime.may_hold_vms()
+        (mine.parent / "data").rmdir()
+        assert not runtime.may_hold_vms()
+
+    def test_one_that_cannot_be_looked_up_counts(self, tmp_path, monkeypatch):
+        def refused(path, *args, **kwargs):
+            raise PermissionError(13, "Permission denied", path)
+
+        runtime = self._of(tmp_path / "prj")
+        monkeypatch.setattr("boxman.runtime.docker_compose.os.lstat", refused)
+
+        assert runtime.may_hold_vms()
+
+
 class TestDockerComposeRuntimeBridgeConflict:
     """Tests documenting the bridge name conflict when runtime=docker-compose.
 

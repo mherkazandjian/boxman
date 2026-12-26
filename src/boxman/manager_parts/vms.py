@@ -2192,7 +2192,10 @@ class VMsMixin:
         # a new VM further down may be wired to a network that does not exist
         # yet, and this runs before the early return below so that a change
         # which only touches networks is not silently a no-op
-        self.ensure_shared_bridges()
+        if dry_run:
+            self.plan_shared_bridges()
+        else:
+            self.ensure_shared_bridges()
         network_results = self.reconcile_networks(
             dry_run=dry_run,
             allow_recreate=getattr(cli_args, 'recreate_networks', False),
