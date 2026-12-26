@@ -19,6 +19,7 @@ import pathlib
 import pytest
 
 import boxman
+from boxman.config_cache import BoxmanCache
 from boxman.exceptions import BoxmanError
 from boxman.manager import BoxmanManager
 from boxman.providers import create_session
@@ -149,6 +150,22 @@ class TestWhatASessionReads:
         network = Network("net1", {"mode": "nat"},
                           provider_config=session.provider_config,
                           project_context=session.project_context)
+        assert network.bridge_name == "virbr1"
+
+    def test_nor_one_another_boxman_has_recorded_since(self, monkeypatch):
+        """The cache is read from its file for each choice: a boxman of another
+        project may have written it since this one last did."""
+        monkeypatch.setattr(Network, "_get_libvirt_bridges",
+                            lambda self: set())
+        ours, theirs = BoxmanCache(), BoxmanCache()
+        ours.read_projects_cache()
+        theirs.projects = {
+            "other": {"runtime": "local",
+                      "networks": {"n": {"bridge_name": "virbr0"}}}}
+        theirs.write_projects_cache()
+
+        network = Network("net1", {"mode": "nat"}, provider_config={},
+                          project_context=project_context("pairs", cache=ours))
         assert network.bridge_name == "virbr1"
 
     def test_nor_is_the_one_a_plan_reserves_for_a_recreated_network(

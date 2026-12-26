@@ -247,7 +247,7 @@ class Run:
         self.built: list[tuple[str, dict]] = []
         #: the whole config each session was built with
         self.session_configs: list[dict] = []
-        #: whether each session had been given its manager when it was asked
+        #: whether each session had been told its project when it was asked
         #: to check its config
         self.session_had_context: list[bool] = []
         self.prompts: list[str] = []
