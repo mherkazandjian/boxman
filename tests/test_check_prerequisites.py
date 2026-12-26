@@ -6,6 +6,7 @@ side-effect-free helpers are exercised here, and ``main()`` with its checks
 left out -- no libvirt/subprocess/host calls.
 """
 
+import ast
 import importlib.util
 import io
 import os
@@ -421,9 +422,67 @@ def test_the_installer_still_parses_as_python_3_6():
     knows nothing of the library (:data:`PYTHONS` runs the installer under
     a 3.9 where one is installed).
     """
-    import ast
     with open(_SCRIPT) as fobj:
         ast.parse(fobj.read(), feature_version=(3, 6))
+
+
+#: what subprocess took after python 3.6: ``text`` and ``capture_output``
+#: came in 3.7. On 3.6 (RHEL 8's and Rocky 8's python) they raise
+#: TypeError; run_capture() caught it, and every command "failed". Nothing
+#: else the installer asks of the standard library is newer than 3.6.
+SUBPROCESS_SINCE_3_7 = {"text", "capture_output"}
+
+
+def _subprocess_calls(tree):
+    """Each call into the subprocess module in *tree*, however it was
+    imported: ``import subprocess [as sp]``, ``from subprocess import run
+    [as r]``."""
+    modules, functions = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.asname or alias.name for alias in node.names
+                        if alias.name == "subprocess"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            functions |= {alias.asname or alias.name for alias in node.names}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and func.value.id in modules) or (
+                isinstance(func, ast.Name) and func.id in functions):
+            yield node
+
+
+def _keywords(call):
+    """The keyword names *call* passes, with those of a ``**{...}`` or a
+    ``**dict(...)`` it spreads."""
+    for keyword in call.keywords:
+        value = keyword.value
+        if keyword.arg is not None:
+            yield keyword.arg
+        elif isinstance(value, ast.Dict):
+            yield from (key.value for key in value.keys
+                        if isinstance(key, ast.Constant))
+        elif (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+              and value.func.id == "dict"):
+            yield from (item.arg for item in value.keywords if item.arg)
+
+
+def test_the_installer_calls_subprocess_as_python_3_6_can():
+    """
+    The ruff sweep of 0961019 turned run_capture()'s
+    ``universal_newlines=True`` into ``text=True``: on 3.6 every command the
+    installer ran then reported a failure, and its grammar guard could not
+    see it. The installer's calls into subprocess pass nothing 3.6 lacks.
+    """
+    with open(_SCRIPT) as fobj:
+        calls = list(_subprocess_calls(ast.parse(fobj.read())))
+    assert calls, "no call into subprocess found: the walk checks nothing"
+    newer = [f"line {call.lineno}: {name}=" for call in calls
+             for name in _keywords(call) if name in SUBPROCESS_SINCE_3_7]
+    assert not newer, (
+        f"subprocess is given keywords python 3.6 does not have: {newer}")
 
 
 # --------------------------------------------------------------------------- #

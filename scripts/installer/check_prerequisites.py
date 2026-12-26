@@ -590,7 +590,10 @@ def run_capture(args, timeout=20, env=None):
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            # not text=True: subprocess took that name in python 3.7, and
+            # this runs on 3.6 (RHEL 8's and Rocky 8's python). There it
+            # raised TypeError, caught below, and every command "failed".
+            universal_newlines=True,  # noqa: UP021
             timeout=timeout,
             env=env,
         )
