@@ -3123,6 +3123,37 @@ class LibVirtSession(SessionConfigMixin):
         return ensure_pool_on(VirshCommand(provider_config=self.provider_config),
                               directory, name)
 
+    def ensure_memory_snapshot_dir(self, path: str, *,
+                                   config) -> set[tuple[int, int]]:
+        """
+        Make the ``memory_snapshot_dir`` *path* when it is missing, ``0700``
+        (:meth:`.snapshot_dirs.SnapshotDirs._ensure_memory_snapshot_dir`),
+        never a cluster workdir of *config*, the project's config, with it.
+
+        Returns:
+            The identities of the directories it made.
+        """
+        from .snapshot_dirs import SnapshotDirs
+        return SnapshotDirs(self.logger, config)._ensure_memory_snapshot_dir(
+            path)
+
+    def ensure_disk_snapshot_dir(self, path: str, cluster_name: str,
+                                 made_for_memory: set[tuple[int, int]], *,
+                                 config, cluster_memory_snapshot_dirs,
+                                 session_for_cluster) -> None:
+        """
+        Make the ``disk_snapshot_dir`` *path* of *cluster_name* when it is
+        missing, ``0711``, and see to a storage pool on it
+        (:meth:`.snapshot_dirs.SnapshotDirs._ensure_disk_snapshot_dir`). The
+        project's config (*config*), the manager's reader of every
+        cluster's ``memory_snapshot_dir`` and its session of a cluster are
+        handed in, each asked where it is needed.
+        """
+        from .snapshot_dirs import SnapshotDirs
+        SnapshotDirs(self.logger, config, cluster_memory_snapshot_dirs,
+                     session_for_cluster)._ensure_disk_snapshot_dir(
+            path, cluster_name, made_for_memory)
+
     def snapshot_log_data(self, vm_name: str) -> dict:
         """
         Return data for ``boxman snapshot log`` aggregation:
@@ -4152,12 +4183,49 @@ class LibVirtSession(SessionConfigMixin):
             if root.get("type") == "dir" and target:
                 found.append((name, target))
         return found
+
+    def collapse_vm(self, full_vm_name: str, workdir: str, vm_info: dict,
+                    target: str, no_shutdown: bool, dry_run: bool) -> None:
+        """
+        ``snapshot collapse`` on one VM, in a process of its own: its
+        snapshots newer than *target* merged into its live head
+        (:meth:`.storage_workers.StorageWorkers._collapse_one_vm`).
+
+        Raises:
+            SnapshotError: as the worker does.
+        """
+        from .storage_workers import StorageWorkers
+        StorageWorkers._collapse_one_vm(
+            self.provider_config, full_vm_name, workdir, vm_info, target,
+            no_shutdown, dry_run)
     # end snapshots
 
     @property
     def storage(self) -> StorageManager:
         """A fresh :class:`StorageManager` bound to this session's provider config."""
         return StorageManager(self.provider_config)
+
+    def vm_disk_paths(self, workdir: str, full_vm_name: str,
+                      vm_info: dict | None) -> list[str]:
+        """*full_vm_name*'s qcow2 files under *workdir*
+        (:func:`.storage.vm_disk_paths`)."""
+        from .storage import vm_disk_paths
+        return vm_disk_paths(workdir, full_vm_name, vm_info)
+
+    def compact_vm(self, full_vm_name: str, workdir: str, vm_info: dict,
+                   method: str, drop_snapshots: bool, no_shutdown: bool,
+                   dry_run: bool) -> None:
+        """
+        ``storage compact`` on one VM, in a process of its own
+        (:meth:`.storage_workers.StorageWorkers._compact_one_vm`).
+
+        Raises:
+            SnapshotError: as the worker does.
+        """
+        from .storage_workers import StorageWorkers
+        StorageWorkers._compact_one_vm(
+            self.provider_config, full_vm_name, workdir, vm_info, method,
+            drop_snapshots, no_shutdown, dry_run)
 
     ### control vm
     def suspend_vm(self, vm_name: str) -> bool:

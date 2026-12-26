@@ -1,12 +1,10 @@
 """Snapshot and storage flows for BoxmanManager."""
 
-import errno
 import json
 import os
 import stat
 import time
 
-from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
 from boxman.providers import provider_spec
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
@@ -613,14 +611,21 @@ class SnapshotsMixin:
         # a memory_snapshot_dir is made on first use; a workdir exists by now
         made_for_memory: set[tuple[int, int]] = set()
         for memory_snapshot_dir in self._cluster_memory_snapshot_dirs():
-            if any(d == memory_snapshot_dir for _vm, _c, d, _o in vm_targets):
-                made_for_memory |= self._ensure_memory_snapshot_dir(
-                    memory_snapshot_dir)
+            users = [c for _vm, c, d, _o in vm_targets
+                     if d == memory_snapshot_dir]
+            if users:
+                made_for_memory |= self.session_for_cluster(
+                    users[0]).ensure_memory_snapshot_dir(
+                        memory_snapshot_dir, config=self.config)
         for disk_snapshot_dir in self._cluster_disk_snapshot_dirs():
             users = [c for _vm, c, _d, o in vm_targets if o == disk_snapshot_dir]
             if users:
-                self._ensure_disk_snapshot_dir(disk_snapshot_dir, users[0],
-                                               made_for_memory)
+                self.session_for_cluster(users[0]).ensure_disk_snapshot_dir(
+                    disk_snapshot_dir, users[0], made_for_memory,
+                    config=self.config,
+                    cluster_memory_snapshot_dirs=(
+                        self._cluster_memory_snapshot_dirs),
+                    session_for_cluster=self.session_for_cluster)
 
         # docker-compose clusters first (cluster-scoped, D3). Failures are
         # isolated per cluster so a dc cluster that isn't up can't stop the
@@ -1119,12 +1124,11 @@ class SnapshotsMixin:
                 print("Aborted.")
                 return
 
-        # each VM's chain is collapsed through its own cluster's provider
-        # config (libvirt-specific managers built from it in the worker)
+        # each VM's chain is collapsed by its own cluster's session
+        # (collapse_vm), in a process of its own
         processes = [
-            (full_vm_name, SnapshotsMixin._collapse_one_vm,
-             (self.session_for_cluster(cluster_name).provider_config,
-              full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
+            (full_vm_name, self.session_for_cluster(cluster_name).collapse_vm,
+             (full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
             for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
@@ -1160,8 +1164,6 @@ class SnapshotsMixin:
             SnapshotError: a snapshot count the table shows could not be
                 read.
         """
-        from boxman.providers.libvirt.storage import vm_disk_paths
-
         rows = []
         unread: list[str] = []
         snap_mem_total_per_vm: dict[str, int] = {}
@@ -1171,7 +1173,7 @@ class SnapshotsMixin:
             session = self.session_for_cluster(cluster_name)
             storage = session.storage
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            disks = vm_disk_paths(workdir, full_vm_name, vm_info)
+            disks = session.vm_disk_paths(workdir, full_vm_name, vm_info)
             why = None
             try:
                 snap_count = storage.count_snapshots(full_vm_name)
@@ -1296,7 +1298,7 @@ class SnapshotsMixin:
         ``--drop-snapshots`` is passed.
 
         A VM whose snapshot list virsh cannot give is refused, and nothing
-        is run on it (:meth:`_compact_one_vm`); the others are compacted,
+        is run on it (its session's ``compact_vm``); the others are compacted,
         and the command then fails naming it.
         """
         targets = []
@@ -1309,12 +1311,11 @@ class SnapshotsMixin:
         no_shutdown = getattr(cli_args, 'no_shutdown', False)
         dry_run = getattr(cli_args, 'dry_run', False)
 
-        # each VM through its own cluster's provider config, never the
-        # default session's (docker-compose's, when it is named first)
+        # each VM through its own cluster's session, never the default
+        # session (docker-compose's, when it is named first)
         processes = [
-            (full_vm_name, SnapshotsMixin._compact_one_vm,
-             (self.session_for_cluster(cluster_name).provider_config,
-              full_vm_name, workdir, vm_info,
+            (full_vm_name, self.session_for_cluster(cluster_name).compact_vm,
+             (full_vm_name, workdir, vm_info,
               method, drop_snapshots, no_shutdown, dry_run))
             for cluster_name, full_vm_name, workdir, vm_info in targets
         ]

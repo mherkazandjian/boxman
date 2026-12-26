@@ -51,12 +51,14 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     "snapshots": {
         # snapshot take / list / restore / delete (``manager_parts/
         # snapshots.py``): a VM's snapshots, and the managed save a take or
-        # a restore refuses (``_vm_can(..., 'snapshots')``); a take into a
-        # ``disk_snapshot_dir`` makes it a pool first
+        # a restore refuses (``_vm_can(..., 'snapshots')``); a take makes
+        # the snapshot directories it writes to, and a pool on a
+        # ``disk_snapshot_dir``
         "vm": frozenset({
             "snapshot_take", "snapshot_list", "snapshot_restore",
             "snapshot_delete", "get_latest_snapshot", "validate_snapshot",
-            "snapshot_has_memory", "has_managed_save", "ensure_pool_on"}),
+            "snapshot_has_memory", "has_managed_save",
+            "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir"}),
         # the same verbs, for a cluster snapshotted as a whole
         "cluster": frozenset({
             "snapshot_take_cluster", "snapshot_list_cluster",
@@ -64,11 +66,12 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
             "snapshot_resolve_cluster", "validate_snapshot_cluster"}),
     },
     "snapshot-chains": {
-        # snapshot log, and snapshot prune (``manager_parts/
-        # snapshot_prune.py``). snapshot collapse asks no session of the
-        # cluster's: its worker builds a LibVirtSession of its own
+        # snapshot log, snapshot collapse (its worker, collapse_vm, builds
+        # the libvirt managers it needs), and snapshot prune
+        # (``manager_parts/snapshot_prune.py``)
         "vm": frozenset({
-            "snapshot_log_data", "domains", "snapshot_references",
+            "snapshot_log_data", "collapse_vm", "domains",
+            "snapshot_references",
             "files_held", "image_headers", "memory_image_owner",
             "image_locks_held", "disk_snapshot_pool_dirs"}),
     },
@@ -89,8 +92,9 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
         "vm": frozenset({"update_vm"}),
     },
     "storage": {
-        # storage df / trim, and storage compress-snapshots
-        "vm": frozenset({"storage", "compress_snapshots_memory"}),
+        # storage df / trim / compact, and storage compress-snapshots
+        "vm": frozenset({"storage", "vm_disk_paths", "compact_vm",
+                         "compress_snapshots_memory"}),
     },
     "images": {
         # ``ensure_templates_exist`` (``manager_parts/images.py``), whose

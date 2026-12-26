@@ -35,6 +35,9 @@ def _manager(cluster: dict, runtime: str | None = None) -> BoxmanManager:
     }, session=session_double())
     mgr.provider.has_managed_save.return_value = False
     mgr.provider.ensure_pool_on.return_value = "a-pool"
+    # a take makes its snapshot directories through its session, whose
+    # logger is the manager's in a run: both are boxman's log
+    mgr.provider.logger = mgr.logger
     mgr.cache = MagicMock()
     mgr.cache.projects = {}
     if runtime is not None:

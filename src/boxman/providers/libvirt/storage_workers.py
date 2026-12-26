@@ -1,4 +1,19 @@
+"""
+The workers ``snapshot collapse`` and ``storage compact`` run on each VM,
+each in a process of its own (``_run_parallel``), through its cluster's
+session: :meth:`LibVirtSession.collapse_vm` and
+:meth:`LibVirtSession.compact_vm`. Each builds the libvirt managers it needs
+from the provider config it is given, importing them in its body.
+"""
+import os
+
+from boxman import log
+from boxman.exceptions import SnapshotError
+
+
 class StorageWorkers:
+    """The two workers, as the manager held them."""
+
     @staticmethod
     def _collapse_one_vm(provider_config, full_vm_name, workdir, vm_info,
                          target, no_shutdown, dry_run):

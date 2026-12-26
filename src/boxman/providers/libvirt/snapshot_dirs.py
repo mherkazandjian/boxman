@@ -1,3 +1,16 @@
+"""
+The directories a ``snapshot take`` writes to (:class:`SnapshotDirs`): a
+cluster's ``memory_snapshot_dir`` and ``disk_snapshot_dir``, made on first
+use with the modes QEMU needs, never a missing cluster workdir with them,
+and a storage pool on a ``disk_snapshot_dir``.
+"""
+import errno
+import os
+import stat
+
+from boxman.exceptions import SnapshotError
+
+
 def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
     """
     Where ``os.makedirs(path)`` would start creating, and what: the identity
@@ -97,6 +110,22 @@ def _search_through(path: str, identities: set[tuple[int, int]],
 
 
 class SnapshotDirs:
+    """
+    Making a snapshot directory, as the manager did. What the project's
+    config says is handed in, each read where these methods read it: the
+    config itself (*config*: its name, and every cluster's ``workdir``),
+    the manager's reader of every cluster's ``memory_snapshot_dir``
+    (*cluster_memory_snapshot_dirs*), and its session of a cluster
+    (*session_for_cluster*).
+    """
+
+    def __init__(self, logger, config, cluster_memory_snapshot_dirs=None,
+                 session_for_cluster=None):
+        self.logger = logger
+        self.config = config
+        self._cluster_memory_snapshot_dirs = cluster_memory_snapshot_dirs
+        self.session_for_cluster = session_for_cluster
+
     def _ensure_memory_snapshot_dir(self, path: str) -> set[tuple[int, int]]:
         """
         Create *path*, and the directories on the way to it, when it is
