@@ -481,7 +481,9 @@ one on an argv, where `ps` and `/proc` show it.
   `ask_libvirt=False` and adds the checks between networks of one project;
   `validate_network_config()` asks it through the session
   (`validate_networks()`, behind `networks`). A check that needs the host
-  (a bridge another network holds) stays in `define_network()`.
+  (a bridge another network holds) stays in `define_network()`. The session's
+  network members are in `providers/libvirt/net_session.py`, a mixin
+  `LibVirtSession` composes.
 - A `shared_networks:` entry's key and value checks live in
   `hostnet/shared_bridges.py`: `validate()` is what `ensure()` refuses from
   the config alone, and `ensure()` reads every entry before it touches a
