@@ -40,6 +40,7 @@ from boxman.providers.libvirt.snapshot_prune import (
 from boxman.providers.session_base import SessionConfigMixin
 from boxman.scripts.app import main
 from conftest import domain_uuid, make_bare_manager
+from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
 
@@ -551,6 +552,22 @@ class TestTheRemoval:
         assert capsys.readouterr().out.rstrip().endswith(
             "No input available, aborted.")
         assert os.path.exists(orphan)
+
+    def test_the_vm_clusters_session_when_another_provider_is_named_first(
+            self, project):
+        """With docker-compose named first in ``provider:``, the default
+        session is docker-compose's, which has no plan: the VM cluster's own
+        session plans and removes, and docker-compose's is asked nothing."""
+        orphan = project.overlay(f"{VM}.1793626528")
+        mgr = project.manager()
+        compose = session_double("docker-compose")
+        mgr._provider = compose
+        mgr.snapshot_prune(SimpleNamespace(
+            dry_run=False, kinds=None, min_age=0, show_all=False,
+            cluster=None, vms="all", yes=True, paths=[]))
+        assert not os.path.exists(orphan)
+        assert ("refresh_pools_holding", (orphan,)) in project.session.calls
+        assert compose.mock_calls == []
 
     def test_y_skips_the_prompt(self, project):
         orphan = project.overlay(f"{VM}.1793626528")

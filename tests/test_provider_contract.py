@@ -401,3 +401,73 @@ def test_the_double_runs_the_snapshot_dirs_against_itself():
         "/mem")
     body.return_value._ensure_disk_snapshot_dir.assert_called_once_with(
         "/ov", "c1", {(1, 2)})
+
+
+def test_the_double_runs_the_prune_plan_against_itself():
+    """``prune_plan`` builds the moved plan with what the verb read of the
+    project, in its order, and runs it on the double; ``prune_apply``
+    builds it with the byte formatter alone and removes through the
+    double."""
+    double = session_double("libvirt")
+    readers = {name: object() for name in (
+        "config", "vm_clusters", "cluster_disk_snapshot_dir",
+        "cluster_memory_snapshot_dir", "split_workdirs", "format_bytes",
+        "app_config")}
+    args = tuple(object() for _ in range(7))
+    chosen, waiting = object(), object()
+    with patch("boxman.providers.libvirt.prune_plan.PrunePlan") as body:
+        planned = double.prune_plan(*args, **readers)
+        double.prune_apply(chosen, waiting,
+                           format_bytes=readers["format_bytes"])
+    assert body.call_args_list == [
+        call(*readers.values()), call(format_bytes=readers["format_bytes"])]
+    assert planned is body.return_value._plan.return_value
+    body.return_value._plan.assert_called_once_with(double, *args)
+    body.return_value._prune_now.assert_called_once_with(
+        double, chosen, waiting)
+
+
+def test_the_double_runs_the_pools_of_destroy_against_itself():
+    """``pools_on_trees`` and ``retire_pools`` run the moved code on the
+    double."""
+    double = session_double("libvirt")
+    trees, pools = ["/ws"], [object()]
+    with patch("boxman.providers.libvirt.storage_pools.PoolsOnTrees") as body:
+        found = double.pools_on_trees(trees)
+        double.retire_pools(pools)
+    assert body.call_args_list == [call(double), call(double)]
+    assert found is body.return_value._pools_on_trees.return_value
+    body.return_value._pools_on_trees.assert_called_once_with(trees)
+    body.return_value._retire_pools_on_removed_dirs.assert_called_once_with(
+        pools)
+
+
+def test_the_double_runs_the_pool_gates_against_itself():
+    """The three gates of ``storage pools --prune`` run the moved code on
+    the double: a target is ``gone`` by the double's absence probe, and
+    ``there`` by a probe over its provider config (one of its own here,
+    so that an empty one would not pass) that never uses ``sudo``."""
+    from boxman.providers.libvirt.storage_pools import Pool
+    provider = {"uri": "qemu+ssh://host/system", "use_sudo": True}
+    double = session_double("libvirt", provider)
+    gone, there, rbd = (
+        Pool(name, "uuid", kind, target, True, True) for name, kind, target in
+        (("gone", "dir", "/gone"), ("there", "dir", "/there"),
+         ("ceph", "rbd", None)))
+    double.path_absent.side_effect = lambda path: path == "/gone"
+    with patch("boxman.providers.libvirt.storage_pools.LibVirtCommandBase"
+               ) as probe:
+        probe.return_value.execute_shell.return_value.ok = True
+        probe.return_value.execute_shell.return_value.stdout = (
+            "boxman-pool-target-there\n")
+        status = double.pool_target_status([gone, there, rbd])
+    assert status == {"gone": "gone", "there": "there", "ceph": "-"}
+    probe.assert_called_once_with(override_config_use_sudo=False,
+                                  provider_config=provider)
+    assert [double.pool_stale(pool, status) for pool in (gone, there, rbd)
+            ] == [True, False, False]
+    assert double.pool_not_prunable(gone, status, {}) is None
+    assert double.pool_not_prunable(gone, status, {"gone": ["vm1"]}) == (
+        "vm1 name(s) it in a volume disk")
+    assert double.pool_not_prunable(there, status, {}) == (
+        "its directory /there is still there")

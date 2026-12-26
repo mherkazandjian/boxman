@@ -1949,6 +1949,23 @@ class TestDestroyRetiresPools:
 
         assert self.virsh.calls == []
 
+    def test_a_session_without_storage_is_asked_for_no_pool(self, tmp_path):
+        """A docker-compose cluster's session has no storage pools: only
+        the libvirt session reads and retires them, and docker-compose's is
+        asked nothing."""
+        mgr, workspace = self._manager(tmp_path)
+        mgr.config["clusters"]["web"] = {
+            "provider": "docker-compose", "workdir": str(workspace / "web"),
+            "boxes": {}}
+        compose = session_double("docker-compose")
+        mgr._sessions["docker-compose"] = compose
+        self.virsh.define("cluster_1", str(workspace / "cluster_1"))
+
+        mgr.destroy(ARGS)
+
+        assert self.virsh.retired() == ["cluster_1"]
+        assert compose.mock_calls == []
+
     def test_pools_are_read_before_and_retired_after_the_removals(
             self, tmp_path):
         """Read while their targets still resolve; retired once the
