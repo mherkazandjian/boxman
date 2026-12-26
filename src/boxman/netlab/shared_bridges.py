@@ -36,14 +36,39 @@ from boxman.utils.shell import run
 #: chars — the kernel's IFNAMSIZ is 16 bytes *including* the trailing NUL.
 BRIDGE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
 
+#: The keys a ``shared_networks:`` entry takes, those its readers read: the
+#: bridge's own (:func:`ensure`), then a docker-compose box's macvlan network
+#: on it (``ComposeGenerator._shared_macvlan_networks()``). Nothing else
+#: reads an entry: containerlab names the bridge in its own topology. A key
+#: a reader starts to read goes here, or :func:`validate` refuses it.
+ENTRY_KEYS = ("bridge", "mtu", "stp", "disable_netfilter",
+              "subnet", "gateway", "ip_range", "compose_extra")
 
-def _validate_bridge_name(name: str, entry_name: str) -> None:
+#: The least ``mtu`` a Linux bridge takes: ``ETH_MIN_MTU`` of
+#: ``linux/if_ether.h`` (68, RFC 791's least IPv4 MTU), the ``min_mtu`` of
+#: an Ethernet device, a bridge among them (``ip -d link``: ``minmtu 68``).
+BRIDGE_MIN_MTU = 68
+#: The most: ``ETH_MAX_MTU`` (65535, ``IP_MAX_MTU``, the most an IPv4
+#: header's total length holds), the ``max_mtu`` the kernel gives a bridge
+#: (``maxmtu 65535``).
+BRIDGE_MAX_MTU = 65535
+
+
+def _validate_bridge_name(name: Any, entry_name: str) -> None:
     """Raise :class:`ConfigError` unless *name* is a usable bridge name.
 
     Bridge names are interpolated into sudo'd shell commands and must
     fit the kernel's IFNAMSIZ 15-character limit, so reject anything
-    outside ``^[a-zA-Z0-9_.-]{1,15}$`` up front.
+    outside ``^[a-zA-Z0-9_.-]{1,15}$`` up front. A name YAML reads as no
+    string (``1234``, ``yes``) ended in a ``TypeError`` traceback here.
     """
+    if not isinstance(name, str):
+        kind = ('a boolean' if isinstance(name, bool)
+                else 'a number' if isinstance(name, int | float)
+                else f'a {type(name).__name__}')
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: invalid bridge name {name!r}: "
+            f"it is {kind}, not a string: put it in quotes")
     if not BRIDGE_NAME_RE.fullmatch(name):
         raise ConfigError(
             f"shared_networks[{entry_name!r}]: invalid bridge name {name!r}: "
@@ -195,6 +220,91 @@ def _ensure_scoped_accept(bridge: str, needs_sudo: bool = True) -> None:
         _ensure_iptables_rule("DOCKER-USER", body, needs_sudo=needs_sudo)
 
 
+def _settings(entry_name: str,
+              entry: dict[str, Any]) -> tuple[str, int | None, bool | None, bool]:
+    """What the entry *entry_name* asks of its bridge, read and checked from
+    the config alone: the bridge's name, its ``mtu`` and ``stp`` (None: left
+    as they are), and ``disable_netfilter``. A key outside
+    :data:`ENTRY_KEYS` is refused.
+
+    Raises:
+        ConfigError: naming the entry and the key or the value.
+    """
+    bridge = entry.get("bridge")
+    # Before the bridge is looked for, so a misspelt ``brdige:`` is named.
+    # Read by nothing, an ``stpp: on`` left STP as it was, and said nothing.
+    unknown = [key for key in entry if key not in ENTRY_KEYS]
+    if unknown:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: unknown "
+            f"key{'s' if len(unknown) > 1 else ''} "
+            f"{', '.join(repr(key) for key in unknown)} "
+            f"(an entry takes {', '.join(ENTRY_KEYS)})")
+    if not bridge:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}] missing required 'bridge' key"
+        )
+    _validate_bridge_name(bridge, entry_name)
+
+    mtu = entry["mtu"] if "mtu" in entry else None
+    if "mtu" in entry and (
+            not isinstance(mtu, int) or isinstance(mtu, bool) or mtu <= 0):
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: 'mtu' must be a positive "
+            f"integer, got {mtu!r}"
+        )
+    # The kernel refused 1-67, and over 65535, only once the bridge was made:
+    # on a first up, after the project was registered and its templates built.
+    if mtu is not None and mtu < BRIDGE_MIN_MTU:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: 'mtu' must be at least "
+            f"{BRIDGE_MIN_MTU}, the least a Linux bridge takes, got {mtu}")
+    if mtu is not None and mtu > BRIDGE_MAX_MTU:
+        raise ConfigError(
+            f"shared_networks[{entry_name!r}]: 'mtu' must be at most "
+            f"{BRIDGE_MAX_MTU}, the most a Linux bridge takes, got {mtu}")
+
+    # Normalised before anything is touched, so a typo cannot leave a
+    # freshly created, half-configured bridge behind.
+    #
+    # Membership rather than ``.get()``: those collapse an explicit
+    # ``stp:`` carrying no value into "absent", so a config mistake would
+    # silently mean "leave the setting alone" instead of being reported.
+    stp_enabled = (_normalise_bool(entry["stp"], entry_name, 'stp')
+                   if "stp" in entry else None)
+    disable_netfilter = (
+        _normalise_bool(entry["disable_netfilter"], entry_name,
+                        'disable_netfilter')
+        if "disable_netfilter" in entry else False)
+    return bridge, mtu, stp_enabled, disable_netfilter
+
+
+def validate(shared_networks: dict[str, dict[str, Any]] | None) -> None:
+    """Check every entry of *shared_networks* from the config alone, running
+    nothing: the keys and values :func:`ensure` refuses before it touches a
+    bridge.
+
+    ``validate_network_config()`` runs it with the other config-only checks
+    of ``provision``, ``up`` and ``update``. Found by :func:`ensure` alone,
+    a bad value ended a first ``up`` once the project was registered and its
+    templates built, so the ``up`` after the fix needed ``--force``.
+
+    What only the host can answer stays in :func:`ensure`: whether the
+    bridge is there, and whether the kernel takes what is written to it. A
+    block or an entry that is no mapping is not looked at here: it is the
+    file's structure, not a value.
+
+    Raises:
+        ConfigError: for the first entry with a value :func:`ensure` refuses,
+            in its words.
+    """
+    if not isinstance(shared_networks, dict):
+        return
+    for entry_name, entry in shared_networks.items():
+        if isinstance(entry, dict):
+            _settings(entry_name, entry)
+
+
 def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     """Ensure every bridge declared in *shared_networks* exists and is up.
 
@@ -221,7 +331,8 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     - ``bridge`` (str, required): the Linux bridge name on the host. Must
       match ``^[a-zA-Z0-9_.-]{1,15}$`` (kernel IFNAMSIZ limit);
       :class:`ConfigError` is raised otherwise.
-    - ``mtu`` (int, optional): MTU applied to the bridge at ensure time
+    - ``mtu`` (int, :data:`BRIDGE_MIN_MTU` to :data:`BRIDGE_MAX_MTU`,
+      optional): MTU applied to the bridge at ensure time
       (``ip link set dev <br> mtu <n>``). Bridges default to 1500 while
       containerlab veth links default to 9500, so set this (e.g. 9500) on
       bridges that carry jumbo lab traffic to avoid a silent blackhole.
@@ -240,8 +351,9 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
       set instead, with a loud warning — it weakens docker/k8s bridge
       filtering host-wide and is reverted by any reboot / kubelet.
 
-    ``subnet``/``gateway``/``ip_range`` may also be present; those are
-    consumed by the docker-compose generator (macvlan IPAM), not here.
+    ``subnet``/``gateway``/``ip_range``/``compose_extra`` may also be
+    present; those are consumed by the docker-compose generator (macvlan
+    IPAM), not here. Any other key is refused (:data:`ENTRY_KEYS`).
     """
     if not shared_networks:
         return
@@ -251,36 +363,13 @@ def ensure(shared_networks: dict[str, dict[str, Any]] | None) -> None:
     # internally inconsistent.
     needs_sudo = _needs_sudo()
 
+    # Every entry read before any bridge is touched: a bad second entry was
+    # found once the first one's bridge was made and up.
+    entries = [_settings(entry_name, entry)
+               for entry_name, entry in shared_networks.items()]
+
     globally_disabled: list[str] = []
-    for entry_name, entry in shared_networks.items():
-        bridge = entry.get("bridge")
-        if not bridge:
-            raise ConfigError(
-                f"shared_networks[{entry_name!r}] missing required 'bridge' key"
-            )
-        _validate_bridge_name(bridge, entry_name)
-
-        mtu = entry["mtu"] if "mtu" in entry else None
-        if "mtu" in entry and (
-                not isinstance(mtu, int) or isinstance(mtu, bool) or mtu <= 0):
-            raise ConfigError(
-                f"shared_networks[{entry_name!r}]: 'mtu' must be a positive "
-                f"integer, got {mtu!r}"
-            )
-
-        # Normalised before anything is touched, so a typo cannot leave a
-        # freshly created, half-configured bridge behind.
-        #
-        # Membership rather than ``.get()``: those collapse an explicit
-        # ``stp:`` carrying no value into "absent", so a config mistake would
-        # silently mean "leave the setting alone" instead of being reported.
-        stp_enabled = (_normalise_bool(entry["stp"], entry_name, 'stp')
-                       if "stp" in entry else None)
-        disable_netfilter = (
-            _normalise_bool(entry["disable_netfilter"], entry_name,
-                            'disable_netfilter')
-            if "disable_netfilter" in entry else False)
-
+    for bridge, mtu, stp_enabled, disable_netfilter in entries:
         qbridge = shlex.quote(bridge)
 
         created = not _bridge_exists(bridge)

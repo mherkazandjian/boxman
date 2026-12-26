@@ -650,6 +650,20 @@ class LibVirtSession(SessionConfigMixin):
 
         return status
 
+    def validate_networks(self, networks: dict[str, Any]) -> None:
+        """
+        Check networks from their config alone, before anything is made
+        (:meth:`Network.validate_config`).
+
+        Args:
+            networks: each network's block, by the name its problems are
+                reported under (``cluster/network``)
+
+        Raises:
+            ConfigError: naming every problem, in one line.
+        """
+        Network.validate_config(networks)
+
     def reattach_domain_network(self,
                                 domain: str,
                                 network_name: str) -> str:

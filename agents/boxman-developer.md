@@ -140,7 +140,7 @@ live in `manager_parts/`:
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
 | `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
-| `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
+| `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs, `_select_vm_targets()` |
 | `snapshot_prune.py` | `snapshot prune`: the prompt, the listing and the removal; what may go is decided in `providers/libvirt/snapshot_prune.py` |
@@ -449,13 +449,36 @@ one on an argv, where `ps` and `/proc` show it.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,
-  `validate_clone_identity_config()`, network validation) deliberately run up
+  `validate_clone_identity_config()`, `validate_network_config()`) deliberately run up
   front — in `update` as well as `provision` — and aggregate every problem into
   one error rather than dying halfway through a parallel clone. Those are the
   verbs' prechecks (above), made before the runtime is started; the compose
   generator's checks join `provision`'s and `up`'s through
   `validate_compose_config()` (each compose session's `check_cluster()`,
   which makes the file without writing it).
+- A libvirt network's value checks live in `Network` (`providers/libvirt/net.py`),
+  which reads every value before it chooses its bridge (choosing one runs
+  virsh). `Network.validate_config()` builds each network with
+  `ask_libvirt=False` and adds the checks between networks of one project;
+  `validate_network_config()` asks it through the session
+  (`validate_networks()`, behind `networks`). A check that needs the host
+  (a bridge another network holds) stays in `define_network()`.
+- A `shared_networks:` entry's key and value checks live in
+  `netlab/shared_bridges.py`: `validate()` is what `ensure()` refuses from
+  the config alone, and `ensure()` reads every entry before it touches a
+  bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
+  compose generator reads for a box's macvlan: a reader that starts to read
+  another key adds it there. `validate_network_config()` runs it first, for
+  any project, through `validate_shared_networks()`
+  (`manager_parts/netlab.py`), which also refuses the block under the docker
+  runtime. What the host answers (whether the bridge is made and set as
+  asked) stays in `ensure()`.
+- A network's name, a key of any cluster's `networks:` or of
+  `shared_networks:`, is a string: `_check_network_keys()`
+  (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean
+  or nothing (`1:`, `yes:`, `~:`) as the config is loaded, for every verb.
+  It is the file's structure, and `validate_network_config()` cannot see
+  it: it names a network `cluster/network`, the same for `1:` and `'1':`.
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
   One VM's plan and its application are in `providers/libvirt/vm_update.py`.

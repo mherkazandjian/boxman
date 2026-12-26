@@ -1381,7 +1381,9 @@ class TestWhichProvidersAreGivenASession:
 
     def test_a_session_with_no_check_of_its_config_is_registered_unchecked(
             self, tmp_path):
-        run = _run(tmp_path, "up", session_checks_itself=False)
+        # up's own checks ask the libvirt session to check the networks,
+        # which a session with only the config surface cannot
+        run = _run(tmp_path, "down", session_checks_itself=False)
         assert "validate session" not in run.steps
         (session,) = run.at_handler.sessions.values()
         assert session.manager is run.at_handler.manager

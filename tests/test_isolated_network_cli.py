@@ -478,8 +478,8 @@ class TestANetworkAFirstUpCannotDefine:
         assert lab.boxman("up") == 2
 
         assert lab.said(logging.ERROR)[-1] == (
-            f"network lab/outside could not be defined: found 1 conflicts "
-            f"for network {OUTSIDE} in project iso")
+            "network lab/outside: bridge l2lab0 is network lab/test's too; "
+            "each network needs its own")
         assert lab.host.domains == {}
 
 
@@ -623,10 +623,10 @@ class TestAKeyAnIsolatedNetworkDoesNotTake:
         assert lab.boxman("up") == 2
 
         assert lab.said(logging.ERROR)[-1] == (
-            f"network {TEST}: mode 'isolated' is address-free (no <forward> "
-            f"and no <ip>); remove netmask, forward, dns, bridge.stpp (an "
-            f"isolated network takes only bridge.name, bridge.stp, "
-            f"bridge.delay and mac)")
+            "network lab/test: mode 'isolated' is address-free (no <forward> "
+            "and no <ip>); remove netmask, forward, dns, bridge.stpp (an "
+            "isolated network takes only bridge.name, bridge.stp, "
+            "bridge.delay and mac)")
         assert lab.host.networks == {}
         assert lab.host.domains == {}
 

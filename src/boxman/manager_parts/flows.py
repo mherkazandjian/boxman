@@ -79,6 +79,7 @@ class FlowsMixin:
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
         self.validate_clone_identity_config()
+        self.validate_network_config()
         self.validate_iso_runtime()
         # a cdrom naming no isos: entry, beside an ISO boot's first: met as
         # its VM was cloned, once the project was registered
@@ -107,6 +108,7 @@ class FlowsMixin:
         self.validate_snapshot_dirs()
         self.validate_netlab_config()
         self.validate_files_keys()
+        self.validate_network_config()
         # a project already there brings its docker-compose clusters up too
         self.validate_compose_config()
 

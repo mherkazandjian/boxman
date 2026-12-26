@@ -26,12 +26,12 @@ class NetworksMixin:
         otherwise two concurrent processes can both select the same bridge index
         and the second net-define fails with "bridge name already in use".
 
-        A value the network cannot take (``Network`` raises ``ValueError``,
-        a ``bridge.stp`` typo) is a ``ConfigError``, and a definition the
-        host refuses (``RuntimeError``: a bridge another network holds, a
-        conflict with a network the cache has) a ``NetworkError``, as the
-        reconcile of a project that is there already reports them: one
-        line and exit 2, not a traceback.
+        A definition the host refuses (``RuntimeError``: a bridge another
+        network holds, a conflict with a network the cache has) is a
+        ``NetworkError``, as the reconcile of a project that is there
+        already reports it: one line and exit 2, not a traceback. A value
+        the network cannot take (a ``bridge.stp`` typo) does not get here:
+        ``validate_network_config()`` refused it before anything was made.
         """
         for cluster_name, cluster in self._vm_clusters.items():
             for network_name, network_info in (cluster.get('networks') or {}).items():
@@ -47,8 +47,6 @@ class NetworksMixin:
                         info=network_info,
                         workdir=cluster['workdir']
                     )
-                except ValueError as exc:
-                    raise ConfigError(f"network {label}: {exc}") from exc
                 except RuntimeError as exc:
                     raise NetworkError(
                         f"network {label} could not be defined: {exc}") from exc
@@ -65,6 +63,35 @@ class NetworksMixin:
                         f"error. Not continuing: the VMs about to be cloned "
                         f"would be attached to a network that does not exist.")
                 self.logger.status(f"defined network {_network_name} in {cluster['workdir']}")
+
+    def validate_network_config(self) -> None:
+        """
+        Check the networks boxman makes for this project from the config
+        alone, asking libvirt nothing: ``provision`` (so a first ``up``),
+        ``up`` on a project that is there, and ``update`` run it with their
+        other config-only checks.
+
+        A network was checked only where it was defined: on a first ``up``,
+        after the project was registered in the cache and its templates
+        built, so the ``up`` after the fix needed ``--force``. So was a
+        ``shared_networks:`` entry, where its bridge was made: first, any
+        project's (:meth:`validate_shared_networks`).
+
+        Raises:
+            ConfigError: naming each network as ``cluster/network``, or the
+                shared network's entry.
+        """
+        self.validate_shared_networks()
+        networks = {
+            f"{cluster_name}/{network_name}": network_info
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
+            if self._has_networks(cluster_name)
+            for network_name, network_info in (cluster.get('networks') or {}).items()}
+        if not networks:
+            return
+        session = self._networks_session()
+        if session is not None:
+            session.validate_networks(networks)
 
     def _has_networks(self, cluster_name: str) -> bool:
         """

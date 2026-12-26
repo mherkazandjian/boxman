@@ -209,9 +209,11 @@ workspace:
 shared_networks:
   <name>:
     bridge: <linux-bridge-name>
-    mtu: 9500                 # optional; containerlab veths default 9500, bridges 1500
+    mtu: 9500                 # optional, 68 to 65535; containerlab veths default 9500, bridges 1500
     stp: false                # optional — declared vs omitted matters, see networking
     disable_netfilter: true   # discouraged host-global switch; the default is a scoped rule
+    subnet: 10.10.0.0/24      # for a docker-compose box on it (macvlan), with gateway,
+                              # ip_range, compose_extra; any other key is refused
 
 # ISO registry — downloadable install/live ISOs referenced by ISO-boot VMs
 isos:
@@ -678,6 +680,11 @@ L2-isolated across clusters *and* projects — `nat1` in `cluster_1` cannot reac
 `nat1` in `cluster_2`, even in one file. If `bridge.name` is omitted, boxman
 picks the first free `virbrX`.
 
+A network's name, its key under a cluster's `networks:` or under
+`shared_networks:`, is a string. YAML reads an unquoted `1:`, `1.5:`, `yes:`,
+`off:` or `~:` as a number, a boolean or nothing, and every command refuses
+that as the config is loaded: write `'1':`, and `network_source: '1'`.
+
 Adapter `network_source` resolves in this order: (1) it names a
 `shared_networks:` key → rewritten to that host bridge with `source_type:
 bridge` set for you; (2) `is_global: true` → left verbatim; (3) otherwise
@@ -838,6 +845,19 @@ under `--runtime docker` a `shared_networks:` block is a config error, because
 the bridge would be made on the host while the VMs live in the container's
 network namespace.
 
+That refusal and an entry's own keys and values are checked before anything
+is made, by `provision` (so a first `up`), `up` and `update`: a key the entry
+does not take (`stpp:`, `brdige:`; it takes the eight above), no `bridge:`, a
+bridge name that is not 1–15 of `a-z A-Z 0-9 _ . -` (or one YAML reads as a
+number or a boolean, `bridge: 1234`: put it in quotes), an `mtu` that is no
+integer from 68 to 65535 (what a Linux bridge takes), an `stp` or
+`disable_netfilter` neither on nor off. One line naming the entry, exit 2,
+nothing run
+(`shared_networks['lab1']: unknown key 'stpp' (an entry takes bridge, mtu, …)`);
+on a first `up` no cache entry and no template, so the `up` after the fix
+needs no `--force`. What only the host answers (whether it makes the bridge
+and sets it as asked) is found when the bridge is made.
+
 ⚠ "boxman will not tear it down" is the *only* sense in which a shared bridge
 is safe across projects. Bridge names are global, and every run re-writes the
 settings it declares onto whatever bridge the name resolves to →
@@ -977,6 +997,18 @@ hotplug, otherwise a graceful reboot. Run with `-v` to see the plan lines;
   <network> is declared for docker-compose, which makes no libvirt network) but
   is still defined`). Remove it with `boxman up --prune-networks`; it is not
   made again.
+- **A network's config is checked before anything is made**, by `provision`
+  (so a first `up`), `up` on a project that is there, and `update`: one line
+  naming `<cluster>/<network>`, exit 2, nothing run, and on a first `up` no
+  cache entry and no template, so the `up` after the fix needs no `--force`.
+  Refused so: a value the network does not take (`bridge.stp` neither on nor
+  off, a `mode:` boxman has not, what `mode: bridge` rejects, a `dhcp.hosts`
+  reservation outside the network, a block that is no mapping), and two
+  networks of the project with one `bridge.name`, or one address; so is a
+  `shared_networks:` entry's key or value (see *`shared_networks:`*). Two
+  `mode: bridge` networks may name one host bridge. What only the host can
+  answer is found when the network is defined: a bridge another network of
+  the host's, or of another project, holds.
 
 ---
 
@@ -2050,7 +2082,10 @@ snapshot chain. Nothing was changed. Remove or rename it, or set
 ### `cannot provision — existing VM(s)` / `project is already registered`
 
 Pass `--force` (deprovisions first) or `boxman destroy` then re-up. The check
-covers both live VMs and stale cache entries.
+covers both live VMs and stale cache entries. A first `up` that a network's
+config stopped registered nothing (*Reconciliation*): fix it and run `up`
+again. One that ended when libvirt refused to define a network (a bridge
+another network holds) left the project registered: fix it, then `up --force`.
 
 ### `the following VM(s) have no base_image (set it at the cluster or VM level): …`
 
@@ -2109,8 +2144,26 @@ section *"Docker and libvirt fight over the same firewall table"* has the fix.
 
 ### `bridge '<name>' is already in use by another active network`
 
-Two networks want the same bridge. Pin distinct `bridge.name` values, or omit
-them and let boxman allocate free `virbrX` names.
+A network of the host's, or of another project, holds the bridge `bridge.name`
+pins (`virbr0` is often libvirt's `default`). Pin a name nothing holds, or omit
+it and let boxman allocate a free `virbrX`.
+
+### `network <cluster>/<network>: bridge <name> is network <cluster>/<other>'s too; each network needs its own`
+
+Two networks of the project pin one `bridge.name`, and libvirt makes one bridge
+per network. The same with `address <ip> … is network …'s too` for one
+`ip.address`; `(the default: it sets no ip.address)` says it is 192.168.254.1,
+what every network without one gets, so a project with two networks gives each
+an `ip.address`. Nothing was made.
+
+### `<block> has a key that is a number (1); a network's name must be a string: put it in quotes`
+
+Every command that loads the project config, `conf` and `ps` included, stops
+here before it does anything (exit 2). `<block>` is `clusters.<cluster>.networks`
+or `shared_networks`, and YAML read a network's name in it as a number, a
+boolean (`yes:`, `off:`: `… is a boolean (true)`) or nothing (`~:`, `null:`:
+`… is nothing (null)`). Put the name in quotes (`'1':`), and the
+`network_source` that names it too.
 
 ### ISO-boot VM keeps booting the installer
 

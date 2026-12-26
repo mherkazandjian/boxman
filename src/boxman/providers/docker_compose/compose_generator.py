@@ -994,7 +994,8 @@ class ComposeGenerator:
         optional ``gateway`` / ``ip_range``. Iterated in *shared_networks*
         declaration order (filtered by *referenced*) for deterministic output.
         Presence of ``bridge``/``subnet`` is already enforced upstream in
-        :meth:`_require_macvlan_ipam`.
+        :meth:`_require_macvlan_ipam`. A key read here from an entry is in
+        ``shared_bridges.ENTRY_KEYS``, which refuses every other.
         """
         out: dict[str, Any] = {}
         for name, entry in shared_networks.items():

@@ -2118,6 +2118,7 @@ class VMsMixin:
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
         self.validate_clone_identity_config()
+        self.validate_network_config()
         # an ISO the runtime cannot see: met as a VM was cloned, once the
         # networks were reconciled, or as a VM already there failing
         self.validate_iso_runtime()
