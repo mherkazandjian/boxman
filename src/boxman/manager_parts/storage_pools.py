@@ -4,12 +4,9 @@ directories that are gone, and retiring those (#277)."""
 from __future__ import annotations
 
 import os
-import shlex
-from typing import Any
 
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.providers.libvirt.commands import LibVirtCommandBase, VirshCommand
-from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.storage_pools import (
     Pool,
     autostarted_pools,
@@ -58,13 +55,16 @@ class StoragePoolsMixin:
         if pools is None:
             raise ProvisionError(
                 f"could not read the storage pools of {virsh.uri}")
-        status = self._target_status(provider_config, pools)
+        session = self._libvirt_session_over(provider_config)
+        status = session.pool_target_status(pools)
         refs = domain_pool_refs(virsh)
         if prune is not None:
-            self._prune_pools(cli_args, virsh, pools, status, refs, prune)
+            self._prune_pools(cli_args, session, virsh, pools, status, refs,
+                              prune)
             return
         if getattr(cli_args, 'stale', False):
-            pools = [pool for pool in pools if self._stale(pool, status)]
+            pools = [pool for pool in pools
+                     if session.pool_stale(pool, status)]
             if not pools:
                 print("no storage pool is left on a directory that is gone")
                 return
@@ -108,7 +108,7 @@ class StoragePoolsMixin:
             print("  ".join([row[i].ljust(widths[i]) for i in range(5)]
                             + [row[5]]).rstrip())
 
-    def _prune_pools(self, cli_args, virsh, pools: list[Pool],
+    def _prune_pools(self, cli_args, session, virsh, pools: list[Pool],
                      status: dict[str, str],
                      refs: dict[str, list[str]] | None,
                      names: list[str]) -> None:
@@ -124,15 +124,17 @@ class StoragePoolsMixin:
             chosen = [by_name[name] for name in dict.fromkeys(names)
                       if name in by_name]
             refused += [f"{pool.name}: {why}" for pool in chosen
-                        if (why := self._not_prunable(pool, status, refs))]
+                        if (why := session.pool_not_prunable(
+                            pool, status, refs))]
             if refused:
                 raise ProvisionError(
                     "nothing was pruned: " + "; ".join(refused))
         else:
-            chosen = [pool for pool in pools if self._stale(pool, status)]
+            chosen = [pool for pool in pools
+                      if session.pool_stale(pool, status)]
             for pool in [p for p in chosen if p.name in refs]:
                 print(f"skipping storage pool {pool.name}: "
-                      f"{self._not_prunable(pool, status, refs)}")
+                      f"{session.pool_not_prunable(pool, status, refs)}")
             chosen = [pool for pool in chosen if pool.name not in refs]
         if not chosen:
             print("no storage pool to prune")

@@ -26,13 +26,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
 from boxman import log
 
-from .commands import VirshCommand
+from .commands import LibVirtCommandBase, VirshCommand
 
 #: a UUID, as ``virsh`` prints a domain's or a pool's
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
@@ -582,20 +583,27 @@ class PoolsOnTrees:
                 f"`{session.virsh_invocation('pool-undefine', pool.name)}`")
 
 
-#: what the probe in :meth:`StoragePoolsMixin._target_status` prints for a
+#: what the probe in :meth:`PoolGates._target_status` prints for a
 #: target directory that is there
 _THERE = "boxman-pool-target-there"
 
 
 class PoolGates:
+    """
+    The gates ``storage pools --prune`` retires a pool by, as the manager
+    had them: a directory pool whose target is confirmed gone, through
+    *session*'s absence probe, and that no domain names in a volume disk.
+    """
+
+    def __init__(self, session):
+        self.session = session
+
     @staticmethod
     def _stale(pool: Pool, status: dict[str, str]) -> bool:
         """A directory pool whose target is confirmed gone."""
         return pool.type == "dir" and status[pool.name] == "gone"
 
-    @staticmethod
-    def _target_status(provider_config: dict[str, Any],
-                       pools: list[Pool]) -> dict[str, str]:
+    def _target_status(self, pools: list[Pool]) -> dict[str, str]:
         """
         ``there``, ``gone`` or ``unknown`` for each pool's target, by name
         (``-`` for a pool with none). ``gone`` is the absence probe
@@ -605,9 +613,9 @@ class PoolGates:
         the way the probe cannot search, or a target that is not a
         directory, or not normalized.
         """
-        session = LibVirtSession({'provider': {'libvirt': provider_config}})
+        session = self.session
         probe = LibVirtCommandBase(override_config_use_sudo=False,
-                                   provider_config=provider_config)
+                                   provider_config=session.provider_config)
         status = {}
         for pool in pools:
             if not pool.target:

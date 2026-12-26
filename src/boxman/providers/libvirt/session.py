@@ -1833,6 +1833,36 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         from .storage_pools import PoolsOnTrees
         PoolsOnTrees(self)._retire_pools_on_removed_dirs(pools)
 
+    def pool_target_status(self, pools: list) -> dict[str, str]:
+        """
+        ``there``, ``gone`` or ``unknown`` for the target of each of
+        *pools*, by name, ``-`` for a pool with none
+        (:meth:`.storage_pools.PoolGates._target_status`): ``gone`` by
+        :meth:`path_absent`, the probe ``destroy`` retires a pool by.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates(self)._target_status(pools)
+
+    def pool_stale(self, pool, status: dict[str, str]) -> bool:
+        """
+        Whether *pool* is a directory pool whose target *status*
+        (:meth:`pool_target_status`) says is gone
+        (:meth:`.storage_pools.PoolGates._stale`).
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._stale(pool, status)
+
+    def pool_not_prunable(self, pool, status: dict[str, str],
+                          refs: dict[str, list[str]]) -> str | None:
+        """
+        Why ``storage pools --prune`` may not retire *pool*, or ``None``
+        (:meth:`.storage_pools.PoolGates._not_prunable`): it is no directory
+        pool, *status* does not say its target is gone, or *refs* names a
+        domain that names it in a volume disk.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._not_prunable(pool, status, refs)
+
     def _read_backing_chain(self, reads: _ChainReads, source: str
                             ) -> tuple[list[dict] | None, str]:
         """
