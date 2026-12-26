@@ -162,10 +162,13 @@ class _Teardown:
         session.snapshot_files_in_use.return_value = (
             disk_cleanup.FilesInUse() if recorded_in_use is None
             else recorded_in_use)
+        # the teardown logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        session.logger = self.mgr.logger
         self.mgr.session_for_cluster = MagicMock(return_value=session)
         self.mgr.provider = session
-        self.mgr._vm_disk_records = MagicMock(
-            return_value=records, side_effect=records_error)
+        session.vm_disk_records.return_value = records
+        session.vm_disk_records.side_effect = records_error
 
     def deprovision(self, config_disks=()):
         self.mgr._destroy_vm_and_disks(
@@ -306,7 +309,7 @@ class TestTheOverlaysItsRestoresLeftForLater:
         t = _Teardown(tmp_path, disks=[boot], records=[])
         self._removing(t)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=OSError(5, 'Input/output error')), \
              pytest.raises(OSError):
             t.deprovision()
@@ -708,7 +711,7 @@ class TestNeverRemoved:
 
         assert adopted.exists()
         assert str(adopted) in t.warnings
-        t.mgr._vm_disk_records.assert_called_once()
+        t.session.vm_disk_records.assert_called_once()
 
     def test_a_symlink_under_the_vms_names_is_kept(self, tmp_path):
         """boxman never creates one; unlinking it would report a disk as
@@ -936,7 +939,7 @@ class TestRetriedTeardown:
         for path in kept:
             assert path.exists(), path
             assert str(path) in t.warnings
-        t.mgr._vm_disk_records.assert_not_called()
+        t.session.vm_disk_records.assert_not_called()
 
     def test_without_a_saved_inventory_in_use_files_stay(self, tmp_path):
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
@@ -1270,7 +1273,7 @@ class TestSavedInventoryLifecycle:
             raise PermissionError(13, 'Permission denied')
 
         monkeypatch.setattr(
-            'boxman.manager_parts.vms.save_teardown_inventory', refuse)
+            'boxman.providers.libvirt.vm_teardown.save_teardown_inventory', refuse)
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
         t = _Teardown(tmp_path, disks=[boot], records=[])
 
@@ -1755,7 +1758,7 @@ class TestTeardownLocator:
             raise PermissionError(13, 'Permission denied')
 
         monkeypatch.setattr(
-            'boxman.manager_parts.vms.save_teardown_locator', refuse)
+            'boxman.providers.libvirt.vm_teardown.save_teardown_locator', refuse)
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
         t = _Teardown(tmp_path, disks=[boot], records=[])
 
@@ -2141,7 +2144,7 @@ class TestUnlistableDirectories:
                 raise PermissionError(13, 'Permission denied', directory)
             return real_listing(directory, vm_name)
 
-        monkeypatch.setattr('boxman.manager_parts.vms.boot_family_candidates',
+        monkeypatch.setattr('boxman.providers.libvirt.vm_teardown.boot_family_candidates',
                             listing)
 
         t.update_remove()
@@ -4288,7 +4291,7 @@ class TestOverlaysInADiskSnapshotDir:
             _file(s2, b'replacement')
             return remove(*args, **kwargs)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=replaced_first):
             t.deprovision()
 
@@ -4677,7 +4680,7 @@ class TestOverlaysInADiskSnapshotDir:
             _file(head, b'replacement')
             return remove(*args, **kwargs)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=replaced_first):
             t.deprovision()
 
@@ -5115,7 +5118,7 @@ class TestOverlaysInADiskSnapshotDir:
         t.session.vm_storage_devices.return_value = None
         t.session.disk_paths_in_use.return_value = {}
 
-        with patch('boxman.manager_parts.vms.save_teardown_inventory',
+        with patch('boxman.providers.libvirt.vm_teardown.save_teardown_inventory',
                    side_effect=OSError(28, 'No space left on device')), \
                 pytest.raises(ProvisionError, match='could not save what '
                                                     'this retry found'):

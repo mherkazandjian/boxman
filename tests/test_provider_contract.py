@@ -12,7 +12,7 @@ were bare mocks that answer any name, so a spec could claim what its session
 cannot do and every unit test would still pass.
 
 The core of each scope, what a provider needs to bring a cluster up at all
-(``clone_vm``, ``start_vm``, ``destroy_vm``... for libvirt; ``up_cluster``,
+(``clone_vm``, ``start_vm``, ``teardown_vm``... for libvirt; ``up_cluster``,
 ``down_cluster``... for docker-compose), is not a capability and not here.
 """
 

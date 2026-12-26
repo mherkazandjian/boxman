@@ -1,3 +1,40 @@
+"""
+Tearing one VM down (:class:`VMTeardown`): its storage inventoried while the
+domain exists, the domain undefined, and what it owned removed once it is
+confirmed gone, through
+:func:`~boxman.providers.libvirt.disk_cleanup.remove_vm_storage`; and the
+locator a teardown that kept a file left, retired once the inventory it names
+is gone (:func:`retire_stale_teardown_locator`).
+"""
+
+import contextlib
+import dataclasses
+import os
+
+from boxman.config_cache import teardown_locator_dir
+from boxman.exceptions import ProvisionError
+from boxman.providers.libvirt.disk_cleanup import (
+    RECORDS_NONE,
+    RECORDS_PRESENT,
+    RECORDS_UNKNOWN,
+    RECORDS_UNREADABLE,
+    StorageInventory,
+    boot_family_candidates,
+    load_teardown_inventory,
+    memory_image_candidates,
+    memory_image_name,
+    read_teardown_locator,
+    remove_vm_storage,
+    save_teardown_inventory,
+    save_teardown_locator,
+    snapshot_only_overlays,
+    teardown_inventory_path,
+    teardown_locator_path,
+)
+from boxman.providers.libvirt.virsh_parse import LOCAL_SOURCE_TYPES
+from boxman.utils.fs_safety import entry_exists, file_identities
+
+
 class _SameFiles:
     """Files, matched by their name as given or by their identity
     (``os.stat``, links followed); a file whose identity cannot be read is
@@ -27,6 +64,25 @@ class _SameFiles:
 
 
 class VMTeardown:
+    """
+    One VM's teardown (:meth:`_teardown_vm`), on the libvirt session the VM
+    lives on (``LibVirtSession.teardown_vm``). What it needs of the
+    project's config, the directories the config names, it is handed as the
+    calls that read them, each made where the teardown needs it: a
+    ``ConfigError`` one of them raises comes where it did when the manager
+    read them itself.
+    """
+
+    def __init__(self, logger, cluster_workdirs, cluster_disk_snapshot_dirs,
+                 cluster_memory_snapshot_dirs, split_workdirs,
+                 collect_workdirs) -> None:
+        self.logger = logger
+        self._cluster_workdirs = cluster_workdirs
+        self._cluster_disk_snapshot_dirs = cluster_disk_snapshot_dirs
+        self._cluster_memory_snapshot_dirs = cluster_memory_snapshot_dirs
+        self._split_workdirs = split_workdirs
+        self.collect_workdirs = collect_workdirs
+
     def _teardown_vm(self,
                      session,
                      full_vm_name: str,
@@ -293,7 +349,7 @@ class VMTeardown:
         records, records_state = None, RECORDS_UNKNOWN
         if exists:
             try:
-                records = self._vm_disk_records(session, full_vm_name)
+                records = session.vm_disk_records(full_vm_name)
             except ProvisionError as exc:
                 self.logger.warning(
                     f"{full_vm_name}: {exc}; none of its extra disks will be "
@@ -826,3 +882,46 @@ class VMTeardown:
                 f"libvirt; falling back to all configured workdirs")
             dirs.update(self.collect_workdirs())
         return sorted(dirs)
+
+
+def retire_stale_teardown_locator(full_vm_name: str, logger) -> None:
+    """
+    Remove *full_vm_name*'s teardown locator if the inventory it names no
+    longer exists, for ``destroy``
+    (``VMsMixin._retire_stale_teardown_locators``, which says why); keep it,
+    named in a warning on *logger*, if it cannot be read or that inventory
+    cannot be confirmed gone.
+    """
+    locator = teardown_locator_path(teardown_locator_dir(),
+                                    full_vm_name)
+    try:
+        inventory = read_teardown_locator(locator, full_vm_name)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning(
+            f"{full_vm_name}: left the teardown locator {locator} "
+            f"in place: it could not be read ({exc})")
+        return
+    try:
+        gone = not entry_exists(inventory)
+    except OSError as exc:
+        logger.warning(
+            f"{full_vm_name}: left the teardown locator {locator} "
+            f"in place: whether the inventory it names, "
+            f"{inventory}, is gone could not be told ({exc})")
+        return
+    if not gone:
+        return
+    try:
+        os.remove(locator)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning(
+            f"{full_vm_name}: could not remove the teardown "
+            f"locator {locator} ({exc})")
+        return
+    logger.info(
+        f"{full_vm_name}: removed the teardown locator of "
+        f"{inventory}, which went with the workspace")

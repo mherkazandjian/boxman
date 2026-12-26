@@ -1,7 +1,6 @@
 """VM lifecycle and update flows for BoxmanManager."""
 
 import contextlib
-import dataclasses
 import logging
 import os
 import time
@@ -9,7 +8,6 @@ from multiprocessing import Queue
 from typing import Any
 
 from boxman import log
-from boxman.config_cache import teardown_locator_dir
 from boxman.exceptions import (
     BoxmanError,
     CloneSanitizerError,
@@ -33,36 +31,13 @@ from boxman.manager_parts.images import ImagesMixin
 from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.disk import disk_path_for
-from boxman.providers.libvirt.disk_cleanup import (
-    RECORDS_NONE,
-    RECORDS_PRESENT,
-    RECORDS_UNKNOWN,
-    RECORDS_UNREADABLE,
-    StorageInventory,
-    boot_family_candidates,
-    load_teardown_inventory,
-    memory_image_candidates,
-    memory_image_name,
-    read_teardown_locator,
-    remove_vm_storage,
-    save_teardown_inventory,
-    save_teardown_locator,
-    snapshot_only_overlays,
-    teardown_inventory_path,
-    teardown_locator_path,
-)
-from boxman.providers.libvirt.disk_ownership import (
-    DiskRecord,
-    disk_logical_name,
-    read_disk_records,
-)
+from boxman.providers.libvirt.disk_ownership import disk_logical_name
 from boxman.providers.libvirt.storage_pools import (
     ensure_pool_on,
     set_autostart,
     workdir_pool_name,
 )
-from boxman.providers.libvirt.virsh_parse import LOCAL_SOURCE_TYPES
-from boxman.utils.fs_safety import entry_exists, file_identities
+from boxman.providers.libvirt.vm_teardown import retire_stale_teardown_locator
 from boxman.utils.hostnames import hostname_problem
 
 
@@ -830,6 +805,41 @@ class VMsMixin:
         self.remove_answer_media(full_vm_name, self._cluster_workdirs(),
                                  strict=False)
 
+    def _teardown_vm(self,
+                     session,
+                     full_vm_name: str,
+                     disk_dirs: list[str] | None,
+                     legacy_disks: list[str] | None) -> None:
+        """
+        Undefine *full_vm_name* and remove the storage it owns — the one
+        storage-removal routine of every VM teardown — through its session
+        (``teardown_vm``, ``providers/libvirt/vm_teardown.py``). The
+        directories the project's config names go with it as the calls that
+        read them, each made where the teardown needs it, so a
+        ``ConfigError`` one of them raises comes where it always did.
+
+        Args:
+            session: The libvirt session the VM lives on.
+            full_vm_name: Full name of the VM.
+            disk_dirs: Where its boot disk family lives; ``None`` to take the
+                directories of its attached disks from libvirt.
+            legacy_disks: Its config-declared extra disks by name, removed
+                only when the domain carries no ownership record at all;
+                ``None`` when the config is not known.
+
+        Raises:
+            ProvisionError: If the domain's storage cannot be inventoried
+                while it still exists, or it cannot be confirmed gone. Its
+                storage is left in place either way.
+        """
+        session.teardown_vm(
+            full_vm_name, disk_dirs, legacy_disks,
+            cluster_workdirs=self._cluster_workdirs,
+            cluster_disk_snapshot_dirs=self._cluster_disk_snapshot_dirs,
+            cluster_memory_snapshot_dirs=self._cluster_memory_snapshot_dirs,
+            split_workdirs=self._split_workdirs,
+            collect_workdirs=self.collect_workdirs)
+
     def _retire_stale_teardown_locators(self) -> None:
         """
         Remove the teardown locators of this project's VMs whose inventory
@@ -839,67 +849,15 @@ class VMsMixin:
         VMs closed. One whose inventory is still there — saved beside a boot
         disk outside the workspace — still protects what that teardown kept,
         and stays; so does one that cannot be read, or whose inventory cannot
-        be confirmed gone (:func:`entry_exists`), named in a warning. Nothing
-        here fails ``destroy``.
+        be confirmed gone, named in a warning
+        (:func:`retire_stale_teardown_locator`, for each VM). Nothing here
+        fails ``destroy``.
         """
         prj_name = f'bprj__{self.config["project"]}__bprj'
         for cluster_name, cluster in self._vm_clusters.items():
             for vm_name in cluster.get('vms') or {}:
                 full_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
-                locator = teardown_locator_path(teardown_locator_dir(),
-                                                full_vm_name)
-                try:
-                    inventory = read_teardown_locator(locator, full_vm_name)
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError, RecursionError) as exc:
-                    self.logger.warning(
-                        f"{full_vm_name}: left the teardown locator {locator} "
-                        f"in place: it could not be read ({exc})")
-                    continue
-                try:
-                    gone = not entry_exists(inventory)
-                except OSError as exc:
-                    self.logger.warning(
-                        f"{full_vm_name}: left the teardown locator {locator} "
-                        f"in place: whether the inventory it names, "
-                        f"{inventory}, is gone could not be told ({exc})")
-                    continue
-                if not gone:
-                    continue
-                try:
-                    os.remove(locator)
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    self.logger.warning(
-                        f"{full_vm_name}: could not remove the teardown "
-                        f"locator {locator} ({exc})")
-                    continue
-                self.logger.info(
-                    f"{full_vm_name}: removed the teardown locator of "
-                    f"{inventory}, which went with the workspace")
-
-    def _vm_disk_records(self, session,
-                         full_vm_name: str) -> list[DiskRecord] | None:
-        """
-        Return boxman's disk ownership records for *full_vm_name* (see
-        ``disk_ownership``), or ``None`` when the domain carries none. Must
-        run before the domain is undefined.
-
-        Args:
-            session: The session the VM lives on, the teardown's own.
-            full_vm_name: Full name of the VM.
-
-        Raises:
-            ProvisionError: If the records are present but cannot be read.
-                That is never grounds for removing a disk, and must not be
-                mistaken for "no records", which lets a deprovision fall
-                back to removing declared disks by name.
-        """
-        virsh = VirshCommand(
-            provider_config=session.provider_config)
-        return read_disk_records(virsh, full_vm_name)
+                retire_stale_teardown_locator(full_vm_name, self.logger)
 
     def _cluster_workdirs(self) -> list[str]:
         """The workdirs of every cluster in the project config."""
