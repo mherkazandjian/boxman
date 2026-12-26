@@ -15,7 +15,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from boxman import log
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.netlab.shared_bridges import BRIDGE_NAME_RE
+from boxman.hostnet.shared_bridges import BRIDGE_NAME_RE
 from boxman.utils.mac import canonical_mac, is_mac_like
 
 from . import net_reconcile
