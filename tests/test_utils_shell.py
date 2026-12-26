@@ -1446,6 +1446,42 @@ with shell.interrupt_on_signals():
         assert not still_there
         assert (tmp_path / "up-below.sigint").exists()
 
+    def test_with_a_terminal_a_command_the_ctrl_c_missed_is_sent_its_own_sigint(
+            self, monkeypatch, tmp_path):
+        """A read's command that starts after the terminal's Ctrl-C, before
+        the main thread's handler has begun the stop, has had no SIGINT: the
+        read's runner sends it one. The look for a Ctrl-C that Python
+        dropped is the main thread's alone: taken for that, the command
+        would be left to the end of its grace."""
+        import threading
+        import time
+
+        from boxman.utils import shell
+
+        up, ended = tmp_path / "up", []
+        monkeypatch.setattr(shell, "_has_terminal", lambda: True)
+
+        def read():
+            try:
+                shell.run(f"echo > {up}; exec sleep 60", hide=True, warn=True)
+            except KeyboardInterrupt:
+                ended.append("stopped")
+
+        thread = threading.Thread(target=read)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not up.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            began = time.monotonic()
+            shell.stop_commands()
+            thread.join(30)
+            took = time.monotonic() - began
+        finally:
+            shell._end_stop()
+        assert ended == ["stopped"]
+        assert took < shell._StoppingLocal.STOP_TIMEOUT / 2
+
     def test_once_a_stop_has_begun_another_thread_starts_no_command_at_all(self, monkeypatch):
         """A thread other than the main one is refused a command once a stop
         has begun (#294 review), before anything is started: a command
@@ -2084,6 +2120,42 @@ except KeyboardInterrupt:
     print("STOPPED")
 """
 
+#: a child in which SIGINT is ignored, and a SIGTERM comes as a thread that
+#: reads its command's output starts: once the Condition ``Thread.start()``
+#: waits on has let go of its lock. It says how the run ended, and whether
+#: the command had by then
+_A_SIGTERM_AS_A_THREAD_STARTS_WITH_SIGINT_IGNORED = """
+import os, threading
+from boxman.utils import shell
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+Runner, runners = shell._StoppingLocal, []
+Runner.STOP_TIMEOUT = 0.1
+real_start, real_release = Runner.start, threading.Condition._release_save
+def release(self):
+    threading.Condition._release_save = real_release
+    saved = real_release(self)
+    signal.raise_signal(signal.SIGTERM)
+    return saved
+def start(self, *args):
+    real_start(self, *args)
+    runners.append(self)
+    threading.Condition._release_save = release
+Runner.start = start
+try:
+    with shell.interrupt_on_signals():
+        shell.run("exec sleep 60", hide=True)
+    how = "RETURNED"
+except (KeyboardInterrupt, RuntimeError) as error:
+    how = type(error).__name__
+pid = runners[0].process.pid
+try:
+    os.kill(pid, 0)
+    print(how, "RUNS-ON")
+    os.killpg(pid, signal.SIGKILL)
+except ProcessLookupError:
+    print(how, "ENDED")
+"""
+
 
 @pytest.fixture
 def ps_conf(tmp_path):
@@ -2139,6 +2211,35 @@ class TestACtrlCAsACommandStarts:
         threads = 3 if limit else 2
         assert within.count("_release_save") == threads, out
         assert within.count("wait") > 5 * threads and within.count("start") > 5 * threads, out
+
+    def test_a_sigterm_there_stops_it_too_with_sigint_ignored(self, tmp_path):
+        """boxman started in the background of a script has SIGINT ignored,
+        and a SIGTERM is what stops it. That one raises the
+        KeyboardInterrupt itself, where it goes through SIGINT's handler
+        otherwise, so holding SIGINT back alone is not enough."""
+        out, err, code = _interrupt(
+            tmp_path, _A_SIGTERM_AS_A_THREAD_STARTS_WITH_SIGINT_IGNORED, [], [])
+        assert (out.split(), code) == (["KeyboardInterrupt", "ENDED"], 0), err
+
+    def test_a_command_that_cannot_start_leaves_the_handlers_as_they_were(self):
+        """The hold is given up on the way out of a failure too: boxman
+        would take no Ctrl-C, and no SIGTERM, from then on."""
+        import signal
+
+        from boxman.utils import shell
+
+        signals = (signal.SIGINT, *shell.STOP_SIGNALS)
+        found = [signal.getsignal(number) for number in signals]
+        try:
+            with shell.interrupt_on_signals():
+                before = [signal.getsignal(number) for number in signals]
+                with pytest.raises(FileNotFoundError):
+                    shell.run("true", hide=True, shell="/no/such/shell")
+                after = [signal.getsignal(number) for number in signals]
+        finally:
+            for number, handler in zip(signals, found, strict=True):
+                signal.signal(number, handler)
+        assert after == before
 
     @pytest.mark.parametrize(("step", "command", "held", "end"), [
         # as the runner is about to wait for it
