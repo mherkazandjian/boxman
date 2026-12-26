@@ -485,6 +485,29 @@ def test_the_installer_calls_subprocess_as_python_3_6_can():
         f"subprocess is given keywords python 3.6 does not have: {newer}")
 
 
+#: the ``__future__`` features python 3.6 knows: any other is a SyntaxError
+#: there before a line of the installer runs. ``annotations`` came in 3.7.
+FUTURES_3_6 = {"nested_scopes", "generators", "division", "absolute_import",
+               "with_statement", "print_function", "unicode_literals",
+               "barry_as_FLUFL", "generator_stop"}
+
+
+def test_the_installer_imports_no_future_python_3_6_lacks():
+    """
+    ``from __future__ import annotations``, in 48 files of src/ and
+    scripts/, is 3.7's: on 3.6 the installer would not load, not even for
+    its check that the python is new enough. ruff cannot refuse it, as 3.7
+    is the oldest python it knows, and the grammar guard does not.
+    """
+    with open(_SCRIPT) as fobj:
+        tree = ast.parse(fobj.read())
+    futures = {alias.name for node in ast.walk(tree)
+               if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+               for alias in node.names}
+    assert futures <= FUTURES_3_6, (
+        f"python 3.6 does not know __future__ {sorted(futures - FUTURES_3_6)}")
+
+
 # --------------------------------------------------------------------------- #
 # worst_status                                                                #
 # --------------------------------------------------------------------------- #
