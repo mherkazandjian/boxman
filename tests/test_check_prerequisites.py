@@ -412,12 +412,18 @@ def test_a_german_hosts_active_default_network_is_reported_active(
     assert all(call.startswith("C.UTF-8||") for call in calls), calls
 
 
-def test_the_installer_still_parses_as_python_3_9():
-    """Its grammar is 3.9's, checked on any python (:data:`PYTHONS` runs
-    it under a 3.9 only where one is installed)."""
+def test_the_installer_still_parses_as_python_3_6():
+    """
+    The installer and its README say it runs on python 3.6+, so its grammar
+    is held to 3.6's, on whatever python runs the tests. ``feature_version``
+    is best-effort: which newer syntax it refuses depends on that python
+    (walrus and positional-only parameters on 3.12, not on 3.9), and it
+    knows nothing of the library (:data:`PYTHONS` runs the installer under
+    a 3.9 where one is installed).
+    """
     import ast
     with open(_SCRIPT) as fobj:
-        ast.parse(fobj.read(), feature_version=(3, 9))
+        ast.parse(fobj.read(), feature_version=(3, 6))
 
 
 # --------------------------------------------------------------------------- #

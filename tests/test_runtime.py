@@ -16,7 +16,7 @@ from boxman.runtime.docker_compose import DockerComposeRuntime
 from boxman.runtime.local import LocalRuntime
 from boxman.utils.shell import ENGLISH
 from conftest import german_host_env, german_virsh, net_info
-from test_ssh_access import _entrypoint_function, needs_bash
+from test_ssh_access import DOCKER_DIR, _entrypoint_function, needs_bash
 
 
 class TestCreateRuntime:
@@ -1470,3 +1470,70 @@ class TestTheContainersDefaultNetwork:
     def test_a_start_that_fails_is_reported(self, tmp_path):
         code, calls = self._start(tmp_path, active=False, start_code=1)
         assert (code, calls[-1]) == (1, "unset|de_DE:de|net-start default")
+
+
+#: what entrypoint.sh's network block is given in each case: virsh's answers
+#: to net-info, net-define and net-start, as (english, german, exit code)
+_ABSENT = ("", "", 1)
+_DONE = ("", "", 0)
+_FAILED = ("", "", 1)
+NET_INFO_ASKED = ["C.UTF-8||net-info default"]
+STATUS_ASKED = ["unset|de_DE:de|net-info default"]
+STARTED = ["unset|de_DE:de|net-start default"]
+DEFINED = ["unset|de_DE:de|net-define /etc/libvirt/qemu/networks/default.xml"]
+
+
+@needs_bash
+class TestTheEntrypointsNetworkBlock:
+    """
+    entrypoint.sh's network block run as the file has it: from its heading
+    to the ``wait`` on supervisord, under the file's own ``set`` options, in
+    a container set to German. The function is tested on its own above;
+    this is what catches its call being dropped, or a failure that is not
+    caught and, under ``set -e``, exits the container: the restart loop of
+    #205. The ``wait`` is replaced by a marker the block must reach.
+    """
+
+    HEADING = "# Start the default network if not already active.\n"
+    END = "wait $SUPERVISOR_PID\n"
+    REACHED = "entrypoint: on to the wait for supervisord"
+
+    def _block(self):
+        text = (DOCKER_DIR / "entrypoint.sh").read_text()
+        assert text.count(self.HEADING) == 1 and text.count(self.END) == 1
+        start, end = text.index(self.HEADING), text.index(self.END)
+        assert start < end
+        options = [line for line in text[:start].splitlines()
+                   if line.startswith("set ")]
+        return ("\n".join(options) + "\n" + text[start:end]
+                + f"echo '{self.REACHED}'\n")
+
+    @pytest.mark.parametrize("answers, calls, ready", [
+        ({"net-info": net_info(active=False), "net-start": _DONE},
+         NET_INFO_ASKED + STARTED, True),
+        ({"net-info": net_info(active=False), "net-start": _FAILED},
+         NET_INFO_ASKED + STARTED, False),
+        ({"net-info": _ABSENT, "net-define": _DONE, "net-start": _DONE},
+         NET_INFO_ASKED + STATUS_ASKED + DEFINED + STARTED, True),
+        ({"net-info": _ABSENT, "net-define": _FAILED},
+         NET_INFO_ASKED + STATUS_ASKED + DEFINED, False),
+        ({"net-info": net_info(active=True)},
+         NET_INFO_ASKED + STATUS_ASKED, True),
+    ], ids=["inactive: started", "inactive: the start fails",
+            "absent: defined and started", "absent: the define fails",
+            "active: left alone"])
+    def test_the_block_as_the_file_has_it(self, tmp_path, answers, calls,
+                                          ready):
+        bindir = tmp_path / "bin"
+        log = german_virsh(bindir, answers)
+        proc = subprocess.run(["bash", "-c", self._block()], timeout=60,
+                              capture_output=True, text=True,
+                              env=german_host_env(bindir))
+
+        said = (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.returncode == 0, said
+        assert proc.stdout.splitlines()[-1] == self.REACHED, said
+        assert log.read_text().splitlines() == calls
+        assert ("libvirt is ready." in proc.stdout) is ready, said
+        assert ("ERROR: libvirt's default network could not be defined or "
+                "started" in proc.stderr) is not ready, said
