@@ -372,6 +372,15 @@ class TestValidateBaseImages:
             isos={"talos-omni": {"uri": "x"}})
         mgr.validate_base_images()  # no raise
 
+    def test_cdrom_boot_from_a_labelled_source_passes(self):
+        # the source wins, as _inject_resolved_iso reads it: the name is a
+        # label, and no isos: entry is looked up for it
+        mgr = self._mgr(
+            {"talos": {"vms": {"cp-01": {
+                "boot_order": ["cdrom", "hd"],
+                "cdroms": [{"name": "installer", "source": "/iso/x.iso"}]}}}})
+        mgr.validate_base_images()  # no raise
+
     def test_hd_boot_still_requires_base_image(self):
         mgr = self._mgr({"c": {"vms": {"v": {}}}})
         with pytest.raises(ValueError, match="no base_image"):

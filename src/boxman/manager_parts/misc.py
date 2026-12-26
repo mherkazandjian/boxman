@@ -2,11 +2,13 @@
 
 import json
 import os
+import sys
 from typing import Any
 
 import yaml
 
 from boxman.exceptions import BoxmanError, ConfigError
+from boxman.loggers.logger import colour_wanted
 from boxman.task_runner import TaskRunner
 from boxman.utils.hostnames import ssh_alias
 
@@ -16,20 +18,48 @@ class MiscMixin:
     def list_projects(self, cli_args) -> None:
         """
         List all registered projects.
+
+        The listing is what ``list`` is asked to show, so a plain run logs
+        it at ``status``: it is printed by default, once at ``-v``, and
+        ``-q`` hides it. It is laid out as ``--pretty`` lays it out.
+        ``--pretty`` prints it whatever the level. Either is in colour
+        only on a terminal (``--color auto``, the default), always with
+        ``--color yes`` and never with ``--color no``. ``--json`` prints
+        the document alone, never in colour.
         """
         projects = self.cache.list_projects()
 
         pretty = getattr(cli_args, 'pretty', None) if cli_args else None
         use_json = getattr(cli_args, 'json', False) if cli_args else False
-        use_color = getattr(cli_args, 'color', 'yes') != 'no' if cli_args else True
+        color = getattr(cli_args, 'color', 'auto') if cli_args else 'auto'
 
         # --- JSON output ---
         if use_json:
             print(json.dumps(projects if projects else {}, indent=2, default=str))
             return
 
+        if pretty:
+            show = print
+        else:
+            show = self.logger.status
+            pretty = 'plain'
+        # escape codes are for a terminal: a pipe or a file gets them only
+        # when asked for, and NO_COLOR turns them off; the logger's rule
+        use_color = colour_wanted(sys.stdout, color)
+        for line in self._project_listing(projects, pretty, use_color):
+            show(line)
+
+    @staticmethod
+    def _project_listing(projects: dict, pretty: str, use_color: bool) -> list[str]:
+        """
+        The lines of ``list``'s listing of *projects*, laid out as *pretty*
+        says (``plain`` or ``table``), with ANSI colours when *use_color*.
+        """
+        lines: list[str] = []
+        out = lines.append
+
         # ANSI helpers
-        if use_color and pretty:
+        if use_color:
             bold = "\033[1m"
             cyan = "\033[1;36m"
             green = "\033[1;32m"
@@ -40,11 +70,8 @@ class MiscMixin:
             bold = cyan = green = yellow = dim = reset = ""
 
         if not projects:
-            if pretty:
-                print(f"{yellow}No projects registered.{reset}")
-            else:
-                self.logger.info("No projects registered.")
-            return
+            out(f"{yellow}No projects registered.{reset}")
+            return lines
 
         if pretty == 'table':
             # Collect rows: [project, config, runtime, networks_summary]
@@ -76,68 +103,46 @@ class MiscMixin:
                 for i, cell in enumerate(row):
                     col_widths[i] = max(col_widths[i], len(cell))
 
-            def fmt_row(cells, bold=False):
+            def fmt_row(cells, header=False):
                 parts = []
                 for i, cell in enumerate(cells):
                     parts.append(cell.ljust(col_widths[i]))
                 line = "  ".join(parts)
-                if bold:
+                if header:
                     return f"{bold}{line}{reset}"
                 return line
 
-            print()
-            print(fmt_row(headers, bold=True))
-            print("  ".join("-" * w for w in col_widths))
+            out("")
+            out(fmt_row(headers, header=True))
+            out("  ".join("-" * w for w in col_widths))
             for row in rows:
-                print(fmt_row(row))
-            print()
-
-        elif pretty == 'plain':
-            print()
-            print(f"{bold}Registered projects:{reset}")
-            print()
-            for proj_name, proj_info in projects.items():
-                print(f"  {cyan}{proj_name}{reset}")
-                if isinstance(proj_info, dict):
-                    conf = proj_info.get('conf', 'n/a')
-                    runtime = proj_info.get('runtime', 'n/a')
-                    print(f"    {dim}config:{reset}  {conf}")
-                    print(f"    {dim}runtime:{reset} {runtime}")
-
-                    networks = proj_info.get('networks', {})
-                    if networks:
-                        print(f"    {dim}networks:{reset}")
-                        for net_name, net_info in networks.items():
-                            ip = net_info.get('ip_address', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            bridge = net_info.get('bridge_name', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            print(f"      {green}-{reset} {net_name}")
-                            print(f"          {dim}ip:{reset} {ip}  {dim}bridge:{reset} {bridge}")
-                else:
-                    print(f"    {proj_info}")
-                print()
+                out(fmt_row(row))
+            out("")
 
         else:
-            # default logger-based output (no --pretty, no --json)
-            self.logger.info("Registered projects:\n")
+            out("")
+            out(f"{bold}Registered projects:{reset}")
+            out("")
             for proj_name, proj_info in projects.items():
-                self.logger.info(f"  project: {proj_name}")
+                out(f"  {cyan}{proj_name}{reset}")
                 if isinstance(proj_info, dict):
                     conf = proj_info.get('conf', 'n/a')
                     runtime = proj_info.get('runtime', 'n/a')
-                    self.logger.info(f"    config:  {conf}")
-                    self.logger.info(f"    runtime: {runtime}")
+                    out(f"    {dim}config:{reset}  {conf}")
+                    out(f"    {dim}runtime:{reset} {runtime}")
 
                     networks = proj_info.get('networks', {})
                     if networks:
-                        self.logger.info("    networks:")
+                        out(f"    {dim}networks:{reset}")
                         for net_name, net_info in networks.items():
                             ip = net_info.get('ip_address', 'n/a') if isinstance(net_info, dict) else 'n/a'
                             bridge = net_info.get('bridge_name', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            self.logger.info(f"      - {net_name}")
-                            self.logger.info(f"          ip: {ip}  bridge: {bridge}")
+                            out(f"      {green}-{reset} {net_name}")
+                            out(f"          {dim}ip:{reset} {ip}  {dim}bridge:{reset} {bridge}")
                 else:
-                    self.logger.info(f"    {proj_info}")
-                self.logger.info("")
+                    out(f"    {proj_info}")
+                out("")
+        return lines
 
     ### end control vm functions ####
     ### task runner functions ####

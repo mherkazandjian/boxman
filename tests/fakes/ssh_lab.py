@@ -33,6 +33,9 @@ class Lab:
                  key_pair=True, app_config=None):
         cluster = {
             "workdir": str(tmp_path / "c1"),
+            # what its VMs are cloned from: update's checks refuse a VM with
+            # nothing to clone from, one already there included
+            "base_image": "tpl",
             "admin_user": "admin",
             "admin_key_name": "id_ed25519_boxman",
             "ssh_config": "ssh_config",

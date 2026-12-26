@@ -5007,8 +5007,8 @@ class LibVirtSession(SessionConfigMixin):
         or fail, depending on the operator's environment (findings 2, 10).
         """
         virsh = VirshCommand(provider_config=self.provider_config)
-        built = virsh.build_command(*args, **kwargs)
-        # build_command() alone omits the runtime wrapper, which is applied
+        built = virsh.shown(*args, **kwargs)
+        # shown() alone omits the runtime wrapper, which is applied
         # separately at execution time -- so under the docker-compose
         # runtime the advice named host libvirt instead of the container
         # (#164 F2 review round 2, finding 9).

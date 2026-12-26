@@ -151,6 +151,28 @@ class ComposeMixin:
     # dispatches a whole dc cluster to its session's coarse methods. These
     # helpers are no-ops for libvirt-only projects (``_compose_clusters()``
     # is empty).
+    def validate_compose_config(self) -> None:
+        """
+        What bringing the docker-compose clusters up refuses from the config
+        alone, made before anything is (``provision`` and ``up`` run it
+        with their other checks of the config): two clusters whose compose
+        projects would be one (:meth:`_reject_compose_project_collisions`),
+        and each cluster's own (its session's ``check_cluster``: its
+        readiness timeout and workdir, and what the compose generator makes
+        of its boxes -- their image or build, networks, volumes, a shared
+        network's IPAM). They were found as each cluster was brought up: on
+        a first ``up`` once the project was registered and its files
+        written, on a mixed project once its VMs were made.
+
+        Raises:
+            ConfigError: naming the cluster, and the box.
+        """
+        if not self._compose_clusters:
+            return
+        self._reject_compose_project_collisions()
+        for name, cluster in self._compose_clusters.items():
+            self.session_for_cluster(name).check_cluster(name, cluster)
+
     def provision_compose_clusters(self) -> None:
         """``docker compose up --wait`` every docker-compose cluster."""
         self._reject_compose_project_collisions()

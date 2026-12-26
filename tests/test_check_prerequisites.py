@@ -2,14 +2,22 @@
 
 The checker is a standalone stdlib-only script (not part of the importable
 ``boxman`` package), so we load it by path via importlib. Only the
-side-effect-free helpers are exercised here -- no libvirt/subprocess/host calls.
+side-effect-free helpers are exercised here, and ``main()`` with its checks
+left out -- no libvirt/subprocess/host calls.
 """
 
+import ast
 import importlib.util
+import io
 import os
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
+
+from conftest import german_virsh, net_info
 
 _SCRIPT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -365,6 +373,139 @@ def test_present_clone_sanitizer_is_ok(monkeypatch):
 
     assert result.status == checker.OK
     assert result.fix is None
+
+
+#: the installer runs on the system python of the hosts it checks: 3.9 on
+#: EL9. It is run under this python, and under a 3.9 where one is installed.
+_PYTHON_3_9 = shutil.which("python3.9")
+PYTHONS = pytest.mark.parametrize("python", [
+    sys.executable,
+    pytest.param(_PYTHON_3_9, marks=pytest.mark.skipif(
+        _PYTHON_3_9 is None, reason="no python3.9 here")),
+], ids=["this python", "python3.9"])
+
+
+@PYTHONS
+def test_a_german_hosts_active_default_network_is_reported_active(
+        tmp_path, python):
+    """
+    On a host whose libvirt speaks German, ``virsh net-info`` said ``Aktiv:
+    ja``, and the installer warned that the active default network "exists
+    but is inactive" and offered to start it. It asks virsh in English now,
+    and keeps the rest of its environment (virsh is found by ``PATH``).
+    """
+    bindir = tmp_path / "bin"
+    log = german_virsh(bindir, {"net-info": net_info(active=True)})
+    proc = subprocess.run(
+        [python, "-I", _SCRIPT, "--runtime", "local", "--check-only"],
+        env={"PATH": str(bindir), "HOME": str(tmp_path),
+             "LANG": "de_DE.UTF-8", "LANGUAGE": "de_DE:de"},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+
+    lines = proc.stdout.splitlines()
+    (at,) = [n for n, line in enumerate(lines)
+             if line.endswith("] Default libvirt network")]
+    assert lines[at:at + 2] == [
+        "[ OK ] Default libvirt network",
+        "       'default' NAT network is active"], proc.stdout
+    calls = log.read_text().splitlines()
+    assert "C.UTF-8||-c qemu:///system net-info default" in calls
+    assert all(call.startswith("C.UTF-8||") for call in calls), calls
+
+
+def test_the_installer_still_parses_as_python_3_6():
+    """
+    The installer and its README say it runs on python 3.6+, so its grammar
+    is held to 3.6's, on whatever python runs the tests. ``feature_version``
+    is best-effort: which newer syntax it refuses depends on that python
+    (walrus and positional-only parameters on 3.12, not on 3.9), and it
+    knows nothing of the library (:data:`PYTHONS` runs the installer under
+    a 3.9 where one is installed).
+    """
+    with open(_SCRIPT) as fobj:
+        ast.parse(fobj.read(), feature_version=(3, 6))
+
+
+#: what subprocess took after python 3.6: ``text`` and ``capture_output``
+#: came in 3.7. On 3.6 (RHEL 8's and Rocky 8's python) they raise
+#: TypeError; run_capture() caught it, and every command "failed". Nothing
+#: else the installer asks of the standard library is newer than 3.6.
+SUBPROCESS_SINCE_3_7 = {"text", "capture_output"}
+
+
+def _subprocess_calls(tree):
+    """Each call into the subprocess module in *tree*, however it was
+    imported: ``import subprocess [as sp]``, ``from subprocess import run
+    [as r]``."""
+    modules, functions = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.asname or alias.name for alias in node.names
+                        if alias.name == "subprocess"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            functions |= {alias.asname or alias.name for alias in node.names}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and func.value.id in modules) or (
+                isinstance(func, ast.Name) and func.id in functions):
+            yield node
+
+
+def _keywords(call):
+    """The keyword names *call* passes, with those of a ``**{...}`` or a
+    ``**dict(...)`` it spreads."""
+    for keyword in call.keywords:
+        value = keyword.value
+        if keyword.arg is not None:
+            yield keyword.arg
+        elif isinstance(value, ast.Dict):
+            yield from (key.value for key in value.keys
+                        if isinstance(key, ast.Constant))
+        elif (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+              and value.func.id == "dict"):
+            yield from (item.arg for item in value.keywords if item.arg)
+
+
+def test_the_installer_calls_subprocess_as_python_3_6_can():
+    """
+    The ruff sweep of 0961019 turned run_capture()'s
+    ``universal_newlines=True`` into ``text=True``: on 3.6 every command the
+    installer ran then reported a failure, and its grammar guard could not
+    see it. The installer's calls into subprocess pass nothing 3.6 lacks.
+    """
+    with open(_SCRIPT) as fobj:
+        calls = list(_subprocess_calls(ast.parse(fobj.read())))
+    assert calls, "no call into subprocess found: the walk checks nothing"
+    newer = [f"line {call.lineno}: {name}=" for call in calls
+             for name in _keywords(call) if name in SUBPROCESS_SINCE_3_7]
+    assert not newer, (
+        f"subprocess is given keywords python 3.6 does not have: {newer}")
+
+
+#: the ``__future__`` features python 3.6 knows: any other is a SyntaxError
+#: there before a line of the installer runs. ``annotations`` came in 3.7.
+FUTURES_3_6 = {"nested_scopes", "generators", "division", "absolute_import",
+               "with_statement", "print_function", "unicode_literals",
+               "barry_as_FLUFL", "generator_stop"}
+
+
+def test_the_installer_imports_no_future_python_3_6_lacks():
+    """
+    ``from __future__ import annotations``, in 48 files of src/ and
+    scripts/, is 3.7's: on 3.6 the installer would not load, not even for
+    its check that the python is new enough. ruff cannot refuse it, as 3.7
+    is the oldest python it knows, and the grammar guard does not.
+    """
+    with open(_SCRIPT) as fobj:
+        tree = ast.parse(fobj.read())
+    futures = {alias.name for node in ast.walk(tree)
+               if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+               for alias in node.names}
+    assert futures <= FUTURES_3_6, (
+        f"python 3.6 does not know __future__ {sorted(futures - FUTURES_3_6)}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1055,3 +1196,47 @@ def test_install_fix_unknown_family_is_flagged_unrecognized():
     fix = _doctor_with_family("unknown", osid="weird")._install_fix("install rsync", "rsync")
     assert fix.commands == []
     assert "unrecognized distro 'weird'" in fix.description
+
+
+# --------------------------------------------------------------------------- #
+# colour, through main()                                                      #
+# --------------------------------------------------------------------------- #
+class _Stdout(io.StringIO):
+    """What the checker prints to, a terminal or not."""
+
+    def __init__(self, tty):
+        super().__init__()
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+@pytest.mark.parametrize("tty,no_color,coloured", [
+    (True, None, True),
+    (True, "", True),
+    (True, "1", False),
+    (False, None, False),
+], ids=["terminal", "terminal-NO_COLOR-empty", "terminal-NO_COLOR", "pipe"])
+def test_main_colours_a_terminal_unless_no_color_is_set(
+        monkeypatch, tty, no_color, coloured):
+    """A terminal is coloured, unless NO_COLOR is set to anything but
+    nothing (https://no-color.org), as boxman's own log has it: an empty
+    NO_COLOR used to turn the colour off. The checks are left out: only
+    the header and the summary are printed."""
+    for check in ("check_env", "check_virt_hw", "check_local_runtime",
+                  "check_config_and_capacity"):
+        monkeypatch.setattr(checker.Doctor, check, lambda self: None)
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    stdout = _Stdout(tty)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    assert checker.main(["--check-only", "--runtime", "local"]) == 0
+
+    printed = stdout.getvalue()
+    assert "Boxman prerequisites checker" in printed
+    assert "Result: all prerequisites satisfied." in printed
+    assert ("\033[" in printed) is coloured

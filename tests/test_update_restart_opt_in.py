@@ -128,6 +128,7 @@ class TestRestartOptIn:
         mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {'cluster_1': {'workdir': '/nonexistent/cluster_1',
+                                       'base_image': 'tpl',
                                        'vms': {'node01': {'cpus': 4}}}},
         })
         captured = {}
@@ -165,6 +166,7 @@ class TestRestartOptIn:
         mgr = make_bare_manager({
             'project': 'demo',
             'clusters': {'cluster_1': {'workdir': '/nonexistent/cluster_1',
+                                       'base_image': 'tpl',
                                        'vms': {'node01': {'cpus': 4}}}},
         })
         captured = {}

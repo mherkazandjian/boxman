@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 from contextlib import contextmanager
 
@@ -43,33 +44,72 @@ RICH_FORMAT = (
 )
 
 
+#: What the console's colour follows, a command's ``--color``: ``auto``
+#: (the default), ``yes`` or ``no``. Set by :func:`set_color`.
+_color = "auto"
+
+
+def colour_wanted(stream, color="auto"):
+    """Whether what is written to *stream* is coloured.
+
+    *color* is a command's ``--color``: ``yes`` always, ``no`` never.
+    ``auto`` colours only a terminal, and nothing while ``NO_COLOR`` is set
+    to anything but nothing (https://no-color.org): a pipe or a file gets
+    no escape codes unless asked for them.
+    """
+    if color != "auto":
+        return color == "yes"
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        # a stand-in with no isatty(), or a closed stream
+        return False
+
+
 class ColoredFormatter(logging.Formatter):
     """Level-aware, colorized formatter.
 
     - DEBUG: full ``[time LEVEL file{line}:func()] message`` diagnostic line.
     - WARNING/ERROR/CRITICAL: ``LEVEL: message`` with a colorized level tag.
     - STATUS/INFO: just ``message`` (docker-compose-style).
+
+    *use_color* colours always or never. Given *stream*, a callable that
+    returns the stream the lines go to, the formatter asks
+    :func:`colour_wanted` of that stream for each line instead: the console
+    handler's is moved to stderr by :func:`to_stderr`, and its lines are
+    judged by where they are written then.
     """
 
-    def __init__(self, use_color=True):
+    def __init__(self, use_color=True, stream=None):
         logging.Formatter.__init__(self)
         self.use_color = use_color
-        self._rich = formatter_message(RICH_FORMAT, use_color)
+        self._stream = stream
+        self._rich = {colour: formatter_message(RICH_FORMAT, colour)
+                      for colour in (True, False)}
 
-    def _colorize(self, levelname):
-        if self.use_color and levelname in COLORS:
+    def _coloured(self):
+        if self._stream is None:
+            return bool(self.use_color)
+        return colour_wanted(self._stream(), _color)
+
+    @staticmethod
+    def _colorize(levelname, colour):
+        if colour and levelname in COLORS:
             color_code = 30 + COLORS[levelname]
             return COLOR_SEQ % color_code + BOLD_SEQ + levelname + RESET_SEQ
         return levelname
 
     def format(self, record):
+        colour = self._coloured()
         if record.levelno <= logging.DEBUG:
-            self._style._fmt = self._rich
+            self._style._fmt = self._rich[colour]
             pad = max(0, 8 - len(record.levelname))
-            record.levelname = self._colorize(record.levelname) + " " * pad
+            record.levelname = self._colorize(record.levelname, colour) + " " * pad
         elif record.levelno >= logging.WARNING:
             self._style._fmt = "%(levelname)s: %(message)s"
-            record.levelname = self._colorize(record.levelname)
+            record.levelname = self._colorize(record.levelname, colour)
         else:  # STATUS, INFO
             self._style._fmt = "%(message)s"
         return logging.Formatter.format(self, record)
@@ -88,7 +128,9 @@ if not logger.handlers:
     ch = logging.StreamHandler(sys.stdout)
     ch.setLevel(logging.DEBUG)
 
-    formatter = ColoredFormatter(use_color=True)
+    # coloured only where it writes to a terminal, asked line by line:
+    # to_stderr() moves it to another stream
+    formatter = ColoredFormatter(stream=lambda: ch.stream)
     ch.setFormatter(formatter)
     logger.addHandler(ch)
 
@@ -162,13 +204,25 @@ def to_stderr():
         handler.setStream(sys.stderr)
 
 
+def set_color(color="auto"):
+    """Colour what the console handler prints as a command's ``--color``
+    says: ``auto`` only on a terminal (:func:`colour_wanted`), ``yes``
+    always, ``no`` never. :func:`streams_kept` puts the one before back."""
+    global _color
+    _color = color
+
+
 @contextmanager
 def streams_kept():
     """Put the console handler back on the stream it writes to now when the
-    block ends, wherever :func:`to_stderr` moved it in between."""
+    block ends, wherever :func:`to_stderr` moved it in between, and its
+    colour back to the one :func:`set_color` has set now."""
+    global _color
     streams = [(handler, handler.stream) for handler in _console()]
+    color = _color
     try:
         yield
     finally:
         for handler, stream in streams:
             handler.setStream(stream)
+        _color = color

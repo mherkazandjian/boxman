@@ -16,6 +16,7 @@ import pytest
 
 from boxman.exceptions import ImageImportError
 from boxman.providers.libvirt.import_image import ImageImporter
+from boxman.utils.shell import ENGLISH
 from conftest import _result
 from fakes.shell import FakeShell
 from fakes.shell_doubles import shell_answered_by
@@ -159,6 +160,17 @@ class TestCheckVmExists:
     def test_false_on_exception(self, importer: ImageImporter):
         with _answering("virsh", "list", raises=RuntimeError("boom")):
             assert importer.check_vm_exists("needle") is False
+
+    def test_virsh_is_asked_in_english(self, importer: ImageImporter,
+                                       tmp_path: Path):
+        """Both lines the importer writes itself: its listing is names
+        alone, but what libvirt says of a refused define is read too."""
+        with _answering("virsh") as shell:
+            importer.check_vm_exists("needle")
+            importer.define_vm(str(tmp_path / "vm.xml"))
+        assert [call.argv[3] for call in shell.calls] == ["list", "define"]
+        assert all(call.command.startswith(f"{ENGLISH} virsh -c ")
+                   for call in shell.calls)
 
 
 class TestDefineVM:
@@ -369,7 +381,7 @@ class TestImportImageEndToEnd:
         # creates the destination, sha256sum returns matching hashes for
         # src/dst, and virsh succeeds.
         def fake_run(cmd, *args, **kwargs):
-            if cmd.startswith("virsh") and "list --all --name" in cmd:
+            if cmd.startswith(f"{ENGLISH} virsh") and "list --all --name" in cmd:
                 return _result(stdout="other-vm\n", ok=True)
             if cmd.startswith("rsync"):
                 # parse the arguments rather than one spelling of them: the
@@ -380,7 +392,7 @@ class TestImportImageEndToEnd:
                 return _result(ok=True)
             if cmd.startswith("sha256sum"):
                 return _result(stdout="dead  beef\n", ok=True)
-            if cmd.startswith("virsh") and "define" in cmd:
+            if cmd.startswith(f"{ENGLISH} virsh") and "define" in cmd:
                 return _result(ok=True)
             raise AssertionError(f"unexpected command: {cmd}")
 

@@ -24,6 +24,9 @@ def _manager():
         "clusters": {
             "cluster_1": {
                 "workdir": "/tmp/ws/c1",
+                # what its VMs are cloned from: provision's and update's
+                # checks refuse a VM with nothing to clone from
+                "base_image": "tpl",
                 "vms": {"service01": {}, "node01": {}},
             },
         },
@@ -557,6 +560,8 @@ class TestPxeBootRaises:
 
     def _mgr(self):
         mgr = _manager()
+        # libvirt does not list it: it is started, as a shut-off one is
+        mgr.provider.unit_states.return_value = {}
         mgr.provider.set_boot_order.return_value = True
         mgr.provider.start_vm.return_value = True
         mgr.provider.wait_for_ssh.return_value = True
@@ -565,7 +570,7 @@ class TestPxeBootRaises:
 
     def _args(self, **kw):
         base = dict(vm="vm1", expected_ip=None, wait_timeout=60,
-                    restore_after=False)
+                    restore_after=False, restart=False)
         base.update(kw)
         return types.SimpleNamespace(**base)
 
@@ -773,12 +778,13 @@ class TestPxeBootExitsTwo:
         from boxman.scripts import app
 
         mgr = _manager()
+        mgr.provider.unit_states.return_value = {}
         mgr.provider.set_boot_order.return_value = False
 
         def _run_real_pxe_boot():
             mgr.pxe_boot(types.SimpleNamespace(
                 vm="vm1", expected_ip=None, wait_timeout=60,
-                restore_after=False))
+                restore_after=False, restart=False))
 
         monkeypatch.setattr(app, '_main', _run_real_pxe_boot)
         with captured_logs.at_level(logging.ERROR, logger='boxman'):
