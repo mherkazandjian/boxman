@@ -580,3 +580,63 @@ class PoolsOnTrees:
                 f"`{session.virsh_invocation('pool-destroy', pool.name)}`"
                 f" (if it is active), then "
                 f"`{session.virsh_invocation('pool-undefine', pool.name)}`")
+
+
+#: what the probe in :meth:`StoragePoolsMixin._target_status` prints for a
+#: target directory that is there
+_THERE = "boxman-pool-target-there"
+
+
+class PoolGates:
+    @staticmethod
+    def _stale(pool: Pool, status: dict[str, str]) -> bool:
+        """A directory pool whose target is confirmed gone."""
+        return pool.type == "dir" and status[pool.name] == "gone"
+
+    @staticmethod
+    def _target_status(provider_config: dict[str, Any],
+                       pools: list[Pool]) -> dict[str, str]:
+        """
+        ``there``, ``gone`` or ``unknown`` for each pool's target, by name
+        (``-`` for a pool with none). ``gone`` is the absence probe
+        ``destroy`` retires a pool by (``LibVirtSession.path_absent``);
+        ``there`` a directory, asked through the same runtime wrapper and
+        never with ``sudo``. Anything else proves neither: a directory on
+        the way the probe cannot search, or a target that is not a
+        directory, or not normalized.
+        """
+        session = LibVirtSession({'provider': {'libvirt': provider_config}})
+        probe = LibVirtCommandBase(override_config_use_sudo=False,
+                                   provider_config=provider_config)
+        status = {}
+        for pool in pools:
+            if not pool.target:
+                status[pool.name] = "-"
+            elif session.path_absent(pool.target):
+                status[pool.name] = "gone"
+            else:
+                quoted = shlex.quote(pool.target)
+                there = probe.execute_shell(
+                    f"if [ -d {quoted} ]; then echo {_THERE}; fi", warn=True)
+                status[pool.name] = (
+                    "there" if there.ok
+                    and (there.stdout or "").strip() == _THERE else "unknown")
+        return status
+
+    @staticmethod
+    def _not_prunable(pool: Pool, status: dict[str, str],
+                      refs: dict[str, list[str]]) -> str | None:
+        """Why *pool* may not be pruned, or ``None``."""
+        if pool.type != "dir":
+            return f"it is a {pool.type} pool, not a directory pool"
+        state = status[pool.name]
+        if state == "there":
+            return f"its directory {pool.target} is still there"
+        if state != "gone":
+            return (f"whether its directory {pool.target} is gone cannot be "
+                    f"told (a directory on the way cannot be searched, or "
+                    f"the path is not normalized)")
+        if pool.name in refs:
+            return (f"{', '.join(refs[pool.name])} name(s) it in a volume "
+                    f"disk")
+        return None
