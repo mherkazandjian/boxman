@@ -378,6 +378,10 @@ pass it a single program and its arguments. The runner sees whether its
 command has ended with a `waitpid` of its own (`process_is_finished`), never
 `Popen.poll()` or `Popen.wait()`: a KeyboardInterrupt can leave the lock those
 take held, and `poll()` then says for good that the command is running.
+`Thread.start()` waits on such a lock too, and a KeyboardInterrupt there
+became `RuntimeError: release unlocked lock`, so the runner starts the
+command, and the threads invoke runs beside it, inside
+`_signals_held_back()`: a Ctrl-C there is handled on the way out.
 
 `main()` runs inside `interrupt_on_signals()`, which takes a SIGTERM, SIGHUP
 or SIGQUIT as a Ctrl-C (a further one moves the stop on); a signal ignored on
@@ -392,7 +396,10 @@ a process-wide flag, and a runner on any other thread (a scan's reads on the
 `scan_pool` threads) stops its command when it sees it, and starts no more;
 code that leaves on a KeyboardInterrupt while threads of its own run
 commands calls `stop_commands()`, as `InOrder` does. The main thread clears
-the flag when it starts a command again. The flag takes no lock, because the
+the flag when it starts a command again. Until then it looks at the flag as
+well: Python drops a KeyboardInterrupt raised while it frees an object
+("Exception ignored in"), and the flag, set before that was raised, still
+stops the command (`_lost_a_ctrl_c()`). The flag takes no lock, because the
 signal handlers set it: a handler that runs while its own thread is inside
 `threading.Event.set()` waits for that Event's lock for good. Keep whatever
 a handler changes to plain values. A program that takes over the
