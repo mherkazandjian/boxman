@@ -498,13 +498,11 @@ class TestListSnapshots:
     ], ids=["virsh-says-why", "virsh-says-nothing"])
     def test_the_graph_of_a_list_virsh_could_not_give_is_an_error(
             self, sm: SnapshotManager, fake_shell, stderr, said):
-        """Not ``{}``, a VM with no snapshots: for ``snapshot log``, and
-        the overlay files read from it."""
+        """Not ``{}``, a VM with no snapshots: for ``snapshot log``."""
         fake_shell.on("virsh", "snapshot-list", code=1, stderr=stderr)
-        for reader in (sm._snapshot_graph, sm._get_snapshot_overlay_files):
-            with pytest.raises(SnapshotError) as exc:
-                reader("vm01")
-            assert str(exc.value) == f"could not list the snapshots of vm vm01: {said}"
+        with pytest.raises(SnapshotError) as exc:
+            sm._snapshot_graph("vm01")
+        assert str(exc.value) == f"could not list the snapshots of vm vm01: {said}"
 
     def test_the_lenient_list_of_a_virsh_that_could_not_run_is_empty(
             self, sm: SnapshotManager, fake_shell):
@@ -725,34 +723,6 @@ class TestDiskLayers:
         with patch.object(sm.virsh, "execute",
                           side_effect=_virsh_snapshots(list(xml), xml.get)):
             assert sm.disk_layers("vm01") is None
-
-
-class TestGetSnapshotOverlayFiles:
-
-    def test_collects_external_overlays_per_snapshot(self, sm: SnapshotManager):
-        xml_for = {
-            "snap1": (
-                "<domainsnapshot><disks>"
-                "<disk name='vda' snapshot='external'><source file='/p/vm.snap1.qcow2'/></disk>"
-                "</disks></domainsnapshot>"
-            ),
-            "snap2": (
-                "<domainsnapshot><disks>"
-                "<disk name='vda' snapshot='internal'/>"
-                "</disks></domainsnapshot>"
-            ),
-        }
-
-        def fake(*args, **_kwargs):
-            if args[0] == "snapshot-list":
-                return _result(stdout="snap1\nsnap2\n")
-            if args[0] == "snapshot-dumpxml":
-                return _result(stdout=xml_for[args[2]])
-            return _result()
-
-        with patch.object(sm.virsh, "execute", side_effect=fake):
-            overlays = sm._get_snapshot_overlay_files("vm01")
-        assert overlays == {"snap1": ["/p/vm.snap1.qcow2"]}
 
 
 class TestPreserveSnapshotOverlays:
@@ -6614,21 +6584,17 @@ class TestADeleteTakesItsCompressedMemoryImageWithIt:
         assert f"a snapshot of domain {self.REPLICA} records it" in " ".join(
             str(c.args[0]) for c in error.call_args_list)
 
-    # --- the session hands each its scan -------------------------------------
+    # --- the session hands the delete its scan --------------------------------
 
-    def test_the_session_hands_the_delete_and_the_collapse_its_scan(self):
+    def test_the_session_hands_the_delete_its_scan(self):
         session = LibVirtSession(
             config={'provider': {'libvirt': {'virsh_cmd': 'false'}}})
         with patch.object(SnapshotManager, "delete_snapshot",
-                          return_value=True) as delete, \
-             patch.object(SnapshotManager, "collapse_to",
-                          return_value=True) as collapse:
+                          return_value=True) as delete:
             session.snapshot_delete("vm01", "s1")
-            session.snapshot_collapse("vm01", "s1")
 
-        for call in (delete.call_args, collapse.call_args):
-            assert call.kwargs["recorded_in_use"] == (
-                session.memory_images_recorded)
+        assert delete.call_args.kwargs["recorded_in_use"] == (
+            session.memory_images_recorded)
         with patch.object(session, "snapshot_files_in_use",
                           return_value="scan") as scan:
             assert session.memory_images_recorded() == "scan"

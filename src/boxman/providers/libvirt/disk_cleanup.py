@@ -6,18 +6,11 @@ storage through (#208): it decides, from a :class:`StorageInventory` taken
 before the domain was undefined, which files the VM owns, and unlinks only
 those, each through :func:`remove_if_unchanged`. libvirt itself deletes
 nothing.
-
-:func:`remove_vm_disks` is the older name-based sweep behind
-:meth:`LibVirtSession.destroy_disks`, pinned by
-``tests/test_libvirt_session.py::TestDestroyDisks``: the boot disk, the
-named extra disks and the snapshot artifacts prefixed with the VM name. No
-teardown uses it any more.
 """
 
 from __future__ import annotations
 
 import contextlib
-import glob as _glob
 import json
 import os
 import re
@@ -30,109 +23,31 @@ from dataclasses import dataclass, field
 from boxman import log
 from boxman.utils.io import mkstemp_in
 
-from .disk import disk_path_for
 from .disk_ownership import ROLE_DATA, DiskRecord
 
 
-def remove_vm_disks(
-    workdir: str,
-    vm_name: str,
-    extra_disks: Iterable[dict[str, str]] = (),
-    protected: Iterable[str] = (),
-) -> bool:
-    """
-    Delete the files on disk belonging to *vm_name* under *workdir*.
-
-    Files removed:
-
-    - ``<workdir>/<vm_name>.qcow2`` — the boot disk.
-    - ``<workdir>/<vm_name>_<d['name']>.qcow2`` for each entry in
-      *extra_disks*.
-    - Snapshot artifacts matching ``<workdir>/<vm_name>.<suffix>``
-      (overlay files such as ``<vm>.2026-04-21T08:00:00`` or
-      ``<vm>.1772465824`` — note the literal dot separator) and
-      ``<workdir>/<vm_name>_snapshot_*`` (memory snapshot ``.raw``
-      files).
-
-    Other VMs' disks in the same workdir are untouched because every
-    pattern requires the VM name to be followed by a literal ``.`` or
-    ``_snapshot_`` separator — a VM named ``web`` never matches files
-    belonging to a VM named ``web2``.
-
-    Args:
-        workdir: Directory the VM's files live in. ``~`` is expanded.
-        vm_name: Full VM name (typically ``bprj__<project>__bprj_<cluster>_<vm>``).
-        extra_disks: Iterable of extra-disk config dicts; each dict is
-            expected to have a ``name`` key used to build the filename.
-        protected: Paths the sweep must leave alone whatever their name,
-            because the caller decides them on recorded ownership. The
-            ``<vm>_snapshot_*`` pattern also matches an extra disk whose
-            logical name starts with ``snapshot_``.
-
-    Returns:
-        ``True`` once the sweep completes (even if there was nothing to
-        delete). Always ``True`` today — mirrors the legacy method
-        signature; a future revision may promote individual failures
-        to exceptions.
-    """
-    workdir = os.path.expanduser(workdir)
-    # compared resolved, so a workdir reached through a symlink still
-    # matches the paths libvirt reports
-    kept = {os.path.realpath(os.path.expanduser(path)) for path in protected}
-
-    def removable(path: str) -> bool:
-        return os.path.isfile(path) and os.path.realpath(path) not in kept
-
-    boot_disk = disk_path_for(workdir, vm_name)
-    if removable(boot_disk):
-        os.remove(boot_disk)
-
-    for disk in extra_disks:
-        disk_path = disk_path_for(workdir, disk["name"], disk_prefix=vm_name)
-        if removable(disk_path):
-            os.remove(disk_path)
-
-    for leftover in boot_family_files(workdir, vm_name):
-        if removable(leftover):
-            log.info(f"removing snapshot artifact: {leftover}")
-            os.remove(leftover)
-
-    return True
-
-
-def boot_family_files(workdir: str, vm_name: str) -> list[str]:
+def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
     """
     The files under boxman's exclusive names for *vm_name* in *workdir*:
     its boot disk and overlays ``<vm>.<suffix>`` (``<vm>.qcow2``,
     ``<vm>.2026-04-21T08:00:00``, ``<vm>.1772465824`` — the literal dot
     separates the VM name from the suffix) and its memory-snapshot files
-    ``<vm>_snapshot_*``.
+    ``<vm>_snapshot_*``, each a regular file or a symlink.
 
-    A plain ``<vm>*`` prefix glob would also match the disks of another VM
-    whose name starts with this one's (destroying ``web`` would delete
-    ``web2.qcow2``), so both patterns require a separator. The second one
-    also matches every file of an extra disk whose logical name starts with
+    A plain ``<vm>*`` prefix would also match the disks of another VM whose
+    name starts with this one's (destroying ``web`` would delete
+    ``web2.qcow2``), so both names require a separator. The second one also
+    matches every file of an extra disk whose logical name starts with
     ``snapshot_``; callers that know the VM's extra disks must keep those
     out (see :func:`remove_vm_storage`).
-    """
-    workdir = os.path.expanduser(workdir)
-    found = []
-    for pattern in (f'{vm_name}.*', f'{vm_name}_snapshot_*'):
-        found.extend(path for path in _glob.glob(os.path.join(workdir, pattern))
-                     if os.path.isfile(path) or os.path.islink(path))
-    return sorted(found)
 
-
-def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
-    """
-    :func:`boot_family_files`, for a teardown to decide with — which may not
-    take "cannot tell" for "nothing there".
-
-    ``glob`` and the ``isfile``/``islink`` filter both swallow errors, so a
-    directory that exists but cannot be listed, or can be listed but not
-    searched (every entry's lookup then fails), read as holding none: a
-    VM-named qcow2 CD-ROM there was never a candidate, never refused and
-    never kept, and the saved inventory that protected it was dropped (#208).
+    A teardown decides with it, so it may not take "cannot tell" for
+    "nothing there". ``glob`` and an ``isfile``/``islink`` filter both
+    swallow errors, so with them a directory that exists but cannot be
+    listed, or can be listed but not searched (every entry's lookup then
+    fails), read as holding none: a VM-named qcow2 CD-ROM there was never a
+    candidate, never refused and never kept, and the saved inventory that
+    protected it was dropped (#208).
     Here only a directory that does not exist holds none, and an entry
     under the VM's names that cannot be looked up stays a candidate (the
     refusals, which look up every candidate, then keep it).
@@ -141,9 +56,7 @@ def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
     teardown is (``<vm>.``, ``<vm>_snapshot_``, ``<vm>_<name>.``): a glob
     took ``node[1]`` for a pattern, listed ``node1.qcow2`` — another VM's
     disk — and missed ``node[1].qcow2``. *workdir* is taken as the path it
-    is, never as a pattern, too. A directory that lists fine gives exactly
-    what :func:`boot_family_files` gives, for a vm name and a *workdir*
-    without glob metacharacters.
+    is, never as a pattern, too.
 
     Raises:
         OSError: If *workdir* exists but cannot be listed.
@@ -166,7 +79,6 @@ def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
         except OSError:
             found.append(path)
             continue
-        # what boot_family_files keeps: a symlink, or a regular file
         if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
             found.append(path)
     return sorted(found)

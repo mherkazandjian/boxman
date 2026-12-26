@@ -36,7 +36,6 @@ from .disk_cleanup import (
     FilesInUse,
     ScanFailure,
     record_scan_failure,
-    remove_vm_disks,
 )
 from .disk_ownership import detach_disk, forget_disk
 from .guest_clock import DEFAULT_WAIT_S, WAIT_KEY, parse_wait, set_guest_clock
@@ -998,23 +997,6 @@ class LibVirtSession(SessionConfigMixin):
 
         return network.apply_live_plan(plan or {})
 
-    def destroy_network(self,
-                        name: str = None,
-                        info: dict[str, Any] | None = None) -> bool:
-        """
-        Destroy a network.
-
-        Args:
-            name: Name of the network
-            info: the network block from the configuration
-
-        Returns:
-            True if successful, False otherwise
-        """
-        network = Network(name=name, info=info)
-        status = network.destroy_network()
-        return status
-
     def network_attached_domains(self, name: str) -> list[str]:
         """
         The domains whose interfaces use the network *name*.
@@ -1374,35 +1356,6 @@ class LibVirtSession(SessionConfigMixin):
         """
         from .templates import template_builder
         return template_builder(self, entry, **template_kwargs)
-
-    def destroy_disks(self,
-                      workdir : str,
-                      vm_name: str,
-                      disks: list[dict[str, str]],
-                      protected: list[str] | tuple = (),
-                      ) -> bool:
-        """
-        Destroy disks associated with the VM.
-
-        Removes:
-        - The primary boot disk ({vm_name}.qcow2)
-        - Any extra named disks ({vm_name}_{disk}.qcow2)
-        - All snapshot artifacts: external overlay files (e.g.
-          {vm_name}.2026-03-02T15:36:54, {vm_name}.1772465824) and memory
-          snapshot raw files ({vm_name}_snapshot_*.raw)
-
-        Args:
-            workdir: Directory where disk images are stored
-            vm_name: Full name of the VM
-            disks: Extra disk configurations from the cluster config
-            protected: Paths to leave alone whatever their name (see
-                :func:`remove_vm_disks`)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        # Delegates to the pure-filesystem helper extracted in Phase 2.6.
-        return remove_vm_disks(workdir, vm_name, disks, protected=protected)
 
     def set_boot_order(self, vm_name: str, order: list[str]) -> bool:
         """
@@ -3137,22 +3090,6 @@ class LibVirtSession(SessionConfigMixin):
             'current': snapshot_mgr.get_latest_snapshot(vm_name),
         }
 
-    def snapshot_collapse(self,
-                          vm_name: str,
-                          target: str,
-                          dry_run: bool = False) -> bool:
-        """
-        Collapse snapshots newer than *target* into the live head; *target*
-        and older snapshots remain revertable. VM must be offline (the
-        BoxmanManager orchestrator handles shutdown/restart). A dropped
-        snapshot's memory image stays where another snapshot records it
-        (:meth:`memory_images_recorded`).
-        """
-        snapshot_mgr = SnapshotManager(self.provider_config)
-        return snapshot_mgr.collapse_to(
-            vm_name, target, dry_run=dry_run,
-            recorded_in_use=self.memory_images_recorded)
-
     def compress_snapshots_memory(self,
                                   vm_name: str,
                                   level: int = 3,
@@ -3838,18 +3775,12 @@ class LibVirtSession(SessionConfigMixin):
                               revert_disks=recorded["revertDisks"],
                               taken_on=taken_on, memory=memory), files
 
-    def _chain_or_none(self, reads: _ChainReads,
-                       path: str) -> list[str] | None:
-        """The images below *path*, as :meth:`_backing_chain_files` names
-        them; none for a file confirmed absent, a ``.raw.zst`` that is not
-        there, or one that is no image; ``None`` when they cannot be
-        read."""
-        return self._chain_or_why(reads, path)[0]
-
     def _chain_or_why(self, reads: _ChainReads, path: str
                       ) -> tuple[list[str] | None, str]:
-        """:meth:`_chain_or_none`, with why the chain could not be read
-        (:meth:`_backing_chain_files`), for the warning that names it."""
+        """The images below *path*, as :meth:`_backing_chain_files` names
+        them; none for a file confirmed absent, a ``.raw.zst`` that is not
+        there, or one that is no image; ``None`` when they cannot be read,
+        with why, for the warning that names it."""
         if path.endswith(".zst") or self._source_absent(path, sudo=reads.sudo):
             return [], ""
         return self._backing_chain_files(reads, path)

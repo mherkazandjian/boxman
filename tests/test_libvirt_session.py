@@ -6,7 +6,6 @@ Focus on the high-value surface:
     upstream by boxman.providers.merge_provider_configs)
   - uri / use_sudo property delegation + setters
   - update_provider_config_with_runtime
-  - destroy_disks filesystem cleanup including snapshot leftovers
   - Simple delegators (destroy_vm, start_vm)
 
 The huge orchestration methods (configure_vm_*, update_vm_*, verify_*,
@@ -282,37 +281,6 @@ class TestBridgeTransitionPlanning:
 
         assert plan["action"] == "recreate"
         assert plan["replacement_bridge_name"] == "virbr1"
-
-
-class TestDestroyDisks:
-
-    def test_removes_boot_disk_and_named_extras_and_snapshot_leftovers(
-        self, tmp_path: Path
-    ):
-        # set up fake workdir
-        (tmp_path / "vm01.qcow2").write_bytes(b"x")
-        (tmp_path / "vm01_data.qcow2").write_bytes(b"x")
-        (tmp_path / "vm01.2026-04-21T08:00:00").write_bytes(b"x")
-        (tmp_path / "vm01_snapshot_s1.raw").write_bytes(b"x")
-        (tmp_path / "other-vm.qcow2").write_bytes(b"x")   # untouched
-
-        s = _session({"use_sudo": False})
-        assert s.destroy_disks(
-            str(tmp_path), "vm01", [{"name": "data"}],
-        ) is True
-
-        # vm01-prefixed files are gone
-        assert not (tmp_path / "vm01.qcow2").exists()
-        assert not (tmp_path / "vm01_data.qcow2").exists()
-        assert not (tmp_path / "vm01.2026-04-21T08:00:00").exists()
-        assert not (tmp_path / "vm01_snapshot_s1.raw").exists()
-        # other-vm left alone
-        assert (tmp_path / "other-vm.qcow2").exists()
-
-    def test_missing_files_are_silently_ignored(self, tmp_path: Path):
-        s = _session({})
-        # nothing in tmp_path — should not raise
-        assert s.destroy_disks(str(tmp_path), "no-vm", []) is True
 
 
 class TestDestroyVMDelegation:

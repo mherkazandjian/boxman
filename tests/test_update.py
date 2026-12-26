@@ -963,8 +963,8 @@ class TestRemovedVmLeftoverDisks:
     """``update`` removing a VM left its extra disk behind and still exited
     0 (#207). ``undefine --remove-all-storage`` skips a disk its storage
     pool does not list ("not managed by libvirt") -- boxman creates extra
-    disks with qemu-img, outside the pool -- and the name glob in
-    destroy_disks cannot name them for a VM that is gone from conf.yml.
+    disks with qemu-img, outside the pool -- and the sweep by name it then
+    used could not name them for a VM that is gone from conf.yml.
     Observed on the test-runner VM with
     ``boxes/tiny-libvirt-ubuntu-24.04-cloudinit``.
 

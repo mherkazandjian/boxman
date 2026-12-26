@@ -41,9 +41,8 @@ def vm_disk_paths(
     """
     Return every qcow2 path that belongs to *vm_name* under *workdir*.
 
-    Mirrors the file naming used by
-    :func:`boxman.providers.libvirt.disk_cleanup.remove_vm_disks`:
-    boot disk at ``<workdir>/<vm_name>.qcow2`` and one extra per entry in
+    Named as boxman names them (:func:`.disk.disk_path_for`): the boot disk
+    at ``<workdir>/<vm_name>.qcow2`` and one extra per entry in
     ``vm_info['disks']`` named ``<workdir>/<vm_name>_<disk['name']>.qcow2``.
     """
     paths = [disk_path_for(workdir, vm_name)]
