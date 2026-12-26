@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from boxman import config_cache
-from boxman.exceptions import ProvisionError
+from boxman.exceptions import ConfigError, ProvisionError
 from boxman.providers.libvirt import disk_cleanup
 from boxman.providers.libvirt.disk_ownership import (
     ROLE_ADOPTED,
@@ -30,6 +30,7 @@ from boxman.providers.libvirt.pending_overlays import PendingOverlays
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
+from boxman.utils import fs_safety
 from conftest import domain_listing, domain_uuid, make_bare_manager
 from fakes.libvirt_host import FakeHost
 from fakes.sessions import session_double
@@ -161,10 +162,13 @@ class _Teardown:
         session.snapshot_files_in_use.return_value = (
             disk_cleanup.FilesInUse() if recorded_in_use is None
             else recorded_in_use)
+        # the teardown logs through its session, whose logger is the
+        # manager's in a run: both are boxman's log
+        session.logger = self.mgr.logger
         self.mgr.session_for_cluster = MagicMock(return_value=session)
         self.mgr.provider = session
-        self.mgr._vm_disk_records = MagicMock(
-            return_value=records, side_effect=records_error)
+        session.vm_disk_records.return_value = records
+        session.vm_disk_records.side_effect = records_error
 
     def deprovision(self, config_disks=()):
         self.mgr._destroy_vm_and_disks(
@@ -305,7 +309,7 @@ class TestTheOverlaysItsRestoresLeftForLater:
         t = _Teardown(tmp_path, disks=[boot], records=[])
         self._removing(t)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=OSError(5, 'Input/output error')), \
              pytest.raises(OSError):
             t.deprovision()
@@ -707,7 +711,7 @@ class TestNeverRemoved:
 
         assert adopted.exists()
         assert str(adopted) in t.warnings
-        t.mgr._vm_disk_records.assert_called_once()
+        t.session.vm_disk_records.assert_called_once()
 
     def test_a_symlink_under_the_vms_names_is_kept(self, tmp_path):
         """boxman never creates one; unlinking it would report a disk as
@@ -935,7 +939,7 @@ class TestRetriedTeardown:
         for path in kept:
             assert path.exists(), path
             assert str(path) in t.warnings
-        t.mgr._vm_disk_records.assert_not_called()
+        t.session.vm_disk_records.assert_not_called()
 
     def test_without_a_saved_inventory_in_use_files_stay(self, tmp_path):
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
@@ -1230,7 +1234,7 @@ class TestSavedInventoryLifecycle:
         mountinfo.write_text(
             f"97 22 253:0 /x {spelled} rw shared:1 - xfs /dev/vda1 rw\n")
 
-        assert disk_cleanup.mount_points(str(mountinfo)) == {path}
+        assert fs_safety.mount_points(str(mountinfo)) == {path}
 
     @pytest.mark.parametrize("sep", ["\r", "\x0b", "\x0c", "\x1c", "\x85",
                                      "\u2028"])
@@ -1242,11 +1246,11 @@ class TestSavedInventoryLifecycle:
             f"97 22 253:0 /x /srv/inv.json{sep}-extra rw shared:1 - xfs "
             f"/dev/vda1 rw\n".encode())
 
-        assert disk_cleanup.mount_points(str(mountinfo)) == {
+        assert fs_safety.mount_points(str(mountinfo)) == {
             f"/srv/inv.json{sep}-extra"}
 
     def test_no_mount_table_refuses_nothing(self, tmp_path):
-        assert disk_cleanup.mount_points(str(tmp_path / 'missing')) is None
+        assert fs_safety.mount_points(str(tmp_path / 'missing')) is None
 
     def test_an_inventory_saved_for_another_vm_is_refused(self, tmp_path):
         path = disk_cleanup.save_teardown_inventory(disk_cleanup.StorageInventory(
@@ -1269,7 +1273,7 @@ class TestSavedInventoryLifecycle:
             raise PermissionError(13, 'Permission denied')
 
         monkeypatch.setattr(
-            'boxman.manager_parts.vms.save_teardown_inventory', refuse)
+            'boxman.providers.libvirt.vm_teardown.save_teardown_inventory', refuse)
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
         t = _Teardown(tmp_path, disks=[boot], records=[])
 
@@ -1376,10 +1380,10 @@ class TestStaleSavedDependencies:
         t.deprovision([{'name': 'disk01'}])
         assert data.exists() and head.exists() and not boot.exists()
 
-        before = disk_cleanup.file_identities([str(head), str(data)])
+        before = fs_safety.file_identities([str(head), str(data)])
         subprocess.run(['qemu-img', 'rebase', '-u', '-F', 'qcow2', '-b',
                         str(data), str(head)], check=True)
-        assert disk_cleanup.file_identities([str(head), str(data)]) == before
+        assert fs_safety.file_identities([str(head), str(data)]) == before
 
         # the other domain lets go; the retry must see what the kept image
         # depends on now, not what it depended on when it was saved
@@ -1596,6 +1600,27 @@ class TestTeardownLocator:
         assert not os.path.lexists(_locator())
         assert os.path.lexists(other) and kept.exists()
 
+    def test_destroy_retires_a_stale_locator_after_the_vms_that_have_none_to_retire(
+            self, tmp_path):
+        """Each VM is looked at, whatever the one before it had: no locator,
+        or one that stays."""
+        mgr = make_bare_manager(
+            {'project': 'demo',
+             'clusters': {'cluster_1': {'workdir': str(tmp_path / 'w'),
+                                        'vms': {'new': {}, 'db': {}, 'web': {}}}}})
+        kept = _file(tmp_path / 'outside' / f'.boxman-teardown-{OTHER}.json',
+                     b'{}')
+        other = disk_cleanup.teardown_locator_path(
+            config_cache.teardown_locator_dir(), OTHER)
+        disk_cleanup.save_teardown_locator(other, OTHER, str(kept))
+        disk_cleanup.save_teardown_locator(
+            _locator(), VM, str(tmp_path / 'w' / f'.boxman-teardown-{VM}.json'))
+
+        mgr._retire_stale_teardown_locators()
+
+        assert os.path.lexists(other)
+        assert not os.path.lexists(_locator())
+
     # -- #208 review round 4, 1: only "not there" is absence ---------------
 
     @unless_root
@@ -1733,7 +1758,7 @@ class TestTeardownLocator:
             raise PermissionError(13, 'Permission denied')
 
         monkeypatch.setattr(
-            'boxman.manager_parts.vms.save_teardown_locator', refuse)
+            'boxman.providers.libvirt.vm_teardown.save_teardown_locator', refuse)
         boot = _qcow2(tmp_path / f'{VM}.qcow2')
         t = _Teardown(tmp_path, disks=[boot], records=[])
 
@@ -1814,7 +1839,7 @@ class TestUnsearchableDirectories:
             }[site]
         inventory = _inventory(
             disk_sources=sources, chains=chains, boot_family=[str(boot)],
-            identities=disk_cleanup.file_identities([str(boot), str(path)]),
+            identities=fs_safety.file_identities([str(boot), str(path)]),
             **fields)
         other.chmod(0)
         try:
@@ -2119,7 +2144,7 @@ class TestUnlistableDirectories:
                 raise PermissionError(13, 'Permission denied', directory)
             return real_listing(directory, vm_name)
 
-        monkeypatch.setattr('boxman.manager_parts.vms.boot_family_candidates',
+        monkeypatch.setattr('boxman.providers.libvirt.vm_teardown.boot_family_candidates',
                             listing)
 
         t.update_remove()
@@ -2429,7 +2454,7 @@ class TestTheSameFileUnderAnotherName:
         one = _file(tmp_path / 'one')
         other = _link(one, tmp_path / 'other')
         admission = disk_cleanup._Admission(disk_cleanup._Identities(
-            disk_cleanup.file_identities([str(one), str(other)]), ()))
+            fs_safety.file_identities([str(one), str(other)]), ()))
 
         admission.refuse(str(one), 'kept')
         admission.admit(str(other))
@@ -2441,7 +2466,7 @@ class TestTheSameFileUnderAnotherName:
         one = _file(tmp_path / 'one')
         other = _link(one, tmp_path / 'other')
         admission = disk_cleanup._Admission(disk_cleanup._Identities(
-            disk_cleanup.file_identities([str(one), str(other)]), ()))
+            fs_safety.file_identities([str(one), str(other)]), ()))
 
         admission.admit(str(other))
         admission.refuse(str(one), 'kept')
@@ -2634,7 +2659,7 @@ class TestASourceSpelledThroughASymlinkAndDotdot:
         path = str(tmp_path / 'link' / '..' / memory.name)
         inventory = _inventory(
             boot_family=[path],
-            identities=disk_cleanup.file_identities([path]))
+            identities=fs_safety.file_identities([path]))
         return actual, memory, path, inventory
 
     def test_it_is_removed(self, tmp_path):
@@ -4266,7 +4291,7 @@ class TestOverlaysInADiskSnapshotDir:
             _file(s2, b'replacement')
             return remove(*args, **kwargs)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=replaced_first):
             t.deprovision()
 
@@ -4655,7 +4680,7 @@ class TestOverlaysInADiskSnapshotDir:
             _file(head, b'replacement')
             return remove(*args, **kwargs)
 
-        with patch('boxman.manager_parts.vms.remove_vm_storage',
+        with patch('boxman.providers.libvirt.vm_teardown.remove_vm_storage',
                    side_effect=replaced_first):
             t.deprovision()
 
@@ -4823,7 +4848,7 @@ class TestOverlaysInADiskSnapshotDir:
         files = [str(head), str(base)]
         inventory = _inventory(
             disk_sources=[str(head)], chains={str(head): files},
-            boot_family=files, identities=disk_cleanup.file_identities(files),
+            boot_family=files, identities=fs_safety.file_identities(files),
             overlays={})
         locked.chmod(0)
         try:
@@ -5093,7 +5118,7 @@ class TestOverlaysInADiskSnapshotDir:
         t.session.vm_storage_devices.return_value = None
         t.session.disk_paths_in_use.return_value = {}
 
-        with patch('boxman.manager_parts.vms.save_teardown_inventory',
+        with patch('boxman.providers.libvirt.vm_teardown.save_teardown_inventory',
                    side_effect=OSError(28, 'No space left on device')), \
                 pytest.raises(ProvisionError, match='could not save what '
                                                     'this retry found'):
@@ -5140,3 +5165,56 @@ class TestOverlaysInADiskSnapshotDir:
             locked.chmod(0o755)
 
         assert not (boot.exists() or h.exists())
+
+
+class TestTheTeardownIsTheSessions:
+    """``_teardown_vm`` hands one VM's teardown to its session
+    (``teardown_vm``, ``providers/libvirt/vm_teardown.py``), with the
+    directories the project's config names as the manager's own calls that
+    read them, each made where the teardown needs it."""
+
+    def test_it_hands_the_vm_and_the_readers_to_its_session(self):
+        mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
+        session = session_double()
+        with patch('boxman.providers.libvirt.vm_teardown.VMTeardown') as body:
+            mgr._teardown_vm(session, VM, ['/wd'], ['/wd/data.qcow2'])
+        readers = (mgr._cluster_workdirs, mgr._cluster_disk_snapshot_dirs,
+                   mgr._cluster_memory_snapshot_dirs, mgr._split_workdirs,
+                   mgr.collect_workdirs)
+        session.teardown_vm.assert_called_once_with(
+            VM, ['/wd'], ['/wd/data.qcow2'], **dict(zip(
+                ('cluster_workdirs', 'cluster_disk_snapshot_dirs',
+                 'cluster_memory_snapshot_dirs', 'split_workdirs',
+                 'collect_workdirs'), readers, strict=True)))
+        body.assert_called_once_with(session.logger, *readers)
+        body.return_value._teardown_vm.assert_called_once_with(
+            session, VM, ['/wd'], ['/wd/data.qcow2'])
+
+    def test_a_disk_snapshot_dir_it_cannot_use_stops_it_before_the_inventory(
+            self, tmp_path):
+        """Read as the storage is inventoried: the domain stays defined, and
+        nothing is saved or removed."""
+        boot = _qcow2(tmp_path / f'{VM}.qcow2')
+        t = _Teardown(tmp_path, disks=[boot], records=[],
+                      disk_snapshot_dir='overlays')
+
+        with pytest.raises(ConfigError, match='disk_snapshot_dir'):
+            t.deprovision()
+
+        t.session.destroy_vm.assert_not_called()
+        assert boot.exists() and not _saved(tmp_path).exists()
+
+    def test_a_memory_snapshot_dir_it_cannot_use_is_met_once_the_domain_is_gone(
+            self, tmp_path):
+        """Read only as the storage is removed, as before the teardown was
+        the session's: the domain is undefined by then, and its storage is
+        kept with the inventory a retry decides with."""
+        boot = _qcow2(tmp_path / f'{VM}.qcow2')
+        t = _Teardown(tmp_path, disks=[boot], records=[],
+                      memory_snapshot_dir='snaps')
+
+        with pytest.raises(ConfigError, match='memory_snapshot_dir'):
+            t.deprovision()
+
+        t.session.destroy_vm.assert_called_once_with(VM)
+        assert boot.exists() and _saved(tmp_path).exists()

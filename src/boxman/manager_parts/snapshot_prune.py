@@ -12,16 +12,13 @@ from boxman.exceptions import ConfigError, SnapshotError
 from boxman.image_cache import ImageCache
 from boxman.providers.libvirt.disk import disk_path_for
 from boxman.providers.libvirt.disk_cleanup import (
-    MOUNTINFO,
     FilesInUse,
     last_scan_failure,
     memory_image_name,
-    mount_points,
 )
 from boxman.providers.libvirt.disk_ownership import disk_logical_name
 from boxman.providers.libvirt.pending_overlays import (
     PendingOverlays,
-    identity_of,
     ledger_scope,
 )
 from boxman.providers.libvirt.snapshot import SnapshotManager
@@ -46,6 +43,7 @@ from boxman.providers.libvirt.snapshot_prune import (
     prune,
     scan_failures,
 )
+from boxman.utils.fs_safety import MOUNTINFO, identity_of, mount_points
 
 #: the order the table lists the statuses in
 _ORDER = {REMOVABLE: 0, KEPT: 1, UNKNOWN: 2}

@@ -8,7 +8,7 @@ import pathlib
 import boxman
 
 ROOT = pathlib.Path(boxman.__file__).parent
-NEUTRAL = ("images", "guest_identity.py", "utils")
+NEUTRAL = ("hostnet", "images", "guest_identity.py", "utils")
 
 
 def _modules(names):

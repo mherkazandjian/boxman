@@ -190,7 +190,7 @@ class TestAVerbThatNeedsTheProvider:
         last = run.errors[-1]
         assert last.startswith("deprovision did not complete — VMs: c1/vm01: ")
         assert "\n" not in last
-        for refused in ("VirtualBox provider: vm_storage_devices lands in Phase 2",
+        for refused in ("VirtualBox provider: teardown_vm lands in Phase 2",
                         "VirtualBox provider: remove_network lands in Phase 3"):
             assert refused in last
             assert any(refused in line for line in run.errors[:-1])
