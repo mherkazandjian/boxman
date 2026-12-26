@@ -311,6 +311,16 @@ class SSHMixin:
                     cluster.get('admin_key_name', 'id_ed25519_boxman'),
                     base_path)
 
+                if self._no_route_from_the_host(cluster_name, vm_info):
+                    # the one notice for such a VM, on every verb that ends
+                    # here: no wait, no key, no ssh_config entry
+                    self.logger.status(
+                        "  connect via ssh: not from this host, every "
+                        "adapter is on a mode: isolated network, which the "
+                        "host has no address on")
+                    self.logger.status("")
+                    continue
+
                 self.logger.status("  connect via ssh:")
                 # show direct connection if ip is available; the paths are
                 # quoted so the command can be pasted when they hold a blank
@@ -526,6 +536,16 @@ class SSHMixin:
                         'why_none': None,
                     }
                     entries.append(entry)
+
+                    if self._no_route_from_the_host(cluster_name, vm_info):
+                        # whatever its state: the host has no route to it,
+                        # and connect_info says so where the others' ssh
+                        # lines are
+                        self.logger.info(
+                            f"no SSH config entry for the vm {vm_name}: "
+                            f"every adapter of it is on a mode: isolated "
+                            f"network")
+                        continue
 
                     state = (None if vm_states is None
                              else vm_states.get(full_vm_name, 'not defined'))
@@ -886,9 +906,11 @@ class SSHMixin:
 
         A VM boxman expects to reach is running and not in *unreachable*:
         the VMs the verb did not wait for, because a network recreate could
-        not reconnect them or provision could not start them. The others
-        are skipped and are not failures -- write_ssh_config has already
-        warned, once, about a VM that is not running.
+        not reconnect them or provision could not start them. Nor is one
+        whose every adapter is on a ``mode: isolated`` network, which the
+        host has no route to. The others are skipped and are not failures
+        -- write_ssh_config has already warned, once, about a VM that is not
+        running.
 
         Every way this used to report "not all successful", classified
         (#223):
@@ -938,13 +960,20 @@ class SSHMixin:
 
             targets = []
             left_out = []
-            windows = 0
+            windows = no_route = 0
             for vm_name, vm_info in cluster['vms'].items():
                 full_vm_name = f"{prj_name}_{cluster_name}_{vm_name}"
                 label = f"{cluster_name}/{vm_name}"
                 state = (None if vm_states is None
                          else vm_states.get(full_vm_name, 'not defined'))
-                if self.is_windows(vm_info):
+                if self._no_route_from_the_host(cluster_name, vm_info):
+                    # by its config, not a failure: connect_info says why
+                    no_route += 1
+                    self.logger.info(
+                        f"not adding the ssh key to vm {label}: it has no "
+                        f"adapter the host can reach (every one is on a "
+                        f"mode: isolated network)")
+                elif self.is_windows(vm_info):
                     # sshd reads administrators_authorized_keys for an
                     # administrator, not the ~/.ssh/authorized_keys
                     # ssh-copy-id writes: the copy would succeed and still
@@ -963,7 +992,7 @@ class SSHMixin:
                 else:
                     targets.append((vm_name, vm_info, full_vm_name, label))
 
-            if windows and not targets and not left_out:
+            if (windows or no_route) and not targets and not left_out:
                 # nothing here for ssh-copy-id, so no admin_pass is missing
                 continue
 

@@ -258,10 +258,13 @@ clusters:
 
     networks:
       <network_name>:
-        mode: nat | route | bridge      # exactly these three
+        mode: nat | route | bridge | isolated   # exactly these four
         bridge: { name: virbr9, stp: 'on', delay: '0' }   # name optional -> first free virbrX
                                         # under mode: bridge, name is REQUIRED and
                                         # stp/delay (and ip/mac) are rejected
+                                        # under mode: isolated, only bridge and mac
+                                        # (stp off unless set): ip/dhcp/ipv6 and
+                                        # any other key are rejected
         mac: '52:54:00:...'
         ip:
           address: '192.168.X.1'
@@ -594,7 +597,9 @@ read the generated `ssh_config`.
   by cluster under `<cluster>_<vm>` host keys (the VM key: `--limit` and
   `host_vars` go by it). A VM whose `hostname:` differs from its key also gets
   `ansible_host: <cluster>_<hostname>`, its SSH alias, and its `boxman_alias`
-  is its `node<N>`. `env.sh`'s `GATEWAYHOST` is the first VM's SSH alias.
+  is its `node<N>`. `env.sh`'s `GATEWAYHOST` is the SSH alias of the first VM
+  the host can reach: a VM whose every adapter is on a `mode: isolated` network
+  is passed over (the first VM is taken when the host can reach none).
 - **The env file and the ansible config are kept** if they already exist on
   disk, whatever their names (`workspace.env_file:`, `ansible_config:`, or
   `env.sh` / `ansible.cfg`): boxman will not clobber a customised one. Kept,
@@ -648,7 +653,7 @@ has no VMs`), also ends in one line, exit 2.
 
 ---
 
-## Networking — the five ways to attach a NIC
+## Networking — the six ways to attach a NIC
 
 Picking the wrong one is the single most common networking mistake. What
 separates them is **who owns the L2 domain**:
@@ -658,11 +663,12 @@ separates them is **who owns the L2 domain**:
 | `mode: nat` | `clusters.<c>.networks` | yes | yes | yes | yes |
 | `mode: route` | `clusters.<c>.networks` | yes | yes | yes | **no** (DHCP only) |
 | `mode: bridge` | `clusters.<c>.networks` | the libvirt network only | the libvirt network only | yes | depends on the bridge |
+| `mode: isolated` | `clusters.<c>.networks` | yes | yes | yes | **no host address** |
 | `shared_networks:` | top level | yes (the Linux bridge) | **no** | **no** | depends on the bridge |
 | `is_global: true` | on the adapter | no | no | no | depends |
 
-`mode:` accepts exactly `nat`, `route`, `bridge`; anything else is rejected
-with `unsupported forward mode`.
+`mode:` accepts exactly `nat`, `route`, `bridge`, `isolated`; anything else is
+rejected with `unsupported forward mode`.
 
 ### Namespacing
 
@@ -753,10 +759,57 @@ networks:
 - Use it when several hypervisors should map one stable network name onto their
   own local bridge — what live migration wants. Use `shared_networks:` instead
   when boxman should *create* the bridge here.
-- ⚠ Moving a network between `nat`/`route` and `bridge` crosses bridge
-  ownership: libvirt deletes a bridge it manages and preserves one it does not.
+- ⚠ Moving a network between `nat`/`route`/`isolated` and `bridge` crosses
+  bridge ownership: libvirt deletes a bridge it manages and preserves one it does not.
   Use different bridge names across that transition, or omit the managed side's
   `bridge.name` so boxman reserves a fresh automatic one.
+
+### `mode: isolated` — an address-free lab segment
+
+No `<forward>` and no `<ip>`: libvirt creates (and deletes) the bridge, the
+host holds no address on it, and libvirt serves no DHCP or DNS. Guests talk to
+each other and address themselves (static, or a DHCP server in a guest).
+
+```yaml
+networks:
+  test:
+    mode: isolated
+    bridge: { stp: 'off', delay: '0' }   # all optional; stp is off unless set
+```
+
+- It takes `bridge.name`, `bridge.stp`, `bridge.delay` and `mac`, nothing else.
+  `bridge.stp` is `off` unless set (`on` for `nat` and `route`): the host holds
+  no address on the bridge, so it has no part in the guests' spanning tree.
+  `ip` (even an empty `ip:`), `dhcp`, `ipv6` and any other key (`netmask`,
+  `forward`, `dns`, a misspelt `bridge.*`) are **rejected**, all named in one
+  error, before anything is made. `bridge.name` must be a valid bridge name,
+  `bridge.delay` a non-negative integer and `mac` six colon-separated hex
+  groups. libvirt's addressed "isolated" (host-only) network and
+  `<network ipv6='yes'>` are not supported.
+- boxman installs **no firewall rules** for it. An address-free bridge is not
+  by itself containment: the host may still accept a frame aimed at one of its
+  other addresses, so a lab that relies on it must check the host. Under
+  `--runtime docker` the bridge is in the runtime container's network
+  namespace, so "the host" is that container; boxman runs the same virsh
+  commands and no firewall command under either runtime.
+- **The host cannot reach a guest over it.** A VM whose every adapter is on an
+  isolated network is, by its config, one the host has no route to: boxman
+  does not wait for its address, adds no ssh key to it (not a failure, with or
+  without `admin_pass`), and writes no `ssh_config` entry for it, whatever
+  address its guest agent reports. The inventory still lists it. `provision`,
+  `up` and `update` exit 0 for it, and their connection summary says
+  `connect via ssh: not from this host, every adapter is on a mode: isolated
+  network, which the host has no address on` (one line per VM, no warning).
+  Reach it from the console or from another VM.
+- The way in is a second adapter on a network the host has an address on. With
+  `ip.dhcp` (a `range` or `hosts`) on it, boxman reaches the VM through that
+  NIC by its MAC. With a static plan, it takes the first address a lease, the
+  ARP table or the guest agent reports, passing over the NICs on isolated
+  networks: an isolated NIC's address is never the one boxman uses.
+- A live network without `<forward>` reads back as `isolated`; one that also
+  holds an `<ip>` of either family, or has `<network ipv6='yes'>`, is drift.
+  Changing to or from `isolated` is a recreate. `--prune-networks` removes a
+  forward-less network dropped from the config, with no firewall command.
 
 ### `shared_networks:` — host bridges for hybrid labs
 
@@ -865,7 +918,10 @@ second NIC (a transit address behind a containerlab router, say) is up before
 the management NIC has its lease, and boxman keeps waiting for the lease.
 
 A VM with no adapter on such a network is reached at the first address that a
-lease, the ARP table or the guest agent reports, tried in that order.
+lease, the ARP table or the guest agent reports, tried in that order, leaving
+out the NICs on `mode: isolated` networks. A VM whose every adapter is on such a
+network is reached at no address: boxman does not wait for one, adds no key and
+writes no `ssh_config` entry for it (see `mode: isolated`).
 
 ### Reconciliation — changing a network after it exists
 
@@ -880,6 +936,7 @@ be edited in place:
 | network defined but stopped | started | no |
 | network absent | defined and started | no |
 | `mode`, `ip.address`, `ip.netmask`, `mac`, `bridge.name`, `bridge.stp`, `bridge.delay`, DHCP-option suppression | destroy + define again | **yes** — needs `--recreate-networks` |
+| `mode: isolated` only: a host address (`<ip>` of either family) or `<network ipv6='yes'>` on the live network | destroy + define again | **yes** — needs `--recreate-networks` |
 
 `bridge.name` is compared only when the config pinned one. A guest holding a
 lease keeps its old address until renewal, so a new reservation takes hold at
@@ -1937,11 +1994,14 @@ down; `up` (or `update` once the VM runs) replaces it with the live address.
 ### `update` / `provision` exits 2 with `ssh key not added to <cluster>/<vm>: …`
 
 A running VM did not get the cluster admin key. The reason follows the colon:
-no IP address (no DHCP lease — check `virsh domifaddr`); the key copy or the
-login check kept failing (wrong `admin_pass`, sshd down, password login
-disabled); an `admin_pass` reference that cannot be resolved (unset
-`${env:VAR}`, missing or unreadable `file://`); or a missing `.pub`. The rest
-of the run completed — fix the cause and run `boxman update` again.
+no IP address (no DHCP lease — check `virsh domifaddr`, and that the VM has an
+adapter on a network the host has an address on); the key copy or the login
+check kept failing (wrong `admin_pass`, sshd down, password login disabled); an
+`admin_pass` reference that cannot be resolved (unset `${env:VAR}`, missing or
+unreadable `file://`); or a missing `.pub`. The rest of the run completed — fix
+the cause and run `boxman update` again. A VM whose every adapter is on a
+`mode: isolated` network is never named here: boxman adds no key to it, as the
+host has no route to it.
 
 ### `deprovision did not complete` / `destroy did not complete`
 
