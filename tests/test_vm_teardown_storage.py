@@ -1597,6 +1597,27 @@ class TestTeardownLocator:
         assert not os.path.lexists(_locator())
         assert os.path.lexists(other) and kept.exists()
 
+    def test_destroy_retires_a_stale_locator_after_the_vms_that_have_none_to_retire(
+            self, tmp_path):
+        """Each VM is looked at, whatever the one before it had: no locator,
+        or one that stays."""
+        mgr = make_bare_manager(
+            {'project': 'demo',
+             'clusters': {'cluster_1': {'workdir': str(tmp_path / 'w'),
+                                        'vms': {'new': {}, 'db': {}, 'web': {}}}}})
+        kept = _file(tmp_path / 'outside' / f'.boxman-teardown-{OTHER}.json',
+                     b'{}')
+        other = disk_cleanup.teardown_locator_path(
+            config_cache.teardown_locator_dir(), OTHER)
+        disk_cleanup.save_teardown_locator(other, OTHER, str(kept))
+        disk_cleanup.save_teardown_locator(
+            _locator(), VM, str(tmp_path / 'w' / f'.boxman-teardown-{VM}.json'))
+
+        mgr._retire_stale_teardown_locators()
+
+        assert os.path.lexists(other)
+        assert not os.path.lexists(_locator())
+
     # -- #208 review round 4, 1: only "not there" is absence ---------------
 
     @unless_root
