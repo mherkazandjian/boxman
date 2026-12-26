@@ -390,7 +390,7 @@ export BOXMAN_ADMIN_PASS=$(cat ~/.onlyme/rocky-95-minimal-base-template-admin-pa
 boxman provision
 boxman snapshot take --name "pre-upgrade" --compress-memory
 # ... upgrade the kernel and then end up with a kernel panic
-boxman restore --name "pre-upgrade"
+boxman snapshot restore --name "pre-upgrade"
 ````
 
 The `--compress-memory` flag zstd-compresses the snapshot memory dump

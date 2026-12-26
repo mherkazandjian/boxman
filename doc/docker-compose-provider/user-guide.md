@@ -113,7 +113,9 @@ boxes:
 - **Bind** mounts point at a host directory. A relative `host_path` resolves
   against the directory holding `conf.yml`, and boxman pre-creates it **as
   you** — left to docker, the daemon would create it root-owned.
-- `workdir: <path>` on a box is shorthand for a bind of `.` at that path.
+- To mount the project folder itself, bind it: `{host_path: ., container_path:
+  /work}`. A box has no `workdir:` key (that is the cluster's), and boxman drops
+  one with a warning.
 - `size:` on a named volume is **advisory** — docker's `local` driver cannot
   enforce a quota, so boxman emits the volume and warns rather than pretending
   to cap it.

@@ -571,7 +571,8 @@ def parse_args():
     )
     parser_snap_restore.add_argument(
         '--name',
-        help='the name of the snapshot',
+        help="the name of the snapshot (default: each VM's current one, the "
+             "last taken or restored)",
         dest='snapshot_name'
     )
 
@@ -698,11 +699,13 @@ def parse_args():
 
     #
     # sub parser for the top-level 'restore' subcommand
-    # (shortcut for 'snapshot restore' with no --name: restores the latest snapshot)
+    # (shortcut for 'snapshot restore' with no --name: each VM goes back to its
+    # current snapshot, a docker-compose cluster to its newest)
     #
     parser_restore = subparsers.add_parser(
         'restore', parents=[common],
-        help='restore all VMs to their latest snapshot')
+        help='restore every VM to its current snapshot (the last one taken or '
+             'restored); name another with: snapshot restore --name')
     parser_restore.set_defaults(handler='snapshot_restore', snapshot_name=None)
 
     #
