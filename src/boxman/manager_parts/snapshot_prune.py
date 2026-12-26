@@ -5,45 +5,13 @@ after a prompt."""
 from __future__ import annotations
 
 import os
-import re
-import time
 
 from boxman.exceptions import ConfigError, SnapshotError
-from boxman.image_cache import ImageCache
-from boxman.providers.libvirt.disk import disk_path_for
-from boxman.providers.libvirt.disk_cleanup import (
-    FilesInUse,
-    last_scan_failure,
-    memory_image_name,
-)
-from boxman.providers.libvirt.disk_ownership import disk_logical_name
-from boxman.providers.libvirt.pending_overlays import (
-    PendingOverlays,
-    ledger_scope,
-)
-from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.snapshot_prune import (
-    KEPT,
-    MEMORY_IMAGE,
-    OVERLAYS,
-    PRESERVE_BACKUP,
     REMOVABLE,
-    SKIPPED,
-    UNKNOWN,
     Entry,
-    Held,
-    Listing,
-    References,
-    Scans,
-    ScopeDir,
-    VmFacts,
-    decide,
-    find_candidates,
-    keep_unnamed,
-    prune,
     scan_failures,
 )
-from boxman.utils.fs_safety import MOUNTINFO, identity_of, mount_points
 
 
 class SnapshotPruneMixin:
@@ -114,6 +82,14 @@ class SnapshotPruneMixin:
         clusters = list(dict.fromkeys(cluster for _f, cluster, _v, _w
                                       in targets))
         session = self.session_for_cluster(clusters[0])
+        entries, listing, scans, refused, waiting = session.prune_plan(
+            clusters, targets, named, kinds, min_age, cli_args, notes,
+            config=self.config, vm_clusters=self._vm_clusters,
+            cluster_disk_snapshot_dir=self.cluster_disk_snapshot_dir,
+            cluster_memory_snapshot_dir=self.cluster_memory_snapshot_dir,
+            split_workdirs=self._split_workdirs,
+            format_bytes=self._format_bytes,
+            app_config=getattr(self, 'app_config', None))
         if dry_run:
             print("dry run: nothing was changed")
         failed = scan_failures(listing, scans)
@@ -129,7 +105,7 @@ class SnapshotPruneMixin:
             return
         if not self._prune_confirmed(cli_args, chosen, waiting):
             return
-        self._prune_now(session, chosen, waiting)
+        session.prune_apply(chosen, waiting, format_bytes=self._format_bytes)
 
     def _prune_confirmed(self, cli_args, chosen: list[Entry],
                          waiting: dict[str, list[str]]) -> bool:

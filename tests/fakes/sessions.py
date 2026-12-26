@@ -54,10 +54,12 @@ SURFACE = ("provider_config", "uri", "use_sudo")
 #: the libvirt managers they need, ``providers/libvirt/storage_workers.py``;
 #: ``vm_disk_paths``; ``ensure_memory_snapshot_dir`` /
 #: ``ensure_disk_snapshot_dir``: the directories a snapshot take writes to,
-#: ``providers/libvirt/snapshot_dirs.py``)
+#: ``providers/libvirt/snapshot_dirs.py``; ``prune_plan`` / ``prune_apply``:
+#: ``snapshot prune``'s plan and removal, ``providers/libvirt/prune_plan.py``)
 RUN_ON_THE_DOUBLE = {"libvirt": frozenset({
     "update_vm", "teardown_vm", "collapse_vm", "compact_vm", "vm_disk_paths",
-    "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir"})}
+    "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir", "prune_plan",
+    "prune_apply"})}
 
 
 class _SessionDouble(NonCallableMagicMock):

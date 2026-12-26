@@ -1,3 +1,53 @@
+"""
+``snapshot prune``'s plan (:class:`PrunePlan`): the snapshot files of the
+selected VMs that no snapshot records and no domain uses any more (#294),
+found in the project's snapshot directories, decided and listed; and their
+removal once the verb has asked. The verb keeps the selection, the
+docker-compose notes, ``--dry-run``, the prompt and the errors.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+
+from boxman.exceptions import SnapshotError
+from boxman.image_cache import ImageCache
+from boxman.providers.libvirt.disk import disk_path_for
+from boxman.providers.libvirt.disk_cleanup import (
+    FilesInUse,
+    last_scan_failure,
+    memory_image_name,
+)
+from boxman.providers.libvirt.disk_ownership import disk_logical_name
+from boxman.providers.libvirt.pending_overlays import (
+    PendingOverlays,
+    ledger_scope,
+)
+from boxman.providers.libvirt.snapshot import SnapshotManager
+from boxman.providers.libvirt.snapshot_prune import (
+    KEPT,
+    MEMORY_IMAGE,
+    OVERLAYS,
+    PRESERVE_BACKUP,
+    REMOVABLE,
+    SKIPPED,
+    UNKNOWN,
+    Entry,
+    Held,
+    Listing,
+    References,
+    Scans,
+    ScopeDir,
+    VmFacts,
+    decide,
+    find_candidates,
+    keep_unnamed,
+    prune,
+)
+from boxman.utils.fs_safety import MOUNTINFO, identity_of, mount_points
+
 #: the order the table lists the statuses in
 _ORDER = {REMOVABLE: 0, KEPT: 1, UNKNOWN: 2}
 
@@ -15,6 +65,27 @@ def _mount_point_of(path: str, mounts: set[str]) -> str | None:
 
 
 class PrunePlan:
+    """
+    ``snapshot prune``'s plan and removal, as the verb held them. What the
+    project's config says is handed in, each read where these methods read
+    it: the config (*config*), its VM clusters (*vm_clusters*), the
+    manager's readers of a cluster's snapshot directories and of the
+    workdirs as an earlier boxman spelled them, its byte formatter and the
+    app config (the image cache's directory, which no prune scans).
+    """
+
+    def __init__(self, config=None, vm_clusters=None,
+                 cluster_disk_snapshot_dir=None,
+                 cluster_memory_snapshot_dir=None, split_workdirs=None,
+                 format_bytes=None, app_config=None):
+        self.config = config
+        self._vm_clusters = vm_clusters
+        self.cluster_disk_snapshot_dir = cluster_disk_snapshot_dir
+        self.cluster_memory_snapshot_dir = cluster_memory_snapshot_dir
+        self._split_workdirs = split_workdirs
+        self._format_bytes = format_bytes
+        self.app_config = app_config
+
     def _plan(self, session, clusters, targets, named, kinds, min_age,
               cli_args, notes):
         domains = session.domains()
@@ -74,6 +145,7 @@ class PrunePlan:
                 ledger_scope(session.provider_config)),
             only=({entry.path for entry in chosen_named.values()
                    if entry is not None} if named else None))
+        return entries, listing, scans, refused, waiting
 
     @staticmethod
     def _pending_files(ledger: PendingOverlays) -> FilesInUse:
@@ -493,7 +565,7 @@ class PrunePlan:
         for path, domain in (held.media.items() if held is not None else ()):
             if domain in selected:
                 isos.setdefault(path, domain)
-        lines += SnapshotPruneMixin._preserves_beside(isos)
+        lines += PrunePlan._preserves_beside(isos)
         return lines
 
     @staticmethod

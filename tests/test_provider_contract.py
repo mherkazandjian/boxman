@@ -67,13 +67,10 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     },
     "snapshot-chains": {
         # snapshot log, snapshot collapse (its worker, collapse_vm, builds
-        # the libvirt managers it needs), and snapshot prune
-        # (``manager_parts/snapshot_prune.py``)
+        # the libvirt managers it needs), and snapshot prune (its plan and
+        # its removal, ``providers/libvirt/prune_plan.py``)
         "vm": frozenset({
-            "snapshot_log_data", "collapse_vm", "domains",
-            "snapshot_references",
-            "files_held", "image_headers", "memory_image_owner",
-            "image_locks_held", "disk_snapshot_pool_dirs"}),
+            "snapshot_log_data", "collapse_vm", "prune_plan", "prune_apply"}),
     },
     "networks": {
         # ``reconcile_networks``, the isolation rules, the pruning of

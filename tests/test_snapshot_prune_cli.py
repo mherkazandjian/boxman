@@ -29,6 +29,7 @@ from boxman.providers.libvirt.disk_cleanup import (
     record_scan_failure,
 )
 from boxman.providers.libvirt.pending_overlays import PendingOverlays
+from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import IsoOverlayRemoval
 from boxman.providers.libvirt.snapshot_prune import (
     Held,
@@ -67,6 +68,10 @@ class _Session(SessionConfigMixin):
         self.drain_undecided: bool | str = False
         #: why the in-use scan fails, when it does
         self.scan_failure: ScanFailure | None = None
+
+    # the plan and the removal are the session's own: run them on this one
+    prune_plan = LibVirtSession.prune_plan
+    prune_apply = LibVirtSession.prune_apply
 
     def domains(self):
         self.calls.append(("domains",))

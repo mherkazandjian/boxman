@@ -3675,6 +3675,40 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         StorageWorkers._collapse_one_vm(
             self.provider_config, full_vm_name, workdir, vm_info, target,
             no_shutdown, dry_run)
+
+    def prune_plan(self, clusters, targets, named, kinds, min_age, cli_args,
+                   notes, *, config, vm_clusters, cluster_disk_snapshot_dir,
+                   cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+                   app_config):
+        """
+        ``snapshot prune``'s plan for the VMs of *targets*, in *clusters*
+        (:meth:`.prune_plan.PrunePlan._plan`): the files of their snapshot
+        directories, each decided, and the table that says so, printed.
+        What the project's config says is handed in, each read where the
+        plan reads it.
+
+        Returns:
+            ``(entries, listing, scans, refused, waiting)``: for the verb's
+            errors, its choice and its prompt.
+        """
+        from .prune_plan import PrunePlan
+        return PrunePlan(
+            config, vm_clusters, cluster_disk_snapshot_dir,
+            cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+            app_config)._plan(self, clusters, targets, named, kinds, min_age,
+                              cli_args, notes)
+
+    def prune_apply(self, chosen, waiting, *, format_bytes) -> None:
+        """
+        Remove what ``snapshot prune`` chose, once asked
+        (:meth:`.prune_plan.PrunePlan._prune_now`): *chosen*, and the
+        overlays *waiting* lists, and say what went.
+
+        Raises:
+            SnapshotError: a removal failed, after all the others.
+        """
+        from .prune_plan import PrunePlan
+        PrunePlan(format_bytes=format_bytes)._prune_now(self, chosen, waiting)
     # end snapshots
 
     @property
