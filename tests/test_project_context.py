@@ -79,7 +79,7 @@ class TestWhoSetsIt:
 
     def test_so_is_the_one_create_templates_makes(self, conf):
         manager = _manager(conf, runtime="docker")
-        session = manager._template_session(manager._libvirt_provider_config())
+        session = manager._libvirt_session_over(manager._libvirt_provider_config())
         _is_the_projects(session.project_context, manager, conf)
         # by the name it was given: the cache records and compares that one
         assert session.project_context.runtime_name == "docker"
@@ -103,7 +103,7 @@ class TestWhatASessionReads:
     def test_libvirt_runs_its_commands_where_the_projects_runtime_says(self, conf):
         manager = _manager(conf, runtime="docker-compose")
         manager.runtime_instance.bind_project(conf, manager.config)
-        session = manager._template_session({"use_sudo": False})
+        session = manager._libvirt_session_over({"use_sudo": False})
         session.update_provider_config_with_runtime()
         assert session.provider_config["runtime"] == "docker-compose"
         assert session.provider_config["runtime_container"] == (
