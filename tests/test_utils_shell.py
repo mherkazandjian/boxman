@@ -1217,7 +1217,14 @@ class TestCommandsOnOtherThreads:
         reached the shell first, or ``b`` of ``a; b``, once ``a`` has handled
         its SIGINT -- never had it, and ran until the SIGTERM, STOP_TIMEOUT
         later (#309, a failure under load of the test above). Each that
-        appears during the stop is sent the signal now."""
+        appears during the stop is sent the signal now.
+
+        ``b`` is a ``sleep``, which a SIGINT ends whenever it comes, as it
+        does the virsh and qemu-img of a scan. It was a Python program: the
+        signal reaches ``b`` as it starts, and Python drops, now and then, a
+        SIGINT that comes as it starts itself, its KeyboardInterrupt raised
+        in a callback of the import system's (``Exception ignored in``). It
+        then ran until the SIGTERM, and one run in 200 of this test failed."""
         import signal
         import time
 
@@ -1225,7 +1232,7 @@ class TestCommandsOnOtherThreads:
         started = time.monotonic()
         out, err, code = _interrupt(
             tmp_path, _A_READ_RUNS_A_COMMAND,
-            [f"{_program(_TRAPS_SIGINT, up)}; {_program(_TRAPS_SIGINT, then)}"],
+            [f"{_program(_TRAPS_SIGINT, up)}; sh -c 'echo $$ > {then}; exec sleep 60'"],
             [up], how=how)
         assert code == -signal.SIGINT, (out, err)
         assert (tmp_path / "up.sigint").exists()

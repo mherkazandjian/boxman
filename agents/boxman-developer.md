@@ -428,7 +428,10 @@ finishes there. With a terminal, where a command shares boxman's group, a
 process it starts while it is being stopped and leaves behind as it ends is
 not found; without one, that process is still in the command's group, which
 the stop's signals go to. And a scan's second Ctrl-C kills sudo straight
-after its SIGTERM, which may be before sudo has passed that on.
+after its SIGTERM, which may be before sudo has passed that on. A program in
+Python, as virt-clone and virt-install are, now and then drops a SIGINT that
+comes while it is still loading, and runs on until the SIGTERM; so a test that
+signals a program as it starts uses one that is not in Python (`sleep`).
 
 `pass_env` names environment variables the wrapped command needs: the local
 runtime inherits them, the docker runtime forwards each *name* with `-e`. That
