@@ -405,8 +405,7 @@ class TestTheSnapshotDirsAreTheSessions:
         session.ensure_disk_snapshot_dir.assert_called_once_with(
             str(ov), "cluster_1", {(made.st_dev, made.st_ino)},
             config=mgr.config,
-            cluster_memory_snapshot_dirs=mgr._cluster_memory_snapshot_dirs,
-            session_for_cluster=mgr.session_for_cluster)
+            cluster_memory_snapshot_dirs=mgr._cluster_memory_snapshot_dirs)
         assert stat.S_IMODE(os.stat(mem).st_mode) == 0o700
         assert stat.S_IMODE(os.stat(ov).st_mode) == 0o711
         session.ensure_pool_on.assert_called_once_with(str(ov), POOL)

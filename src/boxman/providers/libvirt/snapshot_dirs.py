@@ -115,16 +115,16 @@ class SnapshotDirs:
     config says is handed in, each read where these methods read it: the
     config itself (*config*: its name, and every cluster's ``workdir``),
     the manager's reader of every cluster's ``memory_snapshot_dir``
-    (*cluster_memory_snapshot_dirs*), and its session of a cluster
-    (*session_for_cluster*).
+    (*cluster_memory_snapshot_dirs*). *session* is the session that makes
+    it, which a storage pool on a ``disk_snapshot_dir`` is asked of.
     """
 
     def __init__(self, logger, config, cluster_memory_snapshot_dirs=None,
-                 session_for_cluster=None):
+                 session=None):
         self.logger = logger
         self.config = config
         self._cluster_memory_snapshot_dirs = cluster_memory_snapshot_dirs
-        self.session_for_cluster = session_for_cluster
+        self.session = session
 
     def _ensure_memory_snapshot_dir(self, path: str) -> set[tuple[int, int]]:
         """
@@ -189,7 +189,7 @@ class SnapshotDirs:
                     f"disk_snapshot_dir {path}; the memory images there "
                     f"keep their own modes")
         prj_name = f'bprj__{self.config["project"]}__bprj'
-        pool = self.session_for_cluster(cluster_name).ensure_pool_on(
+        pool = self.session.ensure_pool_on(
             path, f"{prj_name}_{cluster_name}_disk_snapshots")
         if pool is None:
             self.logger.warning(

@@ -2615,19 +2615,20 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
 
     def ensure_disk_snapshot_dir(self, path: str, cluster_name: str,
                                  made_for_memory: set[tuple[int, int]], *,
-                                 config, cluster_memory_snapshot_dirs,
-                                 session_for_cluster) -> None:
+                                 config,
+                                 cluster_memory_snapshot_dirs) -> None:
         """
-        Make the ``disk_snapshot_dir`` *path* of *cluster_name* when it is
-        missing, ``0711``, and see to a storage pool on it
+        Make the ``disk_snapshot_dir`` *path* of *cluster_name*, a cluster
+        of this session, when it is missing, ``0711``, and see to a storage
+        pool on it through this session
         (:meth:`.snapshot_dirs.SnapshotDirs._ensure_disk_snapshot_dir`). The
-        project's config (*config*), the manager's reader of every
-        cluster's ``memory_snapshot_dir`` and its session of a cluster are
-        handed in, each asked where it is needed.
+        project's config (*config*) and the manager's reader of every
+        cluster's ``memory_snapshot_dir`` are handed in, each asked where it
+        is needed.
         """
         from .snapshot_dirs import SnapshotDirs
         SnapshotDirs(self.logger, config, cluster_memory_snapshot_dirs,
-                     session_for_cluster)._ensure_disk_snapshot_dir(
+                     self)._ensure_disk_snapshot_dir(
             path, cluster_name, made_for_memory)
 
     def snapshot_log_data(self, vm_name: str) -> dict:

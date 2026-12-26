@@ -381,17 +381,18 @@ def test_the_double_reaches_vm_disk_paths_where_it_is_defined(monkeypatch):
 
 def test_the_double_runs_the_snapshot_dirs_against_itself():
     """The two snapshot directory members build the moved code with the
-    double's logger and what they are handed, and run it."""
+    double's logger and what they are handed, the disk member with the
+    double as its session, and run it."""
     double = session_double("libvirt")
-    config, readers, sessions = object(), object(), object()
+    config, readers = object(), object()
     with patch("boxman.providers.libvirt.snapshot_dirs.SnapshotDirs") as body:
         made = double.ensure_memory_snapshot_dir("/mem", config=config)
         double.ensure_disk_snapshot_dir(
             "/ov", "c1", {(1, 2)}, config=config,
-            cluster_memory_snapshot_dirs=readers, session_for_cluster=sessions)
+            cluster_memory_snapshot_dirs=readers)
     assert body.call_args_list == [
         call(double.logger, config),
-        call(double.logger, config, readers, sessions)]
+        call(double.logger, config, readers, double)]
     assert made is body.return_value._ensure_memory_snapshot_dir.return_value
     body.return_value._ensure_memory_snapshot_dir.assert_called_once_with(
         "/mem")
