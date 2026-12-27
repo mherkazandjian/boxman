@@ -1949,6 +1949,26 @@ class TestDestroyRetiresPools:
 
         assert self.virsh.calls == []
 
+    def test_they_are_read_and_retired_on_the_sessions_own_connection(
+            self, tmp_path, monkeypatch):
+        """The libvirt the project names, not this host's own: that one may
+        have a pool of another project on a directory of the same path."""
+        asked = []
+
+        def virsh(provider_config=None):
+            asked.append((provider_config or {}).get("uri"))
+            return self.virsh
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.storage_pools.VirshCommand", virsh)
+        mgr, workspace = self._manager(tmp_path)
+        mgr.provider.provider_config["uri"] = "qemu+ssh://hv/system"
+        self.virsh.define("cluster_1", str(workspace / "cluster_1"))
+
+        mgr.destroy(ARGS)
+
+        assert self.virsh.retired() == ["cluster_1"]
+        assert asked == ["qemu+ssh://hv/system"] * 2
+
     def test_a_session_without_storage_is_asked_for_no_pool(self, tmp_path):
         """A docker-compose cluster's session has no storage pools: only
         the libvirt session reads and retires them, and docker-compose's is
