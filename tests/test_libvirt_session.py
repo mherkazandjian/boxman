@@ -1774,14 +1774,15 @@ class TestInUseWhileDomainsGoAway:
     REPLACED = (domain_uuid("vm-b, again"), "vm-b")
 
     def _run(self, relists, failing=frozenset(), active=frozenset(),
-             missing=False, unprobed=False, mirror="", first=None):
+             missing=False, unprobed=False, mirror="", first=None,
+             provider=None):
         """vm-a, then vm-b, each read as listed first (or as *first* says,
         raw); the *failing* ``(query, domain)`` pairs fail. Each listing
         after the first answers the next of *relists*: the domains it
         lists, its raw output, or ``None`` for one that fails. vm-b's disk
         carries *mirror*; it has a CD-ROM that no longer exists when
         *missing*, and a second disk, spelled with ``..``, whose chain
-        cannot be read when *unprobed*."""
+        cannot be read when *unprobed*. *provider* is the libvirt block."""
         calls = []
         relists = iter(relists)
         blk_b = (TestDiskPathsInUse.HEADER
@@ -1834,7 +1835,7 @@ class TestInUseWhileDomainsGoAway:
              patch("boxman.providers.libvirt.session.LibVirtCommandBase") as cmd:
             virsh.return_value.execute.side_effect = virsh_execute
             cmd.return_value.execute_shell.side_effect = shell
-            return _session({}).disk_paths_in_use(), calls
+            return _session(provider).disk_paths_in_use(), calls
 
     @pytest.mark.parametrize("failure", FAILURES)
     def test_a_domain_gone_since_is_skipped(self, captured_logs, tmp_path,
@@ -1894,10 +1895,13 @@ class TestInUseWhileDomainsGoAway:
 
     def test_each_failure_lists_anew(self):
         """vm-b is still listed when vm-a is found gone, and goes away
-        before its own query: a listing older than a failure cannot tell."""
+        before its own query: a listing older than a failure cannot tell.
+        One domain is read at a time, so that vm-a's failure is the one the
+        first of the listings answers."""
         in_use, calls = self._run(
             [("vm-b",), ()], failing={("domblklist", "vm-a"),
-                                      ("domblklist", "vm-b")})
+                                      ("domblklist", "vm-b")},
+            provider={"in_use_scan_workers": 1})
 
         assert in_use == {}
         assert sum(c[:2] == ("list", "--all") for c in calls) == 3

@@ -26,11 +26,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
 from boxman import log
+
+from .commands import LibVirtCommandBase, VirshCommand
 
 #: a UUID, as ``virsh`` prints a domain's or a pool's
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
@@ -491,3 +494,157 @@ def set_autostart(virsh, name: str, directory: str) -> bool:
                     f"the host: {(result.stderr or '').strip()}")
         return False
     return True
+
+
+class PoolsOnTrees:
+    """
+    The storage pools on the trees ``destroy`` removes, read before the
+    removal and retired after it, as the manager did, on one session
+    (*session*): its connection, its absence probe and the commands it
+    gives as advice.
+    """
+
+    def __init__(self, session):
+        self.session = session
+        self.logger = session.logger
+
+    def _pools_on_trees(self, trees: list[str]) -> list[Pool]:
+        """
+        The pools of the session's connection on *trees*
+        (:func:`pools_under`); none, after a warning, when they cannot be
+        read.
+        """
+        session = self.session
+        pools = read_pools(
+            VirshCommand(provider_config=session.provider_config))
+        if pools is None:
+            self.logger.warning(
+                f"could not read libvirt's storage pools, so none on "
+                f"{', '.join(trees)} is removed along with it; find the "
+                f"ones left on a directory that is gone with `boxman "
+                f"storage pools --stale`, and remove them with `boxman "
+                f"storage pools --prune POOL`, or by hand with "
+                f"`{session.virsh_invocation('pool-destroy', 'POOL')}` "
+                f"(if it is active), then "
+                f"`{session.virsh_invocation('pool-undefine', 'POOL')}`")
+            return []
+        return pools_under(pools, trees)
+
+    def _retire_pools_on_removed_dirs(self, pools: list[Pool]) -> None:
+        """
+        Step 6c of ``destroy``: retire each storage pool found on the trees
+        steps 5 and 6 removed (:meth:`_pools_on_trees`) whose target is now
+        confirmed gone (``LibVirtSession.path_absent``) and that no domain
+        names in a volume disk (:func:`domain_pool_refs`, read only once a
+        target is gone). The pool is stopped and undefined, never deleted
+        (:func:`retire_pool`), whatever its name: boxman's, or one
+        virt-install defined as ``<basename>-<n>`` because boxman's name for
+        it was taken by a pool on another directory (#277).
+
+        A pool whose directory stays is kept: a file another domain uses was
+        kept in it, and the in-use scan reads root-owned files through the
+        pool on their directory (#221). Nothing here fails ``destroy``: a
+        pool that is not retired is named in a warning, with the commands
+        that retire it by hand.
+        """
+        session = self.session
+        gone = []
+        for pool in pools:
+            if session.path_absent(pool.target):
+                gone.append(pool)
+            else:
+                self.logger.info(
+                    f"kept storage pool {pool.name}: its directory "
+                    f"{pool.target} is not confirmed gone")
+        if not gone:
+            return
+        virsh = VirshCommand(provider_config=session.provider_config)
+        refs = domain_pool_refs(virsh)
+        for pool in gone:
+            if refs is None:
+                why = "which domains use it could not be read"
+            elif pool.name in refs:
+                why = (f"{', '.join(refs[pool.name])} name(s) it in a "
+                       f"volume disk")
+            else:
+                why = retire_pool(virsh, pool)
+                if why is None:
+                    self.logger.info(
+                        f"removed storage pool {pool.name}: its "
+                        f"directory {pool.target} is gone")
+                    continue
+            self.logger.warning(
+                f"left storage pool {pool.name} in place, although its "
+                f"directory {pool.target} is gone: {why}. Once nothing "
+                f"needs it, remove it with `boxman storage pools "
+                f"--prune {pool.name}`, or by hand with "
+                f"`{session.virsh_invocation('pool-destroy', pool.name)}`"
+                f" (if it is active), then "
+                f"`{session.virsh_invocation('pool-undefine', pool.name)}`")
+
+
+#: what the probe in :meth:`PoolGates._target_status` prints for a
+#: target directory that is there
+_THERE = "boxman-pool-target-there"
+
+
+class PoolGates:
+    """
+    The gates ``storage pools --prune`` retires a pool by, as the manager
+    had them: a directory pool whose target is confirmed gone, through
+    *session*'s absence probe, and that no domain names in a volume disk.
+    """
+
+    def __init__(self, session):
+        self.session = session
+
+    @staticmethod
+    def _stale(pool: Pool, status: dict[str, str]) -> bool:
+        """A directory pool whose target is confirmed gone."""
+        return pool.type == "dir" and status[pool.name] == "gone"
+
+    def _target_status(self, pools: list[Pool]) -> dict[str, str]:
+        """
+        ``there``, ``gone`` or ``unknown`` for each pool's target, by name
+        (``-`` for a pool with none). ``gone`` is the absence probe
+        ``destroy`` retires a pool by (``LibVirtSession.path_absent``);
+        ``there`` a directory, asked through the same runtime wrapper and
+        never with ``sudo``. Anything else proves neither: a directory on
+        the way the probe cannot search, or a target that is not a
+        directory, or not normalized.
+        """
+        session = self.session
+        probe = LibVirtCommandBase(override_config_use_sudo=False,
+                                   provider_config=session.provider_config)
+        status = {}
+        for pool in pools:
+            if not pool.target:
+                status[pool.name] = "-"
+            elif session.path_absent(pool.target):
+                status[pool.name] = "gone"
+            else:
+                quoted = shlex.quote(pool.target)
+                there = probe.execute_shell(
+                    f"if [ -d {quoted} ]; then echo {_THERE}; fi", warn=True)
+                status[pool.name] = (
+                    "there" if there.ok
+                    and (there.stdout or "").strip() == _THERE else "unknown")
+        return status
+
+    @staticmethod
+    def _not_prunable(pool: Pool, status: dict[str, str],
+                      refs: dict[str, list[str]]) -> str | None:
+        """Why *pool* may not be pruned, or ``None``."""
+        if pool.type != "dir":
+            return f"it is a {pool.type} pool, not a directory pool"
+        state = status[pool.name]
+        if state == "there":
+            return f"its directory {pool.target} is still there"
+        if state != "gone":
+            return (f"whether its directory {pool.target} is gone cannot be "
+                    f"told (a directory on the way cannot be searched, or "
+                    f"the path is not normalized)")
+        if pool.name in refs:
+            return (f"{', '.join(refs[pool.name])} name(s) it in a volume "
+                    f"disk")
+        return None

@@ -4,12 +4,9 @@ directories that are gone, and retiring those (#277)."""
 from __future__ import annotations
 
 import os
-import shlex
-from typing import Any
 
 from boxman.exceptions import ConfigError, ProvisionError
-from boxman.providers.libvirt.commands import LibVirtCommandBase, VirshCommand
-from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.storage_pools import (
     Pool,
     autostarted_pools,
@@ -17,10 +14,6 @@ from boxman.providers.libvirt.storage_pools import (
     read_pools,
     retire_pool,
 )
-
-#: what the probe in :meth:`StoragePoolsMixin._target_status` prints for a
-#: target directory that is there
-_THERE = "boxman-pool-target-there"
 
 
 class StoragePoolsMixin:
@@ -62,52 +55,20 @@ class StoragePoolsMixin:
         if pools is None:
             raise ProvisionError(
                 f"could not read the storage pools of {virsh.uri}")
-        status = self._target_status(provider_config, pools)
+        session = self._libvirt_session_over(provider_config)
+        status = session.pool_target_status(pools)
         refs = domain_pool_refs(virsh)
         if prune is not None:
-            self._prune_pools(cli_args, virsh, pools, status, refs, prune)
+            self._prune_pools(cli_args, session, virsh, pools, status, refs,
+                              prune)
             return
         if getattr(cli_args, 'stale', False):
-            pools = [pool for pool in pools if self._stale(pool, status)]
+            pools = [pool for pool in pools
+                     if session.pool_stale(pool, status)]
             if not pools:
                 print("no storage pool is left on a directory that is gone")
                 return
         self._print_pools(pools, status, refs, autostarted_pools(virsh))
-
-    @staticmethod
-    def _stale(pool: Pool, status: dict[str, str]) -> bool:
-        """A directory pool whose target is confirmed gone."""
-        return pool.type == "dir" and status[pool.name] == "gone"
-
-    @staticmethod
-    def _target_status(provider_config: dict[str, Any],
-                       pools: list[Pool]) -> dict[str, str]:
-        """
-        ``there``, ``gone`` or ``unknown`` for each pool's target, by name
-        (``-`` for a pool with none). ``gone`` is the absence probe
-        ``destroy`` retires a pool by (``LibVirtSession.path_absent``);
-        ``there`` a directory, asked through the same runtime wrapper and
-        never with ``sudo``. Anything else proves neither: a directory on
-        the way the probe cannot search, or a target that is not a
-        directory, or not normalized.
-        """
-        session = LibVirtSession({'provider': {'libvirt': provider_config}})
-        probe = LibVirtCommandBase(override_config_use_sudo=False,
-                                   provider_config=provider_config)
-        status = {}
-        for pool in pools:
-            if not pool.target:
-                status[pool.name] = "-"
-            elif session.path_absent(pool.target):
-                status[pool.name] = "gone"
-            else:
-                quoted = shlex.quote(pool.target)
-                there = probe.execute_shell(
-                    f"if [ -d {quoted} ]; then echo {_THERE}; fi", warn=True)
-                status[pool.name] = (
-                    "there" if there.ok
-                    and (there.stdout or "").strip() == _THERE else "unknown")
-        return status
 
     def _project_dirs(self) -> set[str]:
         """The workspace and cluster workdirs of the project, if there is
@@ -147,7 +108,7 @@ class StoragePoolsMixin:
             print("  ".join([row[i].ljust(widths[i]) for i in range(5)]
                             + [row[5]]).rstrip())
 
-    def _prune_pools(self, cli_args, virsh, pools: list[Pool],
+    def _prune_pools(self, cli_args, session, virsh, pools: list[Pool],
                      status: dict[str, str],
                      refs: dict[str, list[str]] | None,
                      names: list[str]) -> None:
@@ -163,15 +124,17 @@ class StoragePoolsMixin:
             chosen = [by_name[name] for name in dict.fromkeys(names)
                       if name in by_name]
             refused += [f"{pool.name}: {why}" for pool in chosen
-                        if (why := self._not_prunable(pool, status, refs))]
+                        if (why := session.pool_not_prunable(
+                            pool, status, refs))]
             if refused:
                 raise ProvisionError(
                     "nothing was pruned: " + "; ".join(refused))
         else:
-            chosen = [pool for pool in pools if self._stale(pool, status)]
+            chosen = [pool for pool in pools
+                      if session.pool_stale(pool, status)]
             for pool in [p for p in chosen if p.name in refs]:
                 print(f"skipping storage pool {pool.name}: "
-                      f"{self._not_prunable(pool, status, refs)}")
+                      f"{session.pool_not_prunable(pool, status, refs)}")
             chosen = [pool for pool in chosen if pool.name not in refs]
         if not chosen:
             print("no storage pool to prune")
@@ -205,21 +168,3 @@ class StoragePoolsMixin:
             raise ProvisionError(
                 f"could not prune {len(failed)} storage pool(s): "
                 + "; ".join(failed))
-
-    @staticmethod
-    def _not_prunable(pool: Pool, status: dict[str, str],
-                      refs: dict[str, list[str]]) -> str | None:
-        """Why *pool* may not be pruned, or ``None``."""
-        if pool.type != "dir":
-            return f"it is a {pool.type} pool, not a directory pool"
-        state = status[pool.name]
-        if state == "there":
-            return f"its directory {pool.target} is still there"
-        if state != "gone":
-            return (f"whether its directory {pool.target} is gone cannot be "
-                    f"told (a directory on the way cannot be searched, or "
-                    f"the path is not normalized)")
-        if pool.name in refs:
-            return (f"{', '.join(refs[pool.name])} name(s) it in a volume "
-                    f"disk")
-        return None

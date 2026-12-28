@@ -20,7 +20,6 @@ from boxman.images.media import (
     is_install_only,
     media_path,
 )
-from boxman.providers import create_session
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 from boxman.utils.http_download import download_url
 from boxman.utils.mac import canonical_mac, is_mac_like
@@ -326,7 +325,7 @@ class ImagesMixin:
         default_workdir = '~/boxman-templates'
 
         # the libvirt session the templates are built with
-        session = self._template_session(provider_config)
+        session = self._libvirt_session_over(provider_config)
 
         # --- Pre-check: detect already-existing templates ----------------
         # Ask libvirt once which domains exist; a listing that fails is
@@ -419,20 +418,6 @@ class ImagesMixin:
                 failed.append(tpl_key)
 
         return failed
-
-    def _template_session(self, provider_config):
-        """
-        The libvirt session templates are built with, over *provider_config*:
-        the block :meth:`_libvirt_provider_config` resolves, which templates
-        were always built with. Not a cluster's session: ``create-templates``
-        builds none, and a cluster's session lays the project's block over
-        the runtime's keys rather than under them.
-        """
-        session = create_session(
-            'libvirt', {**(self.config or {}),
-                        'provider': {'libvirt': provider_config}})
-        session.project_context = self.project_context()
-        return session
 
     def _prepare_template(self, session, tpl_key: str, tpl_name: str,
                           tpl_workdir: str, entry, **template_kwargs):

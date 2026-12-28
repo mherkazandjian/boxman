@@ -312,6 +312,22 @@ class BoxmanManager(
                 provider_config)
         return provider_config
 
+    def _libvirt_session_over(self, provider_config: dict[str, Any]
+                              ) -> "ProviderSession":
+        """
+        A libvirt session over *provider_config*, the block
+        :meth:`_libvirt_provider_config` resolves, for a verb that acts on
+        the connection rather than on a cluster: ``create-templates``, which
+        builds no sessions, and ``storage pools``, which may have no
+        project. Not a cluster's session: a cluster's session lays the
+        project's block over the runtime's keys rather than under them.
+        """
+        session = create_session(
+            'libvirt', {**(self.config or {}),
+                        'provider': {'libvirt': provider_config}})
+        session.project_context = self.project_context()
+        return session
+
     def _virsh(self) -> "VirshCommand":
         """
         Build a one-off VirshCommand for a libvirt probe, using the config

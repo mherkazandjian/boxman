@@ -1811,6 +1811,58 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         """
         return self._source_absent(path)
 
+    def pools_on_trees(self, trees: list[str]) -> list:
+        """
+        The storage pools of this connection on *trees*, read now, while
+        their targets still resolve
+        (:meth:`.storage_pools.PoolsOnTrees._pools_on_trees`): ``destroy``
+        reads them before it removes the trees. Never raises: none, after a
+        warning, when the pools cannot be read.
+        """
+        from .storage_pools import PoolsOnTrees
+        return PoolsOnTrees(self)._pools_on_trees(trees)
+
+    def retire_pools(self, pools: list) -> None:
+        """
+        Retire each of *pools* (:meth:`pools_on_trees`, read before
+        ``destroy`` removed their trees) whose directory is now confirmed
+        gone and that no domain names
+        (:meth:`.storage_pools.PoolsOnTrees._retire_pools_on_removed_dirs`).
+        Never raises: one not retired is named in a warning.
+        """
+        from .storage_pools import PoolsOnTrees
+        PoolsOnTrees(self)._retire_pools_on_removed_dirs(pools)
+
+    def pool_target_status(self, pools: list) -> dict[str, str]:
+        """
+        ``there``, ``gone`` or ``unknown`` for the target of each of
+        *pools*, by name, ``-`` for a pool with none
+        (:meth:`.storage_pools.PoolGates._target_status`): ``gone`` by
+        :meth:`path_absent`, the probe ``destroy`` retires a pool by.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates(self)._target_status(pools)
+
+    def pool_stale(self, pool, status: dict[str, str]) -> bool:
+        """
+        Whether *pool* is a directory pool whose target *status*
+        (:meth:`pool_target_status`) says is gone
+        (:meth:`.storage_pools.PoolGates._stale`).
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._stale(pool, status)
+
+    def pool_not_prunable(self, pool, status: dict[str, str],
+                          refs: dict[str, list[str]]) -> str | None:
+        """
+        Why ``storage pools --prune`` may not retire *pool*, or ``None``
+        (:meth:`.storage_pools.PoolGates._not_prunable`): it is no directory
+        pool, *status* does not say its target is gone, or *refs* names a
+        domain that names it in a volume disk.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._not_prunable(pool, status, refs)
+
     def _read_backing_chain(self, reads: _ChainReads, source: str
                             ) -> tuple[list[dict] | None, str]:
         """
@@ -2615,19 +2667,20 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
 
     def ensure_disk_snapshot_dir(self, path: str, cluster_name: str,
                                  made_for_memory: set[tuple[int, int]], *,
-                                 config, cluster_memory_snapshot_dirs,
-                                 session_for_cluster) -> None:
+                                 config,
+                                 cluster_memory_snapshot_dirs) -> None:
         """
-        Make the ``disk_snapshot_dir`` *path* of *cluster_name* when it is
-        missing, ``0711``, and see to a storage pool on it
+        Make the ``disk_snapshot_dir`` *path* of *cluster_name*, a cluster
+        of this session, when it is missing, ``0711``, and see to a storage
+        pool on it through this session
         (:meth:`.snapshot_dirs.SnapshotDirs._ensure_disk_snapshot_dir`). The
-        project's config (*config*), the manager's reader of every
-        cluster's ``memory_snapshot_dir`` and its session of a cluster are
-        handed in, each asked where it is needed.
+        project's config (*config*) and the manager's reader of every
+        cluster's ``memory_snapshot_dir`` are handed in, each asked where it
+        is needed.
         """
         from .snapshot_dirs import SnapshotDirs
         SnapshotDirs(self.logger, config, cluster_memory_snapshot_dirs,
-                     session_for_cluster)._ensure_disk_snapshot_dir(
+                     self)._ensure_disk_snapshot_dir(
             path, cluster_name, made_for_memory)
 
     def snapshot_log_data(self, vm_name: str) -> dict:
@@ -3674,6 +3727,40 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         StorageWorkers._collapse_one_vm(
             self.provider_config, full_vm_name, workdir, vm_info, target,
             no_shutdown, dry_run)
+
+    def prune_plan(self, clusters, targets, named, kinds, min_age, cli_args,
+                   notes, *, config, vm_clusters, cluster_disk_snapshot_dir,
+                   cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+                   app_config):
+        """
+        ``snapshot prune``'s plan for the VMs of *targets*, in *clusters*
+        (:meth:`.prune_plan.PrunePlan._plan`): the files of their snapshot
+        directories, each decided, and the table that says so, printed.
+        What the project's config says is handed in, each read where the
+        plan reads it.
+
+        Returns:
+            ``(entries, listing, scans, refused, waiting)``: for the verb's
+            errors, its choice and its prompt.
+        """
+        from .prune_plan import PrunePlan
+        return PrunePlan(
+            config, vm_clusters, cluster_disk_snapshot_dir,
+            cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+            app_config)._plan(self, clusters, targets, named, kinds, min_age,
+                              cli_args, notes)
+
+    def prune_apply(self, chosen, waiting, *, format_bytes) -> None:
+        """
+        Remove what ``snapshot prune`` chose, once asked
+        (:meth:`.prune_plan.PrunePlan._prune_now`): *chosen*, and the
+        overlays *waiting* lists, and say what went.
+
+        Raises:
+            SnapshotError: a removal failed, after all the others.
+        """
+        from .prune_plan import PrunePlan
+        PrunePlan(format_bytes=format_bytes)._prune_now(self, chosen, waiting)
     # end snapshots
 
     @property

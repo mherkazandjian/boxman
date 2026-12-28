@@ -624,8 +624,7 @@ class SnapshotsMixin:
                     disk_snapshot_dir, users[0], made_for_memory,
                     config=self.config,
                     cluster_memory_snapshot_dirs=(
-                        self._cluster_memory_snapshot_dirs),
-                    session_for_cluster=self.session_for_cluster)
+                        self._cluster_memory_snapshot_dirs))
 
         # docker-compose clusters first (cluster-scoped, D3). Failures are
         # isolated per cluster so a dc cluster that isn't up can't stop the

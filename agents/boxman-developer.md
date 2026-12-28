@@ -142,14 +142,14 @@ live in `manager_parts/`:
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
-| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
+| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`, on the session `_libvirt_session_over()` makes in `manager.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
 | `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), the VM teardown's hand-over (one VM's teardown is the session's `teardown_vm()`, `providers/libvirt/vm_teardown.py`, given the readers of the directories the config names), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs (which VMs, the prompt, the parallel run, the exit code: one VM's collapse and compact are the session's `collapse_vm()` / `compact_vm()`, `providers/libvirt/storage_workers.py`, and the directories a take writes to are made by its `ensure_memory_snapshot_dir()` / `ensure_disk_snapshot_dir()`, `providers/libvirt/snapshot_dirs.py`), `_select_vm_targets()` |
-| `snapshot_prune.py` | `snapshot prune`: the prompt, the listing and the removal; what may go is decided in `providers/libvirt/snapshot_prune.py` |
-| `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`) |
+| `snapshot_prune.py` | `snapshot prune`: which VMs, `--dry-run`, the prompt and the errors; the plan (the directories, the decisions, the listing) and the removal are the session's `prune_plan()` / `prune_apply()`, `providers/libvirt/prune_plan.py`, and what may go is decided in `providers/libvirt/snapshot_prune.py` |
+| `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`): the listing and `--prune` with its prompt, on a session `_libvirt_session_over()` makes, whose `pool_target_status()` / `pool_stale()` / `pool_not_prunable()` are the gates a pool is pruned by (`providers/libvirt/storage_pools.py`) |
 | `guest_os.py` | `os: windows`: its config checks, the answer ISO, the ssh user |
-| `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
+| `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` (the storage pools on the trees `destroy` removes are read and retired by each session with `storage`, `pools_on_trees()` / `retire_pools()`) |
 | `compose.py` | docker-compose-provider cluster lifecycle |
 | `control.py` | suspend / resume / save / start |
 | `netlab.py` | containerlab verbs |
@@ -909,9 +909,11 @@ Never fire one off silently; ask, or run it in the background and say so.
   `double.mock_calls == []`, not with `assert_not_called()` on a member its
   class may not have. A member whose body only asks the session itself
   (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`, `teardown_vm`, `collapse_vm`,
-  `compact_vm`, `vm_disk_paths`, `ensure_memory_snapshot_dir` and
-  `ensure_disk_snapshot_dir`) runs on the double: answer the members it asks,
-  and read back what it asked.
+  `compact_vm`, `vm_disk_paths`, `ensure_memory_snapshot_dir`,
+  `ensure_disk_snapshot_dir`, `prune_plan`, `prune_apply`, `pools_on_trees`,
+  `retire_pools`, `pool_target_status`, `pool_stale` and `pool_not_prunable`)
+  runs on the double: answer the members it asks, and read back what it
+  asked.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
