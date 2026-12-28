@@ -17,11 +17,12 @@ from xml.etree import ElementTree as ET
 
 from boxman import log
 from boxman.exceptions import SnapshotError, SnapshotRecoveryError
+from boxman.utils.fs_safety import identity_of
 
 from .cdrom import CDROMManager, media_disk_xml
 from .commands import VirshCommand
 from .disk_cleanup import with_scan_failure
-from .pending_overlays import PendingOverlays, identity_of, ledger_scope
+from .pending_overlays import PendingOverlays, ledger_scope
 from .revert_locks import RevertLock, RevertLockTimeoutError, overlay_key
 from .virsh_parse import parse_domblklist
 

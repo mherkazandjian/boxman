@@ -30,6 +30,7 @@ from boxman.providers.libvirt.pending_overlays import PendingOverlays
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
 from boxman.providers.libvirt.virsh_parse import DomblkRow
+from boxman.utils import fs_safety
 from conftest import domain_listing, domain_uuid, make_bare_manager
 from fakes.libvirt_host import FakeHost
 from fakes.sessions import session_double
@@ -1230,7 +1231,7 @@ class TestSavedInventoryLifecycle:
         mountinfo.write_text(
             f"97 22 253:0 /x {spelled} rw shared:1 - xfs /dev/vda1 rw\n")
 
-        assert disk_cleanup.mount_points(str(mountinfo)) == {path}
+        assert fs_safety.mount_points(str(mountinfo)) == {path}
 
     @pytest.mark.parametrize("sep", ["\r", "\x0b", "\x0c", "\x1c", "\x85",
                                      "\u2028"])
@@ -1242,11 +1243,11 @@ class TestSavedInventoryLifecycle:
             f"97 22 253:0 /x /srv/inv.json{sep}-extra rw shared:1 - xfs "
             f"/dev/vda1 rw\n".encode())
 
-        assert disk_cleanup.mount_points(str(mountinfo)) == {
+        assert fs_safety.mount_points(str(mountinfo)) == {
             f"/srv/inv.json{sep}-extra"}
 
     def test_no_mount_table_refuses_nothing(self, tmp_path):
-        assert disk_cleanup.mount_points(str(tmp_path / 'missing')) is None
+        assert fs_safety.mount_points(str(tmp_path / 'missing')) is None
 
     def test_an_inventory_saved_for_another_vm_is_refused(self, tmp_path):
         path = disk_cleanup.save_teardown_inventory(disk_cleanup.StorageInventory(
@@ -1376,10 +1377,10 @@ class TestStaleSavedDependencies:
         t.deprovision([{'name': 'disk01'}])
         assert data.exists() and head.exists() and not boot.exists()
 
-        before = disk_cleanup.file_identities([str(head), str(data)])
+        before = fs_safety.file_identities([str(head), str(data)])
         subprocess.run(['qemu-img', 'rebase', '-u', '-F', 'qcow2', '-b',
                         str(data), str(head)], check=True)
-        assert disk_cleanup.file_identities([str(head), str(data)]) == before
+        assert fs_safety.file_identities([str(head), str(data)]) == before
 
         # the other domain lets go; the retry must see what the kept image
         # depends on now, not what it depended on when it was saved
@@ -1814,7 +1815,7 @@ class TestUnsearchableDirectories:
             }[site]
         inventory = _inventory(
             disk_sources=sources, chains=chains, boot_family=[str(boot)],
-            identities=disk_cleanup.file_identities([str(boot), str(path)]),
+            identities=fs_safety.file_identities([str(boot), str(path)]),
             **fields)
         other.chmod(0)
         try:
@@ -2429,7 +2430,7 @@ class TestTheSameFileUnderAnotherName:
         one = _file(tmp_path / 'one')
         other = _link(one, tmp_path / 'other')
         admission = disk_cleanup._Admission(disk_cleanup._Identities(
-            disk_cleanup.file_identities([str(one), str(other)]), ()))
+            fs_safety.file_identities([str(one), str(other)]), ()))
 
         admission.refuse(str(one), 'kept')
         admission.admit(str(other))
@@ -2441,7 +2442,7 @@ class TestTheSameFileUnderAnotherName:
         one = _file(tmp_path / 'one')
         other = _link(one, tmp_path / 'other')
         admission = disk_cleanup._Admission(disk_cleanup._Identities(
-            disk_cleanup.file_identities([str(one), str(other)]), ()))
+            fs_safety.file_identities([str(one), str(other)]), ()))
 
         admission.admit(str(other))
         admission.refuse(str(one), 'kept')
@@ -2634,7 +2635,7 @@ class TestASourceSpelledThroughASymlinkAndDotdot:
         path = str(tmp_path / 'link' / '..' / memory.name)
         inventory = _inventory(
             boot_family=[path],
-            identities=disk_cleanup.file_identities([path]))
+            identities=fs_safety.file_identities([path]))
         return actual, memory, path, inventory
 
     def test_it_is_removed(self, tmp_path):
@@ -4823,7 +4824,7 @@ class TestOverlaysInADiskSnapshotDir:
         files = [str(head), str(base)]
         inventory = _inventory(
             disk_sources=[str(head)], chains={str(head): files},
-            boot_family=files, identities=disk_cleanup.file_identities(files),
+            boot_family=files, identities=fs_safety.file_identities(files),
             overlays={})
         locked.chmod(0)
         try:

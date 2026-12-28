@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 
 from boxman.exceptions import ConfigError
+from boxman.hostnet import shared_bridges
 from boxman.manager_parts.config import _block, _not_a_mapping
-from boxman.netlab import shared_bridges
 from boxman.runtime import canonical_runtime_name
 
 
@@ -18,7 +18,7 @@ class NetlabMixin:
         """
         Check top-level ``shared_networks:`` from the config alone, running
         nothing: refused under the docker runtime, then each entry's values
-        (:func:`boxman.netlab.shared_bridges.validate`).
+        (:func:`boxman.hostnet.shared_bridges.validate`).
         :meth:`validate_network_config` runs it with the other config-only
         checks, and :meth:`ensure_shared_bridges` first. Found there alone,
         a refusal on a first ``up`` came once the project was registered and

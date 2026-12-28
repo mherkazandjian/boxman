@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
 from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt import net_reconcile
 

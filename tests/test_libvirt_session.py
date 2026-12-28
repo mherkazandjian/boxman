@@ -40,6 +40,7 @@ from boxman.providers.libvirt.session import (
     _enoent_probe,
     _ScanFailedError,
 )
+from boxman.utils import fs_safety
 from boxman.utils.shell import ENGLISH
 from conftest import _result, domain_listing, domain_uuid
 from fakes.libvirt_host import FakeHost
@@ -115,7 +116,7 @@ def _remove_vm_a(layout, in_use):
         vm_name="vm-a", disk_sources=[], media_sources=[], records=None,
         records_state=disk_cleanup.RECORDS_NONE, chains={},
         boot_family=[a], legacy_disks=None,
-        identities=disk_cleanup.file_identities([a]))
+        identities=fs_safety.file_identities([a]))
     return disk_cleanup.remove_vm_storage(
         inventory, [str(layout.work)], lambda: in_use)
 

@@ -12,7 +12,7 @@
 
 from typing import Any
 
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
 
 
 class NamingMixin:

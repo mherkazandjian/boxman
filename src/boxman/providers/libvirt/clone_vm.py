@@ -30,11 +30,15 @@ from boxman.guest_identity import (
     IdentityProperty,
     render_hostname_script,
 )
+from boxman.utils.fs_safety import (
+    entry_exists,
+    file_identities,
+    remove_if_unchanged,
+)
 from boxman.utils.hostnames import hostname_problem
 from boxman.utils.shell import run as _shell_run
 
 from .commands import VirshCommand, VirtCloneCommand, VirtSysprepCommand
-from .disk_cleanup import entry_exists, file_identities, remove_if_unchanged
 from .storage_pools import refresh_pools_holding
 from .virsh_parse import listed_domain_names, parse_domiflist
 

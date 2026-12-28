@@ -1,4 +1,4 @@
-"""Unit tests for boxman.netlab.shared_bridges.
+"""Unit tests for boxman.hostnet.shared_bridges.
 
 Covers idempotency, sudo-prefixed commands, STP/netfilter knobs, and
 the ``is_shared_bridge`` / ``resolve_bridge`` helpers used by the
@@ -15,7 +15,7 @@ from invoke.exceptions import UnexpectedExit
 from invoke.runners import Result
 
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
 from conftest import make_bare_manager
 from fakes.sessions import session_double
 from fakes.shell import FakeShell
@@ -41,7 +41,7 @@ def _unprivileged_by_default():
     test in the file. ``_needs_sudo``'s own mapping from euid is covered
     directly by ``test_needs_sudo_is_exactly_not_root``.
     """
-    with patch("boxman.netlab.shared_bridges._needs_sudo", return_value=True):
+    with patch("boxman.hostnet.shared_bridges._needs_sudo", return_value=True):
         yield
 
 
@@ -496,7 +496,7 @@ class TestPrivilegeIsDerivedFromTheProcess:
 
         cfg = {"lab": {"bridge": "br_lab", **(entry or {})}}
         with shell_answered_by(fake_run), \
-                patch("boxman.netlab.shared_bridges._needs_sudo",
+                patch("boxman.hostnet.shared_bridges._needs_sudo",
                       return_value=needs_sudo), \
                 patch("pathlib.Path.exists", return_value=True):
             shared_bridges.ensure(cfg)
@@ -508,10 +508,10 @@ class TestPrivilegeIsDerivedFromTheProcess:
         Everything else patches it, so this is what stops the mapping from
         euid drifting underneath the rest of the class.
         """
-        with patch("boxman.netlab.shared_bridges.os.geteuid", return_value=0):
+        with patch("boxman.hostnet.shared_bridges.os.geteuid", return_value=0):
             assert _REAL_NEEDS_SUDO() is False
         for uid in (1, 1000, 65534):
-            with patch("boxman.netlab.shared_bridges.os.geteuid",
+            with patch("boxman.hostnet.shared_bridges.os.geteuid",
                        return_value=uid):
                 assert _REAL_NEEDS_SUDO() is True, uid
 
@@ -563,9 +563,9 @@ class TestPrivilegeIsDerivedFromTheProcess:
             calls, fake_run = _recorder()
 
             with shell_answered_by(fake_run), \
-                    patch("boxman.netlab.shared_bridges._needs_sudo",
+                    patch("boxman.hostnet.shared_bridges._needs_sudo",
                           _REAL_NEEDS_SUDO), \
-                    patch("boxman.netlab.shared_bridges.os.geteuid",
+                    patch("boxman.hostnet.shared_bridges.os.geteuid",
                           return_value=euid), \
                     patch("pathlib.Path.exists", return_value=False):
                 shared_bridges.ensure({"lab": {"bridge": "br_lab"}})
@@ -782,7 +782,7 @@ class TestDockerRuntimeIsRefused:
 
     def test_local_runtime_proceeds(self):
         mgr = self._manager("local")
-        with patch("boxman.netlab.shared_bridges.ensure") as ensure:
+        with patch("boxman.hostnet.shared_bridges.ensure") as ensure:
             mgr.ensure_shared_bridges()
         # The declaration and nothing else: forwarding a privilege flag from
         # here is what broke `use_sudo: false` projects.

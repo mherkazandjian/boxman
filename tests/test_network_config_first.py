@@ -50,8 +50,8 @@ import yaml
 
 from boxman.config_cache import BoxmanCache
 from boxman.exceptions import ConfigError
+from boxman.hostnet import shared_bridges
 from boxman.manager import BoxmanManager
-from boxman.netlab import shared_bridges
 from boxman.providers.libvirt.net import Network
 from boxman.runtime.docker_compose import DockerComposeRuntime
 from conftest import _run_cli
