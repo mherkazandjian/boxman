@@ -49,8 +49,15 @@ SURFACE = ("provider_config", "uri", "use_sudo")
 #: double runs the body, with itself as the session (``update_vm``: one VM's
 #: update, ``providers/libvirt/vm_update.py``; ``teardown_vm``: one VM's
 #: teardown, which also calls the directory readers it is handed,
-#: ``providers/libvirt/vm_teardown.py``)
-RUN_ON_THE_DOUBLE = {"libvirt": frozenset({"update_vm", "teardown_vm"})}
+#: ``providers/libvirt/vm_teardown.py``; ``collapse_vm`` / ``compact_vm``:
+#: the workers of ``snapshot collapse`` and ``storage compact``, which build
+#: the libvirt managers they need, ``providers/libvirt/storage_workers.py``;
+#: ``vm_disk_paths``; ``ensure_memory_snapshot_dir`` /
+#: ``ensure_disk_snapshot_dir``: the directories a snapshot take writes to,
+#: ``providers/libvirt/snapshot_dirs.py``)
+RUN_ON_THE_DOUBLE = {"libvirt": frozenset({
+    "update_vm", "teardown_vm", "collapse_vm", "compact_vm", "vm_disk_paths",
+    "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir"})}
 
 
 class _SessionDouble(NonCallableMagicMock):

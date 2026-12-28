@@ -18,8 +18,8 @@ from unittest.mock import ANY, MagicMock
 import pytest
 
 from boxman.exceptions import SnapshotError
-from boxman.manager_parts.snapshots import SnapshotsMixin
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.storage_workers import StorageWorkers
 
 pytestmark = pytest.mark.unit
 
@@ -49,7 +49,7 @@ def _collapse(**kw):
     args = dict(provider_config={}, full_vm_name="vm1", workdir="/tmp/ws",
                 vm_info={}, target="snap1", no_shutdown=False, dry_run=False)
     args.update(kw)
-    return SnapshotsMixin._collapse_one_vm(**args)
+    return StorageWorkers._collapse_one_vm(**args)
 
 
 def _compact(**kw):
@@ -57,7 +57,7 @@ def _compact(**kw):
                 vm_info={}, method="in-place", drop_snapshots=False,
                 no_shutdown=False, dry_run=False)
     args.update(kw)
-    return SnapshotsMixin._compact_one_vm(**args)
+    return StorageWorkers._compact_one_vm(**args)
 
 
 @pytest.fixture
