@@ -31,6 +31,7 @@ import pytest
 from boxman.manager import BoxmanManager
 from boxman.manager_parts import workspace as workspace_module
 from boxman.providers.libvirt import disk_cleanup
+from boxman.providers.libvirt.vm_teardown import VMTeardown
 from boxman.scripts import app
 from boxman.utils import fs_safety
 from boxman.utils.env_loader import workspace_file_path
@@ -220,7 +221,7 @@ class TestTheTeardown:
     virt-install spell them."""
 
     @staticmethod
-    def _teardown(tmp_path, workdir_as_loaded, records):
+    def _teardown(tmp_path, monkeypatch, workdir_as_loaded, records):
         written, lexical, _kernel = _split(tmp_path)
         boot = _file(lexical / 'cluster_1' / f'{VM}.qcow2')
         data = _file(lexical / 'cluster_1' / f'{VM}_disk01.qcow2')
@@ -235,14 +236,15 @@ class TestTheTeardown:
             config['clusters']['cluster_1']['workdir'] = f"{written}/cluster_1"
             t.mgr.config = config
         saved = []
-        save = t.mgr._save_teardown_inventory
+        save = VMTeardown._save_teardown_inventory
 
-        def keep_a_copy(inventory, save_dir):
-            save(inventory, save_dir)
+        def keep_a_copy(teardown, inventory, save_dir):
+            save(teardown, inventory, save_dir)
             with open(inventory.saved_at) as fobj:
                 saved.append(json.load(fobj))
 
-        t.mgr._save_teardown_inventory = keep_a_copy
+        monkeypatch.setattr(VMTeardown, '_save_teardown_inventory',
+                            keep_a_copy)
         return t, config, boot, data, lexical, saved
 
     def _deprovision(self, t, config):
@@ -254,9 +256,9 @@ class TestTheTeardown:
         pytest.param(lambda data: [_record('disk01', data)], id='recorded'),
         pytest.param(lambda data: None, id='legacy-by-name'),
     ])
-    def test_both_disks_are_removed(self, tmp_path, records):
+    def test_both_disks_are_removed(self, tmp_path, monkeypatch, records):
         t, config, boot, data, lexical, saved = self._teardown(
-            tmp_path, True, records)
+            tmp_path, monkeypatch, True, records)
 
         self._deprovision(t, config)
 
@@ -272,12 +274,13 @@ class TestTheTeardown:
         if inventory['legacy_disks'] is not None:
             assert inventory['legacy_disks'] == [str(data)]
 
-    def test_before_the_fix_both_were_kept_now_each_is_named(self, tmp_path):
+    def test_before_the_fix_both_were_kept_now_each_is_named(
+            self, tmp_path, monkeypatch):
         """The workdir as written (``_destroy_removed_vm`` of a config
         respelled since would see the same): both disks stay, and each is
         named -- the boot disk was kept without a word."""
         t, config, boot, data, _lexical, _saved = self._teardown(
-            tmp_path, False, lambda data: [_record('disk01', data)])
+            tmp_path, monkeypatch, False, lambda data: [_record('disk01', data)])
 
         self._deprovision(t, config)
 

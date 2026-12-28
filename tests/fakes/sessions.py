@@ -47,8 +47,10 @@ SURFACE = ("provider_config", "uri", "use_sudo")
 
 #: by provider, the members whose body only asks the session itself: the
 #: double runs the body, with itself as the session (``update_vm``: one VM's
-#: update, ``providers/libvirt/vm_update.py``)
-RUN_ON_THE_DOUBLE = {"libvirt": frozenset({"update_vm"})}
+#: update, ``providers/libvirt/vm_update.py``; ``teardown_vm``: one VM's
+#: teardown, which also calls the directory readers it is handed,
+#: ``providers/libvirt/vm_teardown.py``)
+RUN_ON_THE_DOUBLE = {"libvirt": frozenset({"update_vm", "teardown_vm"})}
 
 
 class _SessionDouble(NonCallableMagicMock):

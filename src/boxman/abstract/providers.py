@@ -13,7 +13,7 @@ structural (duck-typed), not an inheritance contract.
 
 The rest differs by provider and is not here. A provider that manages a
 cluster one VM at a time (libvirt) has the per-VM methods the manager drives
-it with: ``clone_vm``, ``start_vm``, ``destroy_vm`` and the rest. One that
+it with: ``clone_vm``, ``start_vm``, ``teardown_vm`` and the rest. One that
 manages a cluster as a whole (docker-compose) has its cluster verbs:
 ``up_cluster``, ``down_cluster`` and the rest. What a provider can do beyond
 that is a capability in its spec (``ProviderSpec.capabilities``), and a

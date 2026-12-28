@@ -38,7 +38,7 @@ from .disk_cleanup import (
     ScanFailure,
     record_scan_failure,
 )
-from .disk_ownership import detach_disk, forget_disk
+from .disk_ownership import DiskRecord, detach_disk, forget_disk, read_disk_records
 from .guest_clock import DEFAULT_WAIT_S, WAIT_KEY, parse_wait, set_guest_clock
 from .import_image import ImageImporter
 from .install_media import InstallMediaOutcome, eject_finished_install_media
@@ -1500,6 +1500,48 @@ class LibVirtSession(SessionConfigMixin):
         """
         destroyer = DestroyVM(name=name, provider_config=self.provider_config)
         return destroyer.confirm_absent()
+
+    def teardown_vm(self, full_vm_name: str,
+                    disk_dirs: list[str] | None,
+                    legacy_disks: list[str] | None, *,
+                    cluster_workdirs, cluster_disk_snapshot_dirs,
+                    cluster_memory_snapshot_dirs, split_workdirs,
+                    collect_workdirs) -> None:
+        """
+        Undefine *full_vm_name* and remove the storage it owns
+        (:class:`.vm_teardown.VMTeardown`). The directories of its project's
+        config are the calls that read them, each made where the teardown
+        needs it: every cluster's workdir (*cluster_workdirs*), each one's
+        ``disk_snapshot_dir`` and ``memory_snapshot_dir`` (raising
+        ``ConfigError`` for one that is not usable), the workdirs as a
+        boxman before #294 spelled them (*split_workdirs*), and every
+        workdir of the config (*collect_workdirs*), where a VM whose domain
+        names no disk is looked for.
+        """
+        from .vm_teardown import VMTeardown
+        VMTeardown(self.logger, cluster_workdirs, cluster_disk_snapshot_dirs,
+                   cluster_memory_snapshot_dirs, split_workdirs,
+                   collect_workdirs)._teardown_vm(
+            self, full_vm_name, disk_dirs, legacy_disks)
+
+    def vm_disk_records(self, full_vm_name: str) -> list[DiskRecord] | None:
+        """
+        Return boxman's disk ownership records for *full_vm_name* (see
+        ``disk_ownership``), or ``None`` when the domain carries none. Must
+        run before the domain is undefined.
+
+        Args:
+            full_vm_name: Full name of the VM.
+
+        Raises:
+            ProvisionError: If the records are present but cannot be read.
+                That is never grounds for removing a disk, and must not be
+                mistaken for "no records", which lets a deprovision fall
+                back to removing declared disks by name.
+        """
+        virsh = VirshCommand(
+            provider_config=self.provider_config)
+        return read_disk_records(virsh, full_vm_name)
 
     @read_cache.fresh
     def disk_paths_in_use(self, media: dict[str, str] | None = None
