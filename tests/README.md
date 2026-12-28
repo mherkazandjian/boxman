@@ -29,11 +29,16 @@ Besides fixtures, `conftest.py` has plain functions, imported by name as
 
 - `make_bare_manager(config=None, session=None)` — a `BoxmanManager` built
   without its constructor, so no config file is read. It always has
-  `config`, `config_path` (None), a mocked `logger` and `_netlab` (None).
+  `config`, `config_path` (None), a mocked `logger`, `_netlab` (None), the
+  `local` runtime and a projects cache.
   Given a `session`, it installs it as `mgr.provider = session` does, which
   also registers it for the project's primary provider type. Use it in
   place of `BoxmanManager.__new__`, unless the test needs a real logger or
   a manager with nothing set at all.
+- `project_context(project="demo", config_path=None, runtime_name="local",
+  cache=None)` — the `ProjectContext` a session or a `Network` is given, for
+  a test with no manager to ask (`manager.project_context()`). The runtime
+  is a real one; the cache is a mock unless one is given.
 - `_result(stdout="", ok=True, stderr="", return_code=0)` — what a mocked
   command returns. Some test files keep a `_result` of their own that is a
   different function (`ok` first, a return code derived from `ok`, or no

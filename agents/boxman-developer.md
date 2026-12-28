@@ -59,6 +59,7 @@ src/boxman/
                        # durations, descriptor-based tree removal (retained_tree.py),
                        # what to ask the filesystem before a removal (fs_safety.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
+  project_context.py   # ProjectContext: what a session is told of the project it works for
   image_cache.py       # base-image / ISO download cache
   task_runner.py       # `boxman run`: named tasks and --cmd, with the workspace env
   assets/              # libvirt XML templates, the Windows answer file and setup script
@@ -305,8 +306,15 @@ session, so none needs a method that only raises to satisfy it. The surface
 includes two hooks the manager calls on every session without asking:
 `update_provider_config_with_runtime()` and `validate_provider_config()`,
 no-ops unless the provider overrides them (libvirt checks its
-`guest_clock_wait` values in the second, before any command runs). The rest
-follows from how the provider manages a cluster: one VM at a time, like
+`guest_clock_wait` values in the second, before any command runs). A session
+never holds the manager: what it may know of the project it works for is its
+`project_context` (`project_context.py`: the project's name, the config's
+path, the runtime and the projects cache), None for a session made by itself.
+Code that makes a session sets it, `session.project_context =
+self.project_context()`, once the runtime is named; without it the session
+runs on the runtime its config names and has no cache.
+`tests/test_project_context.py` refuses a `.manager` anywhere in `src/`. The
+rest follows from how the provider manages a cluster: one VM at a time, like
 libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
 `teardown_vm` and the rest); as a whole, like docker-compose, means the cluster
 verbs (`up_cluster`, `down_cluster` and the rest). Then register a
@@ -878,7 +886,8 @@ Never fire one off silently; ask, or run it in the background and say so.
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and every test outside the integration tier gets an empty `HOME`
+  methods; `project_context()` makes what a session or a `Network` is told of
+  its project, for a test with no manager to ask; and every test outside the integration tier gets an empty `HOME`
   of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
   fixtures is set up, and a per-user cache dir of its own. No such test may
   read or write the real `~/.config/boxman`, neither `boxman.yml` nor the

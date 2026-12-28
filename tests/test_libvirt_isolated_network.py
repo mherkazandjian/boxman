@@ -21,6 +21,7 @@ from boxman.exceptions import ConfigError
 from boxman.providers.libvirt import net_reconcile as nr
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
+from conftest import project_context
 
 pytestmark = pytest.mark.unit
 
@@ -33,11 +34,12 @@ def _virsh_verb(call) -> str:
     return next(word for word in call.argv[1:] if word.startswith("net-"))
 
 
-def _network(info: dict, name: str = "lab-test", manager=None) -> Network:
+def _network(info: dict, name: str = "lab-test", context=None) -> Network:
     with patch.object(Network, "find_available_bridge_name",
                       return_value="virbr9"):
         net = Network(name=name, info=info, assign_new_bridge=True,
-                      provider_config={"use_sudo": False}, manager=manager)
+                      provider_config={"use_sudo": False},
+                      project_context=context)
     net.uuid_val = ZERO_UUID
     return net
 
@@ -308,37 +310,31 @@ class TestIsolatedLifecycle:
         virsh.assert_not_called()
 
     def test_cache_records_the_bridge_but_no_address(self):
-        manager = MagicMock()
-        manager.config = {"project": "demo"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"demo": {"networks": {}}}
-        _network({"mode": "isolated"}, manager=manager).update_network_cache()
-        entry = manager.cache.projects["demo"]["networks"]["lab-test"]
+        context = project_context("demo")
+        context.cache.projects = {"demo": {"networks": {}}}
+        _network({"mode": "isolated"}, context=context).update_network_cache()
+        entry = context.cache.projects["demo"]["networks"]["lab-test"]
         assert entry == {"bridge_name": "virbr9"}
 
     def test_no_address_conflict_with_another_network(self):
         # two address-free networks, or one beside a nat network, share no
         # address -- only a bridge or name clash may conflict
-        manager = MagicMock()
-        manager.config = {"project": "demo"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {
+        context = project_context("demo")
+        context.cache.projects = {
             "other": {"networks": {
                 "lab-outside": {"bridge_name": "virbr3"},
                 "nat-net": {"bridge_name": "virbr4",
                             "ip_address": "192.168.254.1"}}}}
-        net = _network({"mode": "isolated"}, manager=manager)
+        net = _network({"mode": "isolated"}, context=context)
         net.check_network_exists()  # does not raise
 
     def test_a_bridge_a_cached_network_holds_is_refused(self):
         # libvirt creates this bridge, so it must not take one a network in
         # the cache holds, while libvirt still has that network
-        manager = MagicMock()
-        manager.config = {"project": "demo"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {
+        context = project_context("demo")
+        context.cache.projects = {
             "other": {"networks": {"lab-outside": {"bridge_name": "virbr9"}}}}
-        net = _network({"mode": "isolated"}, manager=manager)
+        net = _network({"mode": "isolated"}, context=context)
         with patch.object(net, "_listed_networks",
                           return_value=["lab-outside"]):
             with pytest.raises(RuntimeError, match="found 1 conflicts"):
@@ -565,7 +561,7 @@ class TestIsolatedBridgeOwnership:
         session = LibVirtSession(config={"provider": {"libvirt": {
             "uri": "qemu+ssh://hypervisor.example/system",
             "use_sudo": False}}})
-        session.manager = MagicMock()
+        session.project_context = project_context()
         bridge_xml = ("<network><name>demo</name><forward mode='bridge'/>"
                       "<bridge name='virbr0'/></network>")
         with (

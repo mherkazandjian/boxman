@@ -31,6 +31,7 @@ from boxman.providers.docker_compose.session import (
     _FileFirstRunner,
     _format_ports,
 )
+from conftest import project_context
 
 pytestmark = pytest.mark.unit
 
@@ -49,8 +50,8 @@ def _session(tmp_path: Path, use_sudo: bool = False) -> DockerComposeSession:
     session = DockerComposeSession({
         "project": "proj",
         "provider": {"docker-compose": {"use_sudo": use_sudo}}})
-    session.manager = SimpleNamespace(
-        runtime="local", config_path=str(tmp_path / "conf.yml"))
+    session.project_context = project_context(
+        "proj", config_path=str(tmp_path / "conf.yml"))
     session.logger = MagicMock()
     return session
 

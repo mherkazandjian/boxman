@@ -14,7 +14,7 @@ True``, ``session.destroy_vm.assert_called_once_with(...)``).
 The config surface is not mocked. ``provider_config`` is a dict, and ``uri``
 and ``use_sudo`` read it and write it through the class's own properties, so
 ``session.provider_config = {"use_sudo": True}`` is seen by
-``session.use_sudo``. ``config``, ``logger`` and ``manager`` are what the
+``session.use_sudo``. ``config``, ``logger`` and ``project_context`` are what the
 constructor makes them.
 
 A member whose body only asks the session itself (:data:`RUN_ON_THE_DOUBLE`)
@@ -153,5 +153,5 @@ def session_double(provider_type: str = "libvirt",
     double.provider_key = cls.provider_key
     double.config = real.config
     double.logger = real.logger
-    double.manager = real.manager
+    double.project_context = real.project_context
     return double

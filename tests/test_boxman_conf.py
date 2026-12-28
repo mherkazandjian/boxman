@@ -245,7 +245,7 @@ class TestBoxmanConfOverride:
             "providers": {"libvirt": {"use_sudo": True}},
         }
 
-        session.manager = mgr
+        session.project_context = mgr.project_context()
         session.update_provider_config_with_runtime()
 
         # Project-level use_sudo: False must win

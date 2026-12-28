@@ -556,16 +556,14 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
 
     def update_provider_config_with_runtime(self) -> None:
         """
-        Enrich provider_config with runtime metadata from the manager.
+        Enrich provider_config with the metadata of the project's runtime.
         """
-        if self.manager is None:
+        if self.project_context is None:
             return
 
-        # Get the runtime-enriched config from the manager
-        enriched = self.manager.get_provider_config_with_runtime(
-            self.provider_config
-        )
-        self.update_provider_config(enriched)
+        self.update_provider_config(
+            self.project_context.runtime.inject_into_provider_config(
+                self.provider_config))
 
     def import_image(self,
                      manifest_uri: str,

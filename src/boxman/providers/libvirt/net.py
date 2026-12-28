@@ -16,6 +16,7 @@ from jinja2 import Environment, FileSystemLoader
 from boxman import log
 from boxman.exceptions import ConfigError, NetworkError
 from boxman.hostnet.shared_bridges import BRIDGE_NAME_RE
+from boxman.project_context import ProjectContext
 from boxman.utils.mac import canonical_mac, is_mac_like
 
 from . import net_reconcile
@@ -61,7 +62,7 @@ class Network:
                 info: dict[str, Any],
                 assign_new_bridge: bool = True,
                 provider_config: dict[str, Any] | None = None,
-                manager = None,
+                project_context: ProjectContext | None = None,
                 ask_libvirt: bool = True):
         """
         Initialize the network definition with a dictionary-based configuration.
@@ -75,7 +76,8 @@ class Network:
                  mode, bridge, mac, ip, network, enable, etc.
             assign_new_bridge: Whether to assign a bridge name automatically
             provider_config: Configuration for the libvirt provider
-            cache: Optional cache object for storing network definitions
+            project_context: The project the network is made for. None for one
+                that is only checked, or asked about, without the cache
             ask_libvirt: False for the config alone (:meth:`validate_config`):
                 no bridge but the one the config pins, and nothing run
         """
@@ -105,8 +107,8 @@ class Network:
         bridge_info = (self._raw_bridge_info
                        if isinstance(self._raw_bridge_info, dict) else {})
 
-        #: the cache object to be used to store network information
-        self.manager = manager
+        #: the project this network is made for: its name, runtime and cache
+        self.project_context = project_context
 
         #: str | None: the bridge name the configuration pinned, if any. Kept
         #: separate from the one actually in use so that reconciliation can
@@ -911,10 +913,10 @@ class Network:
         """
         Write the network information to the cache.
         """
-        self.manager.cache.read_projects_cache()
-        previous_projects = copy.deepcopy(self.manager.cache.projects)
-        projects_in_cache = self.manager.cache.projects
-        project_name = self.manager.config['project']
+        self.project_context.cache.read_projects_cache()
+        previous_projects = copy.deepcopy(self.project_context.cache.projects)
+        projects_in_cache = self.project_context.cache.projects
+        project_name = self.project_context.project
 
         # `destroy` unregisters the project, so a later define that arrives
         # through the reconcile path rather than a full provision used to
@@ -926,10 +928,10 @@ class Network:
                 f"project {project_name} is not in the cache, re-registering "
                 f"it while defining network {self.name}")
             entry: dict[str, Any] = {}
-            conf_path = getattr(self.manager, 'config_path', None)
+            conf_path = self.project_context.config_path
             if conf_path:
                 entry['conf'] = os.path.abspath(os.path.expanduser(conf_path))
-            runtime_name = getattr(self.manager, '_runtime_name', None)
+            runtime_name = self.project_context.runtime_name
             if runtime_name:
                 entry['runtime'] = runtime_name
             projects_in_cache[project_name] = entry
@@ -946,11 +948,11 @@ class Network:
         project_cache['networks'][self.name]['bridge_name'] = self.bridge_name
 
         try:
-            self.manager.cache.write_projects_cache()
+            self.project_context.cache.write_projects_cache()
         except Exception:
             # Cache writes are atomic on disk. Restore the in-memory view too,
             # while preserving any previous record for this network.
-            self.manager.cache.projects = previous_projects
+            self.project_context.cache.projects = previous_projects
             raise
 
     def check_network_exists(self) -> None:
@@ -965,11 +967,11 @@ class Network:
         Returns:
             True if the network exists, False otherwise
         """
-        self.manager.cache.read_projects_cache()
-        projects_in_cache = self.manager.cache.projects
+        self.project_context.cache.read_projects_cache()
+        projects_in_cache = self.project_context.cache.projects
 
         # Determine the current runtime scope for filtering
-        current_runtime = getattr(self.manager, '_runtime_name', 'local')
+        current_runtime = self.project_context.runtime_name
 
         # Live network names, fetched at most once and only if some cached
         # entry actually looks like a conflict. ``None`` means libvirt could
@@ -1024,7 +1026,7 @@ class Network:
                     # Redefining one -- after a recreate, or after a define that
                     # failed and left the entry behind -- would otherwise be
                     # refused forever, by name and by address, against itself
-                    if (project_name == self.manager.config['project']
+                    if (project_name == self.project_context.project
                             and net_name == self.name):
                         continue
 
@@ -1078,11 +1080,11 @@ class Network:
                         for _conflict_type, conflict_msg in net_conflicts.items():
                             self.logger.error(f"{conflict_msg} (project: {project}, network: {net_name})")
 
-            msg = f"found {n_conflicts} conflicts for network {self.name} in project {self.manager.config['project']}"
+            msg = f"found {n_conflicts} conflicts for network {self.name} in project {self.project_context.project}"
             self.logger.info(msg)
             raise RuntimeError(msg)
         else:
-            self.logger.info(f"no conflicts found for network {self.name} in project {self.manager.config['project']}")
+            self.logger.info(f"no conflicts found for network {self.name} in project {self.project_context.project}")
 
     def define_network(self, file_path: str | None = None):
         """
@@ -1373,13 +1375,13 @@ class Network:
             A set of bridge name strings from cached projects in the same runtime.
         """
         bridges = set()
-        if not self.manager:
+        if self.project_context is None:
             return bridges
 
         try:
-            self.manager.cache.read_projects_cache()
-            projects = self.manager.cache.projects or {}
-            current_runtime = getattr(self.manager, '_runtime_name', 'local')
+            self.project_context.cache.read_projects_cache()
+            projects = self.project_context.cache.projects or {}
+            current_runtime = self.project_context.runtime_name
 
             for _project_name, project_data in projects.items():
                 # Only consider projects from the same runtime scope

@@ -49,7 +49,7 @@ class NetworkSessionMixin:
             name=name,
             info=info,
             provider_config=self.provider_config,
-            manager=self.manager)
+            project_context=self.project_context)
 
         status = network.define_network(file_path=os.path.join(workdir, f'{name}_net_define.xml'))
 
@@ -278,7 +278,7 @@ class NetworkSessionMixin:
             info=info,
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager)
+            project_context=self.project_context)
         network.validate_definition()
         if network.bridge_name not in bridges_to_come:
             network.validate_runtime_prerequisites()
@@ -329,7 +329,7 @@ class NetworkSessionMixin:
                 info=info,
                 provider_config=self.provider_config,
                 assign_new_bridge=True,
-                manager=self.manager)
+                project_context=self.project_context)
             plan['replacement_bridge_name'] = replacement.bridge_name
 
         # the caller needs the state as it is on disk, not only the diff: a
@@ -359,7 +359,7 @@ class NetworkSessionMixin:
             info=info,
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager)
+            project_context=self.project_context)
         return network.start()
 
     def reconcile_network_isolation(self,
@@ -381,7 +381,7 @@ class NetworkSessionMixin:
             info=info,
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager)
+            project_context=self.project_context)
         return network.reconcile_isolation(check_only=check_only)
 
     def apply_network_live_plan(self,
@@ -404,7 +404,7 @@ class NetworkSessionMixin:
             info=info,
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager)
+            project_context=self.project_context)
 
         return network.apply_live_plan(plan or {})
 
@@ -431,7 +431,7 @@ class NetworkSessionMixin:
             info={},
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager,
+            project_context=self.project_context,
         )
         return network.attached_domains(strict=True)
 
@@ -537,7 +537,7 @@ class NetworkSessionMixin:
             info=info,
             provider_config=self.provider_config,
             assign_new_bridge=False,
-            manager=self.manager
+            project_context=self.project_context
         )
         status = network.remove_network()
         return status

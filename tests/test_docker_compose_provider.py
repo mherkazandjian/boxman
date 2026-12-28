@@ -52,6 +52,7 @@ from boxman.providers.docker_compose.session import (
     _sanitize_project_name,
     _snapshot_tag,
 )
+from conftest import project_context
 from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answering
 
@@ -957,7 +958,8 @@ class TestDockerComposeSession:
 
     def _session(self, runtime="local"):
         session = DockerComposeSession({"provider": {"docker-compose": {}}})
-        session.manager = SimpleNamespace(runtime=runtime, config_path="/proj/conf.yml")
+        session.project_context = project_context(
+            runtime_name=runtime, config_path="/proj/conf.yml")
         return session
 
     def _patch_context(self, session, runner, compose_file="/wd/docker-compose.yml"):
@@ -1748,7 +1750,7 @@ class TestManagerDispatch:
             },
         }
         session = DockerComposeSession(manager.config)
-        session.manager = manager
+        session.project_context = manager.project_context()
         manager.register_session("docker-compose", session)
         with pytest.raises(ConfigError, match=r"both map to docker compose project"):
             manager.provision_compose_clusters()
@@ -2083,8 +2085,8 @@ class TestTheComposeFileIsValidatedBeforeItReplacesTheWorkingOne:
 
     def _session(self, tmp_path):
         session = DockerComposeSession({"provider": {"docker-compose": {}}})
-        session.manager = SimpleNamespace(
-            runtime="local", config_path=str(tmp_path / "conf.yml"))
+        session.project_context = project_context(
+            config_path=str(tmp_path / "conf.yml"))
         return session
 
     def _cfg(self, tmp_path):
@@ -2251,8 +2253,8 @@ class TestPublicationCannotDestroyTheWorkingFile:
 
     def _session(self, tmp_path):
         session = DockerComposeSession({"provider": {"docker-compose": {}}})
-        session.manager = SimpleNamespace(
-            runtime="local", config_path=str(tmp_path / "conf.yml"))
+        session.project_context = project_context(
+            config_path=str(tmp_path / "conf.yml"))
         return session
 
     def _cfg(self, tmp_path):
@@ -2324,8 +2326,8 @@ class TestAnUnreadableComposeFileDoesNotStrandTheStack:
 
     def _session(self, tmp_path):
         session = DockerComposeSession({"provider": {"docker-compose": {}}})
-        session.manager = SimpleNamespace(
-            runtime="local", config_path=str(tmp_path / "conf.yml"))
+        session.project_context = project_context(
+            config_path=str(tmp_path / "conf.yml"))
         return session
 
     def _unreadable(self, tmp_path):
@@ -2429,8 +2431,8 @@ class TestResourceRemovalIsBlockedWhenTheFileCannotBeRead:
 
     def _session(self, tmp_path):
         session = DockerComposeSession({"provider": {"docker-compose": {}}})
-        session.manager = SimpleNamespace(
-            runtime="local", config_path=str(tmp_path / "conf.yml"))
+        session.project_context = project_context(
+            config_path=str(tmp_path / "conf.yml"))
         return session
 
     def _cfg(self, tmp_path):
@@ -2569,8 +2571,8 @@ class TestAnInterpolatedReferenceToAnAmbiguousAliasIsRefused:
                                         "subnet": "10.10.0.0/24",
                                         "ip_range": "10.10.0.128/25"}},
         })
-        session.manager = SimpleNamespace(
-            runtime="local", config_path=str(tmp_path / "conf.yml"))
+        session.project_context = project_context(
+            config_path=str(tmp_path / "conf.yml"))
         return session
 
     def _cfg(self, tmp_path):

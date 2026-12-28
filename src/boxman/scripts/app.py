@@ -981,7 +981,7 @@ def _build_sessions(manager: BoxmanManager, boxman_config: dict,
             # a provider the registry does not know, named with the ones
             # it does: the project config names it
             raise ConfigError(str(exc)) from exc
-        session.manager = manager
+        session.project_context = manager.project_context()
         # before any command runs: a bad guest_clock_wait met after a
         # revert could only be ignored (#275). Every session has the
         # check; one with nothing to check does nothing. A ConfigError

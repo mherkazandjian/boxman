@@ -25,6 +25,7 @@ from boxman.manager import BoxmanManager
 from boxman.providers.libvirt.net import Network
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.utils.shell import ENGLISH
+from conftest import project_context
 from fakes.libvirt_host import Result
 from fakes.sessions import session_double
 from fakes.shell_doubles import shell_answered_by
@@ -481,7 +482,7 @@ def _live_manager(provisioned: dict | None = None) -> BoxmanManager:
         GONE: {"bridge_name": "virbr2", "ip_address": "10.9.0.1"}})
     session = LibVirtSession(config={"provider": {"libvirt": {
         "use_sudo": False, "uri": "qemu:///system"}}})
-    session.manager = mgr
+    session.project_context = project_context(PROJECT, cache=mgr.cache)
     mgr.provider = session
     networks = mgr.cache.projects[PROJECT]["networks"]
     mgr.cache.unregister_network.side_effect = (
@@ -592,7 +593,7 @@ def _ask(host: NetHost, call: str, *args):
     *host*."""
     session = LibVirtSession(config={"provider": {"libvirt": {
         "use_sudo": False, "uri": "qemu:///system"}}})
-    session.manager = MagicMock()
+    session.project_context = project_context()
     with shell_answered_by(host.run):
         return getattr(session, call)(*args)
 
