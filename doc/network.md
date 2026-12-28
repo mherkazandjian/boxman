@@ -821,6 +821,7 @@ recreate)`).
 |---|---|
 | Network definition, modes, iptables isolation | `src/boxman/providers/libvirt/net.py` |
 | Desired-vs-live diff and the reconcile plan (pure functions) | `src/boxman/providers/libvirt/net_reconcile.py` |
+| The libvirt session's network members: plan, define, apply live, remove | `src/boxman/providers/libvirt/net_session.py` |
 | Reconcile orchestration, isolation self-healing, failure reporting | `src/boxman/manager_parts/networks.py` |
 | Name qualification and adapter resolution | `src/boxman/manager_parts/naming.py` |
 | Host Linux bridges for shared L2 | `src/boxman/hostnet/shared_bridges.py` |

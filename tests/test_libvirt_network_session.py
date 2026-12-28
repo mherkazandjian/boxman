@@ -12,7 +12,9 @@ and what it answers.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +68,27 @@ class TestPlanningADefinedNetwork:
         assert (plan["action"], plan["inactive"]) == ("live", True)
         assert (plan["structural"], plan["host_ops"], plan["range_ops"]) == (
             [], [], [])
+
+    def test_a_libvirt_that_cannot_be_asked_is_an_error_not_a_create(
+            self, fake_shell):
+        """No answer is not "no such network": planned as a ``create``, it
+        would be defined over the one that may be there."""
+        fake_shell.on("virsh", "net-list", "--all", "--name", code=1, stderr=(
+            "error: failed to connect to the hypervisor\n"))
+
+        assert _session().plan_network(
+            name=NAME, info=INFO)["action"] == "error"
+
+    def test_one_whose_definition_cannot_be_read_is_an_error_not_a_create(
+            self, fake_shell):
+        """It is listed, so it is there: a ``create`` would define another
+        over it."""
+        _defined(fake_shell, running=True)
+        fake_shell.on("virsh", "net-dumpxml", NAME, code=1, stderr=(
+            "error: Disconnected from qemu:///system due to end of file\n"))
+
+        assert _session().plan_network(
+            name=NAME, info=INFO)["action"] == "error"
 
 
 def _virsh(fake_shell, files: dict[str, str] | None = None
@@ -243,3 +266,148 @@ class TestApplyingALivePlan:
         assert any(
             message.startswith(f"network {NAME}: delete ip-dhcp-host failed")
             for message in _logged(captured_logs, logging.ERROR))
+
+
+class TestCheckingTheIsolation:
+
+    def test_a_check_says_drifted_and_changes_no_rule(self, fake_shell):
+        """``check_only`` is a dry run's: the rules are gone, as after a
+        host reboot, and it only says so."""
+        fake_shell.on("iptables", "-S", stdout=(
+            "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n"))
+
+        assert _session().reconcile_network_isolation(
+            name=NAME, info={**INFO, "mode": "route",
+                             "bridge": {"name": "virbr7"}},
+            check_only=True) == "drifted"
+
+        assert {tuple(call.argv) for call in fake_shell.calls} == {
+            ("iptables", "-S")}
+
+
+VM = "bprj__demo__bprj_c1_vm01"
+MAC = "52:54:00:17:17:02"
+
+
+class TestReattachingADomain:
+
+    def test_a_nic_still_there_after_its_detach_is_not_attached_again(
+            self, fake_shell, monkeypatch):
+        """``detach-device`` returns once the unplug is asked for, and this
+        guest never answers it: attached again, the mac would be refused as
+        a duplicate, so the domain is power-cycled instead."""
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+        states = iter(["running", "shut off"])
+        fake_shell.on("virsh", "domiflist", VM, stdout=(
+            " Interface   Type      Source     Model    MAC\n"
+            "-------------------------------------------------------\n"
+            f" vnet3       network   {NAME}   virtio   {MAC}\n\n"))
+        fake_shell.on("virsh", "domstate", VM,
+                      does=lambda _call: Answer(stdout=f"{next(states)}\n\n"))
+        fake_shell.on("virsh", "dumpxml", VM, stdout=(
+            "<domain><devices><interface type='network'>"
+            f"<mac address='{MAC}'/><source network='{NAME}'/>"
+            "</interface></devices></domain>\n"))
+        for command in ("detach-device", "shutdown", "start"):
+            fake_shell.on("virsh", command, VM)
+
+        assert _session().reattach_domain_network(VM, NAME) == "cold"
+
+        ran = [words[0] for words in _virsh(fake_shell)]
+        assert "attach-device" not in ran
+        assert ran[-3:] == ["shutdown", "domstate", "start"]
+
+
+def _interface(network: str, mac: str) -> str:
+    """The domain's own element, its place on the pci bus included."""
+    return (f'<interface type="network"><mac address="{mac}" />'
+            f'<source network="{network}" />'
+            f'<address type="pci" slot="0x{mac[-2:]}" /></interface>')
+
+
+class TestReattachingADomainWithSeveralNics:
+    """The recreated network has two of the domain's three NICs, and the one
+    listed first is on another network."""
+
+    OTHER = "52:54:00:17:17:01"
+    SECOND = "52:54:00:17:17:03"
+
+    @pytest.fixture
+    def domain(self, fake_shell, monkeypatch):
+        """The domain: ``states`` is what ``domstate`` says, one a call, and
+        ``taken`` each interface ``detach-device`` and ``attach-device`` had
+        in the file they were given. A detached one is not listed."""
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+        nics = {self.OTHER: "other-lab", MAC: NAME, self.SECOND: NAME}
+        listed, taken, states = dict(nics), [], ["running", "shut off"]
+
+        def replug(call) -> Answer:
+            path = Path(next(w for w in call.argv if w.endswith(".xml")))
+            verb, xml = call.argv[3], path.read_text()
+            mac = next(m for m in nics if m in xml)
+            taken.append((verb, xml, path))
+            if verb == "attach-device":
+                listed[mac] = nics[mac]
+            else:
+                del listed[mac]
+            return Answer()
+
+        fake_shell.on("virsh", "domiflist", VM, does=lambda _call: Answer(
+            " Interface   Type      Source     Model    MAC\n"
+            "-------------------------------------------------------\n"
+            + "".join(f" vnet3       network   {network}   virtio   {mac}\n"
+                      for mac, network in listed.items())))
+        fake_shell.on("virsh", "domstate", VM,
+                      does=lambda _call: Answer(f"{states.pop(0)}\n\n"))
+        fake_shell.on("virsh", "dumpxml", VM, stdout=(
+            "<domain><devices>"
+            + "".join(_interface(network, mac) for mac, network in nics.items())
+            + "</devices></domain>\n"))
+        for command in ("detach-device", "attach-device"):
+            fake_shell.on("virsh", command, VM, does=replug)
+        for command in ("resume", "dompmwakeup", "shutdown", "start"):
+            fake_shell.on("virsh", command, VM)
+        return SimpleNamespace(taken=taken, states=states)
+
+    def test_each_of_its_nics_is_replugged_as_it_was_and_no_other(self, domain):
+        assert _session().reattach_domain_network(VM, NAME) == "hot"
+
+        assert [(verb, xml) for verb, xml, _path in domain.taken] == [
+            (verb, _interface(NAME, mac)) for mac in (MAC, self.SECOND)
+            for verb in ("detach-device", "attach-device")]
+        assert not any(path.exists() for _verb, _xml, path in domain.taken)
+
+    def test_one_that_cannot_be_attached_again_is_cycled(
+            self, domain, fake_shell):
+        """It is gone from the running domain, so ``hot`` would leave the
+        guest without it."""
+        fake_shell.on("virsh", "attach-device", VM, code=1, stderr=(
+            "error: Failed to attach device\n"))
+
+        assert _session().reattach_domain_network(VM, NAME) == "cold"
+
+        assert [words[0] for words in _virsh(fake_shell)][-3:] == [
+            "shutdown", "domstate", "start"]
+
+    @pytest.mark.parametrize(("state", "wake"), [
+        ("paused", "resume"), ("pmsuspended", "dompmwakeup")])
+    def test_a_guest_that_is_not_running_its_cpus_is_woken_then_cycled(
+            self, state, wake, domain, fake_shell):
+        """Its NIC is as dead as a running guest's. ``virsh resume`` does
+        not wake one asleep inside its own system."""
+        domain.states[0] = state
+
+        assert _session().reattach_domain_network(VM, NAME) == "cold"
+
+        assert [words[0] for words in _virsh(fake_shell)] == [
+            "domiflist", "domstate", wake, "shutdown", "domstate", "start"]
+
+    def test_one_whose_state_cannot_be_read_failed_and_was_not_skipped(
+            self, domain, fake_shell):
+        """``skipped`` says that nothing was wrong with it."""
+        fake_shell.on("virsh", "domstate", VM, code=1, stderr=(
+            "error: Disconnected from qemu:///system due to end of file\n"))
+
+        assert _session().reattach_domain_network(VM, NAME) == "failed"
+
+        assert domain.taken == []
