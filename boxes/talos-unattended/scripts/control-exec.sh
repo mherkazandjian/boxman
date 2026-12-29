@@ -106,8 +106,11 @@ verify() {
         uuid=$(domain_uuid "$CONTROL_DOMAIN" || true)
         if [ "$state" = absent ]; then
             WHY="the control domain $CONTROL_DOMAIN does not exist"
+        elif [ "$state" = unreadable ] || [ -z "$uuid" ]; then
+            # no answer is not another VM: try again
+            WHY="cannot read the state and uuid of $CONTROL_DOMAIN from libvirt"
         elif [ "$uuid" != "$want" ]; then
-            drift "$CONTROL_DOMAIN has uuid ${uuid:-unknown}, not the recorded $want: it is not the VM this driver created"
+            drift "$CONTROL_DOMAIN has uuid $uuid, not the recorded $want: it is not the VM this driver created"
         elif [ "$state" != running ]; then
             WHY="the control VM is $state"
         elif ! control_address; then

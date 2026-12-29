@@ -203,16 +203,20 @@ record_set() {
     fi
 }
 
-# domain_state DOMAIN: running, shut off, ... or "absent"
+# domain_state DOMAIN: running, shut off, ...; "absent" only when a complete
+# listing does not name it, "unreadable" when libvirt did not answer
 domain_state() {
-    local state
+    local state names
     if state=$(vsh domstate "$1" 2>/dev/null); then
         printf '%s\n' "$state" | sed -n '1{s/[[:space:]]*$//;p}'
-    else
+    elif names=$(vsh list --all --name 2>/dev/null) && ! grep -qxF -- "$1" <<< "$names"; then
         echo absent
+    else
+        echo unreadable
     fi
 }
 
+# domain_uuid DOMAIN: its uuid; empty, and a failure, when it cannot be read
 domain_uuid() { vsh domuuid "$1" 2>/dev/null | sed -n '1{s/[[:space:]]*$//;p}'; }
 
 # lease_ips MAC: the IPv4 leases the fabric network holds for MAC

@@ -1029,6 +1029,37 @@ def test_status_fails_when_a_node_is_down(lab):
     assert "authenticated API DOES NOT answer" in proc.stdout
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("query,verify,status", [
+    ("virsh domuuid", "cannot read the state and uuid", "running, cannot read its uuid from libvirt"),
+    ("virsh domstate", "cannot read the state and uuid", "cannot read its state from libvirt"),
+    # nothing answers: no listing either, so nothing may be called absent
+    ("virsh", "cannot read the state and uuid", "cannot read its state from libvirt"),
+])
+def test_a_failed_libvirt_query_is_neither_drift_nor_absence(lab, query, verify, status):
+    """A failed ``virsh domuuid`` read as "not the VM this driver created",
+    and a failed ``virsh domstate`` as a VM that is gone."""
+    _ok(_install(lab))
+    lab.set_world(fail=[query])
+    _refused(lab.run("control-exec.sh", "verify", TALOS_CONTROL_TIMEOUT="1"), verify, status=1)
+    proc = lab.run("status.sh", TALOS_CONTROL_TIMEOUT="1")
+    assert proc.returncode == 1
+    assert f"cp-01      {status}" in proc.stdout
+    assert "NOT the domain" not in proc.stdout and "absent" not in proc.stdout
+
+
+@pytest.mark.slow
+def test_a_vm_that_is_gone_or_replaced_is_still_said_so(lab):
+    _ok(_install(lab))
+    lab.edit(lambda w: (w["domains"].pop(W1), w["domains"][CP1].update(uuid="someone-elses"),
+                        w["domains"][CONTROL].update(uuid="another-control")))
+    _refused(lab.run("control-exec.sh", "verify"), "has uuid another-control, not the recorded uuid-control",
+             status=3)
+    out = lab.run("status.sh").stdout
+    assert "worker-01  absent" in out
+    assert "cp-01      running, NOT the domain this driver created" in out
+
+
 # ---- flux ----------------------------------------------------------------------
 FLUX_ON = dict(FLUX_INPUTS, TALOS_FLUX="on")
 

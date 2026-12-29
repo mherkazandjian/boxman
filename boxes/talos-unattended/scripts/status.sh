@@ -89,9 +89,14 @@ bad=0
 for i in "${!VM_DOMAIN[@]}"; do
     dom=${VM_DOMAIN[$i]} want=$(record_get "uuid.${VM_NAME[$i]}")
     state=$(domain_state "$dom")
+    uuid=$(domain_uuid "$dom" || true)
     if [ "$state" = absent ]; then
         printf '%-10s %s\n' "${VM_NAME[$i]}" "absent"; bad=1
-    elif [ -n "$want" ] && [ "$(domain_uuid "$dom")" != "$want" ]; then
+    elif [ "$state" = unreadable ]; then
+        printf '%-10s %s\n' "${VM_NAME[$i]}" "cannot read its state from libvirt"; bad=1
+    elif [ -n "$want" ] && [ -z "$uuid" ]; then
+        printf '%-10s %s\n' "${VM_NAME[$i]}" "$state, cannot read its uuid from libvirt"; bad=1
+    elif [ -n "$want" ] && [ "$uuid" != "$want" ]; then
         printf '%-10s %s\n' "${VM_NAME[$i]}" "$state, NOT the domain this driver created"; bad=1
     else
         printf '%-10s %s\n' "${VM_NAME[$i]}" "$state${want:+, uuid as recorded}"
