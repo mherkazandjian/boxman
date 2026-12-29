@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # The install driver: from nothing to a healthy Talos cluster, unattended.
 #
-#   install.sh [--inputs FILE]          make install: runs `boxman up`
-#   install.sh --pre-up  [--inputs FILE]   boxman up's pre_up hook
-#   install.sh --post-up [--inputs FILE]   boxman up's post_up hook
+#   install.sh [--inputs FILE]   make install: runs `boxman up`
+#   install.sh --pre-up          boxman up's pre_up hook
+#   install.sh --post-up         boxman up's post_up hook
 #
 # conf.yml names the two hook modes in `hooks:` (doc/hooks.md), so a plain
 # `boxman up` does the whole install: the pre_up hook checks everything
 # before project provisioning, boxman creates or starts the VMs, and the
 # post_up hook configures, bootstraps and checks the cluster. Without a mode
-# this script is that `boxman up` (BOXMAN, default boxman), with the inputs
-# file exported for the hooks (TALOS_INPUTS). Safe to run again: a second
-# run checks what the first one built and changes nothing that is already
-# right. It never regenerates the cluster identity, re-sends a node's
-# initial config or bootstraps etcd twice.
+# this script is that `boxman up` (BOXMAN, default boxman), with the values of
+# the inputs file (--inputs, else TALOS_INPUTS, else inputs.env beside
+# conf.yml) exported. The hooks use the exported values only and read no
+# inputs file. Safe to run again: a second run checks what the first one
+# built and changes nothing that is already right. It never regenerates the
+# cluster identity, re-sends a node's initial config or bootstraps etcd twice.
 #
 # --pre-up: scripts/preflight.sh, before project provisioning. boxman up
 #   --force (BOXMAN_UP_FORCE=1) is refused: on a partly provisioned project
@@ -22,11 +23,14 @@
 #
 # --post-up stages, after boxman up succeeded:
 #   ownership   from boxman's up record (BOXMAN_UP_RECORD), which must be
-#               this run's (BOXMAN_UP_RUN_ID): on a first run, every VM and
-#               the network must be ones this up created, and their UUIDs
-#               are recorded from the record, not from whatever has the
-#               project's names; on a later run, none may have been created
-#               and all must have the recorded UUIDs. Anything else stops.
+#               this run's (BOXMAN_UP_RUN_ID). On a first run every VM and
+#               the network need a creation receipt, from this up or carried
+#               from an earlier one whose post_up did not finish. Their UUIDs
+#               are recorded (created=pending) from the record, not from
+#               whatever has the project's names, before libvirt is asked,
+#               and the claim is final (created=yes) once libvirt confirms
+#               every one. A rerun takes up a pending claim. On a later run
+#               all must have the recorded UUIDs. Anything else stops.
 #   control     scripts/control-exec.sh verify: the control VM's identity,
 #               address and pinned ssh host key; then its talosctl, kubectl
 #               and flux must be exactly the pinned versions

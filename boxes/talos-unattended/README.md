@@ -9,7 +9,8 @@ Talos API from the control VM.
 > nothing to a healthy cluster and can be rerun safely: conf.yml runs the
 > preflight as its `pre_up` hook and the install driver as its `post_up`
 > hook (doc/hooks.md). `make install` is the same `boxman up`. Flux is
-> opt-in.
+> opt-in. The default 3+3 profile has **not been verified on a real host
+> yet**; try `TALOS_PROFILE=smoke` first.
 
 ## Topology
 
@@ -113,9 +114,11 @@ host libvirt. The CLI may already have prepared its Docker runtime before
 the hook runs; select `--runtime local` explicitly if necessary. Host tools:
 `virsh`, `ssh`, `ssh-keygen`, `tar`, `flock`, `sha256sum`, `awk`, `df`, `ip`,
 and Python with boxman importable. With the default
-`TALOS_LIBVIRT_USE_SUDO=true`, `sudo` and suitable noninteractive permissions
-are also required. Set it to `false` when your user can manage libvirt
-without sudo. Each project uses its own `<project>-control-base` template.
+`TALOS_LIBVIRT_USE_SUDO=true` the driver runs `sudo -n virsh`, so your user
+needs passwordless sudo for `virsh`; boxman itself runs more than `virsh`
+through sudo to create the VMs. A user in the `libvirt` group, who reaches
+`qemu:///system` without sudo, sets it to `false`. Each project uses its own
+`<project>-control-base` template.
 
 `boxman up` runs `scripts/install.sh --pre-up` first, which is
 `scripts/preflight.sh`: if it fails, project provisioning has not started. After boxman
@@ -151,9 +154,10 @@ After every stage that changes it, the control VM's state is copied to
 the journal and the kubeconfig. Its fingerprint must never change. The
 backup's physical path must lie outside the workspace and outside any git
 checkout. The driver keeps its own record, the pinned host key and a copy
-of the kubeconfig (0600) in `<workspace>/driver`. An interrupted backup
-rename that leaves only `state.old` is repaired before restore or replacement
-of `state.new`, preserving the last complete backup.
+of the kubeconfig (0600) in `<workspace>/driver`. A run stopped while it
+swapped a new backup in can leave only `state.old`, the backup before it. The
+next run puts that one back first, and then takes a new backup from the
+control VM.
 Pending VM ownership is not a recorded cluster identity: both preflight and
 the post-hook refuse an existing backup identity when the driver has none
 recorded, including a backup supplied through changed inputs.

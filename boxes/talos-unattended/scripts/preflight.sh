@@ -6,7 +6,8 @@
 # Runs on the host. Reads only: the rendered conf.yml, the version set, the
 # private inputs, libvirt (domains, networks, leases), /proc/meminfo, df and
 # the host's addresses and routes. Creates nothing, starts nothing, never
-# calls boxman up. install.sh runs it first and stops if it fails.
+# calls boxman up. It is boxman up's pre_up hook (install.sh --pre-up), which
+# stops the up if it fails, and make preflight runs it by itself.
 #
 # Checks, each failure reported with what to do about it:
 #   inputs      every required input set, none still a PLACEHOLDER
@@ -16,7 +17,9 @@
 #               smoke profile chosen explicitly (TALOS_PROFILE=smoke)
 #   ownership   a first run finds none of this project's domains or its
 #               network, and no earlier identity in the backup; a later run
-#               finds exactly the domains (by UUID) it recorded
+#               finds exactly the domains and the network (by UUID) that the
+#               driver recorded or, when a post_up stopped before it could,
+#               that boxman's pending receipt names
 #   capacity    MemAvailable covers the guests not yet running plus
 #               TALOS_RAM_HEADROOM_MIB (default 4096); the filesystems
 #               holding the workspace and the template have room for the
