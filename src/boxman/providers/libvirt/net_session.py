@@ -452,6 +452,31 @@ class NetworkSessionMixin:
         return [line.strip() for line in result.stdout.splitlines()
                 if line.strip()]
 
+    def network_uuids(self, names) -> dict[str, str]:
+        """
+        The UUID of each network of *names* that libvirt has defined,
+        running or not. One it does not have is not in the answer.
+
+        Raises:
+            NetworkError: when the networks could not be listed, or the
+                UUID of one that is there could not be read. Neither is "no
+                such network".
+        """
+        virsh = VirshCommand(provider_config=self.provider_config)
+        listed = set(self._listed_network_names(virsh))
+        uuids = {}
+        for name in names:
+            if name not in listed:
+                continue
+            result = virsh.execute("net-uuid", name, hide=True, warn=True)
+            uid = (result.stdout or '').strip() if result.ok else ''
+            if not uid:
+                raise NetworkError(
+                    f"network {name}: is defined but its UUID could not be "
+                    f"read: {(result.stderr or '').strip() or '(no output)'}")
+            uuids[name] = uid
+        return uuids
+
     @staticmethod
     def _read_network_state(virsh: VirshCommand, name: str) -> dict[str, Any]:
         """

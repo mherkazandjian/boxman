@@ -687,6 +687,33 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
         return [name.strip() for name in (result.stdout or '').splitlines()
                 if name.strip()]
 
+    def unit_uuids(self, names) -> dict[str, str]:
+        """
+        The UUID, in lower case, of each domain of *names* that this
+        session's libvirt has, in any state. A name it does not list is not
+        in the answer.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked, or a line of its
+                listing is not one: a domain missing from the answer is one
+                that is not there, never one that could not be read.
+        """
+        wanted = set(names)
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", "--uuid", "--name",
+                               hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not list the domains via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        listed = _listed_domains(result.stdout or '')
+        if listed is None:
+            raise ProvisionError(
+                "could not list the domains via virsh: a line of its listing "
+                "is not a UUID and a name")
+        return {name: uid for name, uid in listed if name in wanted}
+
     def unit_states(self, names, managed_save: bool = False,
                     ) -> dict[str, tuple[str, str]]:
         """

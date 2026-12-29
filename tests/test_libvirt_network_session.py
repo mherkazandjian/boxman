@@ -91,6 +91,20 @@ class TestPlanningADefinedNetwork:
             name=NAME, info=INFO)["action"] == "error"
 
 
+class TestTheUuidsOfNetworks:
+
+    def test_only_those_asked_for_that_are_defined(self, fake_shell):
+        fake_shell.on("virsh", "net-list", "--all", "--name",
+                      stdout=f"default\n{NAME}\n\n")
+        fake_shell.on("virsh", "net-uuid", NAME, stdout="3f1e7c64\n\n")
+
+        assert _session().network_uuids([NAME, "absent"]) == {
+            NAME: "3f1e7c64"}
+
+        assert _virsh(fake_shell) == [["net-list", "--all", "--name"],
+                                      ["net-uuid", NAME]]
+
+
 def _virsh(fake_shell, files: dict[str, str] | None = None
            ) -> list[list[str]]:
     """Each command that ran, a ``virsh -c qemu:///system`` call, as the

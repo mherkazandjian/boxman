@@ -74,13 +74,14 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     },
     "networks": {
         # ``reconcile_networks``, the isolation rules, the pruning of
-        # orphans and the config-only check (``manager_parts/networks.py``),
-        # each behind ``_has_networks`` or ``_networks_session``
+        # orphans, the config-only check (``manager_parts/networks.py``) and
+        # the record of a hooked up (``manager_parts/hooks.py``), each behind
+        # ``_has_networks`` or ``_networks_session``
         "vm": frozenset({
             "plan_network", "start_network", "apply_network_live_plan",
             "reattach_domain_network", "reconcile_network_isolation",
             "network_attached_domains", "live_network_state",
-            "network_bridges", "validate_networks"}),
+            "network_bridges", "validate_networks", "network_uuids"}),
     },
     "update": {
         # update (``_update_single_vm``, ``manager_parts/vms.py``): one VM's
@@ -115,8 +116,10 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     },
     "units": {
         # which VMs exist and their states, for up, the teardown's
-        # confirmation and ps (``_unit_sessions``, ``_sessions_of_vms``)
-        "vm": frozenset({"unit_names", "unit_states"}),
+        # confirmation and ps (``_unit_sessions``, ``_sessions_of_vms``),
+        # and their UUIDs, for the record of a hooked up
+        # (``project_inventory``, ``manager_parts/hooks.py``)
+        "vm": frozenset({"unit_names", "unit_states", "unit_uuids"}),
     },
 }
 

@@ -22,7 +22,6 @@ from typing import Any
 
 from boxman import config_cache
 from boxman.exceptions import ConfigError, HookError, ProvisionError
-from boxman.providers.libvirt.virsh_parse import parse_domain_listing
 from boxman.task_runner import TaskRunner
 
 #: the phases ``hooks:`` may name, in the order ``up`` runs them
@@ -150,63 +149,35 @@ class HooksMixin:
             self.logger.status(f"{phase} hook: task '{name}' succeeded")
 
     # ---- the up record ------------------------------------------------------
-    def _project_network_names(self) -> list[str]:
-        """Full libvirt names of the networks the project's libvirt
-        clusters declare."""
-        names = []
-        for cluster_name, cluster in self._vm_clusters.items():
-            if not self._has_networks(cluster_name):
-                continue
-            for network_name in (cluster.get('networks') or {}):
-                names.append(self.full_network_name(
-                    project_config=self.config, cluster_name=cluster_name,
-                    network_name=network_name))
-        return names
-
     def project_inventory(self) -> dict[str, dict[str, str]]:
-        """UUIDs of the project's libvirt domains and networks that exist.
+        """The UUIDs of the project's VMs and networks that exist, as their
+        sessions read them.
 
-        Only the names the config declares are looked at. Complete listings
-        are read with their exit status checked: a failed query is an error,
-        never an absent resource.
+        Only the names the config declares are asked for. A cluster whose
+        provider cannot read its units, or has no networks for boxman to
+        reconcile, has none in the answer. A failed query is an error, never
+        an absent resource.
 
         Returns:
             ``{"domains": {name: uuid}, "networks": {name: uuid}}``.
 
         Raises:
-            ProvisionError: libvirt could not be read.
+            ProvisionError: a session could not read them.
         """
-        inventory: dict[str, dict[str, str]] = {'domains': {}, 'networks': {}}
-        if not self._has_libvirt_clusters():
-            return inventory
-        virsh = self._virsh()
-        listing = virsh.execute('list', '--all', '--uuid', '--name', warn=True)
-        domains = parse_domain_listing(listing.stdout) if listing.ok else None
-        if domains is None:
-            raise ProvisionError(
-                "cannot record what boxman up created: the libvirt domain "
-                f"list could not be read ({(listing.stderr or '').strip()})")
-        by_name = dict(domains)
-        for name in self._get_project_vm_names():
-            if name in by_name:
-                inventory['domains'][name] = by_name[name]
-        nets = virsh.execute('net-list', '--all', '--name', warn=True)
-        if not nets.ok:
-            raise ProvisionError(
-                "cannot record what boxman up created: the libvirt network "
-                f"list could not be read ({(nets.stderr or '').strip()})")
-        listed = {line.strip() for line in nets.stdout.splitlines() if line.strip()}
-        for name in self._project_network_names():
-            if name not in listed:
-                continue
-            res = virsh.execute('net-uuid', name, warn=True)
-            net_uuid = (res.stdout or '').strip() if res.ok else ''
-            if not net_uuid:
-                raise ProvisionError(
-                    f"cannot record what boxman up created: the uuid of "
-                    f"network {name} could not be read")
-            inventory['networks'][name] = net_uuid
-        return inventory
+        domains: dict[str, str] = {}
+        for session, names in self._unit_sessions():
+            if names:
+                domains.update(session.unit_uuids(names))
+        names = [
+            self.full_network_name(project_config=self.config,
+                                   cluster_name=cluster_name,
+                                   network_name=network_name)
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
+            if self._has_networks(cluster_name)
+            for network_name in (cluster.get('networks') or {})]
+        session = self._networks_session() if names else None
+        return {'domains': domains,
+                'networks': session.network_uuids(names) if session else {}}
 
     @staticmethod
     def _created_between(before: dict, after: dict) -> dict[str, dict[str, str]]:

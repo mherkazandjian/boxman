@@ -365,6 +365,15 @@ class TestTheLibvirtSessionsAnswer:
         assert str(raised.value) == ("could not list the domains via virsh "
                                      "(exit 1): error: no connection")
 
+    def test_the_uuid_of_the_names_asked_for(self, fake_shell):
+        fake_shell.on("virsh", "list", "--all", "--uuid", "--name", stdout=(
+            f"0D381ADE-3d0e-4868-92f9-acc00ca7595a {VM1}\n"
+            f"8bcbdcb4-0679-4267-96ea-c08bcea48b06 other\n\n"))
+        assert _session().unit_uuids([VM1, "absent"]) == {
+            VM1: "0d381ade-3d0e-4868-92f9-acc00ca7595a"}
+        assert [call.command for call in fake_shell.calls] == [
+            f"{ENGLISH} virsh -c qemu:///system list --all --uuid --name"]
+
     def test_the_id_and_state_of_the_names_asked_for(self, fake_shell):
         fake_shell.on("virsh", "list", "--all", stdout=table(
             ("3", VM1, "running"), ("-", VM2, "shut off"), ("4", "other", "paused")))

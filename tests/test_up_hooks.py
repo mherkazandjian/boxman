@@ -343,41 +343,61 @@ def test_empty_hooks_never_validate_unrelated_tasks(mgr, hooks):
 
 
 # ---- the inventory behind the record ------------------------------------------------
-def _inventory_mgr(tmp_path, fake_shell, answers):
+U1, U2 = "0d381ade-3d0e-4868-92f9-acc00ca7595a", "8bcbdcb4-0679-4267-96ea-c08bcea48b06"
+
+
+def _inventory_mgr(tmp_path, clusters=None):
+    """A manager on the synthetic config with a real libvirt session, which
+    asks virsh, and *clusters* besides its own."""
+    from boxman.providers.libvirt.session import LibVirtSession
     from conftest import make_bare_manager
-    m = make_bare_manager(_config(tmp_path))
-    m.app_config = {}
-    m.runtime = "local"
-    for verb, (ok, out) in answers.items():
-        fake_shell.on("virsh", verb, stdout=out, code=0 if ok else 1,
-                      stderr="" if ok else "virsh failed")
-    return m, fake_shell
+    config = _config(tmp_path)
+    config["clusters"].update(clusters or {})
+    return make_bare_manager(config, LibVirtSession(config))
 
 
 def test_the_inventory_holds_only_the_projects_resources(tmp_path, fake_shell):
-    u1, ux = "0d381ade-3d0e-4868-92f9-acc00ca7595a", "8bcbdcb4-0679-4267-96ea-c08bcea48b06"
-    listing = f"{u1} {D1}\n{ux} bprj__other__bprj_c1_vm1\n"
-    m, fake = _inventory_mgr(tmp_path, fake_shell, {
-        "list": (True, listing),
-        "net-list": (True, f"default\n{N1}\nbprj__other__bprj__clstr__c1__clstr__net1\n"),
-        "net-uuid": (True, "net-uuid-1\n"),
-    })
-    assert m.project_inventory() == {"domains": {D1: u1}, "networks": {N1: "net-uuid-1"}}
-    assert len(fake.runs("virsh", "net-uuid")) == 1
-    assert N1 in fake.ran("virsh", "net-uuid").argv
+    fake_shell.on("virsh", "list", "--uuid", stdout=f"{U1} {D1}\n{U2} bprj__other__bprj_c1_vm1\n")
+    fake_shell.on("virsh", "net-list", stdout=f"default\n{N1}\nbprj__other__bprj__clstr__c1__clstr__net1\n")
+    fake_shell.on("virsh", "net-uuid", stdout="net-uuid-1\n")
+    assert _inventory_mgr(tmp_path).project_inventory() == {
+        "domains": {D1: U1}, "networks": {N1: "net-uuid-1"}}
+    assert N1 in fake_shell.ran("virsh", "net-uuid").argv       # asked once, for its own
 
 
 @pytest.mark.parametrize("answers,message", [
-    ({"list": (False, "")}, "domain list could not be read"),
-    ({"list": (True, "garbage line without a uuid\n")}, "domain list could not be read"),
-    ({"list": (True, ""), "net-list": (False, "")}, "network list could not be read"),
-    ({"list": (True, ""), "net-list": (True, f"{N1}\n"), "net-uuid": (False, "")}, f"uuid of network {N1}"),
+    ({"list": None}, "could not list the domains via virsh .exit 1.: virsh failed"),
+    ({"list": "garbage line without a uuid\n"}, "a line of its listing is not a UUID and a name"),
+    ({"list": "", "net-list": None}, "could not list the libvirt networks: virsh failed"),
+    ({"list": "", "net-list": f"{N1}\n", "net-uuid": None}, f"network {N1}: .* UUID could not be read: virsh failed"),
+    ({"list": "", "net-list": f"{N1}\n", "net-uuid": "\n"}, f"network {N1}: .* UUID could not be read: .no output"),
 ])
 def test_an_unreadable_inventory_is_an_error_not_an_empty_one(tmp_path, fake_shell, answers, message):
-    m, _ = _inventory_mgr(tmp_path, fake_shell, answers)
+    for verb, out in answers.items():
+        fake_shell.on("virsh", verb, stdout=out or "", code=1 if out is None else 0,
+                      stderr="virsh failed" if out is None else "")
     with pytest.raises(ProvisionError, match=message):
-        m.project_inventory()
+        _inventory_mgr(tmp_path).project_inventory()
 
+
+@pytest.mark.parametrize("provider,units", [("docker-compose", "boxes"), ("virtualbox", "vms")])
+def test_the_inventory_asks_libvirt_for_nothing_of_another_providers_cluster(
+        tmp_path, fake_shell, provider, units):
+    """Its networks and units are not libvirt's, whatever they are called."""
+    fake_shell.on("virsh", "list", "--uuid", stdout=f"{U1} bprj__{PROJECT}__bprj_other_vm1\n")
+    fake_shell.on("virsh", "net-list", stdout=f"{N1}\nbprj__{PROJECT}__bprj__clstr__other__clstr__net9\n")
+    fake_shell.on("virsh", "net-uuid", stdout="net-uuid-1\n")
+    m = _inventory_mgr(tmp_path, {"other": {
+        "provider": provider, "networks": {"net9": {}}, units: {"vm1": {}}}})
+    assert m.project_inventory() == {"domains": {}, "networks": {N1: "net-uuid-1"}}
+
+
+def test_the_inventory_of_a_project_with_no_libvirt_cluster_asks_libvirt_nothing(tmp_path, fake_shell):
+    m = _inventory_mgr(tmp_path)
+    m.config["clusters"] = {"web": {"provider": "docker-compose", "networks": {"net9": {}},
+                                    "boxes": {"app": {"image": "nginx"}}}}
+    assert m.project_inventory() == EMPTY
+    assert fake_shell.calls == []
 
 
 # ---- one hooked up at a time, and only a provision creates ----------------------------
@@ -810,17 +830,6 @@ def test_an_unreadable_pending_receipt_stops_before_hooks(mgr):
     with pytest.raises(HookError, match="cannot read pending up record"):
         retry.up(_args())
     assert not retry.events
-
-
-def test_inventory_does_not_query_networks_of_a_provider_without_network_capability(tmp_path, fake_shell):
-    m, fake = _inventory_mgr(tmp_path, fake_shell, {
-        "list": (True, ""), "net-list": (True, f"{N1}\nnot-a-libvirt-net\n"),
-        "net-uuid": (True, "net-uuid-1\n")})
-    m.config["version"] = "2.0"
-    m.config["clusters"]["containers"] = {
-        "provider": "docker-compose", "networks": {"not-a-libvirt-net": {}}, "vms": {}}
-    assert m.project_inventory()["networks"] == {N1: "net-uuid-1"}
-    assert len(fake.runs("virsh", "net-uuid")) == 1
 
 
 def test_a_created_network_is_recorded_even_when_its_isolation_fails(mgr):
