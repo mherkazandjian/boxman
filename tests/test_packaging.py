@@ -40,9 +40,11 @@ BOX_FILES_NOT_SHIPPED: dict[str, str] = {}
 
 #: What running a box leaves in its directory, all of it ignored by git:
 #: under .boxman/ the docker runtime's copy of its assets and a cluster
-#: workdir, terraform init's provider cache, and the proxmox box's keys,
+#: workdir, terraform init's provider cache, the Talos box's private inputs
+#: and what its owner adds to the example patches, and the proxmox box's keys,
 #: answer file, ISO, rendered config, terraform state and API token.
 LEFT_BEHIND_BY_A_RUN = [
+    "boxes/talos-unattended/inputs.env",
     "boxes/talos-unattended/patches.example/notes.txt",
     "boxes/talos-unattended/patches.example/private/site-secret.yaml",
     "boxes/talos-iso-boot/.boxman/runtime/docker/README.md",
