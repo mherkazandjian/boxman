@@ -18,10 +18,19 @@ die() { printf '%s: error: %s\n' "${PROG:-talos}" "$*" >&2; exit "${DIE_STATUS:-
 # drift: the cluster is not what this driver set up; a person decides what next
 drift() { DIE_STATUS=3 die "$@"; }
 
-# load_inputs [FILE]: the version set, then the private inputs file
+# not_a_hook: forget the boxman hook whose environment this run inherited (a
+# shell or a task started from one); a person started it, for this box
+not_a_hook() {
+    unset BOXMAN_HOOK BOXMAN_PROJECT BOXMAN_RUNTIME BOXMAN_UP_RUN_ID BOXMAN_UP_FORCE \
+          BOXMAN_UP_RECORD BOXMAN_UP_PENDING_RECORD
+}
+
+# load_inputs [FILE]: the version set, then the private inputs file. The
+# driver names no FILE in a hook, so a run given one is not a hook
 load_inputs() {
     local file=${1:-} versions=$BOX_DIR/versions.env line key value
     [ -r "$versions" ] || die "cannot read the version set $versions"
+    [ -z "$file" ] || not_a_hook
     PINNED=()
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in ''|'#'*) continue ;; esac

@@ -1517,6 +1517,22 @@ def test_make_install_is_a_wrapper_around_boxman_up(lab):
     assert up == [f"boxman --conf {BOX}/conf.yml up"]
 
 
+#: what a shell or a task started from another project's hook inherits
+ANOTHER_HOOK = {"BOXMAN_HOOK": "post_up", "BOXMAN_PROJECT": "another-lab", "BOXMAN_RUNTIME": "docker-compose",
+                "BOXMAN_UP_RUN_ID": "run-of-another-lab", "BOXMAN_UP_FORCE": "1",
+                "BOXMAN_UP_RECORD": "/nonexistent/record.json",
+                "BOXMAN_UP_PENDING_RECORD": "/nonexistent/pending.json"}
+
+
+@pytest.mark.slow
+def test_an_inputs_file_is_read_inside_another_projects_hook(lab):
+    """``--inputs FILE`` was dropped without a word when ``BOXMAN_HOOK`` was
+    inherited, and the run then missed every input."""
+    _ok(lab.run("preflight.sh", **ANOTHER_HOOK))
+    _ok(_install(lab, **ANOTHER_HOOK))
+    assert "control    running, uuid as recorded" in _ok(lab.run("status.sh", **ANOTHER_HOOK)).stdout
+
+
 @pytest.mark.slow
 def test_a_failing_hook_is_boxman_ups_exit_status_2(lab):
     lab.meminfo(1 << 20)
@@ -1603,6 +1619,19 @@ def test_an_existing_project_must_match_the_driver_record(lab):
     _refused(_post_up(lab, _record({"domains": {}, "networks": {}}, present)),
              f"{CP1} is not the domain this driver created", status=3)
 
+
+@pytest.mark.slow
+@pytest.mark.parametrize("key,message", [
+    ("project", f"run.env belongs to project another, not {PROJECT}"),
+    ("profile", "this lab was built with the another profile, not smoke"),
+])
+def test_a_record_of_another_lab_says_which_part_differs(lab, key, message):
+    _ok(_install(lab))
+    record = lab.driver / "run.env"
+    record.write_text(re.sub(f"(?m)^{key}=.*$", f"{key}=another", record.read_text()))
+    _refused(_post_up(lab, _record({"domains": {}, "networks": {}}, ALL)), message, status=3)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("query", ["virsh domuuid", "virsh net-uuid", "virsh domblklist"])
 def test_a_failed_ownership_query_on_creation_is_recoverable(lab, query):
@@ -1685,6 +1714,7 @@ def test_plain_up_never_sources_inputs_beside_conf_behind_boxmans_back(lab, expo
         assert "converged: project lab353" in result.stderr
     else:
         _refused(result, "TALOS_LAB_DIR is not set", status=2)
+        assert f"boxman up reads only exported inputs, not {conf}/inputs.env" in result.stderr
         assert "calls" not in lab.world()["boxman"]
     assert "ready: project wrong-lab" not in result.stderr
 

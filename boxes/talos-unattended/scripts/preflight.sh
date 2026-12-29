@@ -84,6 +84,9 @@ done
 [ -z "${TALOS_POLL_SECONDS:-}" ] || [[ $TALOS_POLL_SECONDS =~ ^[0-9]+$ ]] \
     || problem "TALOS_POLL_SECONDS must be a whole number of seconds"
 [ $missing = 0 ] && ok "inputs complete${INPUTS_FILE:+ ($INPUTS_FILE)}"
+if [ $missing = 1 ] && [ -n "${BOXMAN_HOOK:-}" ] && [ -e "$BOX_DIR/inputs.env" ]; then
+    log "note: boxman up reads only exported inputs, not $BOX_DIR/inputs.env: run 'set -a; . $BOX_DIR/inputs.env; set +a' first, or make install"
+fi
 
 # ---- versions: one consistent, well-formed tested set ------------------------
 for entry in "${PINNED[@]}"; do

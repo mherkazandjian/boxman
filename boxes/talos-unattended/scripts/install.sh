@@ -70,6 +70,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+# without a mode a person runs this, whatever hook's environment they are in
+[ "$MODE" != up ] || not_a_hook
 if [ -n "${BOXMAN_HOOK:-}" ]; then
     INPUTS=""  # never source inputs again after boxman rendered its config
 else
@@ -89,10 +91,9 @@ cexec() { "$SCRIPTS/control-exec.sh" ${INPUTS:+--inputs "$INPUTS"} "$@"; }
 
 case "$MODE" in
     up)
-        # make install: boxman up, which runs the hooks below; the inputs go
-        # to boxman (conf.yml reads them) and to the hooks
+        # make install: boxman up, which runs the hooks below; the inputs are
+        # exported, for conf.yml and for the hooks alike
         load_inputs "$INPUTS"
-        [ -z "$INPUTS" ] || export TALOS_INPUTS=$INPUTS
         read -ra BOXMAN_CMD <<< "${BOXMAN:-boxman}"
         log "boxman up; its pre_up and post_up hooks run this script (conf.yml hooks:)"
         exec "${BOXMAN_CMD[@]}" --conf "$BOX_DIR/conf.yml" up ;;
@@ -182,7 +183,9 @@ case "$(record_get created)" in
     pending|yes) ;;
     *) drift "boxman up found this project's VMs in place, but this driver never recorded creating them; destroy them and start again" ;;
 esac
-[ "$(record_get project)" = "$PROJECT" ] && [ "$(record_get profile)" = "$PROFILE" ] \
+[ "$(record_get project)" = "$PROJECT" ] \
+    || drift "$RECORD belongs to project $(record_get project), not $PROJECT; give each project its own TALOS_LAB_DIR"
+[ "$(record_get profile)" = "$PROFILE" ] \
     || drift "this lab was built with the $(record_get profile) profile, not $PROFILE; v0 does not change a cluster's size"
 for i in "${!VM_DOMAIN[@]}"; do
     dom=${VM_DOMAIN[$i]} name=${VM_NAME[$i]} want=$(record_get "uuid.${VM_NAME[$i]}")
