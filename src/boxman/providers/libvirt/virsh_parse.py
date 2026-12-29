@@ -9,6 +9,7 @@ Source column with ``maxsplit=3`` so disk paths containing spaces survive
 a genuinely missing column comes back as ``None``).
 """
 
+import re
 from typing import NamedTuple
 
 #: ``domblklist --details`` Type values whose Source is a path on this
@@ -173,3 +174,28 @@ def _is_header_or_separator(line: str) -> bool:
         return True
     first = stripped.split(None, 1)[0]
     return first in ('Type', 'Device', 'Target', 'Source', 'Interface')
+
+
+#: a domain's UUID, as ``virsh list --uuid`` prints it
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                   re.IGNORECASE)
+
+
+def parse_domain_listing(output: str) -> list[tuple[str, str]] | None:
+    """
+    The ``(name, uuid)`` of every domain ``virsh list --uuid --name``
+    printed in *output* — one ``<uuid> <name>`` line each, and a blank
+    line to end them on libvirt 10; blanks around a name are not part of
+    it — in the order listed, the UUID in lower case; ``None`` when a line
+    is not one.
+    """
+    listed = []
+    for line in output.splitlines():
+        uid, _, name = line.strip().partition(" ")
+        if not uid:
+            continue
+        name = name.strip()
+        if not _UUID.fullmatch(uid) or not name:
+            return None
+        listed.append((name, uid.lower()))
+    return listed

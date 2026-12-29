@@ -65,6 +65,7 @@ from .virsh_parse import (
     parse_domifaddr,
     parse_domiflist,
 )
+from .virsh_parse import parse_domain_listing as _listed_domains
 
 #: what :func:`_absence_probe` prints once it has established that a path
 #: has no directory entry at all
@@ -138,29 +139,6 @@ class _NamedOnce:
 _NAMED = _NamedOnce()
 
 
-#: a domain's UUID, as ``virsh list --uuid`` prints it
-_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
-                   re.IGNORECASE)
-
-
-def _listed_domains(output: str) -> list[tuple[str, str]] | None:
-    """
-    The ``(name, uuid)`` of every domain ``virsh list --uuid --name``
-    printed in *output* — one ``<uuid> <name>`` line each, and a blank
-    line to end them on libvirt 10; blanks around a name are not part of
-    it — in the order listed, the UUID in lower case; ``None`` when a line
-    is not one.
-    """
-    listed = []
-    for line in output.splitlines():
-        uid, _, name = line.strip().partition(" ")
-        if not uid:
-            continue
-        name = name.strip()
-        if not _UUID.fullmatch(uid) or not name:
-            return None
-        listed.append((name, uid.lower()))
-    return listed
 
 
 class _DomainGoneError(Exception):
@@ -708,6 +686,33 @@ class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
                 f"{(result.stderr or '').strip() or 'no error output'}")
         return [name.strip() for name in (result.stdout or '').splitlines()
                 if name.strip()]
+
+    def unit_uuids(self, names) -> dict[str, str]:
+        """
+        The UUID, in lower case, of each domain of *names* that this
+        session's libvirt has, in any state. A name it does not list is not
+        in the answer.
+
+        Raises:
+            ProvisionError: when libvirt cannot be asked, or a line of its
+                listing is not one: a domain missing from the answer is one
+                that is not there, never one that could not be read.
+        """
+        wanted = set(names)
+        virsh = VirshCommand(provider_config=self.provider_config)
+        result = virsh.execute("list", "--all", "--uuid", "--name",
+                               hide=True, warn=True)
+        if not result.ok:
+            raise ProvisionError(
+                f"could not list the domains via virsh (exit "
+                f"{result.return_code}): "
+                f"{(result.stderr or '').strip() or 'no error output'}")
+        listed = _listed_domains(result.stdout or '')
+        if listed is None:
+            raise ProvisionError(
+                "could not list the domains via virsh: a line of its listing "
+                "is not a UUID and a name")
+        return {name: uid for name, uid in listed if name in wanted}
 
     def unit_states(self, names, managed_save: bool = False,
                     ) -> dict[str, tuple[str, str]]:

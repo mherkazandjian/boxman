@@ -139,6 +139,11 @@ class TemplateError(ProvisionError):
     accepted only once its configured marker has been seen."""
 
 
+class HookError(BoxmanError):
+    """Raised when a ``hooks:`` task of ``boxman up`` exits non-zero, or the
+    record handed to the ``post_up`` hooks cannot be written."""
+
+
 class SnapshotError(BoxmanError):
     """Raised when snapshot take / restore / delete fails. Distinguishes
     between "snapshot doesn't exist" and "snapshot revert aborted" so

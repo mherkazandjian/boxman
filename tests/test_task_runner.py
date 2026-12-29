@@ -397,6 +397,17 @@ class TestTaskRunner:
         called_cmd = fake_shell.commands[-1]
         assert called_cmd == "ansible all -m ansible.builtin.shell -a hostname"
 
+    def test_a_task_workdir_left_empty_is_the_callers_directory(
+            self, basic_config, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        # not the workspace, where a task that sets no workdir runs
+        (tmp_path / "ws").mkdir()
+        basic_config["workspace"] = {"path": str(tmp_path / "ws")}
+        basic_config["tasks"]["where"] = {"command": "pwd > here.txt",
+                                          "workdir": None}
+        assert TaskRunner(config=basic_config).run("where") == 0
+        assert (tmp_path / "here.txt").read_text() == f"{tmp_path}\n"
+
     def test_task_workdir(self, basic_config, tmp_path):
         """Task-level workdir overrides cluster workdir."""
         task_dir = tmp_path / "taskwd"
@@ -869,3 +880,13 @@ class TestRunTaskArgparseMisclassification:
         assert cmd == (
             "ansible all --limit -m ansible.builtin.shell --become -a hostname"
         )
+
+
+@pytest.mark.unit
+def test_shell_parameter_braces_survive_task_flag_substitution(fake_shell):
+    command = 'echo "${SSH_CONFIG}" "${GATEWAYHOST}" {flags}'
+    runner = TaskRunner({"tasks": {"check": {"command": command}}})
+    fake_shell.on("echo")
+    assert runner.extract_placeholders(command) == ["flags"]
+    assert runner.run("check", task_flags={"flags": "chosen"}, workspace_env=False) == 0
+    assert fake_shell.ran("echo").command == 'echo "${SSH_CONFIG}" "${GATEWAYHOST}" chosen'

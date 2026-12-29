@@ -12,6 +12,7 @@ from boxman.manager_parts.config import ConfigMixin
 from boxman.manager_parts.control import ControlMixin
 from boxman.manager_parts.flows import FlowsMixin
 from boxman.manager_parts.guest_os import GuestOSMixin
+from boxman.manager_parts.hooks import HooksMixin
 from boxman.manager_parts.images import ImagesMixin
 from boxman.manager_parts.misc import MiscMixin
 from boxman.manager_parts.naming import NamingMixin
@@ -32,7 +33,6 @@ from boxman.providers import (
     primary_provider_type,
     provider_spec,
 )
-from boxman.providers.libvirt.commands import VirshCommand
 from boxman.runtime import RuntimeBase, create_runtime
 from boxman.utils.jinja_env import create_jinja_env
 from boxman.utils.shell import interrupt_on_signals, stop_workers
@@ -88,7 +88,7 @@ class BoxmanManager(
     ConfigMixin, WorkspaceMixin, NamingMixin, SSHMixin,
     ImagesMixin, NetworksMixin, VMsMixin,
     SnapshotsMixin, FlowsMixin, ComposeMixin, ControlMixin, NetlabMixin,
-    MiscMixin, GuestOSMixin, StoragePoolsMixin, SnapshotPruneMixin,
+    MiscMixin, GuestOSMixin, StoragePoolsMixin, SnapshotPruneMixin, HooksMixin,
 ):
     def __init__(self,
                  config: dict[str, Any] | None = None):
@@ -297,9 +297,9 @@ class BoxmanManager(
 
     def _libvirt_provider_config(self) -> dict[str, Any]:
         """
-        Resolve the libvirt provider config for a one-off virsh probe:
-        the project's ``provider.libvirt`` block merged over app-level
-        (boxman.yml) ``providers.libvirt`` defaults, with runtime
+        Resolve the libvirt provider config for work on the connection, not
+        on a cluster: the project's ``provider.libvirt`` block merged over
+        app-level (boxman.yml) ``providers.libvirt`` defaults, with runtime
         metadata injected.
         """
         provider_config = (
@@ -327,14 +327,6 @@ class BoxmanManager(
                         'provider': {'libvirt': provider_config}})
         session.project_context = self.project_context()
         return session
-
-    def _virsh(self) -> "VirshCommand":
-        """
-        Build a one-off VirshCommand for a libvirt probe, using the config
-        from :meth:`_libvirt_provider_config` so app-level settings and the
-        runtime (local host vs. container) are honored.
-        """
-        return VirshCommand(provider_config=self._libvirt_provider_config())
 
     def session_for_cluster(self, cluster_name: str) -> "ProviderSession":
         """

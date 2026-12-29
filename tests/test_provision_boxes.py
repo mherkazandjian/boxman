@@ -107,10 +107,16 @@ def discover_boxes():
     hosts joined by a VXLAN and boots a locally built Proxmox auto-install ISO,
     none of which exists on a single CI host. Its config shape is pinned by
     tests/test_proxmox_nested_box.py instead.
+
+    ``talos-unattended`` is excluded by name: ``boxman up`` runs its guarded
+    install hooks, which need private site inputs and dedicated capacity.
+    Its Talos guests have no ssh by design. Public pins, config generation
+    and the driver contract have dedicated deterministic box/driver tests;
+    real cluster acceptance needs a separately booked lab.
     """
     pattern = os.path.join(BOXES_DIR, "*/conf.yml")
     excluded_suffixes = ("-docker-runtime", "-iso-boot")
-    excluded_names = ("proxmox-nested-ceph-cluster",)
+    excluded_names = ("proxmox-nested-ceph-cluster", "talos-unattended")
     return sorted(
         os.path.dirname(p) for p in glob.glob(pattern)
         if not os.path.basename(os.path.dirname(p)).endswith(excluded_suffixes)

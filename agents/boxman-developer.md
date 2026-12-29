@@ -119,9 +119,10 @@ concerns the project's networks as a whole (removing one dropped from the
 config, and whether there is anything to reconcile at all) asks
 `_networks_session()`, the session the clusters with networks share.
 Which of a cluster's VMs exist, and in what state, is its session's to say
-as well: `unit_names()` and `unit_states(names)` on libvirt's, asked once
-per session through `_unit_sessions()` (the states `up` and `down` decide
-from, the VMs `provision` refuses to clone over) and
+as well: `unit_names()`, `unit_states(names)` and `unit_uuids(names)` on
+libvirt's, asked once per session through `_unit_sessions()` (the states `up`
+and `down` decide from, the VMs `provision` refuses to clone over, what a
+hooked `up` records) and
 `_sessions_for_every_unit()` (every VM of the project, for the teardown's
 confirmation). The manager has no `virsh` of its own for these. `ps`, a
 verb that is given no session, has `_viewer_session(cluster)` make one from
@@ -146,6 +147,7 @@ live in `manager_parts/`:
 | `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
 | `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), the VM teardown's hand-over (one VM's teardown is the session's `teardown_vm()`, `providers/libvirt/vm_teardown.py`, given the readers of the directories the config names), clone-identity validation and the closing degradation summary |
 | `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs (which VMs, the prompt, the parallel run, the exit code: one VM's collapse and compact are the session's `collapse_vm()` / `compact_vm()`, `providers/libvirt/storage_workers.py`, and the directories a take writes to are made by its `ensure_memory_snapshot_dir()` / `ensure_disk_snapshot_dir()`, `providers/libvirt/snapshot_dirs.py`), `_select_vm_targets()` |
+| `hooks.py` | validates `hooks:`, runs pre/post tasks under the project lock, records and acknowledges UUID receipts |
 | `snapshot_prune.py` | `snapshot prune`: which VMs, `--dry-run`, the prompt and the errors; the plan (the directories, the decisions, the listing) and the removal are the session's `prune_plan()` / `prune_apply()`, `providers/libvirt/prune_plan.py`, and what may go is decided in `providers/libvirt/snapshot_prune.py` |
 | `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`): the listing and `--prune` with its prompt, on a session `_libvirt_session_over()` makes, whose `pool_target_status()` / `pool_stale()` / `pool_not_prunable()` are the gates a pool is pruned by (`providers/libvirt/storage_pools.py`) |
 | `guest_os.py` | `os: windows`: its config checks, the answer ISO, the ssh user |
@@ -413,7 +415,9 @@ well: Python drops a KeyboardInterrupt raised while it frees an object
 stops the command (`_lost_a_ctrl_c()`). The flag takes no lock, because the
 signal handlers set it: a handler that runs while its own thread is inside
 `threading.Event.set()` waits for that Event's lock for good. Keep whatever
-a handler changes to plain values. A program that takes over the
+a handler changes to plain values. Lifecycle hooks use
+`TaskRunner.run(stoppable=True)` and the same stoppable shell runner,
+preserving the up lock until cleanup ends. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
@@ -580,6 +584,7 @@ Use the hierarchy in `exceptions.py` rather than bare `Exception`:
 
 ```
 BoxmanError
+├── HookError              # lifecycle hook, up-lock or up-record failure
 ├── ConfigError            # bad conf.yml / boxman.yml, unresolvable ${env:VAR}
 ├── ProvisionError         # a provisioning step failed
 │   ├── CloneSanitizerError    # the clone identity pass failed
@@ -1080,3 +1085,36 @@ for reading its source.
   more than the code does?
 - Is there a test at the right tier, with the right marker?
 - Does `ruff check src tests scripts` pass, and the default pytest selection?
+
+
+### Lifecycle hook changes
+
+`manager_parts/hooks.py` wraps only `up`; without named hooks it calls the old
+body directly. `hooks:` is checked by `validate_hooks_config()`, one of
+`up_checks()`, so a bad one is refused before the runtime is started; `up()`
+makes those checks before the first hook for a caller that is not the CLI.
+With `post_up` hooks it also asks `_refuse_a_whole_project_run()` (`misc.py`),
+the rule of `run` and `ssh` over several clusters. Keep Talos logic in its
+box. Hook launch/env and lock/record I/O errors become `HookError`, preserving
+the phase and whether resources are already up. Do not catch a stop without
+re-raising it. The CLI may prepare the Docker runtime before the manager runs
+a pre-hook; hooks run on the host. The stoppable hook path supplies stdin EOF
+through `/dev/null`; task pipes and redirections can still supply input.
+`BOXMAN_UP_PENDING_RECORD` is only for pre-hooks; post-hooks use the current
+`BOXMAN_UP_RECORD`.
+
+The pending receipt is private, atomic and scoped to the config and effective
+runtime/libvirt URI. It is acknowledged only after all post-hooks succeed.
+Carry UUIDs only when both inventories match; record network creation before
+an isolation failure can replace its outcome. The inventory is the sessions'
+to read: `unit_uuids()` behind `units`, `network_uuids()` behind `networks`.
+No inventory or storage error is evidence of absence. The post-up inventory is
+retried once after two seconds; a second failure is a `HookError` that says
+the infrastructure is up and what the next up cannot tell its hooks, never
+adoption by name.
+
+`tests/test_up_hooks.py` covers the real CLI error boundary, signal cleanup,
+context precedence, receipt recovery and the libvirt session's inventory
+through `fake_shell`. The Talos driver tests run real hooks with fake
+provisioning and tool boundaries; four contract cases stay default, the
+remaining matrix is `slow` and has a path-selected CI job.

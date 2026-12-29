@@ -79,13 +79,14 @@ Usage::
 import os
 import re
 import shlex
+import stat
 import subprocess
 from typing import Any
 
 from boxman import log
 from boxman.exceptions import ConfigError
 from boxman.utils.env_loader import load_workspace_env
-from boxman.utils.shell import default_stop_signals
+from boxman.utils.shell import default_stop_signals, run
 
 #: Names (VMs, clusters, hosts) that will be interpolated into a shell
 #: command must match this pattern. Alphanumerics, underscore, hyphen,
@@ -193,7 +194,7 @@ class TaskRunner:
         # Access self.env to ensure _workspace_vars is populated
         _ = self.env
         for key in sorted(self._workspace_vars):
-            log.info(f"  {key}={self._workspace_vars[key]}")
+            log.info(f"  {key}")
 
     @staticmethod
     def extract_placeholders(command: str) -> list[str]:
@@ -201,13 +202,18 @@ class TaskRunner:
 
         Placeholders use the ``{name}`` syntax (single curly braces).
         """
-        return re.findall(r"\{(\w+)\}", command)
+        return re.findall(r"(?<!\$)\{(\w+)\}", command)
 
     def run(
         self,
         task_name: str,
         extra_args: list[str] | None = None,
         task_flags: dict[str, str] | None = None,
+        *,
+        extra_env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        workspace_env: bool = True,
+        stoppable: bool = False,
     ) -> int:
         """
         Execute a named task.
@@ -216,6 +222,15 @@ class TaskRunner:
             task_name: The task key from the ``tasks`` section.
             extra_args: Additional arguments appended to the command.
             task_flags: Values for ``{placeholder}`` markers in the command.
+            extra_env: Variables set for this run on top of the task
+                environment (``boxman up`` hooks pass ``BOXMAN_HOOK`` etc.).
+            cwd: The directory to run in when the task sets no ``workdir``
+                of its own; None keeps the usual workspace default.
+            workspace_env: False runs with the process environment only,
+                without sourcing the workspace env file (a ``pre_up`` hook
+                runs before the workspace exists).
+            stoppable: Stop a lifecycle hook with boxman and wait for cleanup;
+                ordinary foreground tasks keep their existing signal behaviour.
 
         Returns:
             The exit code of the task process.
@@ -242,7 +257,7 @@ class TaskRunner:
                 return f"{lead}{task_flags[name]}{trail}"
             return " " if lead and trail else ""
 
-        command = re.sub(r"( ?)\{(\w+)\}( ?)", _replace, command).strip()
+        command = re.sub(r"( ?)(?<!\$)\{(\w+)\}( ?)", _replace, command).strip()
 
         # Append extra arguments (everything after -- on the CLI).
         # "quoted" mode joins them into a single shell-quoted argument
@@ -254,30 +269,52 @@ class TaskRunner:
             else:
                 command = command + " " + " ".join(extra_args)
 
-        # Resolve workdir: task-level > workspace.workdir > workspace.path > cluster workdir > cwd
-        workdir = task.get(
-            "workdir",
-            self.workspace_config.get(
+        # Resolve workdir: task-level > the caller's cwd > workspace.workdir
+        # > workspace.path > cluster workdir > cwd
+        if "workdir" in task and (task["workdir"] or cwd is None):
+            workdir = task["workdir"]
+        elif cwd is not None:
+            workdir = cwd
+        else:
+            workdir = self.workspace_config.get(
                 "workdir",
                 self.workspace_config.get(
                     "path",
                     self.cluster_config.get("workdir", None),
                 ),
-            ),
-        )
+            )
         if workdir:
             workdir = os.path.expanduser(workdir)
 
         log.info(f"running task '{task_name}'")
-        self._log_env()
+        if workspace_env:
+            self._log_env()
+            env = self.env
+        else:
+            env = os.environ.copy()
+        if extra_env:
+            env = {**env, **extra_env}
         log.info(f"workdir: {workdir or os.getcwd()}")
         log.info(f"command: {command}")
+
+        if stoppable:
+            if workdir:
+                if not stat.S_ISDIR(os.stat(workdir).st_mode):
+                    raise NotADirectoryError(workdir)
+                command = f"cd {shlex.quote(workdir)} && {command}"
+            # invoke disables its stdin pump for noninteractive commands,
+            # but leaves the child pipe open. Give hooks EOF instead of a
+            # pipe that an accidental read would wait on forever. Explicit
+            # task pipelines/redirections still supply their own input.
+            command = f"exec </dev/null; {command}"
+            return run(command, shell="/bin/sh", env=env, replace_env=True,
+                       warn=True, hide=False, echo=False).exited
 
         with default_stop_signals():
             result = subprocess.run(
                 command,
                 shell=True,
-                env=self.env,
+                env=env,
                 cwd=workdir,
             )
 

@@ -146,13 +146,16 @@ class MiscMixin:
 
     ### end control vm functions ####
     ### task runner functions ####
-    def _refuse_a_whole_project_run(self, cluster: str | None) -> str | None:
+    def _refuse_a_whole_project_run(self, cluster: str | None,
+                                    hooks: bool = False) -> str | None:
         """
         A ``run`` or ``ssh`` with no cluster covers the whole project (the
         combined inventory, the workspace's ssh_config); with several
         clusters it is refused when that cannot reach every host: there is
         no ``workspace.path`` (so no inventory of the whole project), or the
-        VM clusters write more than one ssh_config file.
+        VM clusters write more than one ssh_config file. The ``post_up``
+        hooks of an ``up`` are such a run (*hooks*): ``up`` takes no
+        ``--cluster``, so the refusal says what to set instead.
 
         Returns:
             The whole project's one ssh_config file, absolute, for a run of
@@ -160,14 +163,16 @@ class MiscMixin:
             None for one cluster, a cluster named, or no VM cluster.
 
         Raises:
-            ConfigError: naming why, and ``--cluster``.
+            ConfigError: naming why, and the way out.
         """
         if cluster or len(self.config.get('clusters') or {}) < 2:
             return None
         if not (self.config.get('workspace') or {}).get('path'):
             raise ConfigError(
                 "the project has no workspace.path, so there is no inventory "
-                "of the whole project: name a cluster with --cluster")
+                "of the whole project: " + (
+                    "set it for the hooks.post_up tasks to run with" if hooks
+                    else "name a cluster with --cluster"))
         groups = self._ssh_config_groups()
         if len(groups) > 1:
             files = "; ".join(f"{', '.join(c for c, _, _ in group)}: {path}"
@@ -175,7 +180,9 @@ class MiscMixin:
             raise ConfigError(
                 f"the project's clusters write {len(groups)} ssh_config files "
                 f"({files}), so a run over the whole project cannot reach "
-                f"every host: name one with --cluster")
+                f"every host: " + (
+                    "give them one for the hooks.post_up tasks to run with"
+                    if hooks else "name one with --cluster"))
         return os.path.abspath(next(iter(groups))) if groups else None
 
     def _cluster_of_ssh_name(self, name: str) -> str | None:
