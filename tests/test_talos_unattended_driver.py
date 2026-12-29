@@ -1154,11 +1154,16 @@ def test_a_failed_up_that_created_domains_blocks_every_later_run(lab):
     before = len(lab.calls())
     proc = _refused(_install(lab), "pending boxman handoff is not usable")
     assert "pre_up hook 'talos-preflight' failed" in proc.stderr
+    assert f"cannot be proven: {CONTROL} {CP1} {W1} {NETWORK}; destroy them (boxman destroy)" in proc.stderr
     new = lab.calls()[before:]
     # boxman up is called, and its pre_up hook refuses before it changes
     # anything: no second up body, nothing reaches a VM
     assert not [c for c in new if c.split()[0] in ("ssh", "talosctl")]
     assert lab.world()["boxman"]["calls"] == 1
+    # what the message says to do works: boxman destroy, then start again
+    lab.edit(lambda w: (w["domains"].clear(), w["networks"].pop(NETWORK)))
+    shutil.rmtree(lab.lab_dir)
+    _ok(_install(lab))
 
 
 @pytest.mark.slow
@@ -1637,6 +1642,15 @@ def test_a_post_up_failure_before_driver_ownership_uses_boxmans_pending_receipt(
     _refused(lab.run_boxman("--conf", str(path), "up", extra=inputs), "post_up", status=2)
     assert not (lab.driver / "run.env").exists()
     path.write_text(original)
+    # make preflight, with no boxman to name the receipt, finds it too
+    preflight = _ok(lab.run(str(conf / "scripts" / "preflight.sh")))
+    assert "ok: ownership: the domains and network of lab353 are the ones this driver created" in preflight.stderr
+    # the receipt is of this conf.yml: another copy of the box may not use it
+    _refused(lab.run("preflight.sh"), f"but these exist: {CONTROL}")
+    # nor may a VM of another uuid
+    lab.edit(lambda w: w["domains"][W1].update(uuid="replaced"))
+    _refused(lab.run(str(conf / "scripts" / "preflight.sh")), "uuid differs")
+    lab.edit(lambda w: w["domains"][W1].update(uuid="uuid-worker-01"))
     # A failed retry body must not erase the successful first up's receipt.
     lab.edit(lambda w: w["boxman"].update(rc=1))
     _refused(lab.run_boxman("--conf", str(path), "up", extra=inputs), "up failed", status=2)

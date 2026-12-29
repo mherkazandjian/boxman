@@ -181,14 +181,23 @@ net_present=0
 listed "$NETWORK" "$ALL_NETS" && net_present=1
 template_present=0
 listed "$TEMPLATE" "$ALL_DOMAINS" && template_present=1
+found=${present[*]:-}
+[ $net_present = 0 ] || found="${found:+$found }$NETWORK"
+START_AGAIN="destroy them (boxman destroy) and start again, or pick another TALOS_PROJECT"
 # A pending post_up receipt is read-only evidence handed by boxman. It
-# must cover the whole topology and all UUIDs must still match below.
+# must cover the whole topology and all UUIDs must still match below. A
+# preflight run by itself looks for the one the next boxman up would hand it.
 pending_handoff=""
-if [ ! -e "$RECORD" ] && [ -n "${BOXMAN_UP_PENDING_RECORD:-}" ] \
-    && { [ ${#present[@]} -gt 0 ] || [ "$net_present" = 1 ]; }; then
-    pending_handoff=$("$PYTHON" "$SCRIPTS/up-record.py" --pending "$BOXMAN_UP_PENDING_RECORD" \
+if [ ! -e "$RECORD" ] && [ -n "$found" ]; then
+    pending_record=${BOXMAN_UP_PENDING_RECORD:-}
+    if [ -z "${BOXMAN_HOOK:-}" ]; then
+        pending_record=$("$PYTHON" "$SCRIPTS/up-record.py" --find-pending \
+            "${TALOS_CONF:-$BOX_DIR/conf.yml}" "$PROJECT" "$LIBVIRT_URI") \
+            || die "ownership: cannot look for boxman's pending receipt; nothing was changed"
+    fi
+    [ -z "$pending_record" ] || pending_handoff=$("$PYTHON" "$SCRIPTS/up-record.py" --pending "$pending_record" \
         ignored "$PROJECT" "$NETWORK" "${VM_DOMAIN[@]}") \
-        || die "ownership: pending boxman handoff is not usable; inspect the earlier failed up"
+        || die "ownership: the pending boxman handoff is not usable (see above), so which of these that boxman up created cannot be proven: $found; $START_AGAIN"
     case "$pending_handoff" in
         'mode created'*|'mode resumed'*) ;;
         *) pending_handoff="" ;;
@@ -210,15 +219,13 @@ ownership_get() {
 }
 case "$(ownership_get created)" in pending|yes) owned_record=1 ;; *) owned_record=0 ;; esac
 if [ "$owned_record" = 0 ]; then
-    if [ ${#present[@]} -gt 0 ] || [ $net_present = 1 ]; then
-        found=${present[*]:-}
-        [ $net_present = 0 ] || found="$found $NETWORK"
+    if [ -n "$found" ]; then
         if [ -e "$RECORD" ]; then
             why="boxman up never finished on the run that recorded $RECORD, so which of them it created cannot be proven"
         else
             why="this driver has no record of project $PROJECT ($RECORD)"
         fi
-        problem "ownership: $why, but these exist:$found. A run never starts or adopts what it cannot prove it created; destroy them (boxman destroy) and start again, or pick another TALOS_PROJECT"
+        problem "ownership: $why, but these exist: $found. A run never starts or adopts what it cannot prove it created; $START_AGAIN"
     elif [ -e "$RECORD" ]; then
         ok "ownership: project $PROJECT: an earlier boxman up created nothing; starting again"
     else

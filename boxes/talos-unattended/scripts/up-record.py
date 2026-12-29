@@ -3,6 +3,7 @@
 Read boxman's up record for the install driver's post_up hook.
 
     up-record.py [--pending] RECORD RUN_ID PROJECT NETWORK DOMAIN...
+    up-record.py --find-pending CONF PROJECT URI
 
 RECORD is the file boxman up names in BOXMAN_UP_RECORD (doc/hooks.md),
 RUN_ID the BOXMAN_UP_RUN_ID boxman gave this hook, and NETWORK and the
@@ -21,12 +22,37 @@ are still required. It does not acknowledge the receipt or change resources.
 followed by "uuid <name> <uuid>" for each of them, as boxman read it. An up
 that created some of them but not others is neither: exit status 3. Any
 other problem with the record: exit status 1. Messages go to stderr.
+
+With --find-pending, print the path of the receipt boxman keeps in the
+user's cache for a post_up it still owes PROJECT, or nothing: a preflight
+run by itself has no boxman to name it. Only a receipt boxman up would take
+up counts: the same CONF, the local runtime and the same libvirt URI.
 """
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import sys
+
+
+def find_pending(conf: str, project: str, uri: str) -> str:
+    """The path of boxman's pending receipt for this up, "" for none."""
+    from boxman.config_cache import DEFAULT_CACHE_DIR
+
+    scope = {"config": os.path.abspath(conf), "runtime": "local", "libvirt": uri}
+    locks = os.path.join(os.path.expanduser(DEFAULT_CACHE_DIR), "locks")
+    for path in sorted(glob.glob(os.path.join(glob.escape(locks), "up-*.pending.json"))):
+        try:
+            with open(path) as fobj:
+                record = json.load(fobj)
+        except (OSError, ValueError):
+            continue
+        if (isinstance(record, dict) and record.get("project") == project
+                and record.get("scope") == scope):
+            return path
+    return ""
 
 
 def fail(msg: str, status: int = 1) -> None:
@@ -35,6 +61,11 @@ def fail(msg: str, status: int = 1) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if argv[1:2] == ['--find-pending']:
+        if len(argv) != 5:
+            fail("usage: up-record.py --find-pending CONF PROJECT URI")
+        print(find_pending(*argv[2:]))
+        return 0
     pending = len(argv) > 1 and argv[1] == '--pending'
     if pending:
         argv = [argv[0], *argv[2:]]
