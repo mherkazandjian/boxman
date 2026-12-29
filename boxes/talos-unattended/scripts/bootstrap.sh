@@ -71,7 +71,8 @@ etcd_state() { tauth "$1" service etcd 2>/dev/null | awk '$1 == "STATE" && !n++ 
 # empty or absent, "data" when it holds anything, "unknown" otherwise. Read
 # with the authenticated file API and parsed strictly. For one node, talosctl
 # v1.14 prints one name per line and no header (seen live: just "."); for
-# several, a NODE/NAME header and two columns. Anything else is unknown.
+# several, a NODE/NAME header and two columns. Anything else is unknown, a
+# listing with no entry (not even ".") too.
 etcd_data() {
     local out rc=0
     out=$(tauth "$1" list /var/lib/etcd 2>&1) || rc=$?
@@ -85,8 +86,9 @@ etcd_data() {
     awk 'NF == 0 { next }
          !seen++ && $1 == "NODE" && $2 == "NAME" && NF == 2 { cols = 2; next }
          NF != (cols ? 2 : 1) { bad = 1; next }
+         { entries = 1 }
          $NF != "." { data = 1 }
-         END { print bad || !seen ? "unknown" : data ? "data" : "empty" }' <<< "$out"
+         END { print bad || !entries ? "unknown" : data ? "data" : "empty" }' <<< "$out"
 }
 
 # preboot: every control plane positively before its first bootstrap,

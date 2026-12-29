@@ -463,6 +463,9 @@ def talosctl(world: dict, argv: list[str]) -> None:
         if mode == "garbage":
             print("something unexpected")
             return
+        if mode == "header":
+            print("NODE   NAME")
+            return
         entries = ["."]
         if mode == "data" or (talos.get("bootstrapped") and node.get("role") == "controlplane"):
             entries.append("member")

@@ -1363,7 +1363,8 @@ def test_existing_etcd_data_is_not_mistaken_for_a_fresh_node(lab):
     assert lab.world()["talos"]["bootstrap_calls"] == 1
 
 
-@pytest.mark.parametrize("etcd_dir,seen", [("error", "data-unknown"), ("garbage", "data-unknown")])
+@pytest.mark.parametrize("etcd_dir,seen", [("error", "data-unknown"), ("garbage", "data-unknown"),
+                                           ("header", "data-unknown")])
 @pytest.mark.slow
 def test_an_unreadable_etcd_data_directory_never_bootstraps(lab, etcd_dir, seen):
     _edit_node(lab, "192.168.53.11", etcd_dir=etcd_dir)
