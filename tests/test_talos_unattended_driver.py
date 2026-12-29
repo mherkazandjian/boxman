@@ -1128,12 +1128,21 @@ def test_flux_never_creates_a_missing_repository(lab):
     assert "bootstrap_calls" not in lab.world()["flux"]
 
 
+@pytest.mark.parametrize("changed", [{"GITOPS_CLUSTER_PATH": "./clusters/other"}, {"GITOPS_BRANCH": "other"}])
 @pytest.mark.slow
-def test_flux_bootstrapped_elsewhere_is_drift(lab):
+def test_flux_bootstrapped_elsewhere_is_drift(lab, changed):
     _gitlab(lab)
     _ok(_install(lab, **FLUX_ON))
-    _refused(_install(lab, **dict(FLUX_ON, GITOPS_CLUSTER_PATH="./clusters/other")),
-             "flux: already bootstrapped from", status=3)
+    _refused(_install(lab, **dict(FLUX_ON, **changed)), "flux: already bootstrapped from", status=3)
+    assert lab.world()["flux"]["bootstrap_calls"] == 1
+
+
+@pytest.mark.slow
+def test_a_trailing_slash_on_the_cluster_path_is_no_drift(lab):
+    """flux keeps the slash in the Kustomization's path."""
+    _gitlab(lab)
+    for path in ("./clusters/lab/", "./clusters/lab/", "./clusters/lab"):
+        _ok(_install(lab, **dict(FLUX_ON, GITOPS_CLUSTER_PATH=path)))
     assert lab.world()["flux"]["bootstrap_calls"] == 1
 
 
