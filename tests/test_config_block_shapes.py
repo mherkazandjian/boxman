@@ -100,7 +100,7 @@ BLOCKS = [
     ('libvirt', 'templates'), ('libvirt', 'templates.t1'),
     ('libvirt', 'shared_networks'), ('libvirt', 'shared_networks.sn1'),
     ('libvirt', 'tasks'), ('libvirt', 'tasks.hello'),
-    ('libvirt', 'containerlab'),
+    ('libvirt', 'hooks'), ('libvirt', 'containerlab'),
     ('libvirt', 'clusters'), ('libvirt', 'clusters.c1'),
     ('libvirt', 'clusters.c1.networks'), ('libvirt', 'clusters.c1.files'),
     ('libvirt', 'clusters.c1.vms'), ('libvirt', 'clusters.c1.vms.vm01'),

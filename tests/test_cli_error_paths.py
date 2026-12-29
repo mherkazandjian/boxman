@@ -1259,6 +1259,14 @@ CONFIG_CHECKS = {
     "a-lab-with-no-name": (
         [("clusters:\n", "containerlab:\n  enabled: true\nclusters:\n")],
         "containerlab.lab_name is required", ("provision", "up")),
+    "a-hook-naming-no-task": (
+        [("clusters:\n", "hooks:\n  post_up: [nope]\nclusters:\n")],
+        "hooks.post_up names task 'nope', which is not defined under tasks: "
+        "(available: (none))", ("up",)),
+    "a-hook-phase-there-is-not": (
+        [("clusters:\n", "hooks:\n  post_down: [nope]\nclusters:\n")],
+        "hooks: unknown phase(s) post_down; supported: pre_up, post_up",
+        ("up",)),
     "a-vm-with-no-base-image": (
         [("    base_image: some-template\n", "")],
         "the following VM(s) have no base_image (set it at the cluster or VM "
@@ -1721,6 +1729,31 @@ class TestWhatTheConfigRefusesIsRefusedFirst:
         assert starts == []
         assert not ws.exists()
         assert not (tmp_path / ".boxman").exists()
+
+    @pytest.mark.parametrize("runtime, check", [
+        (runtime, check) for runtime in ("docker", "local")
+        for check, (_c, _s, verbs) in CONFIG_CHECKS.items()
+        if "up" in verbs and "hook" not in check])
+    def test_an_up_it_refuses_runs_no_hook(
+            self, tmp_path, fake_shell, captured_logs, starts, runtime, check):
+        """A ``pre_up`` hook runs before the project is touched, and what
+        the config alone refuses is refused before it: a hook that claims
+        something, or takes a while, is not run for an ``up`` that cannot
+        go on. A hook would be a command, and none is run."""
+        changes, said, _verbs = CONFIG_CHECKS[check]
+        ws = tmp_path / "ws"
+        conf = tmp_path / "conf.yml"
+        conf.write_text(_with(changes, ws) + (
+            "tasks:\n  claim:\n    command: touch claimed\n"
+            "hooks:\n  pre_up: [claim]\n"))
+
+        code, error = _main_ends(["--conf", str(conf), "--runtime", runtime,
+                                  "up"])
+
+        assert (code, type(error)) == (2, ConfigError)
+        assert _errors(captured_logs) == [said.format(ws=ws)]
+        assert fake_shell.calls == []
+        assert starts == []
 
     @pytest.mark.parametrize("check", sorted({**CONFIG_CHECKS,
                                               **DOCKER_CONFIG_CHECKS}))

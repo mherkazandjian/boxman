@@ -486,9 +486,10 @@ class ConfigMixin:
         ``vms:`` block on the site that owns no VM. That, or ``[]``, is:
 
         - the empty mapping, for ``clusters``, ``templates``,
-          ``shared_networks``, ``tasks``, ``containerlab``, ``provider`` and
-          a registered provider's block in it, ``workspace.files``, and a
-          cluster's ``vms``, ``boxes``, ``networks`` and ``files``;
+          ``shared_networks``, ``tasks``, ``hooks``, ``containerlab``,
+          ``provider`` and a registered provider's block in it,
+          ``workspace.files``, and a cluster's ``vms``, ``boxes``,
+          ``networks`` and ``files``;
         - no workspace, for ``workspace``: it is taken out, so every reader
           sees what it sees with the key absent;
         - nothing (``None``), as with the key and nothing under it, for a
@@ -521,6 +522,7 @@ class ConfigMixin:
             entries = _block(conf, key, key)
             for name in list(entries):
                 _block(entries, name, f'{key}.{name}', 'refused')
+        _block(conf, 'hooks', 'hooks')
         _block(conf, 'containerlab', 'containerlab')
         clusters = _block(conf, 'clusters', 'clusters')
         for cname in list(clusters):

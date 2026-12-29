@@ -41,24 +41,21 @@ class HooksMixin:
     _up_carried: dict[str, dict[str, str]]
 
     def validate_hooks_config(self) -> None:
-        """Check ``hooks:`` before anything runs.
+        """Check ``hooks:``, which the load has made a mapping, from the
+        config alone: one of :meth:`~boxman.manager_parts.flows.FlowsMixin.up_checks`,
+        so a bad one is refused before the runtime is started and before
+        any hook runs.
 
         Raises:
-            ConfigError: ``hooks`` is not a mapping, names a phase other than
+            ConfigError: ``hooks`` names a phase other than
                 ``pre_up``/``post_up``, a phase is not a list of task names,
                 or a name is not a task of this config with a ``command``.
         """
-        hooks = (self.config or {}).get('hooks')
-        if hooks is None:
-            return
-        if not isinstance(hooks, dict):
-            raise ConfigError(
-                "'hooks' must be a mapping of phase to a list of task names, "
-                f"e.g. hooks: {{pre_up: [check]}}; got {type(hooks).__name__}")
-        unknown = sorted(set(hooks) - set(HOOK_PHASES))
+        hooks = (self.config or {}).get('hooks') or {}
+        unknown = sorted(str(phase) for phase in hooks if phase not in HOOK_PHASES)
         if unknown:
             raise ConfigError(
-                f"hooks: unknown phase(s) {', '.join(map(str, unknown))}; "
+                f"hooks: unknown phase(s) {', '.join(unknown)}; "
                 f"supported: {', '.join(HOOK_PHASES)}")
         tasks = (self.config or {}).get('tasks') or {}
         for phase in HOOK_PHASES:
@@ -69,10 +66,6 @@ class HooksMixin:
                     isinstance(name, str) and name for name in names):
                 raise ConfigError(
                     f"hooks.{phase} must be a list of task names")
-            # tasks: is only checked when a hook names one: empty hooks are
-            # no hooks, and up must behave exactly as without the key
-            if names and not isinstance(tasks, dict):
-                raise ConfigError("'tasks' must be a mapping of task name to task")
             for name in names:
                 task = tasks.get(name)
                 if task is None:
@@ -80,7 +73,7 @@ class HooksMixin:
                     raise ConfigError(
                         f"hooks.{phase} names task '{name}', which is not "
                         f"defined under tasks: (available: {available})")
-                command = task.get('command') if isinstance(task, dict) else None
+                command = task.get('command')
                 if not isinstance(command, str) or not command.strip():
                     raise ConfigError(
                         f"hooks.{phase}: task '{name}' needs a command, a "
@@ -329,11 +322,11 @@ class HooksMixin:
     def up_with_hooks(self, cli_args: Any, up_body) -> None:
         """Run *up_body* between hooks while holding the per-project lock.
 
-        Without hooks, call the body alone. With post-hooks, persist the
+        ``up`` has checked ``hooks:`` (:meth:`validate_hooks_config`), with
+        the rest of what the config alone refuses. Without hooks, call the body alone. With post-hooks, persist the
         observed creation UUIDs before dispatch and acknowledge them only
         after the last hook succeeds. A failed body runs no post-hooks.
         """
-        self.validate_hooks_config()
         if not self.has_hooks():
             return up_body(cli_args)
         with self._up_lock():

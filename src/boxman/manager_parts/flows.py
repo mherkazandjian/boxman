@@ -114,6 +114,7 @@ class FlowsMixin:
             self.validate_compose_config()
         else:
             self.provision_checks(cli_args)
+        self.validate_hooks_config()
         if not self._get_project_vm_names() and not self._compose_clusters:
             raise ConfigError("no VMs defined in configuration")
 
@@ -348,10 +349,14 @@ class FlowsMixin:
         Bring up the infrastructure, between the project's ``hooks:``.
 
         With no ``hooks:`` configured this is exactly :meth:`_up`. Otherwise
-        the ``pre_up`` hooks run before anything changes, and the ``post_up``
-        hooks after an ``up`` that succeeded, with a record of what it
-        created (:meth:`~boxman.manager_parts.hooks.HooksMixin.up_with_hooks`).
+        the ``pre_up`` hooks run before the project is provisioned, started
+        or reconciled, though the CLI has started the runtime by then, and
+        the ``post_up`` hooks after an ``up`` that succeeded, with a record
+        of what it created
+        (:meth:`~boxman.manager_parts.hooks.HooksMixin.up_with_hooks`). What
+        the config alone refuses is refused before the first hook.
         """
+        self.up_checks(cli_args)
         return self.up_with_hooks(cli_args, self._up)
 
     def _up(self, cli_args):

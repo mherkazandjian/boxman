@@ -300,7 +300,6 @@ def test_post_up_gets_the_workspace_env_and_pre_up_does_not(mgr, tmp_path):
 
 # ---- validation -----------------------------------------------------------------------
 @pytest.mark.parametrize("hooks,message", [
-    (["a"], "'hooks' must be a mapping"),
     ({"post_down": ["a"]}, "unknown phase.*post_down"),
     ({"pre_up": "a"}, "hooks.pre_up must be a list of task names"),
     ({"pre_up": [""]}, "hooks.pre_up must be a list of task names"),
@@ -315,7 +314,6 @@ def test_a_bad_hooks_key_is_refused_before_anything(mgr, hooks, message):
 
 @pytest.mark.parametrize("task", [
     {"description": "nothing to run"}, {"command": ""}, {"command": 123}, {"command": ["echo", "hi"]},
-    "echo not a mapping",
 ])
 def test_a_hook_task_without_a_string_command_is_refused_before_anything(mgr, task):
     """Caught before hooks, inventory or up, never after provisioning."""
@@ -325,19 +323,27 @@ def test_a_hook_task_without_a_string_command_is_refused_before_anything(mgr, ta
     assert m.events == [] and not m.record.exists()
 
 
-def test_tasks_that_are_not_a_mapping_are_refused(mgr):
-    m = mgr(hooks={"pre_up": ["a"]})
-    m.config["tasks"] = ["a"]
-    with pytest.raises(ConfigError, match="'tasks' must be a mapping"):
+@pytest.mark.parametrize("change,message", [
+    (lambda config: config["workspace"].update(files={"../out": "x"}), "workspace.files: '../out' is not a path under"),
+    (lambda config: (config.pop("workspace"), config["clusters"]["c1"].pop("workdir")), "clusters.c1 has no workdir"),
+    (lambda config: config["clusters"]["c1"].pop("vms"), "no VMs defined in configuration"),
+])
+def test_what_up_refuses_of_the_config_it_refuses_before_a_hook(mgr, change, message):
+    """For a caller that is not the CLI, which made the checks before it
+    started the runtime."""
+    m = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
+    change(m.config)
+    with pytest.raises(ConfigError, match=message):
         m.up(_args())
+    assert m.events == [] and not m.log.exists() and not os.path.exists(m.up_lock_path())
 
 
 @pytest.mark.parametrize("hooks", [{}, {"pre_up": [], "post_up": None}])
 def test_empty_hooks_never_validate_unrelated_tasks(mgr, hooks):
-    """Empty hooks are no hooks: up behaves as before, even with a tasks:
-    section boxman run would reject."""
+    """Empty hooks are no hooks: up behaves as before, even with a task
+    no hook could name."""
     m = mgr(hooks=hooks)
-    m.config["tasks"] = ["not", "a", "mapping"]
+    m.config["tasks"] = {"a": {"command": ["not", "a", "string"]}}
     m.up(_args())
     assert m.events == ["up", "provision"] and not m.record.exists()
 
@@ -532,26 +538,25 @@ _HOOKED_UP_IN_A_CHILD = """
 import logging, shlex, sys
 from pathlib import Path
 from types import SimpleNamespace
-from boxman.manager import BoxmanManager
+sys.path.insert(0, "tests")
+from boxman import config_cache
 from boxman.utils import shell
-from tests.test_up_hooks import _config
+from conftest import make_bare_manager
+from fakes.sessions import session_double
+from test_up_hooks import _config
 tmp, phase, hook = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 def note(what):
     with open(tmp / "events", "a") as events:
         events.write(what + "\\n")
 later = {"command": 'echo "$BOXMAN_HOOK later" >> ' + shlex.quote(str(tmp / "hooks.log"))}
 other = "post_up" if phase == "pre_up" else "pre_up"
-m = BoxmanManager.__new__(BoxmanManager)
-m.config = _config(tmp, {phase: ["stopped", "later"], other: ["later"]},
-                   {"stopped": {"command": hook}, "later": later})
+config_cache.DEFAULT_CACHE_DIR = str(tmp / "cache")
+m = make_bare_manager(
+    _config(tmp, {phase: ["stopped", "later"], other: ["later"]},
+            {"stopped": {"command": hook}, "later": later}),
+    session_double("libvirt"))
 m.config_path = str(tmp / "conf.yml")
 m.logger = logging.getLogger("test-up-hooks")
-from boxman import config_cache
-from boxman.config_cache import BoxmanCache
-config_cache.DEFAULT_CACHE_DIR = str(tmp / "cache")
-m.cache = BoxmanCache()
-m.app_config = {}
-m.runtime = "local"
 m.report_clone_degradations = lambda: None
 def inventory():
     note("inventory")
