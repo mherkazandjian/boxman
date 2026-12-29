@@ -400,6 +400,9 @@ class TestTaskRunner:
     def test_a_task_workdir_left_empty_is_the_callers_directory(
             self, basic_config, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
+        # not the workspace, where a task that sets no workdir runs
+        (tmp_path / "ws").mkdir()
+        basic_config["workspace"] = {"path": str(tmp_path / "ws")}
         basic_config["tasks"]["where"] = {"command": "pwd > here.txt",
                                           "workdir": None}
         assert TaskRunner(config=basic_config).run("where") == 0

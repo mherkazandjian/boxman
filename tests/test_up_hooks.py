@@ -753,6 +753,15 @@ def test_different_projects_do_not_share_an_up_lock(mgr):
         other.up(_args())
 
 
+@pytest.mark.parametrize("phase", ["pre_up", "post_up"])
+def test_a_hook_workdir_that_is_a_file_could_not_be_run(mgr, tmp_path, monkeypatch, captured_logs, phase):
+    """Said as the missing one is, not as a hook that ran and failed."""
+    (tmp_path / "file").write_text("")
+    m = mgr(hooks={phase: ["a"]}, tasks={"a": {"command": "true", "workdir": str(tmp_path / "file")}})
+    assert _through_main(monkeypatch, m) == 2
+    assert f"{phase} hook 'a' could not be run: {tmp_path / 'file'}" in captured_logs.text
+
+
 @pytest.mark.parametrize("workdir", [123, [], {}])
 def test_a_hook_workdir_must_be_a_string(mgr, workdir):
     m = mgr(hooks={"pre_up": ["a"]}, tasks={"a": {"command": "true", "workdir": workdir}})

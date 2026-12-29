@@ -1049,6 +1049,16 @@ def test_a_failed_libvirt_query_is_neither_drift_nor_absence(lab, query, verify,
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("query,name", [("virsh domuuid", CONTROL), ("virsh net-uuid", NETWORK)])
+def test_the_preflight_calls_a_uuid_it_cannot_read_unread_not_replaced(lab, query, name):
+    _ok(_install(lab))
+    lab.set_world(fail=[query])
+    result = lab.run("preflight.sh")
+    _refused(result, f"cannot read the uuid of {name}; nothing was changed")
+    assert "refusing to touch it" not in result.stderr
+
+
+@pytest.mark.slow
 def test_a_vm_that_is_gone_or_replaced_is_still_said_so(lab):
     _ok(_install(lab))
     lab.edit(lambda w: (w["domains"].pop(W1), w["domains"][CP1].update(uuid="someone-elses"),
