@@ -307,8 +307,8 @@ does: lists append, maps merge, and `$patch: delete` removes a document.
 `pytest tests/test_talos_unattended_driver.py` keeps four driver contract checks
 in the default tier (fresh install, rerun, drift and plain up).
 `pytest -m slow tests/test_talos_unattended_driver.py` runs the remaining
-failure/recovery matrix. CI runs that matrix when the box, driver tests or
-hook implementation changes. Both selections run the install driver
+failure/recovery matrix. CI runs that matrix when the box, its tests or
+boxman's own code changes. Both selections run the install driver
 and every stage script unchanged against fake `virsh`, `ip`, `df`, `boxman`,
 `ssh`, `talosctl`, `kubectl`, `flux` and `curl` (tests/fakes/talos_unattended.py)
 sharing one simulated lab: a fresh install, a converged rerun, and a failure

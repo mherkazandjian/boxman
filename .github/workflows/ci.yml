@@ -59,5 +59,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install . pytest
-      - run: python -m pytest -m slow tests/test_talos_unattended_driver.py
+      # about 200 tests of many short processes each: one after another they
+      # take a quarter of an hour, so 4 at once, one per core of the runner
+      - run: pip install . pytest pytest-xdist
+      - run: python -m pytest -n 4 -m slow tests/test_talos_unattended_driver.py
