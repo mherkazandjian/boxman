@@ -397,6 +397,14 @@ class TestTaskRunner:
         called_cmd = fake_shell.commands[-1]
         assert called_cmd == "ansible all -m ansible.builtin.shell -a hostname"
 
+    def test_a_task_workdir_left_empty_is_the_callers_directory(
+            self, basic_config, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        basic_config["tasks"]["where"] = {"command": "pwd > here.txt",
+                                          "workdir": None}
+        assert TaskRunner(config=basic_config).run("where") == 0
+        assert (tmp_path / "here.txt").read_text() == f"{tmp_path}\n"
+
     def test_task_workdir(self, basic_config, tmp_path):
         """Task-level workdir overrides cluster workdir."""
         task_dir = tmp_path / "taskwd"

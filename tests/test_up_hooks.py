@@ -288,6 +288,14 @@ def test_hooks_run_in_the_config_dir_unless_the_task_sets_a_workdir(mgr, tmp_pat
     assert _hook_lines(m) == [os.path.realpath(tmp_path / "project"), os.path.realpath(own)]
 
 
+def test_a_config_dir_with_a_space_in_its_name(mgr, tmp_path):
+    m = mgr(hooks={"pre_up": ["a"]}, tasks={"a": {"command": 'pwd >> "$HOOK_LOG"'}})
+    (tmp_path / "my project").mkdir()
+    m.config_path = str(tmp_path / "my project" / "conf.yml")
+    m.up(_args())
+    assert _hook_lines(m) == [os.path.realpath(tmp_path / "my project")]
+
+
 def test_post_up_gets_the_workspace_env_and_pre_up_does_not(mgr, tmp_path):
     env_file = tmp_path / "ws.env"
     env_file.write_text("WS_ONLY=from-the-workspace\n")
@@ -458,6 +466,24 @@ def test_a_second_hooked_up_of_the_project_changes_nothing(mgr):
     assert m.events == [] and not m.log.exists() and not m.record.exists()
     m.up(_args())      # released: the next one runs
     assert "up" in m.events
+
+
+def test_two_hooked_ups_of_a_project_never_run_together(mgr):
+    """The second comes while the first is at work, each with a lock of its
+    own taking: a lock two could share would let it through."""
+    second = mgr(hooks={"pre_up": ["b"], "post_up": ["d"]})
+    first = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
+    refused, work = [], first._up
+
+    def body(cli_args):
+        with pytest.raises(HookError, match="another boxman up of project 'hooked' is running") as raised:
+            second.up(_args())
+        refused.append(raised.value)
+        work(cli_args)
+    first._up = body
+    first.up(_args())
+    assert len(refused) == 1 and second.events == []
+    assert [line.split()[0] for line in _hook_lines(first)] == ["a", "c"]
 
 
 def test_the_lock_is_held_while_the_hooks_run(mgr, monkeypatch):
@@ -810,6 +836,71 @@ def test_a_failed_post_up_handoff_survives_a_new_manager_and_is_consumed_once(mg
     again = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
     again.up(_args())
     assert json.loads(again.record.read_text())["created"] == EMPTY
+
+
+def test_what_a_failed_up_created_is_handed_to_the_next_one(mgr):
+    first = mgr(hooks={"post_up": ["c"]}, up_error=ProvisionError("1 VM(s) never started"))
+    with pytest.raises(ProvisionError, match="never started"):
+        first.up(_args())
+    assert not first.log.exists()
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    retry.up(_args())
+    record = json.loads(retry.record.read_text())
+    assert (record["status"], record["created"], record["carried"]) == ("succeeded", CREATED, CREATED)
+
+
+def test_a_failed_retry_that_created_more_adds_it_to_the_receipt(mgr):
+    one = {"domains": {D1: "uuid-1"}, "networks": {}}
+    for inventories in ((EMPTY, one), (one, CREATED)):
+        m = mgr(hooks={"post_up": ["c"]}, inventories=inventories, up_error=ProvisionError("not all of it"))
+        with pytest.raises(ProvisionError, match="not all of it"):
+            m.up(_args())
+        with open(m.up_pending_path()) as stream:
+            assert json.load(stream)["created"] == inventories[1]
+    last = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    last.up(_args())
+    assert json.loads(last.record.read_text())["created"] == CREATED
+
+
+@pytest.mark.parametrize("left", [{}, {D1: "uuid-of-another"}], ids=["gone", "replaced"])
+def test_a_receipt_is_not_kept_for_a_resource_this_up_no_longer_finds(mgr, left):
+    """It was there before this up, and after it is not, or is another under
+    its name that this up did not make."""
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    after = {"domains": {**left, D2: "uuid-2"}, "networks": {}}
+    retry = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, after), provisions=False)
+    retry.up(_args())
+    record = json.loads(retry.record.read_text())
+    assert record["created"] == record["carried"] == {"domains": {D2: "uuid-2"}, "networks": {}}
+
+
+def test_a_receipt_is_for_the_config_whose_up_wrote_it(mgr, tmp_path):
+    """Another conf.yml may name the same project."""
+    first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
+    with pytest.raises(HookError):
+        first.up(_args())
+    other = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    (tmp_path / "copy").mkdir()
+    other.config_path = str(tmp_path / "copy" / "conf.yml")
+    other.up(_args())
+    assert json.loads(other.record.read_text())["created"] == EMPTY
+    assert os.path.exists(first.up_pending_path())
+
+
+def test_a_receipt_that_cannot_be_acknowledged_is_an_error_and_is_kept(mgr, monkeypatch, caplog):
+    m = mgr(hooks={"post_up": ["c"]})
+    path, unlink = m.up_pending_path(), os.unlink
+
+    def read_only(target, *args, **kwargs):
+        if target == path:
+            raise PermissionError("read-only cache")
+        return unlink(target, *args, **kwargs)
+    monkeypatch.setattr("boxman.manager_parts.hooks.os.unlink", read_only)
+    assert _through_main(monkeypatch, m) == 2
+    assert f"post_up hooks succeeded but cannot acknowledge {path}: read-only cache" in caplog.text
+    assert os.path.exists(path) and _hook_lines(m)
 
 
 def test_a_pending_handoff_never_claims_a_replacement_uuid(mgr):
