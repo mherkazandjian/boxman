@@ -405,7 +405,11 @@ backup bootstrap
 
 if [ "$FLUX" = on ]; then
     stage "flux: bootstrap to $GITLAB_HOST/$GITLAB_OWNER/$GITOPS_REPOSITORY"
-    printf '%s\n' "$GITLAB_TOKEN" | step flux cexec run -- "$REMOTE_BOX/scripts/flux.sh" --inputs "$REMOTE_BOX/control.env"
+    flux_rc=0
+    printf '%s\n' "$GITLAB_TOKEN" | cexec run -- "$REMOTE_BOX/scripts/flux.sh" --inputs "$REMOTE_BOX/control.env" || flux_rc=$?
+    # failed or not: only the journal tells its own files in Git from another's
+    backup flux
+    [ $flux_rc -eq 0 ] || DIE_STATUS=$flux_rc die "stage flux failed (exit $flux_rc); fix the cause above and run boxman up again"
 else
     log "flux: off (TALOS_FLUX=on with a GitOps target and credential enables it)"
 fi

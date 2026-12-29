@@ -1502,6 +1502,25 @@ def test_a_removed_flux_kustomization_is_not_put_back_unasked(lab):
     assert lab.world()["flux"]["bootstrap_calls"] == 2
 
 
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.slow
+def test_the_flux_journal_is_backed_up_whether_or_not_flux_worked(lab, fails):
+    """A control VM lost after a failed bootstrap got a journal back that did
+    not know of it, and its own files in Git were another installation's."""
+    _gitlab(lab)
+    if fails:
+        lab.edit(lambda w: w["flux"].update(bootstrap_fail="after-push"))
+        _refused(_install(lab, **FLUX_ON), "stage flux failed (exit 1)")
+        lab.edit(lambda w: w["flux"].pop("bootstrap_fail"))
+    else:
+        _ok(_install(lab, **FLUX_ON))
+        assert (lab.backup / "state" / "journal" / "flux.done").exists()
+    assert (lab.backup / "state" / "journal" / "flux.intent").exists()
+    shutil.rmtree(lab.root / STATE)
+    assert "restored from" in _ok(_install(lab, **FLUX_ON)).stderr
+    assert lab.world()["flux"]["bootstrap_calls"] == (2 if fails else 1)
+
+
 @pytest.mark.parametrize("gitlab,message", [
     ({"branches": ["other"]}, "the branch main does not exist"),
     ({"tree_status": 500}, "cannot tell whether clusters/lab exists"),
