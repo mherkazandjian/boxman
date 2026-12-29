@@ -697,7 +697,7 @@ def _through_main(monkeypatch, m):
     ("post_up", "missing-env"), ("post_up", "bad-env"),
     ("pre_up", "exit"), ("post_up", "exit"),
 ])
-def test_hook_launch_and_env_errors_leave_main_as_exit_2(mgr, tmp_path, monkeypatch, caplog, phase, problem):
+def test_hook_launch_and_env_errors_leave_main_as_exit_2(mgr, tmp_path, monkeypatch, captured_logs, phase, problem):
     task = {"command": "exit 7" if problem == "exit" else "true"}
     if problem == "workdir":
         task["workdir"] = str(tmp_path / "absent")
@@ -708,13 +708,13 @@ def test_hook_launch_and_env_errors_leave_main_as_exit_2(mgr, tmp_path, monkeypa
             env_file.write_text("return 7\n")
         m.config["workspace"]["env_file"] = str(env_file)
     assert _through_main(monkeypatch, m) == 2
-    assert f"{phase} hook 'a'" in caplog.text
-    assert "Traceback" not in caplog.text
+    assert f"{phase} hook 'a'" in captured_logs.text
+    assert "Traceback" not in captured_logs.text
     assert ("up" in m.events) == (phase == "post_up")
 
 
 @pytest.mark.parametrize("site", ["mkdir", "open", "flock"])
-def test_an_unwritable_up_lock_is_one_cli_error(mgr, monkeypatch, caplog, site):
+def test_an_unwritable_up_lock_is_one_cli_error(mgr, monkeypatch, captured_logs, site):
     from boxman.manager_parts import hooks
     m = mgr(hooks={"pre_up": ["a"]})
     target, name = (hooks.fcntl, "flock") if site == "flock" else (hooks.os, "makedirs" if site == "mkdir" else "open")
@@ -722,18 +722,18 @@ def test_an_unwritable_up_lock_is_one_cli_error(mgr, monkeypatch, caplog, site):
         raise PermissionError("read-only cache")
     monkeypatch.setattr(target, name, fail)
     assert _through_main(monkeypatch, m) == 2
-    assert "cannot take the up lock" in caplog.text
+    assert "cannot take the up lock" in captured_logs.text
     assert not m.events and not m.log.exists()
 
 
-def test_a_record_write_failure_is_exit_2_after_up_and_before_hooks(mgr, monkeypatch, caplog):
+def test_a_record_write_failure_is_exit_2_after_up_and_before_hooks(mgr, monkeypatch, captured_logs):
     m = mgr(hooks={"post_up": ["c"]})
     def fail(*args, **kwargs):
         raise OSError("disk full")
     monkeypatch.setattr(m, "write_up_record", fail)
     assert _through_main(monkeypatch, m) == 2
-    assert "the infrastructure is up" in caplog.text
-    assert "next boxman up" in caplog.text
+    assert "the infrastructure is up" in captured_logs.text
+    assert "next boxman up" in captured_logs.text
     assert "up" in m.events and not m.log.exists()
 
 
@@ -811,15 +811,15 @@ def test_an_empty_hook_workdir_uses_the_config_directory(mgr, tmp_path, value):
     assert _hook_lines(m) == [str(tmp_path / "project")]
 
 
-def test_env_logging_names_variables_without_printing_values(mgr, tmp_path, caplog):
+def test_env_logging_names_variables_without_printing_values(mgr, tmp_path, captured_logs):
     m = mgr(hooks={"post_up": ["c"]})
     env_file = tmp_path / "ws.env"
     env_file.write_text("WS_SECRET=never-show-this-value\n")
     m.config["workspace"]["env_file"] = str(env_file)
-    with caplog.at_level(logging.INFO, logger="boxman"):
+    with captured_logs.at_level(logging.INFO, logger="boxman"):
         m.up(_args())
-    assert "WS_SECRET" in caplog.text
-    assert "never-show-this-value" not in caplog.text
+    assert "WS_SECRET" in captured_logs.text
+    assert "never-show-this-value" not in captured_logs.text
 
 # Review 2: UUID receipts remain claimable until all post_up hooks complete.
 def test_a_failed_post_up_handoff_survives_a_new_manager_and_is_consumed_once(mgr):
@@ -889,7 +889,7 @@ def test_a_receipt_is_for_the_config_whose_up_wrote_it(mgr, tmp_path):
     assert os.path.exists(first.up_pending_path())
 
 
-def test_a_receipt_that_cannot_be_acknowledged_is_an_error_and_is_kept(mgr, monkeypatch, caplog):
+def test_a_receipt_that_cannot_be_acknowledged_is_an_error_and_is_kept(mgr, monkeypatch, captured_logs):
     m = mgr(hooks={"post_up": ["c"]})
     path, unlink = m.up_pending_path(), os.unlink
 
@@ -899,7 +899,7 @@ def test_a_receipt_that_cannot_be_acknowledged_is_an_error_and_is_kept(mgr, monk
         return unlink(target, *args, **kwargs)
     monkeypatch.setattr("boxman.manager_parts.hooks.os.unlink", read_only)
     assert _through_main(monkeypatch, m) == 2
-    assert f"post_up hooks succeeded but cannot acknowledge {path}: read-only cache" in caplog.text
+    assert f"post_up hooks succeeded but cannot acknowledge {path}: read-only cache" in captured_logs.text
     assert os.path.exists(path) and _hook_lines(m)
 
 
@@ -932,7 +932,7 @@ def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt
     assert _hook_lines(m)
 
 
-def test_two_failed_reads_after_up_say_it_is_up_and_what_the_next_one_will_not_know(mgr, monkeypatch, caplog):
+def test_two_failed_reads_after_up_say_it_is_up_and_what_the_next_one_will_not_know(mgr, monkeypatch, captured_logs):
     """It said only that libvirt could not be read, and the next up handed
     its hooks an empty `created` with no word of why."""
     m = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
@@ -945,7 +945,7 @@ def test_two_failed_reads_after_up_say_it_is_up_and_what_the_next_one_will_not_k
     m.project_inventory = inventory
     monkeypatch.setattr("boxman.manager_parts.hooks.time", SimpleNamespace(sleep=lambda _: None))
     assert _through_main(monkeypatch, m) == 2
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
+    assert [r.getMessage() for r in captured_logs.records if r.levelno >= logging.ERROR] == [
         "cannot read what boxman up created: no second answer; the infrastructure is up; the post_up hooks did not "
         "run; the next boxman up runs them, but cannot tell them what this one created"]
     assert "up" in m.events and [line.split()[0] for line in _hook_lines(m)] == ["a"]
@@ -1046,14 +1046,14 @@ def test_a_failed_retry_keeps_the_last_successful_creation_receipt(mgr, error):
     assert json.loads(last.record.read_text())["created"] == CREATED
 
 
-def test_pending_storage_failure_does_not_promise_automatic_ownership_recovery(mgr, monkeypatch, caplog):
+def test_pending_storage_failure_does_not_promise_automatic_ownership_recovery(mgr, monkeypatch, captured_logs):
     m = mgr(hooks={"post_up": ["c"]})
     def full(*args):
         raise OSError("pending storage full")
     monkeypatch.setattr(m, "_save_up_pending", full)
     assert _through_main(monkeypatch, m) == 2
-    assert "cannot persist pending up receipt" in caplog.text
-    assert "inspect ownership before retrying" in caplog.text
+    assert "cannot persist pending up receipt" in captured_logs.text
+    assert "inspect ownership before retrying" in captured_logs.text
     assert not _hook_lines(m)
 
 
