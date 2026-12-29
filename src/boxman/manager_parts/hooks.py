@@ -49,7 +49,9 @@ class HooksMixin:
         Raises:
             ConfigError: ``hooks`` names a phase other than
                 ``pre_up``/``post_up``, a phase is not a list of task names,
-                or a name is not a task of this config with a ``command``.
+                or a name is not a task of this config with a ``command``;
+                or there are ``post_up`` hooks and they could not reach
+                every host of the project, as ``boxman run`` refuses it.
         """
         hooks = (self.config or {}).get('hooks') or {}
         unknown = sorted(str(phase) for phase in hooks if phase not in HOOK_PHASES)
@@ -83,6 +85,8 @@ class HooksMixin:
                     raise ConfigError(
                         f"hooks.{phase}: task '{name}' has a workdir that is "
                         "not a path")
+        if hooks.get('post_up'):
+            self._refuse_a_whole_project_run(None, hooks=True)
 
     def _hook_tasks(self, phase: str) -> list[str]:
         """The task names configured for *phase* (validated), in order."""
@@ -105,9 +109,10 @@ class HooksMixin:
         Each runs through :class:`~boxman.task_runner.TaskRunner` in the
         task's own ``workdir`` if it sets one, else in the directory of
         conf.yml (the workspace may not exist yet). ``post_up`` hooks get the
-        workspace environment as ``boxman run`` does; ``pre_up`` hooks run
-        before project provisioning, with the process environment only. Both get
-        *env* and ``BOXMAN_HOOK=<phase>``.
+        workspace environment as a ``boxman run`` with no ``--cluster`` does,
+        the project's one ``ssh_config`` included when the env file names
+        none; ``pre_up`` hooks run before project provisioning, with the
+        process environment only. Both get *env* and ``BOXMAN_HOOK=<phase>``.
 
         Raises:
             HookError: a hook exited non-zero or could not be launched.
@@ -116,6 +121,9 @@ class HooksMixin:
         if not names:
             return
         runner = TaskRunner(config=self.config)
+        if phase == 'post_up':
+            runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+                None, hooks=True)
         for name in names:
             self.logger.status(f"{phase} hook: running task '{name}'")
             where = ("before provisioning or starting project resources"

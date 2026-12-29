@@ -298,6 +298,45 @@ def test_post_up_gets_the_workspace_env_and_pre_up_does_not(mgr, tmp_path):
     assert _hook_lines(m) == ["a unset", "c from-the-workspace"]
 
 
+# ---- several clusters: the rule of boxman run and boxman ssh ------------------------
+def _second_cluster(m, tmp_path, **c2):
+    m.config["clusters"]["c2"] = {"workdir": str(tmp_path / "workspace" / "c2"), "vms": {"vm1": {}}, **c2}
+
+
+def test_post_up_gets_the_ssh_config_the_projects_clusters_share(mgr, tmp_path, monkeypatch):
+    """As a boxman run with no --cluster: no env file names one here, and a
+    pre_up hook gets none, its workspace not being there yet."""
+    monkeypatch.delenv("SSH_CONFIG", raising=False)
+    tasks = {name: {"command": f'echo "{name} ${{SSH_CONFIG:-unset}}" >> "$HOOK_LOG"'} for name in ("a", "c")}
+    m = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]}, tasks=tasks)
+    _second_cluster(m, tmp_path)
+    m.up(_args())
+    assert _hook_lines(m) == ["a unset", f"c {tmp_path}/workspace/ssh_config"]
+
+
+@pytest.mark.parametrize("workspace,message", [
+    (True, "the project's clusters write 2 ssh_config files .c1: .*/ssh_config; c2: .*/other., so a run over the whole "
+           "project cannot reach every host: give them one for the hooks.post_up tasks to run with$"),
+    (False, "the project has no workspace.path, so there is no inventory of the whole project: set it for the "
+            "hooks.post_up tasks to run with$"),
+])
+def test_post_up_hooks_that_could_not_reach_every_host_are_refused_first(mgr, tmp_path, workspace, message):
+    m = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
+    _second_cluster(m, tmp_path, ssh_config="other")
+    if not workspace:
+        del m.config["workspace"]
+    with pytest.raises(ConfigError, match=message):
+        m.up(_args())
+    assert m.events == [] and not m.log.exists()
+
+
+def test_pre_up_hooks_alone_reach_no_host_and_are_not_refused(mgr, tmp_path):
+    m = mgr(hooks={"pre_up": ["a"]})
+    _second_cluster(m, tmp_path, ssh_config="other")
+    m.up(_args())
+    assert "up" in m.events
+
+
 # ---- validation -----------------------------------------------------------------------
 @pytest.mark.parametrize("hooks,message", [
     ({"post_down": ["a"]}, "unknown phase.*post_down"),
