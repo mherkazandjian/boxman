@@ -139,7 +139,7 @@ def provisioned_box(tmp_path_factory):
     # Wire up the provider session that BoxmanManager.provision relies on.
     from boxman.providers.libvirt.session import LibVirtSession
     manager.provider = LibVirtSession(config=manager.config)
-    manager.provider.manager = manager
+    manager.provider.project_context = manager.project_context()
 
     # Replicate the CLI wiring that happens between manager creation and
     # provision() — without this, the runtime container is brought up

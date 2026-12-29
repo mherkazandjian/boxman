@@ -376,8 +376,10 @@ class ContainerlabManager:
         topology, else ``'admin'`` (matches most vrnetlab Cisco/Arista
         defaults).
         """
-        node_info = (self.lab_config.get("topology", {})
-                     .get("nodes", {})
+        # read as render_topology() reads them: a topology, or its nodes,
+        # with nothing under it is none
+        node_info = (((self.lab_config.get("topology") or {})
+                      .get("nodes") or {})
                      .get(node_name))
         if node_info is None:
             raise KeyError(f"node {node_name!r} not declared in lab {self.lab_name!r}")

@@ -25,6 +25,7 @@ from boxman.manager_parts.storage_pools import StoragePoolsMixin
 from boxman.manager_parts.vms import VMsMixin
 from boxman.manager_parts.workspace import WorkspaceMixin
 from boxman.netlab import ContainerlabManager
+from boxman.project_context import ProjectContext
 from boxman.providers import (
     create_session,
     effective_provider_config,
@@ -312,6 +313,22 @@ class BoxmanManager(
                 provider_config)
         return provider_config
 
+    def _libvirt_session_over(self, provider_config: dict[str, Any]
+                              ) -> "ProviderSession":
+        """
+        A libvirt session over *provider_config*, the block
+        :meth:`_libvirt_provider_config` resolves, for a verb that acts on
+        the connection rather than on a cluster: ``create-templates``, which
+        builds no sessions, and ``storage pools``, which may have no
+        project. Not a cluster's session: a cluster's session lays the
+        project's block over the runtime's keys rather than under them.
+        """
+        session = create_session(
+            'libvirt', {**(self.config or {}),
+                        'provider': {'libvirt': provider_config}})
+        session.project_context = self.project_context()
+        return session
+
     def _virsh(self) -> "VirshCommand":
         """
         Build a one-off VirshCommand for a libvirt probe, using the config
@@ -366,7 +383,7 @@ class BoxmanManager(
             return self.session_for_cluster(cluster_name)
         except ValueError:
             session = create_session('docker-compose', self.config)
-            session.manager = self
+            session.project_context = self.project_context()
             self._get_sessions()['docker-compose'] = session
             return session
 
@@ -397,7 +414,7 @@ class BoxmanManager(
                 self.get_provider_config_with_runtime),
         }
         session = create_session(provider_type, config)
-        session.manager = self
+        session.project_context = self.project_context()
         self._get_sessions()[provider_type] = session
         return session
 
@@ -836,6 +853,20 @@ class BoxmanManager(
             A new dict with ``runtime`` and related keys injected.
         """
         return self.runtime_instance.inject_into_provider_config(provider_config)
+
+    def project_context(self) -> ProjectContext:
+        """
+        What a session is told of this project
+        (:class:`~boxman.project_context.ProjectContext`). Whoever makes a
+        session sets it, once the runtime is named: a session never reads
+        the manager.
+        """
+        return ProjectContext(
+            project=(self.config or {}).get('project'),
+            config_path=self.config_path,
+            runtime_name=self._runtime_name,
+            runtime=self.runtime_instance,
+            cache=self.cache)
 
     ### register/un-register the project in the cache
     def register_project_in_cache(self) -> None:

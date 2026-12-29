@@ -7,7 +7,6 @@ import re
 import shlex
 import signal
 import sys
-import tempfile
 import threading
 import time
 from multiprocessing import Lock, Process, Queue
@@ -15,17 +14,15 @@ from multiprocessing.sharedctypes import RawArray
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from boxman import log
 from boxman.exceptions import (
     ConfigError,
     ImageImportError,
-    NetworkError,
     ProvisionError,
 )
 from boxman.utils.shell import interrupt_on_signals, stop_workers
 
 from ..session_base import SessionConfigMixin
-from . import net_reconcile, read_cache
+from . import read_cache
 from .cdrom import CDROMManager, cdroms_awaiting_boot, explicit_cdrom_targets
 from .clone_vm import CloneVM
 from .commands import LibVirtCommandBase, VirshCommand
@@ -36,14 +33,14 @@ from .disk_cleanup import (
     FilesInUse,
     ScanFailure,
     record_scan_failure,
-    remove_vm_disks,
 )
-from .disk_ownership import detach_disk, forget_disk
+from .disk_ownership import DiskRecord, detach_disk, forget_disk, read_disk_records
 from .guest_clock import DEFAULT_WAIT_S, WAIT_KEY, parse_wait, set_guest_clock
 from .import_image import ImageImporter
 from .install_media import InstallMediaOutcome, eject_finished_install_media
 from .iso_boot_vm import IsoBootVM
-from .net import Network, NetworkInterface
+from .net import NetworkInterface
+from .net_session import NetworkSessionMixin
 from .scan_pool import InOrder, OnceEach, scan_workers
 from .shared_folder import SharedFolderManager
 from .snapshot import SnapshotManager
@@ -522,7 +519,7 @@ class _ChainReads:
 _SHUT_OFF_STATES = frozenset({'shut off', 'shutoff'})
 
 
-class LibVirtSession(SessionConfigMixin):
+class LibVirtSession(NetworkSessionMixin, SessionConfigMixin):
     """
     Live session against the libvirt (KVM/QEMU) backend.
 
@@ -537,16 +534,14 @@ class LibVirtSession(SessionConfigMixin):
 
     def update_provider_config_with_runtime(self) -> None:
         """
-        Enrich provider_config with runtime metadata from the manager.
+        Enrich provider_config with the metadata of the project's runtime.
         """
-        if self.manager is None:
+        if self.project_context is None:
             return
 
-        # Get the runtime-enriched config from the manager
-        enriched = self.manager.get_provider_config_with_runtime(
-            self.provider_config
-        )
-        self.update_provider_config(enriched)
+        self.update_provider_config(
+            self.project_context.runtime.inject_into_provider_config(
+                self.provider_config))
 
     def import_image(self,
                      manifest_uri: str,
@@ -595,522 +590,6 @@ class LibVirtSession(SessionConfigMixin):
                 # a manifest downloaded for this import, which has ended;
                 # one the caller fetched is the caller's to remove
                 ImageImporter.remove_downloaded_manifest(manifest_local_path)
-
-    def define_network(self,
-                       name: str = None,
-                       info: dict[str, Any] | None = None,
-                       workdir: str | None = None) -> bool:
-        """
-        Define a network that can be used to be attached to the interfaces of vms.
-
-        Args:
-            name: Name of the network
-            info: Dictionary containing network configuration
-            workdir: Working directory for XML files (resolved to absolute
-                     path so it works inside container runtimes)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        # Resolve workdir to an absolute path so it is valid both on the
-        # host and inside a bind-mounted docker-compose container.
-        if workdir:
-            workdir = os.path.abspath(os.path.expanduser(workdir))
-            os.makedirs(workdir, exist_ok=True)
-
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            manager=self.manager)
-
-        status = network.define_network(file_path=os.path.join(workdir, f'{name}_net_define.xml'))
-
-        return status
-
-    def reattach_domain_network(self,
-                                domain: str,
-                                network_name: str) -> str:
-        """
-        Reconnect a domain's interfaces after its network was recreated.
-
-        Destroying a libvirt network deletes the bridge and libvirt does not
-        put the guests back when it returns -- the domain keeps running with a
-        tap that is attached to nothing. Two ways back:
-
-        - hot: detach and re-attach the interface. Free when it works, but it
-          needs pci hotplug support in the guest's machine type and an
-          operating system that answers the unplug request. It fails outright
-          with ``Bus 'pci.0' does not support hotplugging`` on machine types
-          without it.
-        - cold: power-cycle the domain. Always works, because the persistent
-          domain XML still names the network, so the interface is rebuilt from
-          scratch on boot.
-
-        Hot is tried first and cold is the fallback.
-
-        Args:
-            domain: the domain name
-            network_name: the fully qualified network name
-
-        Returns:
-            ``hot``, ``cold``, ``skipped`` (not running, or not attached) or
-            ``failed``.
-        """
-        virsh = VirshCommand(provider_config=self.provider_config)
-
-        iflist = virsh.execute("domiflist", domain, hide=True, warn=True)
-        if not iflist.ok:
-            return 'failed'
-
-        interfaces = []
-        for row in parse_domiflist(iflist.stdout):
-            if row.type == 'network' and row.source == network_name:
-                interfaces.append({'model': row.model, 'mac': row.mac})
-
-        if not interfaces:
-            return 'skipped'
-
-        state = virsh.execute("domstate", domain, hide=True, warn=True)
-        if not state.ok:
-            return 'failed'
-        state_text = state.stdout.strip()
-
-        if 'shut off' in state_text:
-            # a stopped domain rebuilds its interfaces from the persistent
-            # config the next time it starts, so there is nothing to repair
-            return 'skipped'
-
-        if 'paused' in state_text or 'pmsuspended' in state_text:
-            # the qemu process outlived the bridge, so the tap is dead just as
-            # it is for a running guest -- resuming does not rebuild it. Wake
-            # the guest so it can answer the shutdown request, then cycle it
-            log.info(
-                f"{domain}: is {state_text}, waking it so it can be "
-                f"power-cycled back onto {network_name}")
-
-            # a pmsuspended domain is asleep inside the guest OS; virsh resume
-            # only lifts a libvirt-level pause and does nothing for it
-            command = 'dompmwakeup' if 'pmsuspended' in state_text else 'resume'
-            woken = virsh.execute(command, domain, hide=True, warn=True)
-            if not woken.ok:
-                log.warning(
-                    f"{domain}: {command} failed ({woken.stderr.strip()}), "
-                    f"the power cycle will have to force it off")
-
-            return 'cold' if self._power_cycle(virsh, domain) else 'failed'
-
-        if 'running' not in state_text:
-            return 'skipped'
-
-        if self._hot_replug(virsh, domain, network_name, interfaces):
-            log.info(f"{domain}: re-attached to {network_name} without a reboot")
-            return 'hot'
-
-        log.info(
-            f"{domain}: hot re-attach unavailable, power-cycling to restore "
-            f"the link to {network_name}")
-        return 'cold' if self._power_cycle(virsh, domain) else 'failed'
-
-    @staticmethod
-    def _interface_element(virsh, domain: str, mac: str) -> str | None:
-        """
-        Return the domain's own ``<interface>`` element for *mac*.
-
-        Re-attaching a hand-built element would drop the pci address, mtu,
-        driver options and boot order, so the nic would come back in a
-        different slot and the guest's predictable interface name would change
-        under it. Round-tripping libvirt's own element keeps the slot.
-        """
-        dumped = virsh.execute("dumpxml", domain, hide=True, warn=True)
-        if not dumped.ok:
-            return None
-        try:
-            root = ET.fromstring(dumped.stdout)
-        except ET.ParseError:
-            return None
-
-        for interface in root.findall('./devices/interface'):
-            element_mac = interface.find('mac')
-            if element_mac is not None and \
-                    (element_mac.get('address') or '').lower() == mac.lower():
-                return ET.tostring(interface, encoding='unicode')
-        return None
-
-    @classmethod
-    def _hot_replug(cls, virsh, domain: str, network_name: str,
-                    interfaces: list[dict]) -> bool:
-        """Detach and re-attach each interface. False if any step fails."""
-        for interface in interfaces:
-            element = cls._interface_element(virsh, domain, interface['mac'])
-            if element is None:
-                log.debug(
-                    f"{domain}: could not read the interface element for "
-                    f"{interface['mac']}")
-                return False
-
-            temp = tempfile.NamedTemporaryFile(
-                mode='w', suffix='.xml', prefix='boxman-iface-', delete=False)
-            try:
-                temp.write(element)
-                temp.close()
-
-                detached = virsh.execute(
-                    "detach-device", domain, temp.name, "--live",
-                    hide=True, warn=True)
-                if not detached.ok:
-                    return False
-
-                # detach-device returns once the unplug has been *requested*;
-                # the guest still has to acknowledge it. Attaching the same mac
-                # before it is gone is rejected as a duplicate, which would
-                # send a guest that could have been fixed in place into a
-                # needless reboot
-                if not cls._wait_for_detach(virsh, domain, interface['mac']):
-                    log.debug(
-                        f"{domain}: interface {interface['mac']} did not go "
-                        f"away after the detach request")
-                    return False
-
-                attached = virsh.execute(
-                    "attach-device", domain, temp.name, "--live",
-                    hide=True, warn=True)
-                if not attached.ok:
-                    # the interface is gone now, so only a power cycle can
-                    # bring it back -- say so rather than reporting success
-                    log.warning(
-                        f"{domain}: interface {interface['mac']} was detached "
-                        f"but could not be re-attached")
-                    return False
-            finally:
-                if os.path.exists(temp.name):
-                    os.unlink(temp.name)
-
-        return True
-
-    @staticmethod
-    def _wait_for_detach(virsh, domain: str, mac: str,
-                         timeout: int = 10) -> bool:
-        """Poll until *mac* is no longer listed on the running domain."""
-        waited = 0
-        while waited < timeout:
-            iflist = virsh.execute("domiflist", domain, hide=True, warn=True)
-            if not iflist.ok:
-                return False
-            if mac.lower() not in iflist.stdout.lower():
-                return True
-            time.sleep(1)
-            waited += 1
-        return False
-
-    @staticmethod
-    def _power_cycle(virsh, domain: str, timeout: int = 120) -> bool:
-        """Shut the domain down gracefully (force after *timeout*) and start it."""
-        virsh.execute("shutdown", domain, hide=True, warn=True)
-        shutdown_and_wait(virsh, domain, timeout=timeout, logger=log)
-        return virsh.execute("start", domain, hide=True, warn=True).ok
-
-    def plan_network(self,
-                     name: str = None,
-                     info: dict[str, Any] | None = None) -> dict[str, Any]:
-        """
-        Compare a configured network against its live libvirt definition.
-
-        Args:
-            name: the fully qualified network name
-            info: the network block from the configuration
-
-        Returns:
-            A plan dict as described in
-            :func:`boxman.providers.libvirt.net_reconcile.diff_network`, with
-            an extra ``create`` action when the network does not exist yet and
-            an ``attached_vms`` list when it would have to be recreated.
-        """
-        # assign_new_bridge=False so that inspecting an existing network does
-        # not consume a fresh virbrX for a network that already has one
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager)
-        network.validate_definition()
-        network.validate_runtime_prerequisites()
-
-        empty = {'structural': [], 'host_ops': [], 'range_ops': [],
-                 'attached_vms': [], 'actual': {}, 'inactive': False}
-
-        defined = network.exists()
-        if defined is None:
-            # libvirt could not be asked at all (daemon down, socket
-            # permissions, the runtime container stopped). That is emphatically
-            # not "the network is missing", and creating it would be wrong
-            log.error(
-                f"network {name}: libvirt could not be queried, skipping it")
-            return {'action': 'error', **empty}
-
-        if not defined:
-            return {'action': 'create', **empty}
-
-        actual_xml = network.dump_xml()
-        if actual_xml is None:
-            log.error(
-                f"network {name}: is defined but its XML could not be read, "
-                f"skipping it")
-            return {'action': 'error', **empty}
-
-        actual = net_reconcile.parse_network_xml(actual_xml)
-        desired = net_reconcile.desired_state(network)
-        plan = net_reconcile.diff_network(desired, actual)
-
-        ownership_conflict = net_reconcile.bridge_ownership_conflict(
-            desired, actual,
-            desired_bridge_is_pinned=network.pinned_bridge_name is not None)
-        if ownership_conflict:
-            raise ConfigError(f"network {name}: {ownership_conflict}")
-
-        # When moving from an external bridge to an auto-named managed
-        # nat/route network, reserve the replacement name while the old network
-        # is still visible. Otherwise removal may make an external ``virbr0``
-        # look available and the new managed network will try to claim it.
-        if (plan['action'] == 'recreate'
-                and actual.get('mode') == 'bridge'
-                and desired.get('mode') in {'nat', 'route'}
-                and network.pinned_bridge_name is None):
-            replacement = Network(
-                name=name,
-                info=info,
-                provider_config=self.provider_config,
-                assign_new_bridge=True,
-                manager=self.manager)
-            plan['replacement_bridge_name'] = replacement.bridge_name
-
-        # the caller needs the state as it is on disk, not only the diff: a
-        # recreate has to tear down the iptables rules belonging to the network
-        # that is there now, which may be a different mode or subnet than the
-        # one being defined in its place
-        plan['actual'] = actual
-        plan['attached_vms'] = (
-            network.attached_domains() if plan['action'] == 'recreate' else [])
-
-        # a defined network that is not running is drift too, and the content
-        # diff cannot see it: a VM wired to it fails to start with "network is
-        # not active". Happens after a manual `virsh net-destroy` or a host
-        # reboot with autostart off
-        plan['inactive'] = not network.is_active()
-        if plan['inactive'] and plan['action'] == 'none':
-            plan['action'] = 'live'
-
-        return plan
-
-    def start_network(self,
-                      name: str = None,
-                      info: dict[str, Any] | None = None) -> bool:
-        """Start a defined-but-stopped network."""
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager)
-        return network.start()
-
-    def reconcile_network_isolation(self,
-                                    name: str = None,
-                                    info: dict[str, Any] | None = None,
-                                    check_only: bool = False) -> str:
-        """
-        Re-assert the host isolation of a routed network.
-
-        The rules are in-memory iptables state, so a host reboot or a manual
-        flush drops them while libvirt autostarts the network again -- the
-        network then comes back up unprotected and stays that way until
-        something re-applies them. Nothing did, before this.
-
-        Returns ``skipped``, ``ok``, ``drifted``, ``repaired`` or ``failed``.
-        """
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager)
-        return network.reconcile_isolation(check_only=check_only)
-
-    def apply_network_live_plan(self,
-                                name: str = None,
-                                info: dict[str, Any] | None = None,
-                                plan: dict[str, Any] | None = None) -> bool:
-        """
-        Apply the live half of a plan to an existing network.
-
-        Args:
-            name: the fully qualified network name
-            info: the network block from the configuration
-            plan: the plan returned by :meth:`plan_network`
-
-        Returns:
-            True when every ``net-update`` succeeded.
-        """
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager)
-
-        return network.apply_live_plan(plan or {})
-
-    def destroy_network(self,
-                        name: str = None,
-                        info: dict[str, Any] | None = None) -> bool:
-        """
-        Destroy a network.
-
-        Args:
-            name: Name of the network
-            info: the network block from the configuration
-
-        Returns:
-            True if successful, False otherwise
-        """
-        network = Network(name=name, info=info)
-        status = network.destroy_network()
-        return status
-
-    def network_attached_domains(self, name: str) -> list[str]:
-        """
-        The domains whose interfaces use the network *name*.
-
-        Asked before removing a network the config no longer declares: the
-        removal deletes the bridge, so a guest still attached to it is
-        left with a dead nic.
-
-        Args:
-            name: the fully qualified network name.
-
-        Returns:
-            list: domain names, empty when nothing is attached.
-
-        Raises:
-            NetworkError: when the domains, or the interfaces of one of
-                them, could not be listed -- which is not "none attached".
-        """
-        network = Network(
-            name=name,
-            info={},
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager,
-        )
-        return network.attached_domains(strict=True)
-
-    def _listed_network_names(self, virsh: VirshCommand) -> list[str]:
-        """
-        Every network libvirt has defined, running or not.
-
-        Raises:
-            NetworkError: when libvirt could not be asked. That is not "no
-                networks", and a removal deciding on it must stop.
-        """
-        result = virsh.execute("net-list", "--all", "--name",
-                               hide=True, warn=True)
-        if not result.ok:
-            raise NetworkError(
-                f"could not list the libvirt networks: "
-                f"{(result.stderr or '').strip() or '(no stderr)'}")
-        return [line.strip() for line in result.stdout.splitlines()
-                if line.strip()]
-
-    @staticmethod
-    def _read_network_state(virsh: VirshCommand, name: str) -> dict[str, Any]:
-        """
-        A defined network's live XML, parsed.
-
-        Raises:
-            NetworkError: when the XML could not be read or parsed.
-        """
-        result = virsh.execute("net-dumpxml", name, hide=True, warn=True)
-        if not result.ok or not (result.stdout or '').strip():
-            raise NetworkError(
-                f"network {name}: is defined but its XML could not be read: "
-                f"{(result.stderr or '').strip() or '(no output)'}")
-        try:
-            return net_reconcile.parse_network_xml(result.stdout)
-        except ET.ParseError as exc:
-            raise NetworkError(
-                f"network {name}: its XML could not be parsed: {exc}") from exc
-
-    def live_network_state(self, name: str) -> dict[str, Any] | None:
-        """
-        The network *name* as libvirt has it defined, from its live XML.
-
-        The cache records a network's address and bridge but not its mode,
-        and the mode decides whether removing it also has to tear down
-        iptables rules. Reading the definition avoids guessing -- and so
-        does refusing to answer: a mode that cannot be read must not come
-        back as "no mode", which ``Network`` would take for ``nat``.
-
-        Args:
-            name: the fully qualified network name.
-
-        Returns:
-            dict: the state :func:`net_reconcile.parse_network_xml` returns
-            (``mode``, ``bridge_name``, ``ip_address``, ...), or None when a
-            successful listing shows the network is not defined.
-
-        Raises:
-            NetworkError: when libvirt could not be asked, or the network is
-                defined but its XML could not be read or parsed.
-        """
-        virsh = VirshCommand(provider_config=self.provider_config)
-        if name not in self._listed_network_names(virsh):
-            return None
-        return self._read_network_state(virsh, name)
-
-    def network_bridges(self) -> dict[str, str | None]:
-        """
-        The bridge of every network libvirt has defined.
-
-        Asked before withdrawing the isolation rules of a network that is
-        no longer defined: those rules are keyed on a bridge name, and one
-        that another network now holds would have that network's rules
-        withdrawn instead.
-
-        Returns:
-            dict: ``{network name: bridge name or None}``.
-
-        Raises:
-            NetworkError: when the listing, or any one definition, could not
-                be read. A partial answer could miss exactly the holder.
-        """
-        virsh = VirshCommand(provider_config=self.provider_config)
-        return {
-            network: self._read_network_state(virsh, network).get('bridge_name')
-            for network in self._listed_network_names(virsh)
-        }
-
-    def remove_network(self,
-                       name: str = None,
-                       info: dict[str, Any] | None = None) -> bool:
-        """
-        Complete removal of a network: destroy and undefine.
-
-        Args:
-            name: The name of the network
-
-        Returns:
-            True if successful, False otherwise
-        """
-        network = Network(
-            name=name,
-            info=info,
-            provider_config=self.provider_config,
-            assign_new_bridge=False,
-            manager=self.manager
-        )
-        status = network.remove_network()
-        return status
 
     def clone_vm(self,
                  new_vm_name: str,
@@ -1338,35 +817,6 @@ class LibVirtSession(SessionConfigMixin):
         from .templates import template_builder
         return template_builder(self, entry, **template_kwargs)
 
-    def destroy_disks(self,
-                      workdir : str,
-                      vm_name: str,
-                      disks: list[dict[str, str]],
-                      protected: list[str] | tuple = (),
-                      ) -> bool:
-        """
-        Destroy disks associated with the VM.
-
-        Removes:
-        - The primary boot disk ({vm_name}.qcow2)
-        - Any extra named disks ({vm_name}_{disk}.qcow2)
-        - All snapshot artifacts: external overlay files (e.g.
-          {vm_name}.2026-03-02T15:36:54, {vm_name}.1772465824) and memory
-          snapshot raw files ({vm_name}_snapshot_*.raw)
-
-        Args:
-            workdir: Directory where disk images are stored
-            vm_name: Full name of the VM
-            disks: Extra disk configurations from the cluster config
-            protected: Paths to leave alone whatever their name (see
-                :func:`remove_vm_disks`)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        # Delegates to the pure-filesystem helper extracted in Phase 2.6.
-        return remove_vm_disks(workdir, vm_name, disks, protected=protected)
-
     def set_boot_order(self, vm_name: str, order: list[str]) -> bool:
         """
         Set the boot device order for a VM.
@@ -1504,6 +954,48 @@ class LibVirtSession(SessionConfigMixin):
         """
         destroyer = DestroyVM(name=name, provider_config=self.provider_config)
         return destroyer.confirm_absent()
+
+    def teardown_vm(self, full_vm_name: str,
+                    disk_dirs: list[str] | None,
+                    legacy_disks: list[str] | None, *,
+                    cluster_workdirs, cluster_disk_snapshot_dirs,
+                    cluster_memory_snapshot_dirs, split_workdirs,
+                    collect_workdirs) -> None:
+        """
+        Undefine *full_vm_name* and remove the storage it owns
+        (:class:`.vm_teardown.VMTeardown`). The directories of its project's
+        config are the calls that read them, each made where the teardown
+        needs it: every cluster's workdir (*cluster_workdirs*), each one's
+        ``disk_snapshot_dir`` and ``memory_snapshot_dir`` (raising
+        ``ConfigError`` for one that is not usable), the workdirs as a
+        boxman before #294 spelled them (*split_workdirs*), and every
+        workdir of the config (*collect_workdirs*), where a VM whose domain
+        names no disk is looked for.
+        """
+        from .vm_teardown import VMTeardown
+        VMTeardown(self.logger, cluster_workdirs, cluster_disk_snapshot_dirs,
+                   cluster_memory_snapshot_dirs, split_workdirs,
+                   collect_workdirs)._teardown_vm(
+            self, full_vm_name, disk_dirs, legacy_disks)
+
+    def vm_disk_records(self, full_vm_name: str) -> list[DiskRecord] | None:
+        """
+        Return boxman's disk ownership records for *full_vm_name* (see
+        ``disk_ownership``), or ``None`` when the domain carries none. Must
+        run before the domain is undefined.
+
+        Args:
+            full_vm_name: Full name of the VM.
+
+        Raises:
+            ProvisionError: If the records are present but cannot be read.
+                That is never grounds for removing a disk, and must not be
+                mistaken for "no records", which lets a deprovision fall
+                back to removing declared disks by name.
+        """
+        virsh = VirshCommand(
+            provider_config=self.provider_config)
+        return read_disk_records(virsh, full_vm_name)
 
     @read_cache.fresh
     def disk_paths_in_use(self, media: dict[str, str] | None = None
@@ -2297,6 +1789,58 @@ class LibVirtSession(SessionConfigMixin):
         """
         return self._source_absent(path)
 
+    def pools_on_trees(self, trees: list[str]) -> list:
+        """
+        The storage pools of this connection on *trees*, read now, while
+        their targets still resolve
+        (:meth:`.storage_pools.PoolsOnTrees._pools_on_trees`): ``destroy``
+        reads them before it removes the trees. Never raises: none, after a
+        warning, when the pools cannot be read.
+        """
+        from .storage_pools import PoolsOnTrees
+        return PoolsOnTrees(self)._pools_on_trees(trees)
+
+    def retire_pools(self, pools: list) -> None:
+        """
+        Retire each of *pools* (:meth:`pools_on_trees`, read before
+        ``destroy`` removed their trees) whose directory is now confirmed
+        gone and that no domain names
+        (:meth:`.storage_pools.PoolsOnTrees._retire_pools_on_removed_dirs`).
+        Never raises: one not retired is named in a warning.
+        """
+        from .storage_pools import PoolsOnTrees
+        PoolsOnTrees(self)._retire_pools_on_removed_dirs(pools)
+
+    def pool_target_status(self, pools: list) -> dict[str, str]:
+        """
+        ``there``, ``gone`` or ``unknown`` for the target of each of
+        *pools*, by name, ``-`` for a pool with none
+        (:meth:`.storage_pools.PoolGates._target_status`): ``gone`` by
+        :meth:`path_absent`, the probe ``destroy`` retires a pool by.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates(self)._target_status(pools)
+
+    def pool_stale(self, pool, status: dict[str, str]) -> bool:
+        """
+        Whether *pool* is a directory pool whose target *status*
+        (:meth:`pool_target_status`) says is gone
+        (:meth:`.storage_pools.PoolGates._stale`).
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._stale(pool, status)
+
+    def pool_not_prunable(self, pool, status: dict[str, str],
+                          refs: dict[str, list[str]]) -> str | None:
+        """
+        Why ``storage pools --prune`` may not retire *pool*, or ``None``
+        (:meth:`.storage_pools.PoolGates._not_prunable`): it is no directory
+        pool, *status* does not say its target is gone, or *refs* names a
+        domain that names it in a volume disk.
+        """
+        from .storage_pools import PoolGates
+        return PoolGates._not_prunable(pool, status, refs)
+
     def _read_backing_chain(self, reads: _ChainReads, source: str
                             ) -> tuple[list[dict] | None, str]:
         """
@@ -2490,7 +2034,8 @@ class LibVirtSession(SessionConfigMixin):
             # check if the vm is already running
             result = virsh.execute("domstate", vm_name, warn=True)
             if result.ok and "running" in result.stdout:
-                self.logger.info(f"vm {vm_name} is already running")
+                # the outcome, as "started successfully" below is
+                self.logger.status(f"vm {vm_name} is already running")
                 return True
 
             # a domain holding a managed save comes back from it on start,
@@ -2524,34 +2069,6 @@ class LibVirtSession(SessionConfigMixin):
             self.logger.error(f"error starting vm {vm_name}: {exc}")
             self.logger.error(traceback.format_exc())
             return False
-
-    def add_network_interface(self,
-                              vm_name: str,
-                              network_source: str,
-                              link_state: str = 'active',
-                              mac_address: str | None = None,
-                              model: str = 'virtio') -> bool:
-        """
-        Add a network interface to a VM.
-
-        Args:
-            vm_name: Name of the VM
-            network_source: Name of the network to attach to
-            link_state: State of the link ('active' or 'inactive')
-            mac_address: Optional MAC address for the interface
-            model: NIC model (default: virtio)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        network_interface = NetworkInterface(vm_name=vm_name, provider_config=self.provider_config)
-
-        return network_interface.add_interface(
-            network_source=network_source,
-            link_state=link_state,
-            mac_address=mac_address,
-            model=model
-        )
 
     def configure_vm_network_interfaces(self,
                                        vm_name: str,
@@ -2939,24 +2456,22 @@ class LibVirtSession(SessionConfigMixin):
             return None
         return ip_address
 
-    def _nic_mac_on_network(self, virsh, vm_name: str, network: str) -> str | None:
+    def _nic_macs(self, virsh, vm_name: str) -> list[tuple[str, str]]:
         """
-        The MAC of *vm_name*'s first NIC on the libvirt network *network*,
-        lower case, as ``domiflist`` has it. None when it has no NIC there,
-        or the list cannot be read.
+        Each NIC of *vm_name* as ``domiflist`` lists it: the network it is
+        on and its MAC, lower case. Empty when the list cannot be read.
         """
         iflist = virsh.execute("domiflist", vm_name, hide=True, warn=True)
         if not iflist.ok:
             self.logger.debug(
                 f"domiflist failed for {vm_name}: {iflist.stderr.strip()}")
-            return None
-        for row in parse_domiflist(iflist.stdout):
-            if row.source == network and row.mac != '-':
-                return row.mac.lower()
-        return None
+            return []
+        return [(row.source, row.mac.lower())
+                for row in parse_domiflist(iflist.stdout) if row.mac != '-']
 
     def get_vm_ip_addresses(self, vm_name: str,
-                            network: str | None = None) -> dict[str, str]:
+                            network: str | None = None,
+                            skip_networks=()) -> dict[str, str]:
         """
         Get the IP addresses of a VM.
 
@@ -2979,9 +2494,16 @@ class LibVirtSession(SessionConfigMixin):
         (a static address on that network) is found. A VM with no NIC on
         *network* is answered as with no *network*.
 
+        Where every NIC counts, the NICs on the networks *skip_networks*
+        names do not: an address on a ``mode: isolated`` network is on a
+        segment the host has no address on, and is never one it reaches.
+        They are found by MAC, as for *network*.
+
         Args:
             vm_name: Name of the VM
             network: The libvirt network whose NIC to answer for.
+            skip_networks: The libvirt networks whose NICs' addresses do
+                not count.
 
         Returns:
             Dictionary mapping interface names to IP addresses
@@ -3002,8 +2524,14 @@ class LibVirtSession(SessionConfigMixin):
                 return {}
 
             mac = None
+            passed_over: set[str] = set()
+            if network is not None or skip_networks:
+                nics = self._nic_macs(virsh, vm_name)
+                passed_over = {nic_mac for source, nic_mac in nics
+                               if source in skip_networks}
             if network is not None:
-                mac = self._nic_mac_on_network(virsh, vm_name, network)
+                mac = next((nic_mac for source, nic_mac in nics
+                            if source == network), None)
                 if mac is None:
                     self.logger.debug(
                         f"{vm_name} has no NIC on {network} that domiflist "
@@ -3024,7 +2552,8 @@ class LibVirtSession(SessionConfigMixin):
                     if mac is None:
                         # every interface's address, as it always was; a
                         # further address of an interface is not taken
-                        if not row.continued and row.name:
+                        if (not row.continued and row.name
+                                and row.mac not in passed_over):
                             addrs[row.name] = ip_address
                     elif row.mac == mac:
                         addrs.setdefault(row.name, ip_address)
@@ -3100,11 +2629,47 @@ class LibVirtSession(SessionConfigMixin):
         return ensure_pool_on(VirshCommand(provider_config=self.provider_config),
                               directory, name)
 
+    def ensure_memory_snapshot_dir(self, path: str, *,
+                                   config) -> set[tuple[int, int]]:
+        """
+        Make the ``memory_snapshot_dir`` *path* when it is missing, ``0700``
+        (:meth:`.snapshot_dirs.SnapshotDirs._ensure_memory_snapshot_dir`),
+        never a cluster workdir of *config*, the project's config, with it.
+
+        Returns:
+            The identities of the directories it made.
+        """
+        from .snapshot_dirs import SnapshotDirs
+        return SnapshotDirs(self.logger, config)._ensure_memory_snapshot_dir(
+            path)
+
+    def ensure_disk_snapshot_dir(self, path: str, cluster_name: str,
+                                 made_for_memory: set[tuple[int, int]], *,
+                                 config,
+                                 cluster_memory_snapshot_dirs) -> None:
+        """
+        Make the ``disk_snapshot_dir`` *path* of *cluster_name*, a cluster
+        of this session, when it is missing, ``0711``, and see to a storage
+        pool on it through this session
+        (:meth:`.snapshot_dirs.SnapshotDirs._ensure_disk_snapshot_dir`). The
+        project's config (*config*) and the manager's reader of every
+        cluster's ``memory_snapshot_dir`` are handed in, each asked where it
+        is needed.
+        """
+        from .snapshot_dirs import SnapshotDirs
+        SnapshotDirs(self.logger, config, cluster_memory_snapshot_dirs,
+                     self)._ensure_disk_snapshot_dir(
+            path, cluster_name, made_for_memory)
+
     def snapshot_log_data(self, vm_name: str) -> dict:
         """
         Return data for ``boxman snapshot log`` aggregation:
         ``{'chain': [...detailed snapshot dicts in chain order...],
             'current': name | None}``.
+
+        Raises:
+            SnapshotError: the VM's snapshot list could not be read
+                (:meth:`SnapshotManager.list_snapshots_detailed`).
         """
         snapshot_mgr = SnapshotManager(self.provider_config)
         return {
@@ -3112,29 +2677,16 @@ class LibVirtSession(SessionConfigMixin):
             'current': snapshot_mgr.get_latest_snapshot(vm_name),
         }
 
-    def snapshot_collapse(self,
-                          vm_name: str,
-                          target: str,
-                          dry_run: bool = False) -> bool:
-        """
-        Collapse snapshots newer than *target* into the live head; *target*
-        and older snapshots remain revertable. VM must be offline (the
-        BoxmanManager orchestrator handles shutdown/restart). A dropped
-        snapshot's memory image stays where another snapshot records it
-        (:meth:`memory_images_recorded`).
-        """
-        snapshot_mgr = SnapshotManager(self.provider_config)
-        return snapshot_mgr.collapse_to(
-            vm_name, target, dry_run=dry_run,
-            recorded_in_use=self.memory_images_recorded)
-
     def compress_snapshots_memory(self,
                                   vm_name: str,
                                   level: int = 3,
-                                  decompress: bool = False) -> tuple[int, int]:
+                                  decompress: bool = False
+                                  ) -> tuple[int, int, list[str]]:
         """
         Compress (or decompress, if ``decompress=True``) every snapshot's
-        memory ``.raw`` file for *vm_name*. Returns ``(processed, total)``.
+        memory ``.raw`` file for *vm_name*. Returns ``(processed, total,
+        failures)``, *failures* saying what could not be read or converted
+        (:meth:`SnapshotManager.compress_all_memory`).
         """
         snapshot_mgr = SnapshotManager(self.provider_config)
         if decompress:
@@ -3150,20 +2702,27 @@ class LibVirtSession(SessionConfigMixin):
             vm_name (str, optional): Name of the VM. If None, all VMs in cluster(s).
 
         Returns:
-            dict: Dictionary of snapshots per VM
+            list: The VM's snapshots, or ``None`` when they could not be
+            read (an error says why; nothing claims it has none).
         """
         self.logger.info(f"list the snapshots for the vm: {vm_name}")
         snapshot_mgr = SnapshotManager(self.provider_config)
         snapshots = snapshot_mgr.list_snapshots(vm_name)
-        for snapshot in snapshots:
+        if snapshots is None:
+            return None
+        if not snapshots:
+            self.logger.status("  (no snapshots)")
+        readable = [s for s in snapshots if not s.get('unreadable')]
+        for snapshot in readable:
             # restoring a snapshot that saved no memory leaves the vm shut
             # off, which is worth knowing before restoring it
             kind = " (disk only)" if snapshot.get('disk_only') else ""
-            self.logger.info(
+            self.logger.status(
                 f"  Snapshot: {snapshot['name']} - Description: "
                 f"{snapshot['description']}{kind}")
 
-        return snapshots
+        # an incomplete list is a failed one (the error names what is missing)
+        return readable if len(readable) == len(snapshots) else None
 
     def snapshot_has_memory(self, vm_name: str,
                             snapshot_name: str) -> bool | None:
@@ -3806,18 +3365,12 @@ class LibVirtSession(SessionConfigMixin):
                               revert_disks=recorded["revertDisks"],
                               taken_on=taken_on, memory=memory), files
 
-    def _chain_or_none(self, reads: _ChainReads,
-                       path: str) -> list[str] | None:
-        """The images below *path*, as :meth:`_backing_chain_files` names
-        them; none for a file confirmed absent, a ``.raw.zst`` that is not
-        there, or one that is no image; ``None`` when they cannot be
-        read."""
-        return self._chain_or_why(reads, path)[0]
-
     def _chain_or_why(self, reads: _ChainReads, path: str
                       ) -> tuple[list[str] | None, str]:
-        """:meth:`_chain_or_none`, with why the chain could not be read
-        (:meth:`_backing_chain_files`), for the warning that names it."""
+        """The images below *path*, as :meth:`_backing_chain_files` names
+        them; none for a file confirmed absent, a ``.raw.zst`` that is not
+        there, or one that is no image; ``None`` when they cannot be read,
+        with why, for the warning that names it."""
         if path.endswith(".zst") or self._source_absent(path, sudo=reads.sudo):
             return [], ""
         return self._backing_chain_files(reads, path)
@@ -4137,12 +3690,83 @@ class LibVirtSession(SessionConfigMixin):
             if root.get("type") == "dir" and target:
                 found.append((name, target))
         return found
+
+    def collapse_vm(self, full_vm_name: str, workdir: str, vm_info: dict,
+                    target: str, no_shutdown: bool, dry_run: bool) -> None:
+        """
+        ``snapshot collapse`` on one VM, in a process of its own: its
+        snapshots newer than *target* merged into its live head
+        (:meth:`.storage_workers.StorageWorkers._collapse_one_vm`).
+
+        Raises:
+            SnapshotError: as the worker does.
+        """
+        from .storage_workers import StorageWorkers
+        StorageWorkers._collapse_one_vm(
+            self.provider_config, full_vm_name, workdir, vm_info, target,
+            no_shutdown, dry_run)
+
+    def prune_plan(self, clusters, targets, named, kinds, min_age, cli_args,
+                   notes, *, config, vm_clusters, cluster_disk_snapshot_dir,
+                   cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+                   app_config):
+        """
+        ``snapshot prune``'s plan for the VMs of *targets*, in *clusters*
+        (:meth:`.prune_plan.PrunePlan._plan`): the files of their snapshot
+        directories, each decided, and the table that says so, printed.
+        What the project's config says is handed in, each read where the
+        plan reads it.
+
+        Returns:
+            ``(entries, listing, scans, refused, waiting)``: for the verb's
+            errors, its choice and its prompt.
+        """
+        from .prune_plan import PrunePlan
+        return PrunePlan(
+            config, vm_clusters, cluster_disk_snapshot_dir,
+            cluster_memory_snapshot_dir, split_workdirs, format_bytes,
+            app_config)._plan(self, clusters, targets, named, kinds, min_age,
+                              cli_args, notes)
+
+    def prune_apply(self, chosen, waiting, *, format_bytes) -> None:
+        """
+        Remove what ``snapshot prune`` chose, once asked
+        (:meth:`.prune_plan.PrunePlan._prune_now`): *chosen*, and the
+        overlays *waiting* lists, and say what went.
+
+        Raises:
+            SnapshotError: a removal failed, after all the others.
+        """
+        from .prune_plan import PrunePlan
+        PrunePlan(format_bytes=format_bytes)._prune_now(self, chosen, waiting)
     # end snapshots
 
     @property
     def storage(self) -> StorageManager:
         """A fresh :class:`StorageManager` bound to this session's provider config."""
         return StorageManager(self.provider_config)
+
+    def vm_disk_paths(self, workdir: str, full_vm_name: str,
+                      vm_info: dict | None) -> list[str]:
+        """*full_vm_name*'s qcow2 files under *workdir*
+        (:func:`.storage.vm_disk_paths`)."""
+        from .storage import vm_disk_paths
+        return vm_disk_paths(workdir, full_vm_name, vm_info)
+
+    def compact_vm(self, full_vm_name: str, workdir: str, vm_info: dict,
+                   method: str, drop_snapshots: bool, no_shutdown: bool,
+                   dry_run: bool) -> None:
+        """
+        ``storage compact`` on one VM, in a process of its own
+        (:meth:`.storage_workers.StorageWorkers._compact_one_vm`).
+
+        Raises:
+            SnapshotError: as the worker does.
+        """
+        from .storage_workers import StorageWorkers
+        StorageWorkers._compact_one_vm(
+            self.provider_config, full_vm_name, workdir, vm_info, method,
+            drop_snapshots, no_shutdown, dry_run)
 
     ### control vm
     def suspend_vm(self, vm_name: str) -> bool:
@@ -4323,7 +3947,8 @@ class LibVirtSession(SessionConfigMixin):
         """Confirm *vm_name* actually reached the running state."""
         verify = virsh.execute("domstate", vm_name, warn=True)
         if verify.ok and "running" in verify.stdout:
-            self.logger.info(f"vm {vm_name} is running")
+            # what a restore did: printed by default, hidden by -q
+            self.logger.status(f"vm {vm_name} is running")
             return True
         self.logger.error(
             f"vm {vm_name} did not reach the running state "
@@ -4974,8 +4599,8 @@ class LibVirtSession(SessionConfigMixin):
         or fail, depending on the operator's environment (findings 2, 10).
         """
         virsh = VirshCommand(provider_config=self.provider_config)
-        built = virsh.build_command(*args, **kwargs)
-        # build_command() alone omits the runtime wrapper, which is applied
+        built = virsh.shown(*args, **kwargs)
+        # shown() alone omits the runtime wrapper, which is applied
         # separately at execution time -- so under the docker-compose
         # runtime the advice named host libvirt instead of the container
         # (#164 F2 review round 2, finding 9).

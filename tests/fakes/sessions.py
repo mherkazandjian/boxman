@@ -14,7 +14,7 @@ True``, ``session.destroy_vm.assert_called_once_with(...)``).
 The config surface is not mocked. ``provider_config`` is a dict, and ``uri``
 and ``use_sudo`` read it and write it through the class's own properties, so
 ``session.provider_config = {"use_sudo": True}`` is seen by
-``session.use_sudo``. ``config``, ``logger`` and ``manager`` are what the
+``session.use_sudo``. ``config``, ``logger`` and ``project_context`` are what the
 constructor makes them.
 
 A member whose body only asks the session itself (:data:`RUN_ON_THE_DOUBLE`)
@@ -47,8 +47,24 @@ SURFACE = ("provider_config", "uri", "use_sudo")
 
 #: by provider, the members whose body only asks the session itself: the
 #: double runs the body, with itself as the session (``update_vm``: one VM's
-#: update, ``providers/libvirt/vm_update.py``)
-RUN_ON_THE_DOUBLE = {"libvirt": frozenset({"update_vm"})}
+#: update, ``providers/libvirt/vm_update.py``; ``teardown_vm``: one VM's
+#: teardown, which also calls the directory readers it is handed,
+#: ``providers/libvirt/vm_teardown.py``; ``collapse_vm`` / ``compact_vm``:
+#: the workers of ``snapshot collapse`` and ``storage compact``, which build
+#: the libvirt managers they need, ``providers/libvirt/storage_workers.py``;
+#: ``vm_disk_paths``; ``ensure_memory_snapshot_dir`` /
+#: ``ensure_disk_snapshot_dir``: the directories a snapshot take writes to,
+#: ``providers/libvirt/snapshot_dirs.py``; ``prune_plan`` / ``prune_apply``:
+#: ``snapshot prune``'s plan and removal, ``providers/libvirt/prune_plan.py``;
+#: ``pools_on_trees`` / ``retire_pools``: the pools on the trees ``destroy``
+#: removes, and ``pool_target_status`` / ``pool_stale`` /
+#: ``pool_not_prunable``: the gates of ``storage pools --prune``, both in
+#: ``providers/libvirt/storage_pools.py``)
+RUN_ON_THE_DOUBLE = {"libvirt": frozenset({
+    "update_vm", "teardown_vm", "collapse_vm", "compact_vm", "vm_disk_paths",
+    "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir", "prune_plan",
+    "prune_apply", "pools_on_trees", "retire_pools", "pool_target_status",
+    "pool_stale", "pool_not_prunable"})}
 
 
 class _SessionDouble(NonCallableMagicMock):
@@ -144,5 +160,5 @@ def session_double(provider_type: str = "libvirt",
     double.provider_key = cls.provider_key
     double.config = real.config
     double.logger = real.logger
-    double.manager = real.manager
+    double.project_context = real.project_context
     return double

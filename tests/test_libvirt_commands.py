@@ -24,8 +24,11 @@ from boxman.providers.libvirt.commands import (
     VirtInstallCommand,
     VirtSysprepCommand,
 )
+from boxman.utils.shell import ENGLISH
 from fakes.shell import FakeShell
 
+#: the words the English locale a virsh line starts with is
+LOCALE = shlex.split(ENGLISH)
 SHELL_RUN = "boxman.providers.libvirt.commands._shell_run"
 
 
@@ -39,6 +42,53 @@ def _result(stdout: str = "", ok: bool = True, stderr: str = "") -> MagicMock:
     return r
 
 
+class TestVirshAnswersInEnglish:
+    """boxman reads virsh's states, labels and tables as English text; a
+    host with libvirt's translations installed printed them in its own
+    language."""
+
+    def test_its_line_sets_the_english_locale(self, fake_shell):
+        fake_shell.on("virsh", "list")
+        VirshCommand().execute("list", "--all")
+        (call,) = fake_shell.calls
+        assert call.assigned == {"LC_ALL": "C.UTF-8", "LANGUAGE": ""}
+        assert call.argv == ["virsh", "-c", "qemu:///system", "list", "--all"]
+
+    def test_before_sudo_which_still_runs_virsh_by_its_path(self, fake_shell):
+        """A sudoers rule that lets virsh run without a password names it
+        by its path: ``sudo env LC_ALL=... virsh`` would run env, which it
+        does not name, and ``sudo LC_ALL=... virsh`` is refused where
+        sudoers does not let the variable through. Set before sudo, the
+        locale is in sudo's environment, which it filters by its rules."""
+        fake_shell.on("virsh", "list")
+        VirshCommand(provider_config={
+            "use_sudo": True, "virsh_cmd": "/usr/bin/virsh"}).execute("list")
+        (call,) = fake_shell.calls
+        assert call.command == (
+            "LC_ALL=C.UTF-8 LANGUAGE= sudo /usr/bin/virsh -c qemu:///system "
+            "list")
+        assert call.wrappers == ["LC_ALL=C.UTF-8", "LANGUAGE=", "sudo"]
+
+    def test_under_the_docker_runtime_in_the_containers_shell(self, fake_shell):
+        fake_shell.on("virsh", "list")
+        VirshCommand(provider_config={
+            "runtime": "docker-compose", "runtime_container": "ctr1"}
+        ).execute("list")
+        (call,) = fake_shell.calls
+        assert call.container == "ctr1"
+        assert call.wrappers == ["docker exec ctr1", "bash -c",
+                                 "LC_ALL=C.UTF-8", "LANGUAGE="]
+
+    def test_the_command_an_operator_copies_has_no_locale(self):
+        """boxman's advice names a virsh command for a person, who reads
+        virsh in their own language."""
+        v = VirshCommand(provider_config={"use_sudo": True})
+        assert v.shown("domstate", "vm 01") == (
+            "sudo virsh -c qemu:///system domstate 'vm 01'")
+        assert v.build_command("domstate", "vm 01") == (
+            f"{ENGLISH} {v.shown('domstate', 'vm 01')}")
+
+
 class TestBuildCommandQuoting:
 
     def test_value_with_spaces_is_single_token(self):
@@ -47,7 +97,7 @@ class TestBuildCommandQuoting:
         tokens = shlex.split(cmd)
         assert "vm 01" in tokens
         # exactly one layer of quoting: the raw value survives a round-trip
-        assert tokens == ["virsh", "-c", "qemu:///system",
+        assert tokens == [*LOCALE, "virsh", "-c", "qemu:///system",
                           "snapshot-create-as", "--domain", "vm 01"]
 
     def test_value_with_quotes_and_metachars_round_trips(self):
@@ -73,15 +123,17 @@ class TestBuildCommandQuoting:
         # quoting must be a no-op for ordinary values so existing command
         # strings (and their tests) stay byte-identical
         cmd = VirshCommand().build_command("domstate", "vm01", "--details")
-        assert cmd == "virsh -c qemu:///system domstate vm01 --details"
+        assert cmd == f"{ENGLISH} virsh -c qemu:///system domstate vm01 --details"
 
     def test_uri_is_quoted(self):
         v = VirshCommand(provider_config={"uri": "qemu+ssh://user@host/system"})
         assert f"-c {shlex.quote(v.uri)}" in v.build_command("list")
 
     def test_sudo_prefix_unchanged(self):
+        # the locale before sudo, not after it: sudo's command stays virsh,
+        # which is what a sudoers rule names
         v = VirshCommand(provider_config={"use_sudo": True})
-        assert v.build_command("list").startswith("sudo virsh -c ")
+        assert v.build_command("list").startswith(f"{ENGLISH} sudo virsh -c ")
 
     def test_virt_install_uri_kwarg_quoted_once(self):
         v = VirtInstallCommand(provider_config={"uri": "qemu:///system"})
@@ -141,7 +193,8 @@ class TestExecutePassesQuotedCommandToShell:
             v.execute("change-media", "vm01", "hd c", "/iso/a b.iso")
         command = shell.ran("virsh").command
         tokens = shlex.split(command)
-        assert tokens[:4] == ["virsh", "-c", "qemu:///system", "change-media"]
+        assert tokens[:6] == [*LOCALE, "virsh", "-c", "qemu:///system",
+                              "change-media"]
         assert "vm01" in tokens
         assert "hd c" in tokens
         assert "/iso/a b.iso" in tokens
@@ -198,7 +251,7 @@ class TestCallSiteAudit:
                 "vm01", str(tmp_path), "snap1", description) is True
         command = shell.calls[-1].command
         tokens = shlex.split(command)
-        assert tokens[:4] == ["virsh", "-c", "qemu:///system",
+        assert tokens[:6] == [*LOCALE, "virsh", "-c", "qemu:///system",
                               "snapshot-create-as"]
         assert description in tokens
 
@@ -369,13 +422,14 @@ class TestWhatBuildCommandWrites:
             "uri": "qemu+ssh://u@h/system?keyfile=/k/a b"})
         assert v.build_command("snapshot-list", "vm 01", tree=True, name=None,
                                parent="s 1", roots=False) \
-            == ("sudo /opt/virsh -c 'qemu+ssh://u@h/system?keyfile=/k/a b' "
+            == (f"{ENGLISH} sudo /opt/virsh -c "
+                "'qemu+ssh://u@h/system?keyfile=/k/a b' "
                 "snapshot-list 'vm 01' --tree --parent='s 1'")
 
     def test_virsh_writes_the_subcommand_as_it_is_given(self):
         # arguments are quoted; the subcommand never was
         assert VirshCommand().build_command("list --all", "--name") \
-            == "virsh -c qemu:///system list --all --name"
+            == f"{ENGLISH} virsh -c qemu:///system list --all --name"
 
     def test_virsh_needs_a_subcommand(self):
         with pytest.raises(TypeError):
@@ -437,7 +491,7 @@ class TestWhatAFailedCommandSays:
     #: wordings: the verbose line, a failed exit, a runner error
     WAYS = {
         "execute": (lambda v, **kw: v.execute("domstate", "vm01", **kw),
-                    "virsh -c qemu:///system domstate vm01",
+                    f"{ENGLISH} virsh -c qemu:///system domstate vm01",
                     "executing", "Command failed", "Error executing command"),
         "execute_shell": (lambda v, **kw: v.execute_shell("qemu-img info d", **kw),
                           "qemu-img info d",
@@ -564,7 +618,7 @@ class TestWhatAFailedCommandSays:
         with self._shell() as shell:
             v.execute("domstate", "vm01", timeout=9)
         (call,) = shell.calls
-        assert call.command == "virsh -c qemu:///system domstate vm01"
+        assert call.command == f"{ENGLISH} virsh -c qemu:///system domstate vm01"
         assert self._asked(call) == {"hide": True, "warn": False, "timeout": 9}
         with pytest.raises(TypeError):
             v.execute_shell("true", timeout=9)

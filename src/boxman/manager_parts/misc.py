@@ -1,11 +1,14 @@
 """Inspection and ad-hoc execution handlers (ps, show-conf, run-task, ...) for BoxmanManager."""
 
 import json
+import os
+import sys
 from typing import Any
 
 import yaml
 
 from boxman.exceptions import BoxmanError, ConfigError
+from boxman.loggers.logger import colour_wanted
 from boxman.task_runner import TaskRunner
 from boxman.utils.hostnames import ssh_alias
 
@@ -15,20 +18,48 @@ class MiscMixin:
     def list_projects(self, cli_args) -> None:
         """
         List all registered projects.
+
+        The listing is what ``list`` is asked to show, so a plain run logs
+        it at ``status``: it is printed by default, once at ``-v``, and
+        ``-q`` hides it. It is laid out as ``--pretty`` lays it out.
+        ``--pretty`` prints it whatever the level. Either is in colour
+        only on a terminal (``--color auto``, the default), always with
+        ``--color yes`` and never with ``--color no``. ``--json`` prints
+        the document alone, never in colour.
         """
         projects = self.cache.list_projects()
 
         pretty = getattr(cli_args, 'pretty', None) if cli_args else None
         use_json = getattr(cli_args, 'json', False) if cli_args else False
-        use_color = getattr(cli_args, 'color', 'yes') != 'no' if cli_args else True
+        color = getattr(cli_args, 'color', 'auto') if cli_args else 'auto'
 
         # --- JSON output ---
         if use_json:
             print(json.dumps(projects if projects else {}, indent=2, default=str))
             return
 
+        if pretty:
+            show = print
+        else:
+            show = self.logger.status
+            pretty = 'plain'
+        # escape codes are for a terminal: a pipe or a file gets them only
+        # when asked for, and NO_COLOR turns them off; the logger's rule
+        use_color = colour_wanted(sys.stdout, color)
+        for line in self._project_listing(projects, pretty, use_color):
+            show(line)
+
+    @staticmethod
+    def _project_listing(projects: dict, pretty: str, use_color: bool) -> list[str]:
+        """
+        The lines of ``list``'s listing of *projects*, laid out as *pretty*
+        says (``plain`` or ``table``), with ANSI colours when *use_color*.
+        """
+        lines: list[str] = []
+        out = lines.append
+
         # ANSI helpers
-        if use_color and pretty:
+        if use_color:
             bold = "\033[1m"
             cyan = "\033[1;36m"
             green = "\033[1;32m"
@@ -39,11 +70,8 @@ class MiscMixin:
             bold = cyan = green = yellow = dim = reset = ""
 
         if not projects:
-            if pretty:
-                print(f"{yellow}No projects registered.{reset}")
-            else:
-                self.logger.info("No projects registered.")
-            return
+            out(f"{yellow}No projects registered.{reset}")
+            return lines
 
         if pretty == 'table':
             # Collect rows: [project, config, runtime, networks_summary]
@@ -75,71 +103,92 @@ class MiscMixin:
                 for i, cell in enumerate(row):
                     col_widths[i] = max(col_widths[i], len(cell))
 
-            def fmt_row(cells, bold=False):
+            def fmt_row(cells, header=False):
                 parts = []
                 for i, cell in enumerate(cells):
                     parts.append(cell.ljust(col_widths[i]))
                 line = "  ".join(parts)
-                if bold:
+                if header:
                     return f"{bold}{line}{reset}"
                 return line
 
-            print()
-            print(fmt_row(headers, bold=True))
-            print("  ".join("-" * w for w in col_widths))
+            out("")
+            out(fmt_row(headers, header=True))
+            out("  ".join("-" * w for w in col_widths))
             for row in rows:
-                print(fmt_row(row))
-            print()
-
-        elif pretty == 'plain':
-            print()
-            print(f"{bold}Registered projects:{reset}")
-            print()
-            for proj_name, proj_info in projects.items():
-                print(f"  {cyan}{proj_name}{reset}")
-                if isinstance(proj_info, dict):
-                    conf = proj_info.get('conf', 'n/a')
-                    runtime = proj_info.get('runtime', 'n/a')
-                    print(f"    {dim}config:{reset}  {conf}")
-                    print(f"    {dim}runtime:{reset} {runtime}")
-
-                    networks = proj_info.get('networks', {})
-                    if networks:
-                        print(f"    {dim}networks:{reset}")
-                        for net_name, net_info in networks.items():
-                            ip = net_info.get('ip_address', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            bridge = net_info.get('bridge_name', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            print(f"      {green}-{reset} {net_name}")
-                            print(f"          {dim}ip:{reset} {ip}  {dim}bridge:{reset} {bridge}")
-                else:
-                    print(f"    {proj_info}")
-                print()
+                out(fmt_row(row))
+            out("")
 
         else:
-            # default logger-based output (no --pretty, no --json)
-            self.logger.info("Registered projects:\n")
+            out("")
+            out(f"{bold}Registered projects:{reset}")
+            out("")
             for proj_name, proj_info in projects.items():
-                self.logger.info(f"  project: {proj_name}")
+                out(f"  {cyan}{proj_name}{reset}")
                 if isinstance(proj_info, dict):
                     conf = proj_info.get('conf', 'n/a')
                     runtime = proj_info.get('runtime', 'n/a')
-                    self.logger.info(f"    config:  {conf}")
-                    self.logger.info(f"    runtime: {runtime}")
+                    out(f"    {dim}config:{reset}  {conf}")
+                    out(f"    {dim}runtime:{reset} {runtime}")
 
                     networks = proj_info.get('networks', {})
                     if networks:
-                        self.logger.info("    networks:")
+                        out(f"    {dim}networks:{reset}")
                         for net_name, net_info in networks.items():
                             ip = net_info.get('ip_address', 'n/a') if isinstance(net_info, dict) else 'n/a'
                             bridge = net_info.get('bridge_name', 'n/a') if isinstance(net_info, dict) else 'n/a'
-                            self.logger.info(f"      - {net_name}")
-                            self.logger.info(f"          ip: {ip}  bridge: {bridge}")
+                            out(f"      {green}-{reset} {net_name}")
+                            out(f"          {dim}ip:{reset} {ip}  {dim}bridge:{reset} {bridge}")
                 else:
-                    self.logger.info(f"    {proj_info}")
-                self.logger.info("")
+                    out(f"    {proj_info}")
+                out("")
+        return lines
 
     ### end control vm functions ####
     ### task runner functions ####
+    def _refuse_a_whole_project_run(self, cluster: str | None) -> str | None:
+        """
+        A ``run`` or ``ssh`` with no cluster covers the whole project (the
+        combined inventory, the workspace's ssh_config); with several
+        clusters it is refused when that cannot reach every host: there is
+        no ``workspace.path`` (so no inventory of the whole project), or the
+        VM clusters write more than one ssh_config file.
+
+        Returns:
+            The whole project's one ssh_config file, absolute, for a run of
+            several clusters to fall back to when its env file names none;
+            None for one cluster, a cluster named, or no VM cluster.
+
+        Raises:
+            ConfigError: naming why, and ``--cluster``.
+        """
+        if cluster or len(self.config.get('clusters') or {}) < 2:
+            return None
+        if not (self.config.get('workspace') or {}).get('path'):
+            raise ConfigError(
+                "the project has no workspace.path, so there is no inventory "
+                "of the whole project: name a cluster with --cluster")
+        groups = self._ssh_config_groups()
+        if len(groups) > 1:
+            files = "; ".join(f"{', '.join(c for c, _, _ in group)}: {path}"
+                              for path, group in groups.items())
+            raise ConfigError(
+                f"the project's clusters write {len(groups)} ssh_config files "
+                f"({files}), so a run over the whole project cannot reach "
+                f"every host: name one with --cluster")
+        return os.path.abspath(next(iter(groups))) if groups else None
+
+    def _cluster_of_ssh_name(self, name: str) -> str | None:
+        """The cluster of the VM ``ssh`` reaches as *name*, its alias or its
+        ``node<N>``, or None."""
+        nodes = self._node_aliases()
+        for cluster_name, cluster in self._vm_clusters.items():
+            for vm_name, vm_info in (cluster.get('vms') or {}).items():
+                if name in (ssh_alias(cluster_name, vm_name, vm_info or {}),
+                            nodes.get((cluster_name, vm_name))):
+                    return cluster_name
+        return None
+
     def run_task(self, cli_args):
         """
         Run a named task or ad-hoc command with the workspace environment.
@@ -160,6 +209,8 @@ class MiscMixin:
                 print(f"  {task['name']:<{max_name}}  {desc}")
             return
 
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
         extra_args = getattr(cli_args, "extra_args", None) or []
 
         if getattr(cli_args, "cmd", None):
@@ -445,15 +496,17 @@ class MiscMixin:
         Open an interactive SSH session to a VM.
         """
         vm_name = getattr(cli_args, "vm_name", None)
+        cluster = getattr(cli_args, "cluster", None)
 
-        # Resolve numeric id to VM name
+        # Resolve numeric id to VM name; a VM named is reached through its
+        # own cluster's ssh_config, whatever the project's shape
         if vm_name:
             vm_name = self.resolve_vm_name(vm_name)
+            cluster = cluster or self._cluster_of_ssh_name(vm_name)
 
-        runner = TaskRunner(
-            config=self.config,
-            cluster_name=getattr(cli_args, "cluster", None),
-        )
+        runner = TaskRunner(config=self.config, cluster_name=cluster)
+        runner.ssh_config_fallback = self._refuse_a_whole_project_run(
+            runner.cluster_name)
 
         exit_code = runner.ssh_to_host(vm_name)
 

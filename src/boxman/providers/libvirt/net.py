@@ -15,7 +15,8 @@ from jinja2 import Environment, FileSystemLoader
 
 from boxman import log
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.netlab.shared_bridges import BRIDGE_NAME_RE
+from boxman.hostnet.shared_bridges import BRIDGE_NAME_RE
+from boxman.project_context import ProjectContext
 from boxman.utils.mac import canonical_mac, is_mac_like
 
 from . import net_reconcile
@@ -27,16 +28,47 @@ class Network:
     """
     Class to define libvirt networks by creating XML definitions and using virsh commands.
     """
-    SUPPORTED_FORWARD_MODES = frozenset({'nat', 'route', 'bridge'})
+    #: ``isolated`` is boxman's address-free lab network: no ``<forward>`` and
+    #: no ``<ip>``, so the host has no address on it and libvirt serves no
+    #: DHCP. It is not libvirt's general "isolated" network, which may carry a
+    #: host address; that variant is not supported.
+    SUPPORTED_FORWARD_MODES = frozenset({'nat', 'route', 'bridge', 'isolated'})
+
+    #: Modes whose ``ip`` block is never read: bridge mode takes its addressing
+    #: from the host bridge, isolated mode has none.
+    _NO_IP_MODES = frozenset({'bridge', 'isolated'})
+
+    #: Keys an ``isolated`` network rejects, each with the reason shown to the
+    #: user. ``ip`` covers the address, the netmask and every DHCP setting.
+    _ISOLATED_FORBIDDEN_KEYS = {
+        'ip': "an isolated network has no host address and no libvirt "
+              "DHCP; use mode nat or route for an addressed network",
+        'dhcp': "an isolated network runs no libvirt DHCP; serve DHCP from "
+                "a guest on the network if one is needed",
+        'ipv6': "guest-to-guest IPv6 (<network ipv6='yes'>) is not "
+                "supported on isolated networks yet",
+    }
+
+    #: Everything else an ``isolated`` network takes. Any other key is
+    #: refused: in this mode nothing else is configured, and a key boxman
+    #: does not read (``netmask``, ``forward``, ``dns``) was silently
+    #: ignored. ``enable`` is let through, as in every mode, which none
+    #: reads.
+    _ISOLATED_KEYS = frozenset({'mode', 'bridge', 'mac', 'enable'})
+    _ISOLATED_BRIDGE_KEYS = frozenset({'name', 'stp', 'delay'})
 
     def __init__(self,
                 name: str,
                 info: dict[str, Any],
                 assign_new_bridge: bool = True,
                 provider_config: dict[str, Any] | None = None,
-                manager = None):
+                project_context: ProjectContext | None = None,
+                ask_libvirt: bool = True):
         """
         Initialize the network definition with a dictionary-based configuration.
+
+        Every value is read from *info* first, and the ones the network
+        refuses raise; the bridge is chosen last, as that may ask libvirt.
 
         Args:
             name: Name of the network
@@ -44,7 +76,10 @@ class Network:
                  mode, bridge, mac, ip, network, enable, etc.
             assign_new_bridge: Whether to assign a bridge name automatically
             provider_config: Configuration for the libvirt provider
-            cache: Optional cache object for storing network definitions
+            project_context: The project the network is made for. None for one
+                that is only checked, or asked about, without the cache
+            ask_libvirt: False for the config alone (:meth:`validate_config`):
+                no bridge but the one the config pins, and nothing run
         """
         #: VirshCommand: Command executor for virsh
         self.virsh = VirshCommand(provider_config=provider_config)
@@ -72,43 +107,24 @@ class Network:
         bridge_info = (self._raw_bridge_info
                        if isinstance(self._raw_bridge_info, dict) else {})
 
-        #: the cache object to be used to store network information
-        self.manager = manager
+        #: the project this network is made for: its name, runtime and cache
+        self.project_context = project_context
 
         #: str | None: the bridge name the configuration pinned, if any. Kept
         #: separate from the one actually in use so that reconciliation can
         #: tell "the config asked for virbr42" apart from "boxman picked one"
         self.pinned_bridge_name = bridge_info.get('name')
 
-        if self.forward_mode == 'bridge':
-            # A bridge-mode libvirt network is only a named indirection to an
-            # existing host bridge. Libvirt neither creates nor configures it.
-            bridge_name = self.pinned_bridge_name
-        elif self.pinned_bridge_name:
-            # A configured name is the effective desired name even while
-            # inspecting an existing definition. The live name is parsed from
-            # net-dumpxml separately during reconciliation.
-            bridge_name = self.pinned_bridge_name
-        elif assign_new_bridge:
-            # No configured name: allocate the first available virbrX.
-            bridge_name = self.find_available_bridge_name()
-        else:
-            if bridge_name := Network.get_bridge_from_network(name, provider_config=self.provider_config):
-                self.logger.debug(f"found existing bridge {bridge_name} for network {name}")
-            else:
-                # not an error: an undefined network has no bridge yet, which
-                # is exactly what reconciliation asks about before creating one
-                bridge_name = self.pinned_bridge_name
-                self.logger.debug(
-                    f"no bridge in libvirt for network {name} "
-                    f"(it is not defined yet)")
-
-        #: str: the name of the bridge interface
-        self.bridge_name = bridge_name
-
-        #: str: use stp on/off for the bridge
+        #: str: use stp on/off for the bridge. Unless the config sets it, off
+        #: for an isolated network: the host holds no address on it, so its
+        #: bridge has no reason to take part in the guests' spanning tree, and
+        #: every boxman network shares one default mac, so two segments a
+        #: guest bridges would show one bridge id. nat and route keep
+        #: libvirt's on
+        default_stp = 'off' if self.forward_mode == 'isolated' else 'on'
         self.bridge_stp = (None if self.forward_mode == 'bridge' else
-                           self._normalise_stp(bridge_info.get('stp', 'on')))
+                           self._normalise_stp(
+                               bridge_info.get('stp', default_stp)))
         #: str: the delay for the stp
         self.bridge_delay = (None if self.forward_mode == 'bridge' else
                              str(bridge_info.get('delay', '0')))
@@ -152,15 +168,17 @@ class Network:
         # `or {}` throughout: yaml turns an empty or explicitly null block
         # (`ip:`, `dhcp: null`) into None rather than into a missing key, and a
         # bare .get() default does not cover that
-        # Every ``ip`` field is forbidden in bridge mode, so do not descend
-        # into a malformed nested value before validation can report the
-        # useful bridge-mode error.
-        ip_info = ({} if self.forward_mode == 'bridge'
-                   else info.get('ip') or {})
+        # Every ``ip`` field is forbidden in bridge and isolated mode, so do
+        # not descend into a malformed nested value before validation can
+        # report the useful mode-specific error. Neither mode gets the default
+        # address either: it would be rendered nowhere, but cached and
+        # compared as if the host held it.
+        no_ip = self.forward_mode in self._NO_IP_MODES
+        ip_info = {} if no_ip else info.get('ip') or {}
 
-        self.ip_address = (None if self.forward_mode == 'bridge' else
+        self.ip_address = (None if no_ip else
                            ip_info.get('address', '192.168.254.1'))
-        self.netmask = (None if self.forward_mode == 'bridge' else
+        self.netmask = (None if no_ip else
                         ip_info.get('netmask', '255.255.255.0'))
 
         dhcp_conf = ip_info.get('dhcp') or {}
@@ -171,11 +189,99 @@ class Network:
         # a reservation may sit inside or outside the dynamic range: dnsmasq
         # excludes reserved addresses from the pool either way. keeping them
         # outside is still the clearer convention
-        self.dhcp_hosts = ([] if self.forward_mode == 'bridge' else
+        self.dhcp_hosts = ([] if no_ip else
                            self._parse_dhcp_hosts(dhcp_conf.get('hosts') or []))
 
         #: bool: whether the network should be enabled
         self.enable = info.get('enable', True)
+
+        #: str: the name of the bridge interface
+        self.bridge_name = (self._choose_bridge(assign_new_bridge)
+                            if ask_libvirt else self.pinned_bridge_name)
+
+    def _choose_bridge(self, assign_new_bridge: bool) -> str | None:
+        """The bridge the network is on: the one the config pins, else a
+        free ``virbrX`` (*assign_new_bridge*) or the one libvirt has for it."""
+        name = self.name
+        if self.forward_mode == 'bridge':
+            # A bridge-mode libvirt network is only a named indirection to an
+            # existing host bridge. Libvirt neither creates nor configures it.
+            bridge_name = self.pinned_bridge_name
+        elif self.pinned_bridge_name:
+            # A configured name is the effective desired name even while
+            # inspecting an existing definition. The live name is parsed from
+            # net-dumpxml separately during reconciliation.
+            bridge_name = self.pinned_bridge_name
+        elif assign_new_bridge:
+            # No configured name: allocate the first available virbrX.
+            bridge_name = self.find_available_bridge_name()
+        else:
+            if bridge_name := Network.get_bridge_from_network(name, provider_config=self.provider_config):
+                self.logger.debug(f"found existing bridge {bridge_name} for network {name}")
+            else:
+                # not an error: an undefined network has no bridge yet, which
+                # is exactly what reconciliation asks about before creating one
+                bridge_name = self.pinned_bridge_name
+                self.logger.debug(
+                    f"no bridge in libvirt for network {name} "
+                    f"(it is not defined yet)")
+        return bridge_name
+
+    @classmethod
+    def validate_config(cls, networks: dict[str, Any]) -> None:
+        """
+        Check *networks* from their config alone, asking libvirt nothing.
+
+        Each one's own checks (the values ``__init__`` reads, such as a
+        ``bridge.stp`` that is neither on nor off or a dhcp reservation
+        outside the network, and :meth:`validate_definition`), and the two
+        :meth:`check_network_exists` makes between networks of one project:
+        two networks libvirt makes the bridge of may not have one bridge
+        name, or one address. That one was refused only once the first of
+        the two was defined.
+
+        What only the host can answer stays with :meth:`define_network`: a
+        bridge or an address another network of the host's, or of another
+        project, holds.
+
+        Args:
+            networks: each network's block, by the name its problems are
+                reported under (``cluster/network``)
+
+        Raises:
+            ConfigError: naming every problem, in one line.
+        """
+        problems: list[str] = []
+        holders: dict[tuple[str, str], str] = {}
+        for name, info in networks.items():
+            if not isinstance(info, dict):
+                problems.append(f"network {name}: must be a mapping, got {info!r}")
+                continue
+            try:
+                network = cls(name, info, ask_libvirt=False)
+                network.validate_definition()
+            except (ConfigError, ValueError) as exc:
+                text = str(exc)
+                problems.append(text if text.startswith(f"network {name}:")
+                                else f"network {name}: {text}")
+                continue
+            if network.forward_mode == 'bridge':
+                # names a host bridge, which another network may share
+                continue
+            default = ('' if 'address' in (info.get('ip') or {})
+                       else ' (the default: it sets no ip.address)')
+            for what, value, note in (
+                    ('bridge', network.pinned_bridge_name, ''),
+                    ('address', network.ip_address, default)):
+                if value is None:
+                    continue
+                holder = holders.setdefault((what, str(value)), name)
+                if holder != name:
+                    problems.append(
+                        f"network {name}: {what} {value}{note} is network "
+                        f"{holder}'s too; each network needs its own")
+        if problems:
+            raise ConfigError('; '.join(problems))
 
     def validate_definition(self) -> None:
         """Validate fields needed to define or reconcile this network.
@@ -196,6 +302,10 @@ class Network:
                 and not isinstance(self._raw_bridge_info, dict)):
             raise ConfigError(
                 f"network {self.name}: bridge must be a mapping")
+
+        if self.forward_mode == 'isolated':
+            self._validate_isolated()
+            return
 
         if self.forward_mode != 'bridge':
             return
@@ -225,6 +335,57 @@ class Network:
                 f"network {self.name}: mode 'bridge' uses addressing and "
                 "link settings from the existing host bridge; remove: "
                 + ', '.join(forbidden))
+
+    def _validate_isolated(self) -> None:
+        """Reject settings that contradict an address-free network, and any
+        key it does not take (:attr:`_ISOLATED_KEYS`).
+
+        Presence is what counts, not the value: ``ip:`` with nothing under it
+        (None to yaml) still says the author expected an address, and quietly
+        dropping it would define a network that is not what they wrote.
+        Every offending key is reported at once.
+        """
+        offending = [f"{key} ({self._ISOLATED_FORBIDDEN_KEYS[key]})"
+                     for key in self._ISOLATED_FORBIDDEN_KEYS
+                     if key in self.info]
+        unknown = [str(key) for key in self.info
+                   if key not in self._ISOLATED_KEYS
+                   and key not in self._ISOLATED_FORBIDDEN_KEYS]
+        unknown += [f"bridge.{key}" for key in (self._raw_bridge_info or {})
+                    if key not in self._ISOLATED_BRIDGE_KEYS]
+        if unknown:
+            offending.append(
+                f"{', '.join(unknown)} (an isolated network takes only "
+                f"bridge.name, bridge.stp, bridge.delay and mac)")
+        if offending:
+            raise ConfigError(
+                f"network {self.name}: mode 'isolated' is address-free (no "
+                "<forward> and no <ip>); remove " + '; '.join(offending))
+
+        # The accepted keys are rendered as XML attributes, so each must be
+        # the plain value libvirt expects. The template escapes them as well,
+        # but a value outside these shapes is a typo at best, and a value
+        # carrying markup could add the very <forward> and <ip> this mode
+        # exists to leave out.
+        invalid = []
+        name = self.pinned_bridge_name
+        if name is not None and (not isinstance(name, str)
+                                 or not BRIDGE_NAME_RE.fullmatch(name)):
+            invalid.append(
+                f"bridge.name {name!r} (must match {BRIDGE_NAME_RE.pattern})")
+        delay = (self._raw_bridge_info or {}).get('delay', '0')
+        if (isinstance(delay, bool)
+                or not re.fullmatch(r'[0-9]+', str(delay))):
+            invalid.append(
+                f"bridge.delay {delay!r} (must be a non-negative integer)")
+        if 'mac' in self.info and not is_mac_like(self.info['mac']):
+            invalid.append(
+                f"mac {self.info['mac']!r} (must be six colon-separated "
+                "hex groups)")
+        if invalid:
+            raise ConfigError(
+                f"network {self.name}: mode 'isolated' has invalid values: "
+                + '; '.join(invalid))
 
     def validate_runtime_prerequisites(self) -> None:
         """Verify runtime-owned resources needed by this definition exist.
@@ -752,10 +913,10 @@ class Network:
         """
         Write the network information to the cache.
         """
-        self.manager.cache.read_projects_cache()
-        previous_projects = copy.deepcopy(self.manager.cache.projects)
-        projects_in_cache = self.manager.cache.projects
-        project_name = self.manager.config['project']
+        self.project_context.cache.read_projects_cache()
+        previous_projects = copy.deepcopy(self.project_context.cache.projects)
+        projects_in_cache = self.project_context.cache.projects
+        project_name = self.project_context.project
 
         # `destroy` unregisters the project, so a later define that arrives
         # through the reconcile path rather than a full provision used to
@@ -767,10 +928,10 @@ class Network:
                 f"project {project_name} is not in the cache, re-registering "
                 f"it while defining network {self.name}")
             entry: dict[str, Any] = {}
-            conf_path = getattr(self.manager, 'config_path', None)
+            conf_path = self.project_context.config_path
             if conf_path:
                 entry['conf'] = os.path.abspath(os.path.expanduser(conf_path))
-            runtime_name = getattr(self.manager, '_runtime_name', None)
+            runtime_name = self.project_context.runtime_name
             if runtime_name:
                 entry['runtime'] = runtime_name
             projects_in_cache[project_name] = entry
@@ -787,11 +948,11 @@ class Network:
         project_cache['networks'][self.name]['bridge_name'] = self.bridge_name
 
         try:
-            self.manager.cache.write_projects_cache()
+            self.project_context.cache.write_projects_cache()
         except Exception:
             # Cache writes are atomic on disk. Restore the in-memory view too,
             # while preserving any previous record for this network.
-            self.manager.cache.projects = previous_projects
+            self.project_context.cache.projects = previous_projects
             raise
 
     def check_network_exists(self) -> None:
@@ -806,11 +967,11 @@ class Network:
         Returns:
             True if the network exists, False otherwise
         """
-        self.manager.cache.read_projects_cache()
-        projects_in_cache = self.manager.cache.projects
+        self.project_context.cache.read_projects_cache()
+        projects_in_cache = self.project_context.cache.projects
 
         # Determine the current runtime scope for filtering
-        current_runtime = getattr(self.manager, '_runtime_name', 'local')
+        current_runtime = self.project_context.runtime_name
 
         # Live network names, fetched at most once and only if some cached
         # entry actually looks like a conflict. ``None`` means libvirt could
@@ -865,7 +1026,7 @@ class Network:
                     # Redefining one -- after a recreate, or after a define that
                     # failed and left the entry behind -- would otherwise be
                     # refused forever, by name and by address, against itself
-                    if (project_name == self.manager.config['project']
+                    if (project_name == self.project_context.project
                             and net_name == self.name):
                         continue
 
@@ -919,11 +1080,11 @@ class Network:
                         for _conflict_type, conflict_msg in net_conflicts.items():
                             self.logger.error(f"{conflict_msg} (project: {project}, network: {net_name})")
 
-            msg = f"found {n_conflicts} conflicts for network {self.name} in project {self.manager.config['project']}"
+            msg = f"found {n_conflicts} conflicts for network {self.name} in project {self.project_context.project}"
             self.logger.info(msg)
             raise RuntimeError(msg)
         else:
-            self.logger.info(f"no conflicts found for network {self.name} in project {self.manager.config['project']}")
+            self.logger.info(f"no conflicts found for network {self.name} in project {self.project_context.project}")
 
     def define_network(self, file_path: str | None = None):
         """
@@ -1214,13 +1375,13 @@ class Network:
             A set of bridge name strings from cached projects in the same runtime.
         """
         bridges = set()
-        if not self.manager:
+        if self.project_context is None:
             return bridges
 
         try:
-            self.manager.cache.read_projects_cache()
-            projects = self.manager.cache.projects or {}
-            current_runtime = getattr(self.manager, '_runtime_name', 'local')
+            self.project_context.cache.read_projects_cache()
+            projects = self.project_context.cache.projects or {}
+            current_runtime = self.project_context.runtime_name
 
             for _project_name, project_data in projects.items():
                 # Only consider projects from the same runtime scope
@@ -1253,9 +1414,10 @@ class Network:
         """Diagnose bridge-mode reuse of a libvirt-managed Linux bridge.
 
         Sharing is legal and can be intentional, so this is not a conflict.
-        It does couple lifecycles, though: destroying a nat/route owner removes
-        its Linux bridge underneath this bridge-mode network. Keep the probe
-        debug-gated because it needs one ``net-dumpxml`` per network.
+        It does couple lifecycles, though: destroying a nat, route or isolated
+        owner removes its Linux bridge underneath this bridge-mode network.
+        Keep the probe debug-gated because it needs one ``net-dumpxml`` per
+        network.
         """
         if not self.logger.isEnabledFor(logging.DEBUG):
             return
@@ -1278,7 +1440,7 @@ class Network:
             except (ET.ParseError, ValueError):
                 continue
             if (state.get('bridge_name') == self.bridge_name
-                    and state.get('mode') in {'nat', 'route'}):
+                    and state.get('mode') in net_reconcile.MANAGED_BRIDGE_MODES):
                 owners.append(f"{network_name} ({state['mode']})")
 
         if owners:

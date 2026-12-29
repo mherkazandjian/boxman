@@ -44,7 +44,7 @@ def _mgr_with_libvirt_session() -> tuple[BoxmanManager, LibVirtSession]:
 
     session = LibVirtSession(
         config={'provider': {'libvirt': {'uri': 'qemu:///system'}}})
-    session.manager = m
+    session.project_context = m.project_context()
     m.register_session('libvirt', session)
     assert 'runtime' not in session.provider_config  # not yet injected
     return m, session

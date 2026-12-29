@@ -22,7 +22,7 @@ from invoke.runners import Result
 
 from boxman.exceptions import ConfigError, NetworkError
 from boxman.providers.libvirt.net import Network, NetworkInterface
-from conftest import _result
+from conftest import _result, project_context
 from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
@@ -202,11 +202,9 @@ class TestBridgeModeValidation:
             "migration-net",
             {"mode": "bridge", "bridge": {"name": "br-migrate"}},
             provider_config={"use_sudo": False},
-            manager=MagicMock(),
+            project_context=project_context("current"),
         )
-        net.manager.config = {"project": "current"}
-        net.manager._runtime_name = "local"
-        net.manager.cache.projects = {
+        net.project_context.cache.projects = {
             "other": {
                 "runtime": "local",
                 "networks": {
@@ -222,14 +220,12 @@ class TestBridgeModeDefinition:
 
     @staticmethod
     def _net(tmp_path):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
         return Network(
             "migration-net",
             {"mode": "bridge", "bridge": {"name": "br-migrate"}},
-            provider_config={"use_sudo": False}, manager=manager,
+            provider_config={"use_sudo": False}, project_context=context,
         )
 
     def test_missing_host_bridge_fails_before_net_define(self, tmp_path):
@@ -319,10 +315,8 @@ class TestBridgeModeDefinition:
     def test_authority_uri_does_not_probe_the_client_namespace(
         self, tmp_path, uri
     ):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
         net = Network(
             "migration-net",
             {"mode": "bridge", "bridge": {"name": "br-migrate"}},
@@ -330,7 +324,7 @@ class TestBridgeModeDefinition:
                 "use_sudo": False,
                 "uri": uri,
             },
-            manager=manager,
+            project_context=context,
         )
         net.virsh.execute_shell = MagicMock()
         net.virsh.execute = MagicMock(return_value=_result())
@@ -345,10 +339,8 @@ class TestBridgeModeDefinition:
         ]
 
     def test_remote_start_failure_rolls_back_without_cache_entry(self, tmp_path):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
         net = Network(
             "migration-net",
             {"mode": "bridge", "bridge": {"name": "br-migrate"}},
@@ -356,7 +348,7 @@ class TestBridgeModeDefinition:
                 "use_sudo": False,
                 "uri": "qemu+ssh://hypervisor.example/system",
             },
-            manager=manager,
+            project_context=context,
         )
         net.virsh.execute_shell = MagicMock()
         calls = []
@@ -378,17 +370,15 @@ class TestBridgeModeDefinition:
         net.update_network_cache.assert_not_called()
 
     def test_cache_oserror_rolls_back_network_and_cache(self, tmp_path):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
-        manager.cache.write_projects_cache.side_effect = OSError(
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
+        context.cache.write_projects_cache.side_effect = OSError(
             "projects.json is read-only")
         with patch.object(Network, "find_available_bridge_name",
                           return_value="virbr9"):
             net = Network(
                 "managed-net", {"mode": "route"},
-                provider_config={"use_sudo": False}, manager=manager)
+                provider_config={"use_sudo": False}, project_context=context)
         calls = []
         net.virsh.execute = MagicMock(
             side_effect=lambda command, *a, **k: calls.append(command) or _result())
@@ -404,18 +394,16 @@ class TestBridgeModeDefinition:
         ]
         net.apply_route_iptables_rule.assert_called_once_with()
         net.remove_route_iptables_rule.assert_called_once_with()
-        assert manager.cache.projects == {"p1": {"runtime": "local"}}
+        assert context.cache.projects == {"p1": {"runtime": "local"}}
 
     def test_route_rule_failure_rolls_back_without_cache_entry(self, tmp_path):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
         with patch.object(Network, "find_available_bridge_name",
                           return_value="virbr9"):
             net = Network(
                 "managed-net", {"mode": "route"},
-                provider_config={"use_sudo": False}, manager=manager)
+                provider_config={"use_sudo": False}, project_context=context)
         calls = []
         net.virsh.execute = MagicMock(
             side_effect=lambda command, *a, **k: calls.append(command) or _result())
@@ -433,16 +421,15 @@ class TestBridgeModeDefinition:
         net.apply_route_iptables_rule.assert_called_once_with()
         net.remove_route_iptables_rule.assert_called_once_with()
         net.update_network_cache.assert_not_called()
-        assert manager.cache.projects == {"p1": {"runtime": "local"}}
+        assert context.cache.projects == {"p1": {"runtime": "local"}}
 
     def test_baseexception_is_not_swallowed(self, tmp_path):
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
+        context = project_context("p1")
         with patch.object(Network, "find_available_bridge_name",
                           return_value="virbr9"):
             net = Network(
                 "managed-net", {"mode": "nat"},
-                provider_config={"use_sudo": False}, manager=manager)
+                provider_config={"use_sudo": False}, project_context=context)
         net.virsh.execute = MagicMock(return_value=_result())
         net._get_libvirt_bridges = MagicMock(return_value=set())
         net.check_network_exists = MagicMock()
@@ -472,14 +459,12 @@ class TestDefineNetworkRollbackDiagnostics:
 
     @staticmethod
     def _routed_net():
-        manager = MagicMock()
-        manager.config = {"project": "p1"}
-        manager._runtime_name = "local"
-        manager.cache.projects = {"p1": {"runtime": "local"}}
+        context = project_context("p1")
+        context.cache.projects = {"p1": {"runtime": "local"}}
         with patch.object(Network, "find_available_bridge_name",
                           return_value="virbr9"):
             net = Network("managed-net", {"mode": "route"},
-                          provider_config={"use_sudo": False}, manager=manager)
+                          provider_config={"use_sudo": False}, project_context=context)
         net._get_libvirt_bridges = MagicMock(return_value=set())
         net.check_network_exists = MagicMock()
         net.apply_route_iptables_rule = MagicMock(return_value=True)
@@ -1059,16 +1044,13 @@ class TestCacheSurvivesADestroyedProject:
 
     @staticmethod
     def _net(projects: dict) -> Network:
-        manager = MagicMock()
-        manager.config = {"project": "gone"}
-        manager.config_path = "/tmp/some/conf.yml"
-        manager._runtime_name = "local"
-        manager.cache.projects = projects
+        context = project_context("gone", config_path="/tmp/some/conf.yml")
+        context.cache.projects = projects
         with patch.object(Network, "find_available_bridge_name",
                           return_value="virbr9"):
             return Network("net1", {"mode": "nat"},
                            provider_config={"use_sudo": False},
-                           manager=manager)
+                           project_context=context)
 
     def test_missing_project_is_re_registered_instead_of_raising(self):
         projects: dict = {}

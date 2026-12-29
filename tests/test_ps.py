@@ -78,8 +78,8 @@ def _run_ps(conf_yml: Path, app_config: dict) -> dict:
         return virsh
 
     with patch("boxman.manager.BoxmanCache"), \
-         patch("boxman.scripts.app.load_boxman_config",
-               return_value=app_config), \
+         patch("boxman.scripts.app.read_boxman_config",
+               return_value=(app_config, False)), \
          patch("boxman.providers.libvirt.session.VirshCommand",
                side_effect=fake_virsh):
         code = _run_cli(["--conf", str(conf_yml), "ps"])

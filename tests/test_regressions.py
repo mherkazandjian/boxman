@@ -518,6 +518,9 @@ class TestProvisionForceClearsStaleCacheEntry:
                 "cluster_1": {
                     "workdir": str(tmp_path / "wd"),
                     "ssh_config": "ssh_config",
+                    # what vm1 is cloned from, which provision's checks ask
+                    # for before it looks at the cache
+                    "base_image": "tpl",
                     "vms": {"vm1": {}},
                 },
             },

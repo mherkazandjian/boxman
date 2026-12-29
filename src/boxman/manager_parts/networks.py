@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from boxman.exceptions import ConfigError, NetworkError
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
 from boxman.providers import primary_provider_type, provider_spec
 from boxman.providers.libvirt import net_reconcile
 
@@ -25,6 +25,13 @@ class NetworksMixin:
         libvirt and the cache before the next network picks its bridge name,
         otherwise two concurrent processes can both select the same bridge index
         and the second net-define fails with "bridge name already in use".
+
+        A definition the host refuses (``RuntimeError``: a bridge another
+        network holds, a conflict with a network the cache has) is a
+        ``NetworkError``, as the reconcile of a project that is there
+        already reports it: one line and exit 2, not a traceback. A value
+        the network cannot take (a ``bridge.stp`` typo) does not get here:
+        ``validate_network_config()`` refused it before anything was made.
         """
         for cluster_name, cluster in self._vm_clusters.items():
             for network_name, network_info in (cluster.get('networks') or {}).items():
@@ -33,11 +40,16 @@ class NetworksMixin:
                     cluster_name=cluster_name,
                     network_name=network_name
                 )
-                defined = self.session_for_cluster(cluster_name).define_network(
-                    name=_network_name,
-                    info=network_info,
-                    workdir=cluster['workdir']
-                )
+                label = f"{cluster_name}/{network_name}"
+                try:
+                    defined = self.session_for_cluster(cluster_name).define_network(
+                        name=_network_name,
+                        info=network_info,
+                        workdir=cluster['workdir']
+                    )
+                except RuntimeError as exc:
+                    raise NetworkError(
+                        f"network {label} could not be defined: {exc}") from exc
                 if not defined:
                     # Dropping this status is how `provision` -- and therefore
                     # every project's *first* `up`, which routes through it --
@@ -51,6 +63,35 @@ class NetworksMixin:
                         f"error. Not continuing: the VMs about to be cloned "
                         f"would be attached to a network that does not exist.")
                 self.logger.status(f"defined network {_network_name} in {cluster['workdir']}")
+
+    def validate_network_config(self) -> None:
+        """
+        Check the networks boxman makes for this project from the config
+        alone, asking libvirt nothing: ``provision`` (so a first ``up``),
+        ``up`` on a project that is there, and ``update`` run it with their
+        other config-only checks.
+
+        A network was checked only where it was defined: on a first ``up``,
+        after the project was registered in the cache and its templates
+        built, so the ``up`` after the fix needed ``--force``. So was a
+        ``shared_networks:`` entry, where its bridge was made: first, any
+        project's (:meth:`validate_shared_networks`).
+
+        Raises:
+            ConfigError: naming each network as ``cluster/network``, or the
+                shared network's entry.
+        """
+        self.validate_shared_networks()
+        networks = {
+            f"{cluster_name}/{network_name}": network_info
+            for cluster_name, cluster in (self.config.get('clusters') or {}).items()
+            if self._has_networks(cluster_name)
+            for network_name, network_info in (cluster.get('networks') or {}).items()}
+        if not networks:
+            return
+        session = self._networks_session()
+        if session is not None:
+            session.validate_networks(networks)
 
     def _has_networks(self, cluster_name: str) -> bool:
         """
@@ -134,6 +175,11 @@ class NetworksMixin:
 
         results: dict[str, str] = self._prune_orphaned_networks(
             dry_run=dry_run, prune=prune)
+        # a dry run's plan is what it was asked to show: printed by default
+        say = self.logger.status if dry_run else self.logger.info
+        # the shared bridges are up by now, unless this is a dry run: a
+        # network on one is planned as it will be then
+        bridges_to_come = self._shared_bridge_names() if dry_run else set()
 
         for cluster_name, cluster in self.config['clusters'].items():
             if not self._has_networks(cluster_name):
@@ -148,7 +194,8 @@ class NetworksMixin:
 
                 try:
                     plan = session.plan_network(
-                        name=full_name, info=network_info)
+                        name=full_name, info=network_info,
+                        bridges_to_come=bridges_to_come)
                 except (ConfigError, ValueError) as exc:
                     # the network block itself does not validate (a bad dhcp
                     # reservation, say). Report it against the network it came
@@ -171,10 +218,10 @@ class NetworksMixin:
                     continue
 
                 for line in net_reconcile.describe_plan(label, plan):
-                    self.logger.info(line)
+                    say(line)
 
                 if plan['action'] == 'create':
-                    self.logger.info(f"network {label}: not defined yet")
+                    say(f"network {label}: not defined yet")
                     if dry_run:
                         results[full_name] = 'skipped'
                         continue
@@ -185,7 +232,7 @@ class NetworksMixin:
                 elif plan['action'] == 'live':
                     if dry_run:
                         if plan.get('inactive'):
-                            self.logger.info(
+                            self.logger.status(
                                 f"[dry-run] network {label}: is defined but "
                                 f"not running, would start it")
                         results[full_name] = 'skipped'
@@ -557,10 +604,9 @@ class NetworksMixin:
             return None
 
         if actual is not None:
+            # a live definition always names a mode: one without <forward>
+            # is 'isolated', which never carries boxman's route rules
             mode, bridge = actual.get('mode'), actual.get('bridge_name')
-            if not mode:
-                refuse("its live definition names no forward mode")
-                return None
             if mode == 'route' and not bridge:
                 refuse("it is a routed network with no bridge in its live "
                        "definition, so its isolation rules cannot be found")
@@ -664,8 +710,14 @@ class NetworksMixin:
                 self.logger.warning(
                     f"network {full_name}: recreated, but at least one VM "
                     f"could not be reconnected")
-            else:
+            elif outcome == 'skipped':
+                # nothing was done to it: a dry run, its plan said above, or
+                # a change the run was not allowed to make, warned about
                 self.logger.info(f"network {full_name}: {outcome}")
+            else:
+                # what was done to it (created, updated, recreated,
+                # removed): printed by default
+                self.logger.status(f"network {full_name}: {outcome}")
 
     def raise_on_network_failures(self, results: dict[str, str]) -> None:
         """
@@ -720,19 +772,92 @@ class NetworksMixin:
         return bool((lease_range.get('start') and lease_range.get('end'))
                     or dhcp.get('hosts'))
 
-    def _dhcp_network_names(self) -> set[str]:
-        """The full names of the project's networks boxman runs DHCP on."""
+    def _network_names(self, which) -> set[str]:
+        """The full names of the project's networks whose config *which*
+        accepts, in the clusters whose networks are boxman's."""
         names = set()
         for cluster_name, cluster in self._vm_clusters.items():
             for network_name, network_info in (
                     cluster.get('networks') or {}).items():
-                if (self._hands_out_addresses(network_info)
-                        and self._has_networks(cluster_name)):
+                if which(network_info) and self._has_networks(cluster_name):
                     names.add(self.full_network_name(
                         project_config=self.config,
                         cluster_name=cluster_name,
                         network_name=network_name))
         return names
+
+    def _dhcp_network_names(self) -> set[str]:
+        """The full names of the project's networks boxman runs DHCP on."""
+        return self._network_names(self._hands_out_addresses)
+
+    def _isolated_network_names(self) -> set[str]:
+        """The full names of the project's ``mode: isolated`` networks: the
+        host has no address on any of them, so it reaches no guest there."""
+        return self._network_names(
+            lambda info: (info or {}).get('mode') == 'isolated')
+
+    def _adapter_network(self, cluster_name: str, adapter: dict | None,
+                         names: set[str]) -> str | None:
+        """
+        The full name of the network an adapter of a VM of *cluster_name*
+        is on, when it is one of *names*; None otherwise. A shared bridge or
+        another project's network (``is_global``) is none of the project's
+        networks.
+        """
+        source = (adapter or {}).get('network_source')
+        if not source:
+            return None
+        if source in names:
+            # resolved already: provisioning resolves an adapter in place
+            return source
+        if (adapter.get('is_global')
+                or shared_bridges.is_shared_bridge(
+                    source, (self.config or {}).get('shared_networks'))):
+            return None
+        try:
+            full_name = self.full_network_name(
+                project_config=self.config, cluster_name=cluster_name,
+                network_name=source)
+        except ValueError:
+            return None
+        return full_name if full_name in names else None
+
+    def _isolated_adapter_networks(self, cluster_name: str,
+                                   vm_info: dict[str, Any] | None
+                                   ) -> tuple[set[str], bool]:
+        """
+        The ``mode: isolated`` networks a VM has an adapter on, by full name,
+        and whether every one of its adapters is on one of them. Such a VM
+        has no adapter the host can reach: no lease, no ARP entry, no
+        address boxman could ssh to. A VM with no adapter is not one.
+        """
+        adapters = (vm_info or {}).get('network_adapters') or []
+        isolated = self._isolated_network_names() if adapters else set()
+        if not isolated:
+            return set(), False
+        on = [self._adapter_network(cluster_name, adapter, isolated)
+              for adapter in adapters]
+        return {name for name in on if name}, all(on)
+
+    def _no_route_from_the_host(self, cluster_name: str,
+                                vm_info: dict[str, Any] | None) -> bool:
+        """Whether every adapter of a VM is on a ``mode: isolated`` network
+        (:meth:`_isolated_adapter_networks`): boxman neither waits for its
+        address nor adds its key, and ``ssh_config`` has no entry for it."""
+        return self._isolated_adapter_networks(cluster_name, vm_info)[1]
+
+    def _vms_with_no_route_from_the_host(self) -> set[str]:
+        """The full names of the VMs :meth:`_no_route_from_the_host` holds
+        for."""
+        config = self.config or {}
+        if ('project' not in config or not config.get('clusters')
+                or not self._isolated_network_names()):
+            return set()
+        prefix = f'bprj__{config["project"]}__bprj'
+        return {f"{prefix}_{cluster_name}_{vm_name}"
+                for cluster_name, cluster in self._vm_clusters.items()
+                for vm_name, vm_info in (cluster.get('vms') or {}).items()
+                if self._no_route_from_the_host(cluster_name, vm_info)}
 
     def _ssh_network(self, cluster_name: str,
                      vm_info: dict[str, Any] | None) -> str | None:
@@ -745,24 +870,10 @@ class NetworksMixin:
         dhcp_networks = self._dhcp_network_names() if adapters else set()
         if not dhcp_networks:
             return None
-        shared = (self.config or {}).get('shared_networks')
         for adapter in adapters:
-            source = (adapter or {}).get('network_source')
-            if not source:
-                continue
-            if source in dhcp_networks:
-                # resolved already: provisioning resolves an adapter in place
-                return source
-            if (adapter.get('is_global')
-                    or shared_bridges.is_shared_bridge(source, shared)):
-                continue
-            try:
-                full_name = self.full_network_name(
-                    project_config=self.config, cluster_name=cluster_name,
-                    network_name=source)
-            except ValueError:
-                continue
-            if full_name in dhcp_networks:
+            full_name = self._adapter_network(cluster_name, adapter,
+                                              dhcp_networks)
+            if full_name is not None:
                 return full_name
         return None
 
@@ -783,18 +894,32 @@ class NetworksMixin:
         reported" then gave ssh an address the host cannot reach.
 
         Any other VM is reached at the first address the session reports,
-        as before.
+        as before. A VM whose every adapter is on a ``mode: isolated``
+        network has none: whatever address its guest agent reports, the host
+        has no route to it (:meth:`_no_route_from_the_host`). Nor is an
+        address on a NIC of a VM on such a network ever the one: the session
+        passes those NICs over, by MAC.
 
         Args:
             reported: what the session's ``get_vm_ip_addresses`` gave for
                 the VM, when the caller has asked already.
         """
+        isolated, only_isolated = self._isolated_adapter_networks(
+            cluster_name, vm_info)
+        if only_isolated:
+            return None
         session = self.session_for_cluster(cluster_name)
         network = self._ssh_network(cluster_name, vm_info)
+        # asked only of a VM on an isolated network, so any other is asked
+        # as before
+        passing_over = {'skip_networks': sorted(isolated)} if isolated else {}
         if network is not None:
-            reported = session.get_vm_ip_addresses(full_vm_name, network=network)
-        elif reported is None:
-            reported = session.get_vm_ip_addresses(full_vm_name)
+            reported = session.get_vm_ip_addresses(
+                full_vm_name, network=network, **passing_over)
+        elif isolated or reported is None:
+            # what the caller was given counted every NIC
+            reported = session.get_vm_ip_addresses(
+                full_vm_name, **passing_over)
         return next(iter(reported.values()), None)
 
     def _vm_named(self, full_vm_name: str) -> tuple[str, dict[str, Any]] | None:
@@ -840,9 +965,21 @@ class NetworksMixin:
         still running is not asked again, even if a reboot hides it for a
         while.
 
+        A VM whose every adapter is on a ``mode: isolated`` network is not
+        waited for at all: the host has no route to it, so no address it
+        could get would end the wait (:meth:`_no_route_from_the_host`).
+
         Returns:
             True if they all got one and none stopped.
         """
+        no_route = self._vms_with_no_route_from_the_host()
+        if no_route & set(vm_names):
+            self.logger.info(
+                f"not waiting for the IP addresses of "
+                f"{', '.join(sorted(no_route & set(vm_names)))}: every "
+                f"adapter of theirs is on a mode: isolated network, which "
+                f"the host has no address on")
+            vm_names = [name for name in vm_names if name not in no_route]
         if not vm_names:
             return True
 
@@ -996,7 +1133,7 @@ class NetworksMixin:
             return 'skipped'
 
         if dry_run:
-            self.logger.info(
+            self.logger.status(
                 f"[dry-run] would recreate network {network_name} and "
                 f"reconnect: {attached_text}")
             return 'skipped'

@@ -24,7 +24,7 @@ import pytest
 
 from boxman.providers.libvirt import net_reconcile as nr
 from boxman.providers.libvirt.net import Network
-from conftest import make_bare_manager
+from conftest import make_bare_manager, project_context
 from fakes.sessions import session_double
 
 pytestmark = pytest.mark.unit
@@ -607,16 +607,13 @@ class TestCacheSelfConflict:
         if cached is not None:
             (tmp_path / 'projects.json').write_text(json.dumps(cached))
 
-        manager = MagicMock()
-        manager.cache = cache
-        manager.config = {'project': 'p1'}
-        manager._runtime_name = 'local'
+        context = project_context('p1', cache=cache)
 
         info = {"mode": "nat", "bridge": {"name": "virbr9"},
                 "ip": {"address": "10.5.3.1", "netmask": "255.255.255.0"}}
         net = Network(name="bprj__p1__bprj__clstr__c1__clstr__nat", info=info,
                       assign_new_bridge=True,
-                      provider_config={"use_sudo": False}, manager=manager)
+                      provider_config={"use_sudo": False}, project_context=context)
         return net, cache
 
     def test_a_networks_own_entry_is_not_a_conflict(self, tmp_path):
@@ -712,15 +709,12 @@ class TestRuntimeScopeFiltering:
         cache.projects = None
         (tmp_path / 'projects.json').write_text(json.dumps(cached))
 
-        manager = MagicMock()
-        manager.cache = cache
-        manager.config = {'project': 'p1'}
-        manager._runtime_name = runtime
+        context = project_context('p1', runtime_name=runtime, cache=cache)
 
         info = {"mode": "nat", "bridge": {"name": "virbr9"},
                 "ip": {"address": "10.5.3.1", "netmask": "255.255.255.0"}}
         return Network(name="net-a", info=info, assign_new_bridge=True,
-                       provider_config={"use_sudo": False}, manager=manager)
+                       provider_config={"use_sudo": False}, project_context=context)
 
     # the other project collides on name, bridge AND address -- if it is
     # checked at all, every conflict type fires

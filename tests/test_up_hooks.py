@@ -58,13 +58,15 @@ def _config(tmp_path, hooks=None, tasks=None):
 def mgr(tmp_path, monkeypatch):
     """A manager on a synthetic config whose up body and libvirt are stubs."""
     from conftest import make_bare_manager
+    from fakes.sessions import session_double
     conf_dir = tmp_path / "project"
     conf_dir.mkdir()
     log = tmp_path / "hooks.log"
     monkeypatch.setenv("HOOK_LOG", str(log))
 
     def make(hooks=None, tasks=None, inventories=(EMPTY, CREATED), up_error=None, provisions=True):
-        m = make_bare_manager(_config(tmp_path, hooks, tasks))
+        m = make_bare_manager(_config(tmp_path, hooks, tasks),
+                              session_double("libvirt"))
         m.config_path = str(conf_dir / "conf.yml")
         m.logger = logging.getLogger("test-up-hooks")
         m.cache = BoxmanCache()
@@ -453,8 +455,8 @@ def test_a_relative_workspace_gives_the_hooks_an_absolute_record_path(mgr, tmp_p
 
 
 def _running_project(m, plan_action, define_outcome="created"):
-    """The real _up all-running path and the real reconcile_networks, with
-    the provider stubbed: plan_network answers *plan_action* for net1."""
+    """The real _up all-running path and the real reconcile_networks, on a
+    session whose plan_network answers *plan_action* for net1."""
     del m._up
     m.validate_snapshot_dirs = lambda: None
     m._get_vm_states = lambda: {D1: "running", D2: "running"}
@@ -464,8 +466,8 @@ def _running_project(m, plan_action, define_outcome="created"):
     m._reconcile_compose_clusters = lambda: None
     m.eject_install_media = lambda *a, **k: []
     m._rewrite_ssh_config = lambda: []
-    m.provider = SimpleNamespace(plan_network=lambda name, info: {
-        "action": plan_action, "structural": [], "range_ops": [], "host_ops": []})
+    m.provider.plan_network.return_value = {
+        "action": plan_action, "structural": [], "range_ops": [], "host_ops": []}
     m._define_network = lambda *a, **k: define_outcome
     m.wait_for_vm_ips = lambda *a, **k: None
     (m.record.parent).mkdir(parents=True)

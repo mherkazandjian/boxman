@@ -584,7 +584,7 @@ class TestTheManagerPass:
         mgr.eject_install_media(dry_run=True)
         assert session.eject_install_media.call_args.kwargs == {
             'dry_run': True, 'declared_done': False}
-        mgr.logger.info.assert_called_with(
+        mgr.logger.status.assert_called_with(
             "[dry-run] vm c1/win01: would eject its install-only media sda "
             "(/c/win.iso), now that its install is done")
 
@@ -802,14 +802,14 @@ class TestDeclaringTheInstallDone:
         session.eject_install_media.assert_called_once_with(
             FULL, {mgr._iso_cache_path('installer')}, dry_run=False,
             declared_done=True)
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "vm c1/win01: ejected install-only medium /c/win.iso from sda: "
             "its install is declared done")
 
     def test_a_vm_with_nothing_left_is_a_no_op_that_says_so(self, tmp_path):
         mgr, _session = self._manager(tmp_path, InstallMediaOutcome())
         mgr.finish_install(self._cli(vms='c1_win01'))
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "vm c1/win01: no install-only medium is left in its drives; "
             "nothing to eject")
 
@@ -846,7 +846,7 @@ class TestDeclaringTheInstallDone:
         mgr.finish_install(self._cli(vms='win01', dry_run=True))
         assert session.eject_install_media.call_args.kwargs == {
             'dry_run': True, 'declared_done': True}
-        mgr.logger.info.assert_any_call(
+        mgr.logger.status.assert_any_call(
             "[dry-run] vm c1/win01: would eject its install-only media sda "
             "(/c/win.iso), now that its install is declared done")
 
@@ -959,7 +959,7 @@ class TestNoRestartMidInstall:
         assert args.force_restart is True
         mgr = make_bare_manager({'project': 'demo', 'clusters': {}})
         captured = {}
-        for name in ('validate_direct_boot_config',
+        for name in ('validate_direct_boot_config', 'validate_base_images',
                      'validate_clone_identity_config',
                      '_update_sessions_with_runtime', 'ensure_shared_bridges',
                      'report_network_results', 'raise_on_network_failures',

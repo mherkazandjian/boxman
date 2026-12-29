@@ -359,7 +359,7 @@ class TestIdentityOfAMissingFileThroughSudo:
 class TestChainsThroughSudo:
     """The other readers of a chain probe through sudo the same way: a
     teardown's own disks (:meth:`backing_chains`) and what a snapshot names
-    (``_chain_or_none``)."""
+    (``_chain_or_why``)."""
 
     def test_backing_chains_leaves_out_a_disk_absent_for_root(self):
         shell = FakeShell(chains={OWN: OWN_CHAIN}, absent_as_root={FOREIGN})
@@ -368,22 +368,20 @@ class TestChainsThroughSudo:
                 [OWN, FOREIGN])
         assert chains == {OWN: [OWN]}
 
-    def test_chain_or_none_of_a_file_absent_for_root(self):
+    def test_chain_or_why_of_a_file_absent_for_root(self):
         shell = FakeShell(absent_as_root={FOREIGN})
         provider = {"use_sudo": True}
         with shell_answered_by(shell):
             session = _session(provider)
-            assert session._chain_or_none(_ChainReads(provider),
-                                          FOREIGN) == []
+            assert session._chain_or_why(_ChainReads(provider),
+                                         FOREIGN) == ([], "")
 
-    def test_chain_or_none_unproved_names_why(self):
+    def test_chain_or_why_unproved_names_why(self):
         shell = FakeShell()
         provider = {"use_sudo": True}
         with shell_answered_by(shell):
             reads = _ChainReads(provider)
-            session = _session(provider)
-            assert session._chain_or_none(reads, FOREIGN) is None
-            chain, why = session._chain_or_why(reads, FOREIGN)
+            chain, why = _session(provider)._chain_or_why(reads, FOREIGN)
         assert chain is None
         assert "No such file or directory" in why
 

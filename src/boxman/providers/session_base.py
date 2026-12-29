@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 
 from boxman import log
+from boxman.project_context import ProjectContext
 
 
 class SessionConfigMixin:
@@ -65,8 +66,9 @@ class SessionConfigMixin:
         self._provider_config: dict[str, Any] = dict(
             ((self.config.get('provider') or {}).get(self.provider_key)) or {})
 
-        #: the boxman manager instance (set by the CLI after construction)
-        self.manager = None
+        #: the project this session works for, set by whoever made it; None
+        #: for a session made by itself
+        self.project_context: ProjectContext | None = None
 
     @property
     def provider_config(self) -> dict[str, Any]:

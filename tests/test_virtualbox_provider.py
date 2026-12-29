@@ -296,7 +296,7 @@ class TestOperationsNotBuiltYet:
         session = self._session()
         listed = {name: value for name, value in vars(VirtualBoxSession).items()
                   if type(value).__name__ == "_NotBuiltYet"}
-        assert len(listed) == 38
+        assert len(listed) == 37
         for name, entry in listed.items():
             assert entry.operation == name
             assert callable(getattr(session, name))

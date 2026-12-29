@@ -12,7 +12,7 @@ were bare mocks that answer any name, so a spec could claim what its session
 cannot do and every unit test would still pass.
 
 The core of each scope, what a provider needs to bring a cluster up at all
-(``clone_vm``, ``start_vm``, ``destroy_vm``... for libvirt; ``up_cluster``,
+(``clone_vm``, ``start_vm``, ``teardown_vm``... for libvirt; ``up_cluster``,
 ``down_cluster``... for docker-compose), is not a capability and not here.
 """
 
@@ -51,12 +51,14 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
     "snapshots": {
         # snapshot take / list / restore / delete (``manager_parts/
         # snapshots.py``): a VM's snapshots, and the managed save a take or
-        # a restore refuses (``_vm_can(..., 'snapshots')``); a take into a
-        # ``disk_snapshot_dir`` makes it a pool first
+        # a restore refuses (``_vm_can(..., 'snapshots')``); a take makes
+        # the snapshot directories it writes to, and a pool on a
+        # ``disk_snapshot_dir``
         "vm": frozenset({
             "snapshot_take", "snapshot_list", "snapshot_restore",
             "snapshot_delete", "get_latest_snapshot", "validate_snapshot",
-            "snapshot_has_memory", "has_managed_save", "ensure_pool_on"}),
+            "snapshot_has_memory", "has_managed_save",
+            "ensure_memory_snapshot_dir", "ensure_disk_snapshot_dir"}),
         # the same verbs, for a cluster snapshotted as a whole
         "cluster": frozenset({
             "snapshot_take_cluster", "snapshot_list_cluster",
@@ -64,23 +66,21 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
             "snapshot_resolve_cluster", "validate_snapshot_cluster"}),
     },
     "snapshot-chains": {
-        # snapshot log, and snapshot prune (``manager_parts/
-        # snapshot_prune.py``). snapshot collapse asks no session of the
-        # cluster's: its worker builds a LibVirtSession of its own
+        # snapshot log, snapshot collapse (its worker, collapse_vm, builds
+        # the libvirt managers it needs), and snapshot prune (its plan and
+        # its removal, ``providers/libvirt/prune_plan.py``)
         "vm": frozenset({
-            "snapshot_log_data", "domains", "snapshot_references",
-            "files_held", "image_headers", "memory_image_owner",
-            "image_locks_held", "disk_snapshot_pool_dirs"}),
+            "snapshot_log_data", "collapse_vm", "prune_plan", "prune_apply"}),
     },
     "networks": {
-        # ``reconcile_networks``, the isolation rules and the pruning of
-        # orphans (``manager_parts/networks.py``), each behind
-        # ``_has_networks`` or ``_networks_session``
+        # ``reconcile_networks``, the isolation rules, the pruning of
+        # orphans and the config-only check (``manager_parts/networks.py``),
+        # each behind ``_has_networks`` or ``_networks_session``
         "vm": frozenset({
             "plan_network", "start_network", "apply_network_live_plan",
             "reattach_domain_network", "reconcile_network_isolation",
             "network_attached_domains", "live_network_state",
-            "network_bridges"}),
+            "network_bridges", "validate_networks"}),
     },
     "update": {
         # update (``_update_single_vm``, ``manager_parts/vms.py``): one VM's
@@ -89,8 +89,15 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
         "vm": frozenset({"update_vm"}),
     },
     "storage": {
-        # storage df / trim, and storage compress-snapshots
-        "vm": frozenset({"storage", "compress_snapshots_memory"}),
+        # storage df / trim / compact, storage compress-snapshots, the
+        # storage pools on the trees destroy removes (``_libvirt_sessions``,
+        # ``manager_parts/flows.py``), and the gates of storage pools
+        # --prune, on the session it makes as create-templates does
+        # (``_libvirt_session_over``, ``manager_parts/storage_pools.py``)
+        "vm": frozenset({"storage", "vm_disk_paths", "compact_vm",
+                         "compress_snapshots_memory", "pools_on_trees",
+                         "retire_pools", "pool_target_status", "pool_stale",
+                         "pool_not_prunable"}),
     },
     "images": {
         # ``ensure_templates_exist`` (``manager_parts/images.py``), whose
@@ -104,7 +111,7 @@ IMPLIES: dict[str, dict[str, frozenset[str]]] = {
         # ``manager_parts/vms.py``)
         "vm": frozenset({
             "set_boot_order", "restore_boot_order", "wait_for_ssh",
-            "eject_install_media"}),
+            "shutdown_and_wait", "eject_install_media"}),
     },
     "units": {
         # which VMs exist and their states, for up, the teardown's
@@ -276,7 +283,7 @@ class TestTheSessionDouble:
         assert (double.use_sudo, double.uri) == (False, "x:///y")
         double.use_sudo = True
         assert double.provider_config == {"uri": "x:///y", "use_sudo": True}
-        assert double.manager is None
+        assert double.project_context is None
 
     def test_no_two_share_a_surface(self, name):
         one, other = session_double(name), session_double(name)
@@ -327,3 +334,140 @@ def test_the_double_runs_a_member_that_only_asks_the_session():
         double.update_vm(*args)
     body.assert_called_once()
     assert double.start_vm("vm01") is double.start_vm.return_value
+
+
+def test_the_double_runs_the_teardown_against_itself():
+    """``teardown_vm`` runs its own body too: the teardown is built with the
+    double's logger and the readers it is handed, in their order, and run
+    with the double as the session; its own call is recorded."""
+    double = session_double("libvirt")
+    readers = {name: object() for name in (
+        "cluster_workdirs", "cluster_disk_snapshot_dirs",
+        "cluster_memory_snapshot_dirs", "split_workdirs", "collect_workdirs")}
+    with patch("boxman.providers.libvirt.vm_teardown.VMTeardown") as body:
+        double.teardown_vm("full", ["/wd"], None, **readers)
+    body.assert_called_once_with(double.logger, *readers.values())
+    body.return_value._teardown_vm.assert_called_once_with(
+        double, "full", ["/wd"], None)
+    double.teardown_vm.assert_called_once_with("full", ["/wd"], None,
+                                               **readers)
+
+
+def test_the_double_runs_the_storage_workers_against_itself():
+    """``collapse_vm`` and ``compact_vm`` run their own bodies: each worker
+    is given the double's provider config and the VM's arguments, in their
+    order; each call is recorded."""
+    double = session_double("libvirt")
+    vm = ("full", "/wd", {"disks": []})
+    collapse = tuple(object() for _ in range(3))
+    compact = tuple(object() for _ in range(4))
+    with patch("boxman.providers.libvirt.storage_workers.StorageWorkers") as body:
+        double.collapse_vm(*vm, *collapse)
+        double.compact_vm(*vm, *compact)
+    body._collapse_one_vm.assert_called_once_with(
+        double.provider_config, *vm, *collapse)
+    body._compact_one_vm.assert_called_once_with(
+        double.provider_config, *vm, *compact)
+    double.collapse_vm.assert_called_once_with(*vm, *collapse)
+    double.compact_vm.assert_called_once_with(*vm, *compact)
+
+
+def test_the_double_reaches_vm_disk_paths_where_it_is_defined(monkeypatch):
+    """``vm_disk_paths`` imports ``storage.vm_disk_paths`` when it is
+    called, so a patch there reaches it, on the double too."""
+    double = session_double("libvirt")
+    monkeypatch.setattr("boxman.providers.libvirt.storage.vm_disk_paths",
+                        lambda workdir, vm, info: [workdir, vm, info])
+    assert double.vm_disk_paths("/wd", "full", {"a": 1}) == [
+        "/wd", "full", {"a": 1}]
+
+
+def test_the_double_runs_the_snapshot_dirs_against_itself():
+    """The two snapshot directory members build the moved code with the
+    double's logger and what they are handed, the disk member with the
+    double as its session, and run it."""
+    double = session_double("libvirt")
+    config, readers = object(), object()
+    with patch("boxman.providers.libvirt.snapshot_dirs.SnapshotDirs") as body:
+        made = double.ensure_memory_snapshot_dir("/mem", config=config)
+        double.ensure_disk_snapshot_dir(
+            "/ov", "c1", {(1, 2)}, config=config,
+            cluster_memory_snapshot_dirs=readers)
+    assert body.call_args_list == [
+        call(double.logger, config),
+        call(double.logger, config, readers, double)]
+    assert made is body.return_value._ensure_memory_snapshot_dir.return_value
+    body.return_value._ensure_memory_snapshot_dir.assert_called_once_with(
+        "/mem")
+    body.return_value._ensure_disk_snapshot_dir.assert_called_once_with(
+        "/ov", "c1", {(1, 2)})
+
+
+def test_the_double_runs_the_prune_plan_against_itself():
+    """``prune_plan`` builds the moved plan with what the verb read of the
+    project, in its order, and runs it on the double; ``prune_apply``
+    builds it with the byte formatter alone and removes through the
+    double."""
+    double = session_double("libvirt")
+    readers = {name: object() for name in (
+        "config", "vm_clusters", "cluster_disk_snapshot_dir",
+        "cluster_memory_snapshot_dir", "split_workdirs", "format_bytes",
+        "app_config")}
+    args = tuple(object() for _ in range(7))
+    chosen, waiting = object(), object()
+    with patch("boxman.providers.libvirt.prune_plan.PrunePlan") as body:
+        planned = double.prune_plan(*args, **readers)
+        double.prune_apply(chosen, waiting,
+                           format_bytes=readers["format_bytes"])
+    assert body.call_args_list == [
+        call(*readers.values()), call(format_bytes=readers["format_bytes"])]
+    assert planned is body.return_value._plan.return_value
+    body.return_value._plan.assert_called_once_with(double, *args)
+    body.return_value._prune_now.assert_called_once_with(
+        double, chosen, waiting)
+
+
+def test_the_double_runs_the_pools_of_destroy_against_itself():
+    """``pools_on_trees`` and ``retire_pools`` run the moved code on the
+    double."""
+    double = session_double("libvirt")
+    trees, pools = ["/ws"], [object()]
+    with patch("boxman.providers.libvirt.storage_pools.PoolsOnTrees") as body:
+        found = double.pools_on_trees(trees)
+        double.retire_pools(pools)
+    assert body.call_args_list == [call(double), call(double)]
+    assert found is body.return_value._pools_on_trees.return_value
+    body.return_value._pools_on_trees.assert_called_once_with(trees)
+    body.return_value._retire_pools_on_removed_dirs.assert_called_once_with(
+        pools)
+
+
+def test_the_double_runs_the_pool_gates_against_itself():
+    """The three gates of ``storage pools --prune`` run the moved code on
+    the double: a target is ``gone`` by the double's absence probe, and
+    ``there`` by a probe over its provider config (one of its own here,
+    so that an empty one would not pass) that never uses ``sudo``."""
+    from boxman.providers.libvirt.storage_pools import Pool
+    provider = {"uri": "qemu+ssh://host/system", "use_sudo": True}
+    double = session_double("libvirt", provider)
+    gone, there, rbd = (
+        Pool(name, "uuid", kind, target, True, True) for name, kind, target in
+        (("gone", "dir", "/gone"), ("there", "dir", "/there"),
+         ("ceph", "rbd", None)))
+    double.path_absent.side_effect = lambda path: path == "/gone"
+    with patch("boxman.providers.libvirt.storage_pools.LibVirtCommandBase"
+               ) as probe:
+        probe.return_value.execute_shell.return_value.ok = True
+        probe.return_value.execute_shell.return_value.stdout = (
+            "boxman-pool-target-there\n")
+        status = double.pool_target_status([gone, there, rbd])
+    assert status == {"gone": "gone", "there": "there", "ceph": "-"}
+    probe.assert_called_once_with(override_config_use_sudo=False,
+                                  provider_config=provider)
+    assert [double.pool_stale(pool, status) for pool in (gone, there, rbd)
+            ] == [True, False, False]
+    assert double.pool_not_prunable(gone, status, {}) is None
+    assert double.pool_not_prunable(gone, status, {"gone": ["vm1"]}) == (
+        "vm1 name(s) it in a volume disk")
+    assert double.pool_not_prunable(there, status, {}) == (
+        "its directory /there is still there")

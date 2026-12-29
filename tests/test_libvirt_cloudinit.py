@@ -34,6 +34,7 @@ from boxman.providers.libvirt.cloudinit import (
     DEFAULT_USER_DATA,
     CloudInitTemplate,
 )
+from boxman.utils.shell import ENGLISH
 from conftest import _result
 from fakes.shell import Answer, FakeShell
 from fakes.shell_doubles import shell_answering
@@ -713,12 +714,12 @@ class TestAgentCommand:
             "virsh_cmd": "/usr/local/bin/virsh",
         })
         cmd = self._run_capture(t, '{"execute":"guest-ping"}')
-        assert cmd.startswith("/usr/local/bin/virsh ")
+        assert cmd.startswith(f"{ENGLISH} /usr/local/bin/virsh ")
 
     def test_sudo_is_applied(self, tmp_path: Path):
         t = _make_template(tmp_path, provider_config={"use_sudo": True})
         cmd = self._run_capture(t, '{"execute":"guest-ping"}')
-        assert cmd.startswith("sudo virsh -c qemu:///system ")
+        assert cmd.startswith(f"{ENGLISH} sudo virsh -c qemu:///system ")
 
     def test_payload_is_a_single_quoted_token(self, tmp_path: Path):
         t = _make_template(tmp_path)

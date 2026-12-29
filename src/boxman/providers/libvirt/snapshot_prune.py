@@ -39,8 +39,9 @@ from dataclasses import dataclass, field
 from xml.etree import ElementTree as ET
 
 from boxman.utils.durations import format_duration
+from boxman.utils.fs_safety import remove_if_unchanged
 
-from .disk_cleanup import FilesInUse, ScanFailure, remove_if_unchanged
+from .disk_cleanup import FilesInUse, ScanFailure
 from .snapshot import SnapshotManager
 
 REMOVABLE = "removable"

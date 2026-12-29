@@ -1,112 +1,24 @@
 """Snapshot and storage flows for BoxmanManager."""
 
-import errno
 import json
 import os
 import stat
 import time
 
-from boxman import log
 from boxman.exceptions import ConfigError, SnapshotError, SnapshotRecoveryError
 from boxman.providers import provider_spec
+from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
 
 
-def _dirs_made_for(path: str) -> tuple[tuple[int, int], tuple[str, ...]]:
+def _lists_not_read(reasons: list[str]) -> SnapshotError:
     """
-    Where ``os.makedirs(path)`` would start creating, and what: the identity
-    of the deepest ancestor of *path* that exists — ``(st_dev, st_ino)``,
-    links followed by the filesystem, so another name of that directory (a
-    symlink, a bind mount) is the same one — and the names below it,
-    outermost first; none when *path* exists.
-
-    Raises:
-        OSError: an ancestor cannot be looked up for a reason other than
-            being missing; or a missing part is a dangling symlink, whose
-            target ``makedirs`` would create under another name, or is
-            ``.`` or ``..`` — where either leads is left to how ``makedirs``
-            folds it.
+    The error a verb that reads the VMs' snapshots ends with, once it has
+    done, or printed, what it could: each of *reasons* (a VM or a file, and
+    what virsh or zstd said) once, all on one line, as virsh's own can take
+    several.
     """
-    missing: list[str] = []
-    head = path
-    while True:
-        try:
-            st = os.stat(head or os.curdir)
-            break
-        except FileNotFoundError:
-            if head and os.path.islink(head):
-                raise OSError(errno.ENOENT, "a dangling symlink is on the "
-                                            "way", head) from None
-            parent, name = os.path.split(head)
-            if parent == head:
-                raise
-            if name:
-                missing.append(name)
-            head = parent
-    if any(name in (os.curdir, os.pardir) for name in missing):
-        raise OSError(errno.EINVAL, "'.' or '..' below a directory that does "
-                                    "not exist yet", path)
-    return (st.st_dev, st.st_ino), tuple(reversed(missing))
-
-
-def _searched_on_the_way(path: str) -> list[str]:
-    """
-    Every directory the kernel searches to resolve *path*, each named by a
-    path that reaches it: the one each component is looked up in — a ``..``
-    as much as a name, through every symlink on the way and the components
-    of its target — and the directory *path* names.
-
-    Raises:
-        OSError: a symlink cannot be read, or there are too many on the way.
-    """
-    searched: list[str] = []
-    links = 0
-
-    def walk(current: str, spelled: str) -> str:
-        nonlocal links
-        for name in spelled.split(os.sep):
-            if name in ('', os.curdir):
-                continue
-            searched.append(current)
-            step = os.path.join(current, name)
-            if name != os.pardir and os.path.islink(step):
-                links += 1
-                if links > 40:
-                    raise OSError(errno.ELOOP, "too many symlinks on the way",
-                                  path)
-                target = os.readlink(step)
-                step = walk(os.sep if os.path.isabs(target) else current,
-                            target)
-            current = step
-        return current
-
-    searched.append(walk(os.sep if os.path.isabs(path) else os.curdir, path))
-    return searched
-
-
-def _search_through(path: str, identities: set[tuple[int, int]],
-                    ) -> list[tuple[str, tuple[int, int], int, int]]:
-    """
-    Give search permission, to everyone, to each directory resolving *path*
-    searches (:func:`_searched_on_the_way`) that is one of *identities* —
-    told by ``(st_dev, st_ino)``: ``memory/../disk`` searches ``memory``,
-    which no walk up from ``disk`` meets.
-
-    Returns:
-        ``(directory, identity, mode before, mode after)`` for each one
-        whose mode it changed.
-
-    Raises:
-        OSError: one cannot be looked up or changed.
-    """
-    changed = []
-    for directory in _searched_on_the_way(path):
-        st = os.stat(directory)
-        identity = (st.st_dev, st.st_ino)
-        before = stat.S_IMODE(st.st_mode)
-        if identity in identities and before | 0o111 != before:
-            os.chmod(directory, before | 0o111)
-            changed.append((directory, identity, before, before | 0o111))
-    return changed
+    return SnapshotError("; ".join(dict.fromkeys(
+        " ".join(reason.split()) for reason in reasons)))
 
 
 class SnapshotsMixin:
@@ -115,10 +27,13 @@ class SnapshotsMixin:
     def cluster_memory_snapshot_dir(self, cluster_name: str) -> str:
         """
         Where ``snapshot take`` writes the memory images of *cluster_name*'s
-        VMs: its ``memory_snapshot_dir``, else its ``workdir`` — ``~``
-        expanded, and otherwise as written: ``..`` after a symlink is the
-        parent of where the symlink points, which only the filesystem can
-        tell, so neither is folded by its spelling.
+        VMs: its ``memory_snapshot_dir`` -- ``~`` expanded, and otherwise as
+        written: ``..`` after a symlink is the parent of where the symlink
+        points, which only the filesystem can tell -- else its ``workdir``,
+        in the one spelling the config load gave it (``workspace_file_path``
+        with no root, #294 finding 4). A boxman before that wrote them to the
+        workdir as written; a teardown looks there too
+        (``_split_workdirs``).
 
         Only the memory images (``<vm>_snapshot_<name>.raw``, and the
         ``.raw.zst`` that compression leaves) go there. A disk snapshot is
@@ -164,21 +79,46 @@ class SnapshotsMixin:
                                  unset_means: str) -> str | None:
         """
         The snapshot directory *cluster_name* sets as *key*
+        (:meth:`_snapshot_dir_as_set`), for a verb that takes snapshots, or
+        makes VMs that will have them.
+
+        Raises:
+            ConfigError: its value is not usable, or it is set under a
+                container runtime, which bind-mounts the workspace and the
+                workdirs into the libvirt container but not this directory —
+                the refusal says what leaving it unset does (*unset_means*).
+        """
+        path = self._snapshot_dir_as_set(cluster_name, key)
+        if path is not None and not self._sees_snapshot_dirs():
+            raise ConfigError(
+                f"clusters.{cluster_name}.{key} is not supported under the "
+                f"'{self._runtime_name}' runtime, whose libvirt container "
+                f"does not see that directory; use the local runtime, or "
+                f"leave it unset so {unset_means}")
+        return path
+
+    def _sees_snapshot_dirs(self) -> bool:
+        """Whether libvirt, where the runtime has it, sees the directories
+        ``memory_snapshot_dir`` and ``disk_snapshot_dir`` name on this
+        host."""
+        return shares_host_filesystem(
+            getattr(self, '_runtime_name', None) or DEFAULT_RUNTIME)
+
+    def _snapshot_dir_as_set(self, cluster_name: str, key: str) -> str | None:
+        """
+        The snapshot directory *cluster_name* sets as *key*
         (``memory_snapshot_dir``, ``disk_snapshot_dir``), ``~`` expanded and
-        otherwise as written (:meth:`cluster_memory_snapshot_dir`); ``None``
-        when it sets none. Its ``workdir`` is not looked
+        otherwise as written (:meth:`cluster_memory_snapshot_dir`), under any
+        runtime; ``None`` when it sets none. Its ``workdir`` is not looked
         at: a cluster may have none yet (no ``workspace.path`` to derive one
         from), and that is not this key's to refuse.
 
         Raises:
             ConfigError: it is set on a docker-compose cluster, is not a
-                non-empty string or not an absolute path once ``~`` is
+                non-empty string, or is not an absolute path once ``~`` is
                 expanded (relative to wherever boxman runs, a teardown run
                 from elsewhere would look in another directory than the
-                take wrote to), or is set under a container runtime,
-                which bind-mounts the workspace and the workdirs into the
-                libvirt container but not this directory — the refusal
-                says what leaving it unset does (*unset_means*).
+                take wrote to).
         """
         cluster = self.config['clusters'][cluster_name]
         if not isinstance(cluster, dict):
@@ -199,13 +139,6 @@ class SnapshotsMixin:
             raise ConfigError(
                 f"{where} must be an absolute path (or start with ~), not "
                 f"{configured!r}")
-        runtime_name = getattr(self, '_runtime_name', 'local') or 'local'
-        if runtime_name != 'local':
-            raise ConfigError(
-                f"{where} is not supported under the '{runtime_name}' "
-                f"runtime, whose libvirt container does not see that "
-                f"directory; use the local runtime, or leave it unset so "
-                f"{unset_means}")
         return path
 
     def validate_snapshot_dirs(self) -> None:
@@ -217,176 +150,79 @@ class SnapshotsMixin:
         Raises:
             ConfigError: one of them is not usable.
         """
-        self._cluster_memory_snapshot_dirs()
-        self._cluster_disk_snapshot_dirs()
+        clusters = self.config.get('clusters') or {}
+        for cluster_name in clusters:
+            self._configured_memory_snapshot_dir(cluster_name)
+        for cluster_name in clusters:
+            self.cluster_disk_snapshot_dir(cluster_name)
 
     def _cluster_memory_snapshot_dirs(self) -> list[str]:
         """
         The ``memory_snapshot_dir`` of every cluster that sets one, resolved
-        (:meth:`_configured_snapshot_dir`): where a VM teardown also looks
+        (:meth:`_snapshot_dirs_to_look_in`): where a VM teardown also looks
         for the VM's memory images, and the only files it may remove there.
 
         Raises:
-            ConfigError: one of them is not usable.
+            ConfigError: the value of one of them is not usable.
         """
-        configured = (self._configured_memory_snapshot_dir(cluster_name)
-                      for cluster_name in (self.config.get('clusters') or {}))
-        return sorted({path for path in configured if path is not None})
+        return self._snapshot_dirs_to_look_in('memory_snapshot_dir')
 
     def _cluster_disk_snapshot_dirs(self) -> list[str]:
         """
         The ``disk_snapshot_dir`` of every cluster that sets one, resolved
-        (:meth:`cluster_disk_snapshot_dir`): where a VM teardown also looks
+        (:meth:`_snapshot_dirs_to_look_in`): where a VM teardown also looks
         for the VM's disk overlays.
 
         Raises:
-            ConfigError: one of them is not usable.
+            ConfigError: the value of one of them is not usable.
         """
-        configured = (self.cluster_disk_snapshot_dir(cluster_name)
-                      for cluster_name in (self.config.get('clusters') or {}))
-        return sorted({path for path in configured if path is not None})
+        return self._snapshot_dirs_to_look_in('disk_snapshot_dir')
 
-    def _ensure_memory_snapshot_dir(self, path: str) -> set[tuple[int, int]]:
+    def _snapshot_dirs_to_look_in(self, key: str) -> list[str]:
         """
-        Create *path*, and the directories on the way to it, when it is
-        missing — the directory itself ``0700``: a memory image is the
-        guest's RAM, and libvirt writes it as root. An existing directory
-        is left as it is.
-
-        Returns:
-            The identities of the directories it made
-            (:meth:`_ensure_snapshot_dir`).
+        The directories the clusters of VMs set as *key*; none under a
+        runtime whose libvirt does not see them. No snapshot is taken into
+        one there (:meth:`validate_snapshot_dirs`), so what is in it is no
+        VM's of that libvirt, whatever its name says, and a teardown leaves
+        it alone (:meth:`_name_snapshot_dirs_not_looked_in`).
 
         Raises:
-            SnapshotError: it could not be created.
+            ConfigError: the value of one of them is not usable.
         """
-        return self._ensure_snapshot_dir(path, 0o700)
+        paths = set(self._vm_snapshot_dirs(key).values())
+        return sorted(paths) if self._sees_snapshot_dirs() else []
 
-    def _ensure_disk_snapshot_dir(self, path: str, cluster_name: str,
-                                  made_for_memory: set[tuple[int, int]]
-                                  = frozenset()) -> None:
+    def _vm_snapshot_dirs(self, key: str) -> dict[str, str]:
         """
-        Create *path* when it is missing — ``0711``: QEMU, running as another
-        user under ``qemu:///system``, opens the overlays there, so it must
-        be able to search the directory, not list it — and see to a storage
-        pool on it, named after *cluster_name*.
-
-        A ``memory_snapshot_dir`` -- one this take made ``0700`` for the
-        memory images (*made_for_memory*), or any that exists -- that is
-        *path*, or on the way to it, is given search permission too: one
-        directory for both, or one inside the other, would otherwise stop
-        QEMU there. One this take did not make is named in a warning; the
-        memory images in it keep their own modes.
-
-        Under ``use_sudo: false`` the in-use scan reads a file the user
-        cannot through its pool (#221). Without one the overlays there go
-        unread, the scan fails, and every teardown keeps what it would have
-        removed: the take still goes on, and a warning says so.
+        What each cluster of VMs that sets *key* sets it to, by the cluster's
+        name, under any runtime. A docker-compose cluster's is not read: its
+        snapshots are images, so a teardown has nothing to look for (the
+        verbs that make or snapshot a cluster refuse the key there,
+        :meth:`validate_snapshot_dirs`).
 
         Raises:
-            SnapshotError: it could not be created or made searchable.
+            ConfigError: the value of one of them is not usable.
         """
-        self._ensure_snapshot_dir(path, 0o711)
-        memory_dirs = set(made_for_memory)
-        for memory_snapshot_dir in self._cluster_memory_snapshot_dirs():
-            try:
-                st = os.stat(memory_snapshot_dir)
-            except OSError:
-                continue      # not there: nothing for QEMU to pass
-            memory_dirs.add((st.st_dev, st.st_ino))
-        try:
-            changed = _search_through(path, memory_dirs)
-        except OSError as exc:
-            raise SnapshotError(
-                f"could not make the snapshot directory {path} "
-                f"searchable ({exc})") from exc
-        for directory, identity, before, after in changed:
-            if identity not in made_for_memory:
+        return {
+            cluster_name: self._snapshot_dir_as_set(cluster_name, key)
+            for cluster_name, cluster in (self.config.get('clusters')
+                                          or {}).items()
+            if isinstance(cluster, dict) and cluster.get(key) is not None
+            and not self._is_compose_cluster(cluster_name)}
+
+    def _name_snapshot_dirs_not_looked_in(self) -> None:
+        """Warn of each snapshot directory a teardown does not look in, as
+        the runtime's libvirt does not see it
+        (:meth:`_snapshot_dirs_to_look_in`)."""
+        if self._sees_snapshot_dirs():
+            return
+        for key in ('memory_snapshot_dir', 'disk_snapshot_dir'):
+            for cluster_name, path in self._vm_snapshot_dirs(key).items():
                 self.logger.warning(
-                    f"made {directory} searchable ({before:04o} -> "
-                    f"{after:04o}): it is a memory_snapshot_dir, and QEMU "
-                    f"must pass through it to the overlays in the "
-                    f"disk_snapshot_dir {path}; the memory images there "
-                    f"keep their own modes")
-        prj_name = f'bprj__{self.config["project"]}__bprj'
-        pool = self.session_for_cluster(cluster_name).ensure_pool_on(
-            path, f"{prj_name}_{cluster_name}_disk_snapshots")
-        if pool is None:
-            self.logger.warning(
-                f"no storage pool on the disk_snapshot_dir {path}: under "
-                f"use_sudo: false the in-use scan cannot read the overlays "
-                f"there, and every teardown keeps what it would remove until "
-                f"one is defined on it")
-
-    def _ensure_snapshot_dir(self, path: str,
-                             mode: int) -> set[tuple[int, int]]:
-        """
-        Create *path*, and the directories on the way to it, when it is
-        missing — the directory itself with *mode*, whatever the umask, and
-        each one made on the way searchable by whoever *mode* lets search
-        it. An existing directory is left as it is.
-
-        Never a cluster workdir that does not exist, under any name: that is
-        not this command's to create, so a *path* inside one, or equal to
-        it, is refused (:func:`_dirs_made_for`).
-
-        Returns:
-            The identities — ``(st_dev, st_ino)`` — of the directories it
-            made; none when *path* exists.
-
-        Raises:
-            SnapshotError: it could not be created, or creating it would also
-                create a missing cluster workdir — or whether it would
-                cannot be told; or it exists and is not a directory.
-        """
-        try:
-            anchor, made = _dirs_made_for(path)
-        except OSError as exc:
-            raise SnapshotError(
-                f"could not create the snapshot directory {path} "
-                f"({exc})") from exc
-        if not made:
-            if not os.path.isdir(path):
-                raise SnapshotError(
-                    f"the snapshot directory {path} is not a directory")
-            return set()
-        for cluster_name, cluster in (self.config.get('clusters') or {}).items():
-            workdir = cluster.get('workdir') if isinstance(cluster, dict) else None
-            if not workdir:
-                continue
-            try:
-                workdir_anchor, makes_workdir = _dirs_made_for(
-                    os.path.expanduser(workdir))
-            except OSError as exc:
-                raise SnapshotError(
-                    f"could not create the snapshot directory {path}: whether "
-                    f"that would also create {workdir}, the workdir of "
-                    f"cluster {cluster_name}, cannot be told ({exc})") from exc
-            if (makes_workdir and workdir_anchor == anchor
-                    and made[:len(makes_workdir)] == makes_workdir):
-                raise SnapshotError(
-                    f"could not create the snapshot directory {path}: that "
-                    f"would also create {workdir}, the workdir of cluster "
-                    f"{cluster_name}, which does not exist — provision that "
-                    f"cluster first, or set the snapshot directory outside it")
-        identities: set[tuple[int, int]] = set()
-        try:
-            os.makedirs(path, mode=mode, exist_ok=True)
-            # makedirs gives *mode* to the last one only, through the umask
-            head = path.rstrip(os.sep)
-            for depth in range(len(made)):
-                st = os.stat(head)
-                if depth:
-                    os.chmod(head, stat.S_IMODE(st.st_mode) | (mode & 0o111))
-                else:
-                    os.chmod(head, mode)
-                identities.add((st.st_dev, st.st_ino))
-                head = os.path.dirname(head)
-        except OSError as exc:
-            raise SnapshotError(
-                f"could not create the snapshot directory {path} "
-                f"({exc})") from exc
-        return identities
+                    f"clusters.{cluster_name}.{key}: not looking in {path}, "
+                    f"which the libvirt container of the "
+                    f"'{self._runtime_name}' runtime does not see: no VM "
+                    f"there has a snapshot in it")
 
     ### start snapshot functions ####
     def snapshot_list(self, cli_args):
@@ -396,22 +232,37 @@ class SnapshotsMixin:
         # Ensure provider configs reflect runtime settings
         self._update_sessions_with_runtime()
 
-        for full_vm_name, cluster_name, _vm_name, _workdir in (
+        unread = []
+        for full_vm_name, cluster_name, vm_name, _workdir in (
                 self._select_vm_targets(cli_args)):
-            self.session_for_cluster(cluster_name).snapshot_list(full_vm_name)
+            # the VM as conf.yml names it, as a docker-compose cluster's
+            # block below opens; the domain's name is in the session's -v line
+            self.logger.status(f"vm: {vm_name} (cluster {cluster_name})")
+            listed = self.session_for_cluster(cluster_name).snapshot_list(
+                full_vm_name)
+            if listed is None:
+                unread.append(full_vm_name)
         # docker-compose clusters (docker commit-backed, D3)
         for cname, cluster in self._select_dc_clusters(cli_args):
+            self.logger.status(f"cluster: {cname} (docker-compose)")
             snaps = self.session_for_cluster(cname).snapshot_list_cluster(cname, cluster)
-            self.logger.info(f"cluster: {cname} (docker-compose)")
+            if snaps is None:
+                # its record could not be read: not a cluster with none
+                unread.append(cname)
+                continue
             if not snaps:
-                self.logger.info("  (no snapshots)")
+                self.logger.status("  (no snapshots)")
             for name in sorted(snaps, key=lambda k: snaps[k].get('created', '')):
                 snap = snaps[name]
-                self.logger.info(
+                self.logger.status(
                     f"  {name}  created={snap.get('created', '?')}  "
                     f"{snap.get('description', '')}".rstrip())
                 for box, tag in (snap.get('boxes') or {}).items():
-                    self.logger.info(f"      {box}: {tag}")
+                    self.logger.status(f"      {box}: {tag}")
+        if unread:
+            raise SnapshotError(
+                f"could not list the snapshots of {', '.join(unread)} "
+                f"(see the errors above)")
 
     def snapshot_log(self, cli_args):
         """
@@ -424,27 +275,53 @@ class SnapshotsMixin:
         ``--reverse`` flips it. ``--no-graph`` suppresses the leftmost
         ``*``/``|`` column; ``--json`` emits machine-readable output
         matching the shape of ``boxman ps --json``.
+
+        A VM whose snapshot list cannot be read has no row, and the rest
+        are printed all the same; then the command fails, in one line
+        naming each such VM and what virsh said. Under ``--json`` that line
+        is on stderr and the document, of what could be read, on stdout.
+
+        Raises:
+            SnapshotError: a VM's snapshot list could not be read.
+        """
+        # 1. Per-VM data.
+        per_vm: dict[str, dict] = {}
+        unread: list[str] = []
+        for full_vm_name, cluster_name, _vm_name, _workdir in (
+                self._select_vm_targets(cli_args)):
+            session = self.session_for_cluster(cluster_name)
+            try:
+                per_vm[full_vm_name] = session.snapshot_log_data(full_vm_name)
+            except SnapshotError as exc:
+                # in the error the command ends with: the logger is silent
+                # for this verb (app.py), so a logged one reaches no one
+                unread.append(str(exc))
+        self._print_snapshot_log(per_vm, cli_args, read_all=not unread)
+        if unread:
+            raise _lists_not_read(unread)
+
+    def _print_snapshot_log(self, per_vm: dict[str, dict], cli_args,
+                            read_all: bool) -> None:
+        """
+        Print :meth:`snapshot_log`'s rows, of the VMs in *per_vm*. With no
+        row, the JSON is ``[]``, and the text ``(no snapshots)`` only when
+        *read_all* -- every selected VM's list was read: it is never said
+        of a list that could not be read.
         """
         from boxman.utils.snapshot_graph import render_graph
 
         prj_name = f'bprj__{self.config["project"]}__bprj'
         prj_prefix = f'{prj_name}_'
 
-        # 1. Per-VM data.
-        per_vm: dict[str, dict] = {}
-        for full_vm_name, cluster_name, _vm_name, _workdir in (
-                self._select_vm_targets(cli_args)):
-            data = self.session_for_cluster(cluster_name).snapshot_log_data(full_vm_name)
-            per_vm[full_vm_name] = data
-
         if not any(d.get('chain') for d in per_vm.values()):
             if getattr(cli_args, 'as_json', False):
                 # the list of rows below, with no row in it: still JSON
                 print(json.dumps([], indent=2))
-            else:
+            elif read_all:
                 # printed, as the rows are: the logger is silent for this
-                # verb (app.py), so a logged line never reached anyone
-                print("no snapshots found")
+                # verb (app.py), so a logged line never reached anyone. The
+                # words of snapshot list's, in place of the rows
+                print("(no snapshots)")
             return
 
         # 2. Aggregate by snapshot name.
@@ -645,6 +522,65 @@ class SnapshotsMixin:
                 targets.append((full_vm_name, cluster_name, vm_name, workdir))
         return targets
 
+    def vm_selection_checks(self, cli_args) -> None:
+        """
+        What a verb that acts on the project's VMs, or on those
+        ``--cluster`` / ``--vms`` select, refuses from the config and its
+        arguments alone: a cluster with no workdir
+        (:meth:`validate_cluster_workdirs`; selecting its VMs ended in a
+        ``KeyError`` traceback), and a cluster or a VM the project does not
+        have (:meth:`_select_vm_targets`). The CLI makes the check before it
+        starts the runtime (``Verb.precheck``); the verb selects again, with
+        the same answer.
+        """
+        self.validate_cluster_workdirs()
+        self._select_vm_targets(cli_args)
+
+    def teardown_checks(self, cli_args) -> None:
+        """
+        ``deprovision``'s and ``destroy``'s refusals of the config alone,
+        made by the CLI before it starts the runtime, so before anything is
+        torn down: a cluster with no workdir (:meth:`vm_selection_checks`),
+        and a ``memory_snapshot_dir`` or ``disk_snapshot_dir`` that names no
+        directory. The teardown looks for the VMs' files in all of them, and
+        met one it could not use with some of the VMs or networks gone.
+
+        A directory only the runtime cannot see is not refused, as
+        ``snapshot take`` does: there is nothing of the VMs' in it to find.
+
+        Raises:
+            ConfigError: naming the cluster and the key.
+        """
+        self.vm_selection_checks(cli_args)
+        self._cluster_memory_snapshot_dirs()
+        self._cluster_disk_snapshot_dirs()
+
+    def snapshot_take_checks(self, cli_args) -> None:
+        """
+        ``snapshot take``'s refusals of the config and its arguments alone,
+        made by the CLI before it starts the runtime: a snapshot directory
+        it cannot use (:meth:`validate_snapshot_dirs`), and the VMs it
+        selects (:meth:`vm_selection_checks`). The take makes them again,
+        first.
+        """
+        self.validate_snapshot_dirs()
+        self.vm_selection_checks(cli_args)
+
+    def snapshot_delete_checks(self, cli_args) -> None:
+        """
+        ``snapshot delete``'s refusals of its arguments alone, made by the
+        CLI before it starts the runtime, and by the delete before it
+        deletes anything: no ``--name``, and the VMs it selects
+        (:meth:`vm_selection_checks`).
+
+        Raises:
+            SnapshotError: no snapshot is named.
+            ConfigError: a cluster or VM the project does not have.
+        """
+        if not cli_args.snapshot_name:
+            raise SnapshotError("snapshot name is required for delete")
+        self.vm_selection_checks(cli_args)
+
     def snapshot_take(self, cli_args):
         """
         Take a snapshot of the selected VMs (parallel), then verify each one.
@@ -675,23 +611,36 @@ class SnapshotsMixin:
         # a memory_snapshot_dir is made on first use; a workdir exists by now
         made_for_memory: set[tuple[int, int]] = set()
         for memory_snapshot_dir in self._cluster_memory_snapshot_dirs():
-            if any(d == memory_snapshot_dir for _vm, _c, d, _o in vm_targets):
-                made_for_memory |= self._ensure_memory_snapshot_dir(
-                    memory_snapshot_dir)
+            users = [c for _vm, c, d, _o in vm_targets
+                     if d == memory_snapshot_dir]
+            if users:
+                made_for_memory |= self.session_for_cluster(
+                    users[0]).ensure_memory_snapshot_dir(
+                        memory_snapshot_dir, config=self.config)
         for disk_snapshot_dir in self._cluster_disk_snapshot_dirs():
             users = [c for _vm, c, _d, o in vm_targets if o == disk_snapshot_dir]
             if users:
-                self._ensure_disk_snapshot_dir(disk_snapshot_dir, users[0],
-                                               made_for_memory)
+                self.session_for_cluster(users[0]).ensure_disk_snapshot_dir(
+                    disk_snapshot_dir, users[0], made_for_memory,
+                    config=self.config,
+                    cluster_memory_snapshot_dirs=(
+                        self._cluster_memory_snapshot_dirs))
 
         # docker-compose clusters first (cluster-scoped, D3). Failures are
         # isolated per cluster so a dc cluster that isn't up can't stop the
         # VMs of a mixed project from being snapshotted.
+        def _take_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_take_cluster(
+                    cname, cluster, cli_args.snapshot_name,
+                    getattr(cli_args, 'snapshot_descr', '') or ''):
+                return False
+            # one snapshot of the whole cluster: one line, as for a VM
+            self.logger.status(
+                f"snapshot ok: cluster {cname} / '{cli_args.snapshot_name}'")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'take',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_take_cluster(
-                cname, cluster, cli_args.snapshot_name,
-                getattr(cli_args, 'snapshot_descr', '') or ''))
+            cli_args, 'take', _take_cluster)
 
         if not vm_targets:
             if not dc_done:
@@ -740,7 +689,13 @@ class SnapshotsMixin:
             valid, errors = self.session_for_vm(full_vm_name).validate_snapshot(
                 full_vm_name, cli_args.snapshot_name)
             if valid:
-                self.logger.info(f"snapshot ok: {full_vm_name} / '{cli_args.snapshot_name}'")
+                # what the take did: printed by default, hidden by -q. Not
+                # for a VM whose take failed: an older snapshot of the name
+                # is what is valid there
+                if full_vm_name not in take_failures:
+                    self.logger.status(
+                        f"snapshot ok: {full_vm_name} / "
+                        f"'{cli_args.snapshot_name}'")
             else:
                 invalid.append(full_vm_name)
                 for err in errors:
@@ -967,7 +922,8 @@ class SnapshotsMixin:
                     self.logger.error(f"unrecoverable: {vm}: {fatal}")
                     unrecoverable[vm] = fatal
                 elif vm not in failures and ok:
-                    self.logger.info(f"restored: {vm} to '{snap}'")
+                    # once per VM, whichever round it was restored in
+                    self.logger.status(f"restored: {vm} to '{snap}'")
                 else:
                     self.logger.warning(f"failed: {vm} to '{snap}', will retry")
                     failed.append((vm, snap))
@@ -1074,15 +1030,21 @@ class SnapshotsMixin:
         # Ensure provider configs reflect runtime settings
         self._update_sessions_with_runtime()
 
-        if not cli_args.snapshot_name:
-            raise SnapshotError("snapshot name is required for delete")
+        self.snapshot_delete_checks(cli_args)
 
         # docker-compose clusters (cluster-scoped, D3), failures isolated so
         # one cluster can't strand the others or the VMs.
+        def _delete_cluster(cname, cluster) -> bool:
+            if not self.session_for_cluster(cname).snapshot_delete_cluster(
+                    cname, cluster, cli_args.snapshot_name):
+                return False
+            self.logger.status(
+                f"Snapshot {cli_args.snapshot_name} deleted for cluster "
+                f"{cname}")
+            return True
+
         dc_done, dc_failed = self._for_each_dc_cluster(
-            cli_args, 'delete',
-            lambda cname, cluster: self.session_for_cluster(cname).snapshot_delete_cluster(
-                cname, cluster, cli_args.snapshot_name))
+            cli_args, 'delete', _delete_cluster)
 
         targets = self._select_vm_targets(cli_args)
         if not targets:
@@ -1102,7 +1064,7 @@ class SnapshotsMixin:
             deleted = self.session_for_cluster(_cluster_name).snapshot_delete(
                 full_vm_name, cli_args.snapshot_name)
             if deleted:
-                self.logger.info(
+                self.logger.status(
                     f"Snapshot {cli_args.snapshot_name} deleted for VM {full_vm_name}")
             else:
                 refused.append(full_vm_name)
@@ -1122,100 +1084,6 @@ class SnapshotsMixin:
                 f"`boxman snapshot collapse`.")
 
         self._exit_if_dc_failed(dc_failed, 'delete')
-
-    @staticmethod
-    def _collapse_one_vm(provider_config, full_vm_name, workdir, vm_info,
-                         target, no_shutdown, dry_run):
-        """Worker target for parallel snapshot collapse — must be picklable.
-
-        Raises:
-            SnapshotError: if the dry run rejected the target, if a
-                shutdown boxman attempted was lost, or if the collapse or
-                the restart failed. A running VM under ``--no-shutdown``
-                stays a deliberate skip and is *not* a failure — the user
-                asked for it. A shutdown boxman tried and lost is one:
-                the snapshots it was asked to collapse are still there.
-
-        Once boxman has powered a VM down the restart is attempted
-        whatever the collapse did, so a failed collapse can never leave a
-        guest that was running switched off. Both diagnostics survive
-        when the collapse and the restart fail together.
-        """
-        from boxman.providers.libvirt.session import LibVirtSession
-        from boxman.providers.libvirt.snapshot import SnapshotManager
-        from boxman.providers.libvirt.storage import StorageManager
-
-        snapshot_mgr = SnapshotManager(provider_config)
-        storage = StorageManager(provider_config)
-        # what every domain's snapshots record, asked once the collapse has
-        # dropped its snapshots: a memory image another one records stays
-        session = LibVirtSession({'provider': {'libvirt': provider_config}})
-
-        if dry_run:
-            # collapse_to() returns False for a target that does not
-            # resolve. Discarding it let `--dry-run` exit 0 on a
-            # misspelled snapshot name — the one thing it is asked to check.
-            if not snapshot_mgr.collapse_to(full_vm_name, target, dry_run=True):
-                raise SnapshotError(
-                    f"collapse dry-run failed for {full_vm_name}: "
-                    f"'{target}' is not a usable collapse target")
-            return
-
-        # told before the shutdown: a collapse it refuses -- a target that
-        # is not there, snapshots on another branch it would drop unmerged
-        # (#291) -- or one with nothing to drop leaves a running guest alone
-        drops = snapshot_mgr.collapse_drops(full_vm_name, target)
-        if drops is None:
-            raise SnapshotError(
-                f"collapse refused for {full_vm_name}: see the error above; "
-                f"its snapshots were left untouched")
-        if not drops:
-            log.info(f"collapse: nothing is built on '{target}' on "
-                     f"{full_vm_name}; nothing to collapse")
-            return
-
-        was_running = storage.is_running(full_vm_name)
-        if was_running:
-            if no_shutdown:
-                # A requested skip, not a failure — the command exits 0,
-                # so it must not log at error level.
-                log.warning(
-                    f"collapse: vm {full_vm_name} is running and "
-                    f"--no-shutdown was passed; skipping")
-                return
-            if not storage.shutdown_and_wait(full_vm_name):
-                raise SnapshotError(
-                    f"collapse: shutdown failed for {full_vm_name}, its "
-                    f"snapshots were left untouched")
-
-        collapse_error = None
-        restart_error = None
-        try:
-            if snapshot_mgr.collapse_to(
-                    full_vm_name, target, dry_run=False,
-                    recorded_in_use=session.memory_images_recorded):
-                log.info(
-                    f"collapse ok: {full_vm_name} — runs on '{target}' now; "
-                    f"every other snapshot kept")
-            else:
-                collapse_error = f"collapse failed: {full_vm_name}"
-        finally:
-            if was_running:
-                try:
-                    if not storage.start(full_vm_name):
-                        restart_error = (
-                            f"collapse: failed to restart {full_vm_name}")
-                except Exception as exc:
-                    # Never let a restart blow-up mask the collapse failure.
-                    restart_error = (
-                        f"collapse: failed to restart {full_vm_name}: "
-                        f"{type(exc).__name__}: {exc}")
-                if restart_error:
-                    log.error(restart_error)
-
-        if collapse_error or restart_error:
-            raise SnapshotError(
-                '; '.join(m for m in (collapse_error, restart_error) if m))
 
     def snapshot_collapse(self, cli_args):
         """
@@ -1245,20 +1113,21 @@ class SnapshotsMixin:
                 f"on {len(targets)} vm(s). This is irreversible — run "
                 f"with --dry-run first if unsure, or pass --yes to skip "
                 f"this prompt.")
+            # printed, as every prompt's answer is: -q does not hide it
             try:
                 confirm = input("continue? [y/N]: ").strip().lower()
             except EOFError:
-                confirm = ''
+                print("No input available, aborted.")
+                return
             if confirm != 'y':
-                self.logger.info("aborted")
+                print("Aborted.")
                 return
 
-        # each VM's chain is collapsed through its own cluster's provider
-        # config (libvirt-specific managers built from it in the worker)
+        # each VM's chain is collapsed by its own cluster's session
+        # (collapse_vm), in a process of its own
         processes = [
-            (full_vm_name, SnapshotsMixin._collapse_one_vm,
-             (self.session_for_cluster(cluster_name).provider_config,
-              full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
+            (full_vm_name, self.session_for_cluster(cluster_name).collapse_vm,
+             (full_vm_name, workdir, vm_info, target, no_shutdown, dry_run))
             for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
         _results, failures = self._run_parallel(
@@ -1285,10 +1154,17 @@ class SnapshotsMixin:
         """
         Per-VM disk usage table: virtual size, allocated, chain depth,
         snapshots, snapshot memory (.raw) total, estimated reclaim.
-        """
-        from boxman.providers.libvirt.storage import vm_disk_paths
 
+        A VM whose snapshot list cannot be read shows ``?`` for ``SNAPS``;
+        once the table is printed the command fails, in one line naming
+        each such VM and what virsh said.
+
+        Raises:
+            SnapshotError: a snapshot count the table shows could not be
+                read.
+        """
         rows = []
+        unread: list[str] = []
         snap_mem_total_per_vm: dict[str, int] = {}
         for full_vm_name, cluster_name, vm_name, workdir in (
                 self._select_vm_targets(cli_args)):
@@ -1296,8 +1172,12 @@ class SnapshotsMixin:
             session = self.session_for_cluster(cluster_name)
             storage = session.storage
             vm_info = self.config['clusters'][cluster_name]['vms'][vm_name] or {}
-            disks = vm_disk_paths(workdir, full_vm_name, vm_info)
-            snap_count = storage.count_snapshots(full_vm_name)
+            disks = session.vm_disk_paths(workdir, full_vm_name, vm_info)
+            why = None
+            try:
+                snap_count = storage.count_snapshots(full_vm_name)
+            except SnapshotError as exc:
+                snap_count, why = None, str(exc)
             # its workdir's memory images by name, as ever, and every one
             # its snapshots recorded, wherever it is — taken before a
             # memory_snapshot_dir was set or changed, it stays where it was
@@ -1325,6 +1205,7 @@ class SnapshotsMixin:
                     mem_sizes[(st.st_dev, st.st_ino)] = st.st_size
             mem_total = sum(mem_sizes.values())
             snap_mem_total_per_vm[full_vm_name] = mem_total
+            rows_before = len(rows)
             for disk_path in disks:
                 if not os.path.isfile(disk_path):
                     continue
@@ -1347,12 +1228,16 @@ class SnapshotsMixin:
                     'snap_mem': mem_total,
                     'reclaim_est': reclaim_est,
                 })
+            # an error where the table shows the count: a VM with no disk
+            # on the host, not made yet, has no row to show it in
+            if why and len(rows) > rows_before:
+                unread.append(why)
 
         # render
         header = (f"{'VM':<48}{'DISK':<28}{'VIRTUAL':>10}{'ALLOC':>10}"
                   f"{'CHAIN':>6}{'SNAPS':>7}{'SNAPMEM':>10}{'RECLAIM~':>10}")
-        self.logger.info(header)
-        self.logger.info("-" * len(header))
+        self.logger.status(header)
+        self.logger.status("-" * len(header))
         for row in rows:
             line = (
                 f"{row['vm']:<48}"
@@ -1360,13 +1245,15 @@ class SnapshotsMixin:
                 f"{self._format_bytes(row['virtual']):>10}"
                 f"{self._format_bytes(row['allocated']):>10}"
                 f"{row['chain']:>6}"
-                f"{row['snapshots']:>7}"
+                f"{'?' if row['snapshots'] is None else row['snapshots']:>7}"
                 f"{self._format_bytes(row['snap_mem']):>10}"
                 f"{self._format_bytes(row['reclaim_est']):>10}"
             )
-            self.logger.info(line)
+            self.logger.status(line)
         if not rows:
-            self.logger.info("(no qcow2 disks found on host)")
+            self.logger.status("(no qcow2 disks found on host)")
+        if unread:
+            raise _lists_not_read(unread)
 
     def storage_trim(self, cli_args):
         """
@@ -1390,7 +1277,7 @@ class SnapshotsMixin:
                     f"(`virsh edit {full_vm_name}`) or recreate via "
                     f"`boxman destroy && boxman up`.")
             if getattr(cli_args, 'dry_run', False):
-                self.logger.info(f"[dry-run] would fstrim: {full_vm_name}")
+                self.logger.status(f"[dry-run] would fstrim: {full_vm_name}")
                 continue
             if not storage.fstrim_guest(full_vm_name):
                 trim_failed.append(full_vm_name)
@@ -1402,109 +1289,16 @@ class SnapshotsMixin:
                 f"{', '.join(trim_failed)} — see the preceding errors "
                 f"for the cause.")
 
-    @staticmethod
-    def _compact_one_vm(provider_config, full_vm_name, workdir, vm_info,
-                        method, drop_snapshots, no_shutdown, dry_run):
-        """Worker target for parallel compact — must be picklable.
-
-        Raises:
-            SnapshotError: if a shutdown boxman attempted was lost, if any
-                disk failed to compact, or if the restart failed. A
-                running VM under ``--no-shutdown`` stays a deliberate
-                skip and is *not* a failure; a shutdown boxman tried and
-                lost is one, since the disks it was asked to compact are
-                untouched.
-
-        Once boxman has powered a VM down the restart is attempted
-        whatever the disk loop did — including when it raised — so a
-        failed compact can never leave a guest that was running switched
-        off. Both diagnostics survive when a disk and the restart fail
-        together.
-        """
-        from boxman.providers.libvirt.storage import StorageManager, vm_disk_paths
-
-        storage = StorageManager(provider_config)
-        disks = [p for p in vm_disk_paths(workdir, full_vm_name, vm_info)
-                 if os.path.isfile(p)]
-        if not disks:
-            log.info(f"compact: no disks found for {full_vm_name}, skipping")
-            return
-
-        was_running = storage.is_running(full_vm_name)
-        did_shutdown = False
-        if was_running:
-            if no_shutdown:
-                # A requested skip, not a failure (see _collapse_one_vm).
-                log.warning(
-                    f"compact: vm {full_vm_name} is running and --no-shutdown "
-                    f"was passed; skipping")
-                return
-            if dry_run:
-                log.info(f"[dry-run] would shutdown {full_vm_name}")
-            else:
-                if not storage.shutdown_and_wait(full_vm_name):
-                    raise SnapshotError(
-                        f"compact: shutdown failed for {full_vm_name}, its "
-                        f"disks were left untouched")
-                did_shutdown = True
-
-        failed_disks: list[str] = []
-        restart_error = None
-        try:
-            has_snapshots = storage.count_snapshots(full_vm_name) > 0
-            for disk_path in disks:
-                before = storage.disk_info(disk_path).get('actual-size', 0)
-                if dry_run:
-                    measure = storage.disk_measure(disk_path)
-                    est = measure.get('required')
-                    log.info(
-                        f"[dry-run] {full_vm_name}: would compact "
-                        f"{os.path.basename(disk_path)} "
-                        f"method={method} allocated={before} estimated_after={est}")
-                    continue
-                ok = storage.compact_disk(
-                    disk_path,
-                    method=method,
-                    has_snapshots=has_snapshots,
-                    drop_snapshots=drop_snapshots)
-                after = storage.disk_info(disk_path).get('actual-size', 0)
-                if ok:
-                    log.info(
-                        f"compact ok: {full_vm_name}/{os.path.basename(disk_path)} "
-                        f"{before} -> {after}")
-                else:
-                    failed_disks.append(os.path.basename(disk_path))
-                    log.error(
-                        f"compact failed: {full_vm_name}/{os.path.basename(disk_path)}")
-        finally:
-            if did_shutdown:
-                try:
-                    if not storage.start(full_vm_name):
-                        restart_error = (
-                            f"compact: failed to restart {full_vm_name}")
-                except Exception as exc:
-                    # Never let a restart blow-up mask the compact failure.
-                    restart_error = (
-                        f"compact: failed to restart {full_vm_name}: "
-                        f"{type(exc).__name__}: {exc}")
-                if restart_error:
-                    log.error(restart_error)
-
-        problems = []
-        if failed_disks:
-            problems.append(
-                f"compact failed for {full_vm_name}: {', '.join(failed_disks)}")
-        if restart_error:
-            problems.append(restart_error)
-        if problems:
-            raise SnapshotError('; '.join(problems))
-
     def storage_compact(self, cli_args):
         """
         Compact every VM's qcow2 file(s). Auto-shuts down running VMs by
         default (use ``--no-shutdown`` to skip running VMs instead). Refuses
         chain-flattening methods when snapshots exist unless
         ``--drop-snapshots`` is passed.
+
+        A VM whose snapshot list virsh cannot give is refused, and nothing
+        is run on it (its session's ``compact_vm``); the others are compacted,
+        and the command then fails naming it.
         """
         targets = []
         for full_vm_name, cluster_name, vm_name, workdir in (
@@ -1516,12 +1310,11 @@ class SnapshotsMixin:
         no_shutdown = getattr(cli_args, 'no_shutdown', False)
         dry_run = getattr(cli_args, 'dry_run', False)
 
-        # each VM through its own cluster's provider config, never the
-        # default session's (docker-compose's, when it is named first)
+        # each VM through its own cluster's session, never the default
+        # session (docker-compose's, when it is named first)
         processes = [
-            (full_vm_name, SnapshotsMixin._compact_one_vm,
-             (self.session_for_cluster(cluster_name).provider_config,
-              full_vm_name, workdir, vm_info,
+            (full_vm_name, self.session_for_cluster(cluster_name).compact_vm,
+             (full_vm_name, workdir, vm_info,
               method, drop_snapshots, no_shutdown, dry_run))
             for cluster_name, full_vm_name, workdir, vm_info in targets
         ]
@@ -1555,14 +1348,26 @@ class SnapshotsMixin:
         zstd-compress every snapshot's memory ``.raw`` file (or decompress
         with ``--decompress``). Use this retroactively on snapshots that
         were taken without ``--compress-memory``.
+
+        Raises:
+            SnapshotError: a VM's snapshots could not be read, or a file not
+                converted, naming each; the others are converted first.
         """
         decompress = getattr(cli_args, 'decompress', False)
         level = getattr(cli_args, 'level', 3)
         action = "decompress" if decompress else "compress"
+        failures: list[str] = []
         for full_vm_name, _c, _v, _workdir in self._select_vm_targets(cli_args):
             self.logger.info(f"storage {action}-snapshots: {full_vm_name}")
-            processed, total = self.session_for_vm(full_vm_name).compress_snapshots_memory(
-                full_vm_name, level=level, decompress=decompress)
-            self.logger.info(
-                f"  {action}ed {processed}/{total} snapshot memory file(s) "
-                f"for {full_vm_name}")
+            processed, total, failed = self.session_for_vm(
+                full_vm_name).compress_snapshots_memory(
+                    full_vm_name, level=level, decompress=decompress)
+            failures.extend(failed)
+            # what the verb did: printed by default, hidden by -q. Not 0/0
+            # of a VM whose files it could not find out
+            if total or not failed:
+                self.logger.status(
+                    f"{action}ed {processed}/{total} snapshot memory file(s) "
+                    f"for {full_vm_name}")
+        if failures:
+            raise _lists_not_read(failures)

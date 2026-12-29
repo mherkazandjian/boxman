@@ -59,7 +59,8 @@ def _generate(tmp_path: Path, clusters: dict):
 
     ws_files = config["workspace"]["files"]
     env = dict(line.removeprefix("export ").split("=", 1)
-               for line in ws_files["env.sh"].splitlines())
+               for line in ws_files["env.sh"].splitlines()
+               if not line.startswith("#"))
     inventories = [yaml.safe_load(ws_files["inventory/01-hosts.yml"])]
     for cluster in clusters.values():
         for key, text in (cluster.get("files") or {}).items():

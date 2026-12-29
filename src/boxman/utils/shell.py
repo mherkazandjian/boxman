@@ -48,6 +48,19 @@ import invoke
 #: the signals :func:`interrupt_on_signals` takes as a Ctrl-C
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
+#: What a command line puts before a program whose output boxman reads as
+#: English text (virsh's states, labels and tables), so that it answers in
+#: English whatever language the host and the user speak. ``C.UTF-8`` keeps
+#: a name that is not ASCII as it is, where plain ``C`` would escape it; a
+#: host without that locale is left in C, which is English too. An empty
+#: ``LANGUAGE``, as gettext reads one unset: glibc 2.34 still translates
+#: under ``LC_ALL=C.UTF-8`` when ``LANGUAGE`` names a language (Ubuntu sets
+#: it), and ignores it only in plain C. Shell assignments, before any
+#: ``sudo``: a sudoers rule names the program by its path, which ``sudo
+#: env ...`` would not be, and sudo keeps both through its default
+#: ``env_check``, values without ``%`` or ``/``.
+ENGLISH = "LC_ALL=C.UTF-8 LANGUAGE="
+
 
 class _Flag:
     """
@@ -207,6 +220,45 @@ def _held_back() -> bool:
         return False
     _HOLDING[-1].taken += 1
     return True
+
+
+@contextlib.contextmanager
+def _signals_held_back() -> Iterator[None]:
+    """Within it, on the main thread, a SIGINT, or one of STOP_SIGNALS, is
+    held back, and handled on the way out as if it came then, once however
+    many came: for a moment in which a KeyboardInterrupt would leave
+    something half done.
+
+    Blocking it would not do: a command started here inherits the mask, so
+    the SIGINT _stop() sends it stays pending, and another thread takes a
+    SIGINT blocked here and has it raised here all the same. Only a Python
+    handler is swapped, for another, which leaves a command's disposition as
+    it was; an ignored signal, or one left to its default, raises nothing to
+    hold back.
+    """
+    held_back: list[tuple[Any, ...]] = []
+    swapped: dict[int, Any] = {}
+    for number in (signal.SIGINT, *STOP_SIGNALS):
+        previous = signal.getsignal(number)
+        if not callable(previous):
+            continue
+        try:
+            signal.signal(number, lambda *received: held_back.append(received))
+        except ValueError:
+            # not the main thread, which is where signals are handled anyway
+            break
+        swapped[number] = previous
+    try:
+        yield
+    finally:
+        # SIGINT's last: the others' handlers go through it, so nothing is
+        # raised here before each is back
+        for number, previous in reversed(swapped.items()):
+            signal.signal(number, previous)
+        if held_back:
+            # for the default SIGINT handler, a KeyboardInterrupt
+            number, frame = held_back[0]
+            swapped[number](number, frame)
 
 
 def _has_terminal() -> bool:
@@ -546,38 +598,32 @@ class _StoppingLocal(invoke.runners.Local):
         # left _stop() no command to stop, and the command ran on without
         # boxman (#278). So a SIGINT is held back until invoke has the
         # command, and handled then, and so is a signal interrupt_on_signals
-        # takes as one. Blocking it would not do: the command inherits the
-        # mask, so the SIGINT _stop() sends it stays pending, and another
-        # thread takes a SIGINT blocked here and has it raised here all the
-        # same. Only a Python handler is swapped, for another, which leaves
-        # the command's disposition as it was; an ignored signal, or one
-        # left to its default, raises nothing to hold back
+        # takes as one
         if _STOPPING.is_set() and not _on_main_thread():
             # a stop has begun: no new command on a thread the
             # KeyboardInterrupt does not reach (#294 review)
             raise KeyboardInterrupt
-        held_back: list[tuple[Any, ...]] = []
-        swapped: dict[int, Any] = {}
-        for number in (signal.SIGINT, *STOP_SIGNALS):
-            previous = signal.getsignal(number)
-            if not callable(previous):
-                continue
-            try:
-                signal.signal(number, lambda *received: held_back.append(received))
-            except ValueError:
-                # not the main thread, which is where signals are handled anyway
-                break
-            swapped[number] = previous
-        try:
+        with _signals_held_back():
             self._start(command, shell, env)
-        finally:
-            for number, previous in swapped.items():
-                signal.signal(number, previous)
-            if held_back:
-                # as if it came now, once however many came: for the
-                # default SIGINT handler, a KeyboardInterrupt
-                number, frame = held_back[0]
-                swapped[number](number, frame)
+
+    def start_timer(self, timeout: int) -> None:
+        # a time limit is a thread too: see create_io_threads
+        with _signals_held_back():
+            super().start_timer(timeout)
+
+    def create_io_threads(self) -> Any:
+        # Thread.start() waits until the thread runs, on a Condition. A
+        # KeyboardInterrupt raised there once the Condition had let go of
+        # its lock became "RuntimeError: release unlocked lock", which run()
+        # does not take for one: boxman ended with that, and the command ran
+        # on without it. So the threads that read the command's output are
+        # started here, a Ctrl-C held back, and not by invoke, next
+        with _signals_held_back():
+            made = super().create_io_threads()
+            for thread in made[0].values():
+                thread.start()
+                thread.start = lambda: None
+        return made
 
     def _start(self, command: str, shell: str, env: dict[str, Any]) -> None:
         #: the process group the command leads, or None: it is in boxman's
@@ -610,14 +656,29 @@ class _StoppingLocal(invoke.runners.Local):
 
     @property
     def process_is_finished(self) -> bool:
-        # with a pty, invoke reaps the command with a waitpid of its own, and
-        # another once it has been reaped raises: the stop and invoke both ask
-        if self.using_pty and getattr(self, "_reaped", False):
+        # not Popen.poll(), as invoke asks: a KeyboardInterrupt raised there
+        # just as it had taken its lock left the lock held, and every poll()
+        # after it said the command was still running. The stop of a command
+        # that had ended then waited out each of its graces, 17 seconds.
+        # This holds nothing; the runner's own thread alone asks it
+        if getattr(self, "_reaped", False):
             return True
-        finished = super().process_is_finished
+        pid = self.pid if self.using_pty else self.process.pid
+        try:
+            ended, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            # reaped by the look a KeyboardInterrupt cut short: the status is
+            # lost, and the run raises that KeyboardInterrupt. Or reaped
+            # without boxman, with SIGCHLD ignored: 0, as Popen has it
+            ended, status = pid, 0
+        if not ended:
+            return False
         if self.using_pty:
-            self._reaped = finished
-        return finished
+            self.status = status
+        else:
+            self.process.returncode = os.waitstatus_to_exitcode(status)
+        self._reaped = True
+        return True
 
     def send_interrupt(self, interrupt: KeyboardInterrupt) -> None:
         # invoke calls this from its wait for the command, and waits on
@@ -634,6 +695,8 @@ class _StoppingLocal(invoke.runners.Local):
         watch = not _on_main_thread()
         while not (self.process_is_finished or self.has_dead_threads
                    or getattr(self, "abandoned", False)):
+            if self._lost_a_ctrl_c():
+                raise KeyboardInterrupt
             if watch and _STOPPING.is_set() and not self.interrupted:
                 self.interrupted = True
                 # it may have started after the terminal's Ctrl-C, before
@@ -645,6 +708,16 @@ class _StoppingLocal(invoke.runners.Local):
                 self._stop()
                 continue
             time.sleep(self.input_sleep)
+
+    def _lost_a_ctrl_c(self) -> bool:
+        """Whether, on the main thread, a stop has begun since this command
+        was run, and its KeyboardInterrupt never came: Python drops one
+        raised while it frees an object with a weak reference to it, as it
+        does the last command's threads when it makes the next one's. The
+        handlers of :func:`interrupt_on_signals` begin the stop before they
+        raise, so it shows here; one that :class:`CtrlCsHeldBack` counted is
+        for the code there to raise."""
+        return _STOPPING.is_set() and _on_main_thread() and not _HOLDING
 
     def _thread_join_timeout(self, target: Any) -> int | None:
         # once stopped, the command may have left a process holding its
@@ -824,7 +897,7 @@ class _StoppingLocal(invoke.runners.Local):
         except invoke.exceptions.Failure as failure:
             # an UnexpectedExit, for one: a stopped command did not exit 0;
             # on another thread, one the terminal's Ctrl-C ended first
-            if self.interrupted or (not _on_main_thread() and (
+            if self.interrupted or self._lost_a_ctrl_c() or (not _on_main_thread() and (
                     _STOPPING.is_set() or self._stopped_by_a_ctrl_c(failure.result))):
                 raise KeyboardInterrupt from None
             raise
@@ -844,7 +917,8 @@ class _StoppingLocal(invoke.runners.Local):
             finally:
                 if other:
                     _count_under_way(-1)
-        if self.interrupted or (not _on_main_thread() and self._stopped_by_a_ctrl_c(result)):
+        if self.interrupted or self._lost_a_ctrl_c() or (
+                not _on_main_thread() and self._stopped_by_a_ctrl_c(result)):
             raise KeyboardInterrupt
         return result
 

@@ -50,17 +50,22 @@ src/boxman/
     base.py            # RuntimeBase, the abstract runtime, and what a runtime may say of itself
     local.py           # commands run on the host (no-op wrapping)
     docker_compose.py  # commands wrapped with docker exec into a libvirt container
-  netlab/              # containerlab integration + host shared bridges
+  netlab/              # containerlab integration
+  hostnet/             # the host's own networking: the shared Linux bridges
   images/              # image code any VM provider can use: OCI pull/push, the ISO
                        # builder, cloud-init presets, cdroms: entry helpers (media.py)
   guest_identity.py    # clone identity: policies, hand-off keys, rename script, plan records
   utils/               # jinja env, references, io, shell, hostnames, HTTP download,
-                       # durations, descriptor-based tree removal (retained_tree.py)
+                       # durations, descriptor-based tree removal (retained_tree.py),
+                       # what to ask the filesystem before a removal (fs_safety.py)
   config_cache.py      # BoxmanCache: which projects/networks are provisioned
+  project_context.py   # ProjectContext: what a session is told of the project it works for
   image_cache.py       # base-image / ISO download cache
+  task_runner.py       # `boxman run`: named tasks and --cmd, with the workspace env
+  assets/              # libvirt XML templates, the Windows answer file and setup script
   exceptions.py        # the error hierarchy
   loggers/             # verbosity levels and formatting
-tests/                 # ~110 modules, marker-tiered
+tests/                 # ~180 modules, marker-tiered
 doc/                   # architecture + user reference docs
 boxes/                 # runnable example configs, also used by integration tests
 data/templates/        # canonical conf.yml / boxman.yml templates shipped to users
@@ -133,16 +138,19 @@ live in `manager_parts/`:
 
 | Module | Owns |
 |---|---|
-| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation) |
+| `config.py` | loading and rendering config, schema `version:` handling (v2.0 normalisation), the shape of every block read as a mapping (`_check_block_shapes()`) |
 | `workspace.py` | workspace/cluster file generation, inventory, env.sh, ansible.cfg |
 | `naming.py` | `full_network_name()`, adapter `network_source` resolution |
 | `ssh.py` | ssh_config generation, host aliases, admin keys, connection info |
-| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
-| `networks.py` | network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
-| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), clone-identity validation and the closing degradation summary |
-| `snapshots.py` | every snapshot verb, the `storage` verbs, `_select_vm_targets()` |
+| `images.py` | templates (which are needed, and the build's directories, messages and failures: the build itself is the libvirt session's `template_builder()`, `providers/libvirt/templates.py`, on the session `_libvirt_session_over()` makes in `manager.py`), base images, ISO resolution, OCI push/pull, import-image, `pxe-boot` |
+| `networks.py` | the config-only network check, network reconcile orchestration, isolation self-healing, the wait for addresses and `vm_ssh_address()` |
+| `vms.py` | clone/configure/start, `update`'s orchestration (which VMs, the parallel run, the summary: one VM's diff and its application are the session's `update_vm()`, `providers/libvirt/vm_update.py`), the VM teardown's hand-over (one VM's teardown is the session's `teardown_vm()`, `providers/libvirt/vm_teardown.py`, given the readers of the directories the config names), clone-identity validation and the closing degradation summary |
+| `snapshots.py` | `snapshot take` / `list` / `log` / `restore` / `delete` / `collapse`, the `storage` verbs that act on VMs (which VMs, the prompt, the parallel run, the exit code: one VM's collapse and compact are the session's `collapse_vm()` / `compact_vm()`, `providers/libvirt/storage_workers.py`, and the directories a take writes to are made by its `ensure_memory_snapshot_dir()` / `ensure_disk_snapshot_dir()`, `providers/libvirt/snapshot_dirs.py`), `_select_vm_targets()` |
 | `hooks.py` | validates `hooks:`, runs pre/post tasks under the project lock, records and acknowledges UUID receipts |
-| `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` |
+| `snapshot_prune.py` | `snapshot prune`: which VMs, `--dry-run`, the prompt and the errors; the plan (the directories, the decisions, the listing) and the removal are the session's `prune_plan()` / `prune_apply()`, `providers/libvirt/prune_plan.py`, and what may go is decided in `providers/libvirt/snapshot_prune.py` |
+| `storage_pools.py` | `storage pools`, which works without a `conf.yml` (`Verb(..., project='optional')`): the listing and `--prune` with its prompt, on a session `_libvirt_session_over()` makes, whose `pool_target_status()` / `pool_stale()` / `pool_not_prunable()` are the gates a pool is pruned by (`providers/libvirt/storage_pools.py`) |
+| `guest_os.py` | `os: windows`: its config checks, the answer ISO, the ssh user |
+| `flows.py` | `provision`, `up`, `down`, `deprovision`, `destroy`, `destroy-runtime` (the storage pools on the trees `destroy` removes are read and retired by each session with `storage`, `pools_on_trees()` / `retire_pools()`) |
 | `compose.py` | docker-compose-provider cluster lifecycle |
 | `control.py` | suspend / resume / save / start |
 | `netlab.py` | containerlab verbs |
@@ -177,22 +185,54 @@ to `manager_parts/vms.py` and the function name instead.
    | `Needs` | What the handler is given |
    |---|---|
    | `NOTHING` | a manager with no project config |
-   | `PROJECT` | the project's `conf.yml`, rendered and loaded |
+   | `PROJECT` | the project's `conf.yml`, rendered and loaded; one that names no project (`project:`) is refused here |
    | `APP` | `boxman.yml` as well, and the name of the runtime |
    | `RUNTIME` | the runtime bound to the project, for a command that only looks |
-   | `READY` | the runtime prepared for work: bound, given its workdirs, started |
+   | `READY` | the runtime prepared for work: bound, then given its workdirs and started |
    | `SESSIONS` | a session for every provider the project uses |
+
+   **What the config alone refuses comes before anything is made.** `_run`
+   binds the runtime (which makes nothing), names the providers and asks
+   each whether it runs under the runtime, builds and checks the sessions,
+   checks the verb's capability, and calls the row's `precheck`, the
+   handler's own refusals of the config and its arguments; only then does
+   it write the default `boxman.yml` (when nothing is at its path) and give
+   the runtime its workdirs and start it (`_start_runtime()`). A new check
+   of the setup goes before that point; a step that makes, writes or starts
+   something goes after it. `BoxmanCache` makes its directory only when it
+   writes the projects cache.
+
+   A verb's own check of its config goes into its precheck, which makes,
+   writes and runs nothing: `provision_checks()`, `up_checks()` and
+   `update_checks()` (the validators each verb runs before it makes
+   anything; the verb calls its list too, made once on a manager by
+   `_first_checks()`), `vm_selection_checks()` for a verb that acts on the
+   VMs `--cluster` / `--vms` select (a cluster with no workdir, a name the
+   project has not), `teardown_checks()` for `deprovision` and `destroy` (that,
+   and a snapshot directory that names none: what a teardown reads of the
+   config it must not meet with half of the project gone), and the `netlab`
+   verbs' (`_lab()`; `netlab ssh` only
+   prints a command the lab decides, so it is a `Needs.PROJECT` verb, as
+   `ssh` is, with nothing to start). A new config-only
+   check of `provision`, `up` or `update` is a line in its list. `up`'s
+   list is short, since a project already there is not held to what a clone
+   needs; where the runtime can hold no VM yet (`may_hold_vms()`), the `up`
+   provisions, and `up_checks()` makes `provision_checks()` instead. A check
+   that asks the host stays in the verb, after the start: whether a file
+   `provision` writes can be written (the start makes or repairs the
+   workdirs), which VMs `update` adds.
 
    The level also decides how the command ends: once a handler below
    `SESSIONS` returns, `main()` raises `SystemExit(0)`; after one at `SESSIONS`
    it returns. A shell sees status 0 either way, and `_run_cli` in
    `tests/conftest.py` hides the difference from a test.
 
-   A verb that acts on VMs is a plain `Verb(Needs.SESSIONS)`. The other fields
-   of a row (`project`, `refuses_empty_project`, `skip`, `precheck`, `extra`,
-   `providers`, `capability`) are for a handler that differs from its level,
-   and `Verb`'s docstring says what each does: a new difference between verbs
-   belongs in the row, not in a branch on the handler's name. Then add the
+   A verb that acts on VMs is a `Verb(Needs.SESSIONS)`, with its precheck. The other fields
+   of a row (`project`, `skip`, `precheck`, `extra`,
+   `providers`, `capability`, `uses_workspace_files`) are for a handler that
+   differs from its level, and `Verb`'s docstring says what each does: a new
+   difference between verbs belongs in the row, not in a branch on the
+   handler's name. Then add the
    handler to `SHAPE` in `tests/test_cli_setup_order.py`, which pins the setup
    every sub-command gets and does not collect without it.
    `tests/test_verb_table.py` fails when the parser and the table disagree.
@@ -201,7 +241,8 @@ to `manager_parts/vms.py` and the function name instead.
    `Verb(Needs.SESSIONS, capability='storage')`. The names are `CAPABILITIES`
    in `providers/__init__.py`, and each provider's spec says which it has
    (`ProviderSpec.capabilities`). One check, `_refuse_what_no_cluster_can_do`
-   in `app.py`, runs after the sessions are built and before the handler:
+   in `app.py`, runs after the sessions are built and before the runtime is
+   given its workdirs or started:
 
    - when no selected cluster's provider has the capability it raises
      `CapabilityError`: one line naming the sub-command, the capability and
@@ -254,7 +295,9 @@ to `manager_parts/vms.py` and the function name instead.
 6. **Hook new subsystems into `up`'s existing-VM branch**, not just into
    `provision`. `up` is the primary entry point, and anything that only runs on
    a fresh provision silently stops reconciling for everyone with an existing
-   cluster.
+   cluster. `up()` is that work, `_bring_infrastructure_up()`, and then the
+   line `infrastructure is up`: whatever returns from it is taken for up, so a
+   branch that could not bring something up raises.
 
 ### A provider
 
@@ -264,18 +307,26 @@ session, so none needs a method that only raises to satisfy it. The surface
 includes two hooks the manager calls on every session without asking:
 `update_provider_config_with_runtime()` and `validate_provider_config()`,
 no-ops unless the provider overrides them (libvirt checks its
-`guest_clock_wait` values in the second, before any command runs). The rest
-follows from how the provider manages a cluster: one VM at a time, like
+`guest_clock_wait` values in the second, before any command runs). A session
+never holds the manager: what it may know of the project it works for is its
+`project_context` (`project_context.py`: the project's name, the config's
+path, the runtime and the projects cache), None for a session made by itself.
+Code that makes a session sets it, `session.project_context =
+self.project_context()`, once the runtime is named; without it the session
+runs on the runtime its config names and has no cache.
+`tests/test_project_context.py` refuses a `.manager` anywhere in `src/`. The
+rest follows from how the provider manages a cluster: one VM at a time, like
 libvirt, means the per-VM methods the manager drives (`clone_vm`, `start_vm`,
-`destroy_vm` and the rest); as a whole, like docker-compose, means the cluster
+`teardown_vm` and the rest); as a whole, like docker-compose, means the cluster
 verbs (`up_cluster`, `down_cluster` and the rest). Then register a
 `ProviderSpec` in `PROVIDERS`: a lazy factory, and what is true of the
 provider today (the runtimes it runs under, the key its units are under, the
 config versions it is wired for, and the capabilities it has: a name goes into
 `capabilities` when the provider can do every verb that asks for it, not
 before). What a second VM provider would share with libvirt does not live in
-`providers/libvirt/`: image code is in `images/`, clone identity in
-`guest_identity.py`, and neither imports a provider package
+`providers/libvirt/`: image code is in `images/`, the host's bridges in
+`hostnet/`, the checks before a file is removed in `utils/fs_safety.py`, clone
+identity in `guest_identity.py`, and none of them imports a provider package
 (`tests/test_neutral_packages.py`). Factories import their session class **inside** the function so
 importing `boxman.providers` never drags in another provider's dependencies.
 The `--provider` choices on `import-image` derive from the registry, so they
@@ -297,8 +348,10 @@ capability goes into `IMPLIES`.
 Subclass `RuntimeBase`, implement `wrap_command(command, pass_env=None)` and
 the `name` property, and register it in `RUNTIMES` under that name, with any
 aliases. Override what differs from a runtime that runs commands on this
-host: the facts `shares_host_filesystem` and `runs_as_root`, and the hook
-`bind_project()`.
+host: the facts `shares_host_filesystem` and `runs_as_root`, the hook
+`bind_project()`, and `may_hold_vms()`, whether VMs of the project may be there
+as far as can be told before the start, running nothing (the docker runtime:
+not until its first start has made its data directory).
 
 Provider commands (`virsh`, `qemu-img`, …) must go through the runtime's
 wrapping, or they will silently run on the wrong side of the container
@@ -333,7 +386,14 @@ raising it again, and no bare `except:`, `except BaseException` or
 `contextlib.suppress(BaseException)` that does not either:
 `tests/test_utils_shell.py` checks src for them. `run_stoppable` is `run`
 with the command `exec`ed (`utils/http_download.py` runs curl with it), so
-pass it a single program and its arguments.
+pass it a single program and its arguments. The runner sees whether its
+command has ended with a `waitpid` of its own (`process_is_finished`), never
+`Popen.poll()` or `Popen.wait()`: a KeyboardInterrupt can leave the lock those
+take held, and `poll()` then says for good that the command is running.
+`Thread.start()` waits on such a lock too, and a KeyboardInterrupt there
+became `RuntimeError: release unlocked lock`, so the runner starts the
+command, and the threads invoke runs beside it, inside
+`_signals_held_back()`: a Ctrl-C there is handled on the way out.
 
 `main()` runs inside `interrupt_on_signals()`, which takes a SIGTERM, SIGHUP
 or SIGQUIT as a Ctrl-C (a further one moves the stop on); a signal ignored on
@@ -348,11 +408,15 @@ a process-wide flag, and a runner on any other thread (a scan's reads on the
 `scan_pool` threads) stops its command when it sees it, and starts no more;
 code that leaves on a KeyboardInterrupt while threads of its own run
 commands calls `stop_commands()`, as `InOrder` does. The main thread clears
-the flag when it starts a command again. The flag takes no lock, because the
+the flag when it starts a command again. Until then it looks at the flag as
+well: Python drops a KeyboardInterrupt raised while it frees an object
+("Exception ignored in"), and the flag, set before that was raised, still
+stops the command (`_lost_a_ctrl_c()`). The flag takes no lock, because the
 signal handlers set it: a handler that runs while its own thread is inside
 `threading.Event.set()` waits for that Event's lock for good. Keep whatever
-a handler changes to plain values. Lifecycle hooks use `TaskRunner.run(stoppable=True)` and the same stoppable
-shell runner, preserving the up lock until cleanup ends. A program that takes over the
+a handler changes to plain values. Lifecycle hooks use
+`TaskRunner.run(stoppable=True)` and the same stoppable shell runner,
+preserving the up lock until cleanup ends. A program that takes over the
 terminal for the user (`boxman ssh`, `exec`, `run`) runs inside
 `default_stop_signals()`: a SIGTERM ends boxman at once, as before, and the
 program ends on its own and puts the terminal back.
@@ -385,7 +449,10 @@ finishes there. With a terminal, where a command shares boxman's group, a
 process it starts while it is being stopped and leaves behind as it ends is
 not found; without one, that process is still in the command's group, which
 the stop's signals go to. And a scan's second Ctrl-C kills sudo straight
-after its SIGTERM, which may be before sudo has passed that on.
+after its SIGTERM, which may be before sudo has passed that on. A program in
+Python, as virt-clone and virt-install are, now and then drops a SIGINT that
+comes while it is still loading, and runs on until the SIGTERM; so a test that
+signals a program as it starts uses one that is not in Python (`sleep`).
 
 `pass_env` names environment variables the wrapped command needs: the local
 runtime inherits them, the docker runtime forwards each *name* with `-e`. That
@@ -396,12 +463,67 @@ one on an argv, where `ps` and `/proc` show it.
 
 - Add it to `data/templates/conf.libvirt.yml` (or `boxman.yml`) with a comment
   — that file is the canonical example users copy.
+- A key whose value is a block boxman reads as a mapping (iterates with
+  `.items()`, reads with `.get()`) goes into `_check_block_shapes()`
+  (`manager_parts/config.py`), which runs as the config is loaded, for every
+  verb: a list, a string or a number there is then one line naming its path
+  (`clusters.c1.vms is a list; …`), exit 2, and `[]` or nothing under it is
+  the empty block. What is inside the block is checked where it is first
+  read, below. A block of `boxman.yml` goes into `checked_app_config()`,
+  beside it, which `load_boxman_config()` calls; its `ssh.authorized_keys`,
+  a list of strings, by `_checked_keys()`. A compose box's `build:` is
+  checked there too, as the generator takes it (`_check_build()`), and so
+  is its `networks:` (`_check_box_networks()`); a compose cluster's
+  `networks:` names each network by a string (`_check_network_names()`)
+  and gives it a mapping or nothing; a lab's `topology:`, `nodes:` and nodes by
+  `validate_netlab_config()`, for the verbs that read them.
+- A key that names something (a cluster, a VM or box, a template, a task,
+  an ISO, a provider, a lab node, a file's path), and `project:` and a
+  template's `name:`, is a string: `_check_names()`, after
+  `_check_block_shapes()`, refuses one YAML reads as a number, a boolean,
+  nothing or a date, naming the block and the key (`_check_name_keys()`).
+  A new block whose keys are names goes there.
 - Validate it where it is first read, with a message that names the key and
   what to do. Prefer failing before any disk or libvirt I/O: several validators
   (`validate_base_images()`, `validate_direct_boot_config()`,
-  `validate_clone_identity_config()`, network validation) deliberately run up
+  `validate_clone_identity_config()`, `validate_network_config()`) deliberately run up
   front — in `update` as well as `provision` — and aggregate every problem into
-  one error rather than dying halfway through a parallel clone.
+  one error rather than dying halfway through a parallel clone. Those are the
+  verbs' prechecks (above), made before the runtime is started; the compose
+  generator's checks join `provision`'s and `up`'s through
+  `validate_compose_config()` (each compose session's `check_cluster()`,
+  which makes the file without writing it).
+- A libvirt network's value checks live in `Network` (`providers/libvirt/net.py`),
+  which reads every value before it chooses its bridge (choosing one runs
+  virsh). `Network.validate_config()` builds each network with
+  `ask_libvirt=False` and adds the checks between networks of one project;
+  `validate_network_config()` asks it through the session
+  (`validate_networks()`, behind `networks`). A check that needs the host
+  (a bridge another network holds) stays in `define_network()`. The session's
+  network members are in `providers/libvirt/net_session.py`, a mixin
+  `LibVirtSession` composes.
+- A `shared_networks:` entry's key and value checks live in
+  `hostnet/shared_bridges.py`: `validate()` is what `ensure()` refuses from
+  the config alone, and `ensure()` reads every entry before it touches a
+  bridge. An entry takes only `ENTRY_KEYS`, the bridge's and those the
+  compose generator reads for a box's macvlan: a reader that starts to read
+  another key adds it there. Entries that name one bridge must agree on what
+  they set of it (`_all_settings()`): a key that sets the bridge goes into
+  that comparison. `validate_network_config()` runs it first, for
+  any project, through `validate_shared_networks()`
+  (`manager_parts/netlab.py`), which also refuses the block under the docker
+  runtime. What the host answers (whether the bridge is made and set as
+  asked) stays in `ensure()`, as a `NetworkError` naming the entry, the
+  command and what it printed (`_host_refusal()`). `plan()` says for
+  `update --dry-run` what `ensure()` would do, reading only: a thing `ensure()`
+  starts to do to the host needs its line there. A network on a shared bridge
+  is planned then as if the bridge were up (`plan_network(bridges_to_come=)`).
+- A network's name, a key of any cluster's `networks:` or of
+  `shared_networks:`, is a string: `_check_network_keys()`
+  (`manager_parts/config.py`) refuses one YAML reads as a number, a boolean
+  or nothing (`1:`, `yes:`, `~:`) as the config is loaded, for every verb.
+  It is the file's structure, and `validate_network_config()` cannot see
+  it: it names a network `cluster/network`, the same for `1:` and `'1':`.
 - If it affects a live resource, decide whether `update` can apply it hot,
   needs a restart, or is structural — and make the reconcile plan say which.
   One VM's plan and its application are in `providers/libvirt/vm_update.py`.
@@ -469,6 +591,9 @@ BoxmanError
 │   │   └── CloneCleanupError
 │   ├── ImageImportError
 │   ├── DiskPathOccupiedError  # a new disk's path already has an entry; nothing written
+│   ├── PartialInstallError    # virt-install failed after defining the domain; never retry
+│   ├── DomainExistsError      # a direct-install VM's name is taken; nothing defined
+│   ├── InstallRefusedError    # an ISO/PXE VM refused before anything is made for it
 │   ├── SSHAccessError         # raised last; .failures holds one line per problem
 │   ├── NetworkError
 │   └── TemplateError
@@ -489,6 +614,10 @@ Do not exit 0 on a failure path. Aborts on config/restore/update were
 deliberately converted from `exit 0` to raises; do not reintroduce the pattern.
 Dispatch calls `getattr(manager, handler)(args)` and discards the return value,
 so a verb that reports failure with `return False` exits 0 — raise instead.
+Nor log the error and `sys.exit(2)` where it is met, outside `main()`: raise,
+and let `main()` say it. `snapshot log` silences the log for its whole run,
+and only `main()` lets an error through again, so a step of `_run`'s setup
+that logged its refusal there ended in exit 2 and no word.
 Provider session methods return a bool for success; check every one you call
 rather than letting it drop.
 
@@ -538,6 +667,17 @@ first address the session reports. Do not take the first value of
 `get_vm_ip_addresses(vm)` yourself: a NIC with a fixed address is up before
 the management NIC's lease exists, and that address is then the only one.
 
+A `mode: isolated` network has no host address, so the host reaches no guest
+on it. A VM whose every adapter is on one (`_no_route_from_the_host()`, beside
+`_hands_out_addresses()`) has no address: `vm_ssh_address()` answers None
+without asking, `wait_for_vm_ips()` leaves it out of every wait,
+`write_ssh_config()` writes no block, `_push_ssh_keys()` passes it over (not a
+failure) and `connect_info()` says why, once. For a VM with an isolated adapter
+and another, `vm_ssh_address()` passes `skip_networks=` to
+`get_vm_ip_addresses()`, so an isolated NIC's address never counts; any other
+VM is asked as before. A new step that waits for, keys or connects to a VM asks
+the same helper.
+
 ### Destructive operations
 
 Anything irreversible acts only on positive evidence; an observation that
@@ -548,10 +688,15 @@ fails must read as "stop", never as "nothing there".
   "absent" when libvirt is unreachable. For files, only `FileNotFoundError`
   from `lstat` means absent — `os.path.exists()` / `isdir()` answer False for a
   path they cannot look up.
-- A VM teardown removes files only through `remove_vm_storage()`
-  (`providers/libvirt/disk_cleanup.py`), which admits them from an inventory
-  taken before undefining and keeps anything another domain uses. libvirt is
-  never asked to delete a VM's storage.
+- A VM teardown (the session's `teardown_vm()`,
+  `providers/libvirt/vm_teardown.py`) removes files only through
+  `remove_vm_storage()` (`providers/libvirt/disk_cleanup.py`), which admits
+  them from an inventory taken before undefining and keeps anything another
+  domain uses. libvirt is never asked to delete a VM's storage. A disk under
+  the VM's own names that no rule admits is kept and named (rule 2c), never
+  kept in silence; a retry with the saved inventory lists the boot-disk
+  family again where it looks now (`_with_boot_family_now()`), for the files
+  that inventory holds, so a corrected `workdir` lets rule 1 decide them.
 - Extra disks boxman attaches are recorded in the domain's `<metadata>`
   (`disk_ownership.py`); detach decisions read that record, never "attached
   but not declared".
@@ -560,6 +705,41 @@ fails must read as "stop", never as "nothing there".
   a symlink; an occupied path raises `DiskPathOccupiedError`.
 - A recursive delete of a configured path is vetted by `_safe_delete_target()`
   (`manager_parts/flows.py`).
+- A snapshot verb refuses *before* it removes anything. The manager asks every
+  selected VM about a managed save (`has_managed_save()`) before the first
+  snapshot is taken, and an unanswered question counts as "yes". `take` reads
+  the VM's state (`_take_state()`) before `--force` clears anything, and
+  `_force_clear_for_retake()` asks about the leftovers before it deletes the
+  snapshot it replaces.
+- A revert runs only once the overlays it can delete are backed up
+  (`_preserve_snapshot_overlays()`): the target's, every newer snapshot's, and
+  what the *current* snapshot records, which need not be newer than the target
+  (`_overlays_the_revert_deletes()`). A backup is a hard link where one can be
+  made (`_link_backups()`), else a copy, on a path taken exclusively.
+  `SnapshotRecoveryError` means the revert ran: never retry it.
+- **No snapshot may record an overlay of a CD-ROM.** libvirt's own
+  `snapshot-delete` commits what a snapshot records into the image under it,
+  which for a CD-ROM is an ISO other VMs boot from. `delete_snapshot()`
+  rewrites such records first (`_unrecord_cdrom_overlays()`) and refuses when
+  it cannot.
+- An overlay a restore moved a CD-ROM off is *recorded* for removal
+  (`providers/libvirt/pending_overlays.py`) before the drive moves, and
+  removed later by the VM's next take, its teardown or `snapshot prune`: the
+  scan of every domain it needs costs more than the revert. Do not put that
+  scan back on the restore's path, and do not remove such a file without it.
+- Reverts of VMs whose disks read one image take turns, through the `flock`
+  locks of `providers/libvirt/revert_locks.py`: libvirt names the overlays by
+  image and whole second, so two at once were given one file (#303). The turn
+  is taken before the guest is paused.
+- A snapshot list a destructive step decides from is read strictly: one virsh
+  could not give is never a VM with no snapshots. `storage compact` counts
+  through `count_snapshots()`, which raises for one, before anything is run on
+  the VM, and refuses that VM with virsh's reason. `SnapshotManager._snapshot_tree()`
+  returns None for one, naming it: a collapse, and the delete of an external
+  snapshot, refuse, and the cleanup after a collapse removes nothing. The
+  docker-compose `snapshot take` reads its cluster's `snapshots.json` strictly
+  (`_read_snapshots(strict=True)`), before it commits and again before it
+  writes the record: one it cannot read refuses the take.
 
 ### Logging
 
@@ -570,13 +750,36 @@ before or after the subcommand and the two are reconciled by
 `resolve_verbosity()`, with a `BOXMAN_VERBOSITY` env fallback; `-q` only after
 it. A message that a user must act on is a warning or error; progress
 narration is info or lower; a normal state, such as a machine that has not
-provisioned anything yet, is neither.
+provisioned anything yet, is neither. What a verb was asked to show is
+`status`, so a plain run prints it and `-q` hides it: a report's rows and
+its empty line, a dry run's plan, the outcome (`down`'s per-VM lines,
+`collapse ok`). A prompt's answer (`Aborted.`) is printed. A report never
+says it found nothing in a list it could not read: that is an error naming
+the cause, and the verb exits 2 once the rest is listed (`snapshot list`
+reads through `list_snapshots()` and docker-compose's strict
+record read). `snapshot log` reads through `list_snapshots_detailed()`,
+which raises `SnapshotError`; its logger is silent, so the one line it ends
+with names each VM it could not read and what virsh said. `storage df` ends
+the same way, through `count_snapshots()`, its `SNAPS` cell `?`.
 
 Everything the logger prints goes to stdout, through one handler
 (`loggers/logger.py`). A `--json` mode keeps stdout for its document:
 `_main()` moves that handler to stderr (`to_stderr()`) for the rest of the
 command, and `main()` puts it back (`streams_kept()`); `ps --json` also
 silences the log. Print the document with `print()`; never log it.
+
+The one line saying what a command did is `status`, so a plain run prints it
+and `-q` hides it: `control suspend`'s `vm <name> suspended`. The steps before
+it and the detail after it are `info`. A verb that ends with another one's
+work prints its own line, not both: `up` calls
+`provision(closing_line=False)`.
+
+The handler colours a level (`WARNING:`, `ERROR:`) only where it writes to a
+terminal: its formatter asks `colour_wanted()` of the handler's stream for
+each line, so a log `to_stderr()` moved is judged by stderr. `auto` honours
+`NO_COLOR`; `list --color` sets the mode for the command (`set_color()` in
+`_main()`, put back by `streams_kept()`). Colour anything else through
+`colour_wanted()` too (`list` does), not `sys.stdout.isatty()` alone.
 
 ### Docs
 
@@ -687,7 +890,8 @@ Never fire one off silently; ask, or run it in the background and say so.
   new mocking style.
 - `tests/conftest.py` has the shared pieces: `make_bare_manager()` builds a
   `BoxmanManager` without loading config files, for unit-testing mixin
-  methods, and every test outside the integration tier gets an empty `HOME`
+  methods; `project_context()` makes what a session or a `Network` is told of
+  its project, for a test with no manager to ask; and every test outside the integration tier gets an empty `HOME`
   of its own (with `XDG_CONFIG_HOME` inside it), set before any of its
   fixtures is set up, and a per-user cache dir of its own. No such test may
   read or write the real `~/.config/boxman`, neither `boxman.yml` nor the
@@ -708,8 +912,12 @@ Never fire one off silently; ask, or run it in the background and say so.
   of each; assert that a session was asked nothing with
   `double.mock_calls == []`, not with `assert_not_called()` on a member its
   class may not have. A member whose body only asks the session itself
-  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`) runs on the double: answer the
-  members it asks, and read back what it asked.
+  (`RUN_ON_THE_DOUBLE`: libvirt's `update_vm`, `teardown_vm`, `collapse_vm`,
+  `compact_vm`, `vm_disk_paths`, `ensure_memory_snapshot_dir`,
+  `ensure_disk_snapshot_dir`, `prune_plan`, `prune_apply`, `pools_on_trees`,
+  `retire_pools`, `pool_target_status`, `pool_stale` and `pool_not_prunable`)
+  runs on the double: answer the members it asks, and read back what it
+  asked.
 - A test that runs a command asks for the `fake_shell` fixture. It gives each
   command its answer by the words of its argv
   (`fake_shell.on("virsh", "domstate", stdout="running\n")`) and reads back
@@ -721,6 +929,13 @@ Never fire one off silently; ask, or run it in the background and say so.
   function (`direct_vm._shell_run`, `import_image.run`): that test breaks when
   the name is renamed or merged. Many older files still do; move one over when
   you change it. `tests/README.md` has the details.
+- Where the code depends on what libvirt *does* (a revert, a delete, a media
+  change), use a double that does the same rather than asserting on a command
+  a real libvirt would answer differently: `_RevertingLibvirt` and `_Libvirt`
+  in `tests/test_libvirt_snapshot.py`, `_Domain` in
+  `tests/test_take_when_not_running.py`, and `FakeDomain` in
+  `tests/fakes/libvirt_cdrom_domain.py`. Extend the double when you rely on
+  another libvirt behaviour, and say in its docstring where you measured it.
 - Regression tests for a landed fix get the `regression` marker and a comment
   naming what broke.
 - Integration tests must clean up after themselves; a test that leaves a
@@ -774,10 +989,41 @@ python -m pytest tests
   folder only if it is empty and strictly inside the root it was given,
   resolved (`os.path.commonpath`, no symlink followed out). A generated file
   elsewhere goes, its folders stay: nothing records which folders boxman made.
-- **`env.sh` and `ansible.cfg` are preserved once they exist** (matched by
-  basename). That is intentional, and it means a stale hand-edited `env.sh`
-  silently shadows config changes — worth remembering when a bug report says
-  "my change had no effect".
+- **`workspace.path` and each cluster `workdir` are spelled once, at load**
+  (`_settle_workdir_spellings()`, first in `resolve_workspace_defaults()`),
+  by `workspace_file_path(path, None)`: `~` expanded, absolute against the
+  cwd, `..` folded as written, not through a symlink. That is the rule of
+  the named keys below, so every root `workspace_file_path()` and
+  `files_key_path()` resolve under is already absolute; do not respell a
+  root, and do not add a third rule. The spellings as written that differ
+  are kept (`_workdirs_as_written`): what a boxman before #294 left where the
+  kernel resolved them (`_split_files()`, `_split_workdirs()`) is copied by
+  `adopt_files_left_by_split()`, which `_run` calls for a row with
+  `uses_workspace_files` after the capability check, never at load, only
+  into a directory with a `.boxman-runtime` marker; it is named at teardown
+  (`_name_files_left_by_split()`), and its memory images are looked for by
+  the VM teardown and `snapshot prune`.
+- **A `files:` key's path is `files_key_path()`'s** (`utils/env_loader.py`): the key
+  joined to its root as written, then `~` expanded. `write_files()`,
+  `_remove_files()` and every check ask it; do not join a key to its root
+  again. `validate_files_keys()`, in `provision`'s and `update`'s checks and
+  at the start of `up`, refuses a key the user wrote that starts with `~` or `$` or leads out
+  of its root. Boxman's own keys, absolute when `workspace:` says so, are
+  exempt by the key itself, and `_holds()` gives an override spelled
+  otherwise the generated key's spelling. A named key (`env_file`,
+  `inventory`, `ansible_config`, a cluster's `ssh_config` and
+  `admin_key_name`) goes by `workspace_file_path()` instead, `~` expanded
+  first, wherever it is written, read or removed.
+- **The env file and the ansible config are kept once they exist**, by key:
+  `write_files(keep=)` is given their `workspace.files` keys
+  (`_generated_keys()`), whatever the file names. A stale kept env file
+  shadows config changes; `provision` names the variables in it that differ
+  from what it would write (read as text, never sourced), and `up` on an
+  existing project writes only the files that are missing
+  (`write_missing_files()`). A file of the user's belongs in
+  `workspace.extra_env_files`, which `load_workspace_env()` sources after the
+  env file and nothing writes or removes: `destroy`'s in-use scan keeps one in
+  the workspace. Keep it that way.
 - **The projects cache is runtime-scoped and written atomically**, and it
   tolerates a corrupt file rather than crashing. Keep both properties if you
   touch `config_cache.py`. A missing file is an empty cache, with no warning:
@@ -785,6 +1031,35 @@ python -m pytest tests
   `cache.projects` is a dict, the missing file's case included.
 - **`make loc` (runs cloc in docker) / `make loc-detailed` (plain Python)**
   report lines of code by category if you need to size a change.
+
+### libvirt behaviour the snapshot code is built on
+
+Measured on libvirt 10.10. The `qemuSnapshot…` names are libvirt's functions,
+for reading its source.
+
+- A memory snapshot of a shut-off domain is refused ("memory state cannot be
+  saved with offline or disk-only snapshot"), so it is taken `--disk-only`. A
+  domain holding a managed save takes a disk-only snapshot all the same, and
+  its next start then restores the saved memory against the disks as they were
+  before it, writing into the snapshot's backing files. Hence the refusal.
+- A revert to an external snapshot builds a new qcow2 overlay on *every* disk
+  with media, CD-ROMs included, whatever `snapshot='no'` says
+  (`qemuSnapshotRevertExternalPrepare`). It is `<source stem>.<epoch>`, beside
+  the source the snapshot's saved definition names, and never in a
+  `disk_snapshot_dir`.
+- The revert deletes the overlays the *current* snapshot records: its
+  `<revertDisks>` when it has any, else its `<disks>`. It records the new ones
+  in the snapshot reverted to, under `<revertDisks>` when that has children,
+  else as its `<disks>` (`qemuSnapshotRevertExternalFinish`).
+- Deleting the current snapshot makes its parent current, and
+  `snapshot-list` sorts by name. So never infer which snapshot is current, or
+  newer, from an order: read `snapshot-current` and the tree.
+- A domain a revert started from a memory image does not know its CD-ROM has a
+  tray, and a live media change fails with "Tray of device '…' is not open"
+  until the tray is opened through QMP (`CDROMManager.move_tray()`).
+- `virsh change-media` replaces the `<source>` alone and keeps the driver
+  type, which puts a raw ISO behind `type='qcow2'` on a drive a revert left on
+  an overlay. `change_media()` sends the whole element with `update-device`.
 
 ---
 
@@ -796,7 +1071,8 @@ python -m pytest tests
 - Does a command that needs root use `privileged=True`, not `use_sudo`?
 - Does it use `_select_vm_targets()` for `--vms` / `--cluster`?
 - Does it take a VM's address from `vm_ssh_address()`, not from the first
-  value of `get_vm_ip_addresses()`?
+  value of `get_vm_ip_addresses()`, and leave out a VM the host has no route to
+  (`_no_route_from_the_host()`)?
 - Does it raise a typed `BoxmanError` with an actionable message, chained from
   the original — never `return False` from a verb or drop a provider bool?
 - Does every delete or overwrite go through the fail-closed gates under

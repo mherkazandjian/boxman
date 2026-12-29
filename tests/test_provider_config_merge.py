@@ -51,6 +51,8 @@ PROJECT_CONFIG = {
     'clusters': {
         'cluster_1': {
             'workdir': '/tmp/boxman-test-merge',
+            # what its VMs are cloned from, which provision's checks ask for
+            'base_image': 'tpl',
             'vms': {'node01': {}},
         },
     },
@@ -76,8 +78,8 @@ class TestSessionCreationMerge:
                                   config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
-             patch("boxman.scripts.app.load_boxman_config",
-                   return_value=APP_CONFIG), \
+             patch("boxman.scripts.app.read_boxman_config",
+                   return_value=(APP_CONFIG, False)), \
              patch("boxman.scripts.app.create_session",
                    side_effect=fake_create_session), \
              patch("boxman.manager.BoxmanManager.provision",
@@ -108,8 +110,8 @@ class TestShowConfMerge:
             captured["merged_provider"] = merged_provider
 
         with patch("boxman.manager.BoxmanCache"), \
-             patch("boxman.scripts.app.load_boxman_config",
-                   return_value=APP_CONFIG), \
+             patch("boxman.scripts.app.read_boxman_config",
+                   return_value=(APP_CONFIG, False)), \
              patch("boxman.manager.BoxmanManager.show_conf",
                    side_effect=fake_show_conf):
             code = _run_cli(["--conf", str(conf_yml), "conf"])
@@ -166,8 +168,8 @@ class TestNonLibvirtSessionMerge:
                                   config["provider"].get(provider_type))
 
         with patch("boxman.manager.BoxmanCache"), \
-             patch("boxman.scripts.app.load_boxman_config",
-                   return_value=DC_APP_CONFIG), \
+             patch("boxman.scripts.app.read_boxman_config",
+                   return_value=(DC_APP_CONFIG, False)), \
              patch("boxman.scripts.app.create_session",
                    side_effect=fake_create_session), \
              patch("boxman.manager.BoxmanManager.provision",

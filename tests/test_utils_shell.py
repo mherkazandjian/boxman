@@ -129,6 +129,31 @@ class TestCommandsMigrationStatic:
             f"through boxman.utils.shell.run: {offenders}"
         )
 
+    def test_the_runner_never_asks_popen_about_its_command(self):
+        """``Popen.poll()`` takes a lock to look, and so do ``wait()``,
+        ``communicate()`` and ``send_signal()``: a KeyboardInterrupt could
+        leave it held, and every look after that said the command was still
+        running, 17 seconds of a stop. invoke's own ``process_is_finished``
+        asks ``poll()``. The runner asks the kernel, and needs only these
+        two of the Popen."""
+        import ast
+        import inspect
+
+        from boxman.utils import shell
+
+        offenders = []
+        for node in ast.walk(ast.parse(inspect.getsource(shell))):
+            if not isinstance(node, ast.Attribute):
+                continue
+            of = node.value
+            of_the_popen = (isinstance(of, ast.Attribute) and of.attr == "process"
+                            and node.attr not in ("pid", "returncode"))
+            of_invoke = (isinstance(of, ast.Call) and getattr(of.func, "id", None) == "super"
+                         and node.attr == "process_is_finished")
+            if node.attr == "poll" or of_the_popen or of_invoke:
+                offenders.append(f"shell.py:{node.lineno}: {ast.unparse(node)}")
+        assert not offenders, offenders
+
 
 #: a program that, on SIGINT, exits 3 rather than dying of it, so that only
 #: the runner can tell boxman it was a Ctrl-C. It says it is up by writing
@@ -1217,7 +1242,14 @@ class TestCommandsOnOtherThreads:
         reached the shell first, or ``b`` of ``a; b``, once ``a`` has handled
         its SIGINT -- never had it, and ran until the SIGTERM, STOP_TIMEOUT
         later (#309, a failure under load of the test above). Each that
-        appears during the stop is sent the signal now."""
+        appears during the stop is sent the signal now.
+
+        ``b`` is a ``sleep``, which a SIGINT ends whenever it comes, as it
+        does the virsh and qemu-img of a scan. It was a Python program: the
+        signal reaches ``b`` as it starts, and Python drops, now and then, a
+        SIGINT that comes as it starts itself, its KeyboardInterrupt raised
+        in a callback of the import system's (``Exception ignored in``). It
+        then ran until the SIGTERM, and one run in 200 of this test failed."""
         import signal
         import time
 
@@ -1225,7 +1257,7 @@ class TestCommandsOnOtherThreads:
         started = time.monotonic()
         out, err, code = _interrupt(
             tmp_path, _A_READ_RUNS_A_COMMAND,
-            [f"{_program(_TRAPS_SIGINT, up)}; {_program(_TRAPS_SIGINT, then)}"],
+            [f"{_program(_TRAPS_SIGINT, up)}; sh -c 'echo $$ > {then}; exec sleep 60'"],
             [up], how=how)
         assert code == -signal.SIGINT, (out, err)
         assert (tmp_path / "up.sigint").exists()
@@ -1413,6 +1445,42 @@ with shell.interrupt_on_signals():
         assert code == -signal.SIGINT, (out, err)
         assert not still_there
         assert (tmp_path / "up-below.sigint").exists()
+
+    def test_with_a_terminal_a_command_the_ctrl_c_missed_is_sent_its_own_sigint(
+            self, monkeypatch, tmp_path):
+        """A read's command that starts after the terminal's Ctrl-C, before
+        the main thread's handler has begun the stop, has had no SIGINT: the
+        read's runner sends it one. The look for a Ctrl-C that Python
+        dropped is the main thread's alone: taken for that, the command
+        would be left to the end of its grace."""
+        import threading
+        import time
+
+        from boxman.utils import shell
+
+        up, ended = tmp_path / "up", []
+        monkeypatch.setattr(shell, "_has_terminal", lambda: True)
+
+        def read():
+            try:
+                shell.run(f"echo > {up}; exec sleep 60", hide=True, warn=True)
+            except KeyboardInterrupt:
+                ended.append("stopped")
+
+        thread = threading.Thread(target=read)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not up.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            began = time.monotonic()
+            shell.stop_commands()
+            thread.join(30)
+            took = time.monotonic() - began
+        finally:
+            shell._end_stop()
+        assert ended == ["stopped"]
+        assert took < shell._StoppingLocal.STOP_TIMEOUT / 2
 
     def test_once_a_stop_has_begun_another_thread_starts_no_command_at_all(self, monkeypatch):
         """A thread other than the main one is refused a command once a stop
@@ -1836,6 +1904,422 @@ ran.join()
 print("ENDED", shell._under_way, flush=True)
 """, [], [])
         assert (out.split(), code) == (["FORKED", "1", "0", "ENDED", "0"], 0), err
+
+
+#: a child that runs ``boxman ps`` through ``main()`` over and over, the
+#: conf file its argument, with a virsh that sleeps; or, with no argument, a
+#: ``sleep`` with a pty, as no verb runs one. Each run has a Ctrl-C at
+#: the next line of the first look the runner takes at the command, as it
+#: waits for it (``wait``), as it stops it (``stop``: one more, during the
+#: stop a first began), or once it has ended (``ended``); the last run of
+#: each has it just after that look. It says how each run ended, the signals
+#: its command was sent, and whether boxman saw it end or gave up on it; the
+#: first it gave up on is the last it runs
+_A_CTRL_C_IN_EACH_LINE_OF_A_LOOK = """
+import os, sys, time
+from boxman.scripts.app import main
+from boxman.utils import shell
+Runner = shell._StoppingLocal
+Runner.TERM_TIMEOUT = Runner.KILL_TIMEOUT = 1
+real_look, real_start = Runner.process_is_finished.fget, Runner.start
+runners = []
+def start(self, command, *args):
+    assert " list " in command or self.using_pty, command
+    runners.append(self)
+    return real_start(self, command, *args)
+def sleeps(pid):
+    # only a program that is up takes every SIGINT: bash, as it starts, can
+    # lose one to a helper that a BASH_ENV file runs, and with a pty, the
+    # child has boxman's own handler until it execs
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with open(f"/proc/{pid}/cmdline") as cmdline:
+            if cmdline.read().startswith("sleep"):
+                return
+        time.sleep(0.001)
+    sys.exit("the command is not up")
+def interrupted_at(which, at):
+    seen, where, looked = 0, None, False
+    def line(frame, event, arg):
+        nonlocal seen, where
+        if event == "line":
+            seen += 1
+            if seen > at and where is None:
+                where = f"{frame.f_code.co_name}:{frame.f_lineno}"
+                signal.raise_signal(signal.SIGINT)
+        return line
+    def look(self):
+        nonlocal looked
+        if not looked and not self.interrupted:
+            sleeps(self.group)
+        if which == "stop" and not self.interrupted:
+            signal.raise_signal(signal.SIGINT)
+        if looked:
+            return real_look(self)
+        looked = True
+        if which == "ended":
+            os.killpg(self.group, signal.SIGKILL)
+            os.waitid(os.P_PID, self.group, os.WEXITED | os.WNOWAIT)
+        sys.settrace(lambda frame, event, arg: line)
+        try:
+            finished = real_look(self)
+        finally:
+            sys.settrace(None)
+        if where is None:
+            signal.raise_signal(signal.SIGINT)
+        return finished
+    Runner.process_is_finished = property(look)
+    runners.clear()
+    try:
+        if len(sys.argv) > 1:
+            main()
+        else:
+            # no fallback: invoke runs it without one where stdout is none
+            shell.run("exec sleep 60", pty=True, fallback=False, hide=True)
+        how = "RETURNED"
+    except KeyboardInterrupt:
+        how = "STOPPED"
+    [runner] = runners
+    assert runner.using_pty == (len(sys.argv) == 1)
+    gave_up = getattr(runner, "abandoned", False)
+    print(which, where, how, "GAVE-UP" if gave_up else "ENDED", *map(int, runner.sent), flush=True)
+    if gave_up:
+        sys.exit(1)
+    return where
+Runner.start = start
+if len(sys.argv) > 1:
+    sys.argv = ["boxman", "--conf", sys.argv[1], "ps", "-q"]
+for which in ("wait", "stop", "ended"):
+    at = 0
+    while interrupted_at(which, at):
+        at += 1
+"""
+
+
+#: a child that runs a command over and over: ``boxman ps`` through
+#: ``main()``, the conf file its argument, with a virsh that sleeps; or, with
+#: no argument, a ``sleep`` with a time limit, for which invoke starts a
+#: thread too. Each run has a Ctrl-C at the next line of what starts the
+#: command and its threads: the runner's own, and ``Thread.start()``'s, down
+#: to the lock its Condition lets go of. A new thread runs only once the main
+#: one waits for it, so each run goes through the same lines. It says how
+#: each run ended, what became of its command, and whether the handlers of
+#: the signals that stop boxman were put back; the first Ctrl-C to come after
+#: all those lines is the last
+_A_CTRL_C_IN_EACH_LINE_OF_A_START = """
+import os, sys, threading, time
+from boxman.scripts.app import main
+from boxman.utils import shell
+Runner = shell._StoppingLocal
+Runner.STOP_TIMEOUT = Runner.TERM_TIMEOUT = Runner.KILL_TIMEOUT = 1
+numbers = (signal.SIGINT, *shell.STOP_SIGNALS)
+real_start, real_wait, real_run = Runner.start, Runner.wait, Runner.run
+real_inner = threading.Thread._bootstrap_inner
+ours = {real_start.__code__, threading.Thread.start.__code__,
+        getattr(getattr(shell, "_signals_held_back", None), "__wrapped__", real_start).__code__}
+def inner(self):
+    while not (self._started._cond._waiters or over):
+        time.sleep(0.0002)
+    real_inner(self)
+def interrupted_at(at):
+    global over
+    seen, where, sent, runners, back = 0, None, False, [], []
+    def ctrl_c():
+        nonlocal sent
+        if not sent:
+            sent = True
+            signal.raise_signal(signal.SIGINT)
+    def line(frame, event, arg):
+        nonlocal seen, where
+        if event == "line":
+            seen += 1
+            if seen > at and where is None:
+                where = f"{frame.f_code.co_name}:{frame.f_lineno}"
+                ctrl_c()
+        return line
+    def call(frame, event, arg):
+        if frame.f_code in ours or (frame.f_code.co_filename == threading.__file__
+                                    and frame.f_back.f_trace is line):
+            return line
+    def start(self, *args):
+        runners.append(self)
+        sys.settrace(call)
+        return real_start(self, *args)
+    def wait(self):
+        sys.settrace(None)
+        ctrl_c()
+        return real_wait(self)
+    def run(self, *args, **kwargs):
+        handlers = [signal.getsignal(number) for number in numbers]
+        try:
+            return real_run(self, *args, **kwargs)
+        finally:
+            sys.settrace(None)
+            back.append(handlers == [signal.getsignal(number) for number in numbers])
+    Runner.start, Runner.wait, Runner.run = start, wait, run
+    over = False
+    try:
+        if len(sys.argv) > 1:
+            main()
+        else:
+            with shell.interrupt_on_signals():
+                shell.run("exec sleep 60", timeout=50, hide=True)
+        how = "RETURNED"
+    except (KeyboardInterrupt, RuntimeError) as error:
+        how = type(error).__name__
+    over = True
+    [runner] = runners
+    process = getattr(runner, "process", None)
+    end = "NONE"
+    if process is not None:
+        try:
+            os.kill(process.pid, 0)
+            end = "RUNS-ON"
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            end = "ENDED"
+    if runner._timer:
+        runner._timer.cancel()
+    print(where, how, end, "BACK" if back == [True] else "NOT-BACK", flush=True)
+    return where
+threading.Thread._bootstrap_inner = inner
+if len(sys.argv) > 1:
+    sys.argv = ["boxman", "--conf", sys.argv[1], "ps", "-q"]
+at = 0
+while interrupted_at(at):
+    at += 1
+"""
+
+#: a child in which Python drops a Ctrl-C, raised as it frees an object:
+#: at the runner's step its first argument names, as it runs the command its
+#: second names, or ``boxman ps`` with the conf file of that name; with a
+#: third, inside the hold a scan's wait uses, which counts it
+_A_CTRL_C_THAT_PYTHON_DROPS = """
+import contextlib, sys
+from boxman.scripts.app import main
+from boxman.utils import shell
+step, command, *held = sys.argv[1:]
+class Freed:
+    def __del__(self):
+        signal.raise_signal(signal.SIGINT)
+real = getattr(shell._StoppingLocal, step)
+def interrupted(self, *args, **kwargs):
+    Freed()
+    return real(self, *args, **kwargs)
+setattr(shell._StoppingLocal, step, interrupted)
+hold = shell.CtrlCsHeldBack()
+try:
+    if command.endswith(".yml"):
+        sys.argv = ["boxman", "--conf", command, "ps", "-q"]
+        main()
+    else:
+        with shell.interrupt_on_signals(), hold if held else contextlib.nullcontext():
+            shell.run(command, hide=True)
+    print("RETURNED", hold.taken)
+except KeyboardInterrupt:
+    print("STOPPED")
+"""
+
+#: a child in which SIGINT is ignored, and a SIGTERM comes as a thread that
+#: reads its command's output starts: once the Condition ``Thread.start()``
+#: waits on has let go of its lock. It says how the run ended, and whether
+#: the command had by then
+_A_SIGTERM_AS_A_THREAD_STARTS_WITH_SIGINT_IGNORED = """
+import os, threading
+from boxman.utils import shell
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+Runner, runners = shell._StoppingLocal, []
+Runner.STOP_TIMEOUT = 0.1
+real_start, real_release = Runner.start, threading.Condition._release_save
+def release(self):
+    threading.Condition._release_save = real_release
+    saved = real_release(self)
+    signal.raise_signal(signal.SIGTERM)
+    return saved
+def start(self, *args):
+    real_start(self, *args)
+    runners.append(self)
+    threading.Condition._release_save = release
+Runner.start = start
+try:
+    with shell.interrupt_on_signals():
+        shell.run("exec sleep 60", hide=True)
+    how = "RETURNED"
+except (KeyboardInterrupt, RuntimeError) as error:
+    how = type(error).__name__
+pid = runners[0].process.pid
+try:
+    os.kill(pid, 0)
+    print(how, "RUNS-ON")
+    os.killpg(pid, signal.SIGKILL)
+except ProcessLookupError:
+    print(how, "ENDED")
+"""
+
+
+@pytest.fixture
+def ps_conf(tmp_path):
+    """The conf of a project whose virsh sleeps for as long as the file
+    ``sleeps`` says, for ``boxman ps``. One that slept to its end makes the
+    file ``slept``."""
+    (tmp_path / "sleeps").write_text("60")
+    virsh = tmp_path / "virsh"
+    virsh.write_text(
+        f"#!/bin/sh\nread s < {tmp_path / 'sleeps'}\nsleep $s && : > {tmp_path / 'slept'}\n")
+    virsh.chmod(0o755)
+    conf = tmp_path / "conf.yml"
+    conf.write_text(
+        "version: '1.0'\nproject: looks\n"
+        "provider:\n  libvirt:\n    uri: qemu:///system\n    use_sudo: false\n"
+        f"    virsh_cmd: {virsh}\n"
+        f"clusters:\n  c1:\n    workdir: {tmp_path / 'ws'}\n    vms:\n      node01: {{}}\n")
+    return conf
+
+
+@pytest.fixture
+def no_bash_env(monkeypatch):
+    """A bash that reads a BASH_ENV file as it starts can lose a SIGINT to a
+    helper that file runs, and these come as the command starts."""
+    monkeypatch.delenv("BASH_ENV", raising=False)
+
+
+@pytest.mark.usefixtures("no_bash_env")
+class TestACtrlCAsACommandStarts:
+    """
+    ``Thread.start()`` waits for the new thread on a Condition. A
+    KeyboardInterrupt raised there once the Condition had let go of its lock
+    became ``RuntimeError: release unlocked lock``, which the runner did not
+    take for one: boxman ended with a traceback, and the command ran on
+    without it. One raised as Python freed an object was dropped, and boxman
+    went on as if there had been none.
+    """
+
+    @pytest.mark.parametrize("limit", [False, True], ids=["boxman-ps", "with-a-time-limit"])
+    def test_a_ctrl_c_at_any_line_of_a_start_stops_the_command(self, limit, ps_conf, tmp_path):
+        """And puts each handler back: one raised as SIGINT's was back, and
+        the others' were not, left boxman deaf to a SIGTERM."""
+        out, err, code = _interrupt(
+            tmp_path, _A_CTRL_C_IN_EACH_LINE_OF_A_START, [] if limit else [ps_conf], [])
+        assert code == 0, (out, err)
+        runs = [line.split() for line in out.splitlines()]
+        wrong = [run for run in runs
+                 if run[1] != "KeyboardInterrupt" or run[2] == "RUNS-ON" or run[3] != "BACK"]
+        assert not wrong, "\n".join(map(" ".join, wrong))
+        # Thread.start(), its Event's and its Condition's wait, and the lock
+        # let go of there, for each of the threads
+        within = [run[0].split(":")[0] for run in runs]
+        threads = 3 if limit else 2
+        assert within.count("_release_save") == threads, out
+        assert within.count("wait") > 5 * threads and within.count("start") > 5 * threads, out
+
+    def test_a_sigterm_there_stops_it_too_with_sigint_ignored(self, tmp_path):
+        """boxman started in the background of a script has SIGINT ignored,
+        and a SIGTERM is what stops it. That one raises the
+        KeyboardInterrupt itself, where it goes through SIGINT's handler
+        otherwise, so holding SIGINT back alone is not enough."""
+        out, err, code = _interrupt(
+            tmp_path, _A_SIGTERM_AS_A_THREAD_STARTS_WITH_SIGINT_IGNORED, [], [])
+        assert (out.split(), code) == (["KeyboardInterrupt", "ENDED"], 0), err
+
+    def test_a_command_that_cannot_start_leaves_the_handlers_as_they_were(self):
+        """The hold is given up on the way out of a failure too: boxman
+        would take no Ctrl-C, and no SIGTERM, from then on."""
+        import signal
+
+        from boxman.utils import shell
+
+        signals = (signal.SIGINT, *shell.STOP_SIGNALS)
+        found = [signal.getsignal(number) for number in signals]
+        try:
+            with shell.interrupt_on_signals():
+                before = [signal.getsignal(number) for number in signals]
+                with pytest.raises(FileNotFoundError):
+                    shell.run("true", hide=True, shell="/no/such/shell")
+                after = [signal.getsignal(number) for number in signals]
+        finally:
+            for number, handler in zip(signals, found, strict=True):
+                signal.signal(number, handler)
+        assert after == before
+
+    @pytest.mark.parametrize(("step", "command", "held", "end"), [
+        # as the runner is about to wait for it
+        ("_finish", None, [], "STOPPED"),
+        # once it has ended, before boxman's next step
+        ("generate_result", "true", [], "STOPPED"),
+        ("generate_result", "exit 3", [], "STOPPED"),
+        # one a scan's wait counted is that wait's to raise
+        ("_finish", "true", ["held"], "RETURNED 1"),
+    ], ids=["boxman-ps", "ended", "failed", "counted"])
+    def test_one_that_python_drops_still_stops_boxman(
+            self, step, command, held, end, ps_conf, tmp_path):
+        (tmp_path / "sleeps").write_text("3")
+        out, err, code = _interrupt(
+            tmp_path, _A_CTRL_C_THAT_PYTHON_DROPS, [step, command or ps_conf, *held], [])
+        assert (out.splitlines(), code) == ([end], 0), err
+        assert ("KeyboardInterrupt" in err) is (not held)
+        assert not (tmp_path / "slept").exists(), "the command was waited for, not stopped"
+
+
+class TestACtrlCInALookAtTheCommand:
+    """
+    The runner looks at its command a hundred times a second, and
+    ``Popen.poll()`` takes a lock to look. A KeyboardInterrupt raised once
+    it had the lock, and before the ``try`` that lets go of it, left it
+    held, and to every look after that the command was still running: the
+    stop of one that had ended at its SIGINT waited out the SIGINT's grace,
+    the SIGTERM's and the SIGKILL's, 17 seconds, and gave up on it.
+    """
+
+    @pytest.mark.parametrize("pty", [False, True], ids=["boxman-ps", "with-a-pty"])
+    def test_a_ctrl_c_at_any_line_of_a_look_leaves_the_commands_end_to_be_seen(
+            self, pty, tmp_path):
+        """With a pty, where invoke asks ``waitpid`` itself, the look after
+        one cut short as it reaped the command raised ChildProcessError."""
+        import signal
+
+        virsh = tmp_path / "virsh"
+        virsh.write_text("#!/bin/sh\nexec sleep 60\n")
+        virsh.chmod(0o755)
+        conf = tmp_path / "conf.yml"
+        conf.write_text(
+            "version: '1.0'\nproject: looks\n"
+            "provider:\n  libvirt:\n    uri: qemu:///system\n    use_sudo: false\n"
+            f"    virsh_cmd: {virsh}\n"
+            f"clusters:\n  c1:\n    workdir: {tmp_path / 'ws'}\n    vms:\n      node01: {{}}\n")
+        out, err, code = _interrupt(
+            tmp_path, _A_CTRL_C_IN_EACH_LINE_OF_A_LOOK, [] if pty else [conf], [])
+        runs = [line.split() for line in out.splitlines()]
+        assert "GAVE-UP" not in out, out
+        assert code == 0, (out, err)
+        # the first Ctrl-C has the command sent a SIGINT, one more moves on
+        # to the SIGTERM, and one that has ended is sent nothing
+        sent = {"wait": [str(int(signal.SIGINT))], "stop": [str(int(signal.SIGTERM))],
+                "ended": []}
+        for which, _where, *end in runs:
+            assert end == ["STOPPED", "ENDED", *sent[which]], out
+        # every kind of look had a Ctrl-C at several of its lines
+        for which in sent:
+            assert len([run for run in runs if run[0] == which]) > 3, out
+
+    @pytest.mark.parametrize("pty", ["", "pty"], ids=["without-a-pty", "with-a-pty"])
+    def test_how_the_command_ended_is_still_told(self, pty, tmp_path):
+        """And told again: a look at a command already reaped asks the
+        kernel no more, as its PID may be another command's by then."""
+        # in a child: with a pty, invoke forks the process it runs in, and
+        # sets up the pty on that one's own stdout, not on what pytest has there
+        out, err, code = _interrupt(tmp_path, """
+import sys
+from boxman.utils import shell
+runners, real_start = [], shell._StoppingLocal.start
+def start(self, *args):
+    runners.append(self)
+    return real_start(self, *args)
+shell._StoppingLocal.start = start
+for command in ("true", "exit 3", "kill -TERM $$"):
+    result = shell.run(command, hide=True, warn=True, pty=bool(sys.argv[1]), fallback=False)
+    print(result.exited, runners[-1].process_is_finished, runners[-1].returncode())
+""", [pty], [])
+        assert (out.splitlines(), code) == (["0 True 0", "3 True 3", "-15 True -15"], 0), err
 
 
 class TestWhatAStopInterrupts:

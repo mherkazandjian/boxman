@@ -630,9 +630,9 @@ class TestATemplateWhoseCloudInitWasNotSeenToFinish:
         built: list = []
         stack, _unseen = self._building('one', built)
         with stack, patch("boxman.manager.BoxmanCache"), \
-                patch("boxman.scripts.app.load_boxman_config",
-                      return_value={'runtime': 'local',
-                                    'cache': {'enabled': False}}):
+                patch("boxman.scripts.app.read_boxman_config",
+                      return_value=({'runtime': 'local',
+                                     'cache': {'enabled': False}}, False)):
             code = _run_cli(["--conf", str(conf), "create-templates"])
 
         assert code == 2
@@ -1036,7 +1036,7 @@ class TestReconcileNetworksValidationFailures:
     ):
         m = self._mgr_with_two_networks(tmp_path)
 
-        def plan_network(name, info):
+        def plan_network(name, info, bridges_to_come=()):
             if info.get('mode') == 'bridge':
                 raise error
             return {'action': 'none'}

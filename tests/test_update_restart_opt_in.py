@@ -127,7 +127,9 @@ class TestRestartOptIn:
         full = 'bprj__demo__bprj_cluster_1_node01'
         mgr = make_bare_manager({
             'project': 'demo',
-            'clusters': {'cluster_1': {'vms': {'node01': {'cpus': 4}}}},
+            'clusters': {'cluster_1': {'workdir': '/nonexistent/cluster_1',
+                                       'base_image': 'tpl',
+                                       'vms': {'node01': {'cpus': 4}}}},
         })
         captured = {}
 
@@ -163,7 +165,9 @@ class TestRestartOptIn:
         full = 'bprj__demo__bprj_cluster_1_node01'
         mgr = make_bare_manager({
             'project': 'demo',
-            'clusters': {'cluster_1': {'vms': {'node01': {'cpus': 4}}}},
+            'clusters': {'cluster_1': {'workdir': '/nonexistent/cluster_1',
+                                       'base_image': 'tpl',
+                                       'vms': {'node01': {'cpus': 4}}}},
         })
         captured = {}
 

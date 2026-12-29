@@ -46,12 +46,12 @@ def test_restore_warns_once_and_the_start_is_what_it_was(monkeypatch):
         BoxmanManager, "session_for_vm", lambda self, name: session)
     monkeypatch.setattr(BoxmanManager, "_dc_session", lambda self, name: compose)
 
-    # without the option: the VMs and the containers are started, and
-    # nothing is said
+    # without the option: the VMs and the containers are started, and only
+    # that the containers are is said here (a VM's line is its session's)
     mgr.start_vm(types.SimpleNamespace(vms="all", cluster=None, restore=False))
     assert session.mock_calls == [call.start_vm("vm1"), call.start_vm("vm2")]
     assert compose.mock_calls == [call.start_cluster("svc", {"boxes": {}})]
-    assert mgr.logger.mock_calls == []
+    assert mgr.logger.mock_calls == [call.status("cluster svc started")]
 
     for mock in (session, compose, mgr.logger):
         mock.reset_mock()

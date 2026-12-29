@@ -106,7 +106,7 @@ def test_bridge_network_round_trip_preserves_host_bridge(
     manager.load_app_config({})
     manager.runtime = "local"
     session = LibVirtSession(manager.config)
-    session.manager = manager
+    session.project_context = manager.project_context()
     manager.provider = session
     manager.register_project_in_cache()
 

@@ -20,6 +20,7 @@ from boxman.exceptions import ConfigError
 from boxman.providers.libvirt.bare_vm import BareVM
 from boxman.providers.libvirt.clone_vm import CloneVM
 from boxman.providers.libvirt.destroy_vm import DestroyVM
+from boxman.utils.shell import ENGLISH
 from fakes.shell import FakeShell
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("private_tempdir")]
@@ -96,7 +97,8 @@ class _Direct(_Check):
             got = vm._domain_absent()
         # asked through the shell itself, not through virsh.execute
         (asked,) = shell.calls
-        assert asked.command == "virsh -c qemu:///system list --all --name"
+        assert asked.command == (
+            f"{ENGLISH} virsh -c qemu:///system list --all --name")
         assert (asked.kwargs["hide"], asked.kwargs["warn"]) == (True, True)
         return got
 

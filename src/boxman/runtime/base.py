@@ -79,6 +79,17 @@ class RuntimeBase(ABC):
                 it. None leaves the runtime's own setting as it is.
         """
 
+    def may_hold_vms(self) -> bool:
+        """
+        Whether VMs of the project it is bound to may be there, as far as
+        that can be told before it is started, and running nothing. False
+        only when none can be: ``up`` then provisions, and makes
+        ``provision``'s checks of the config before the start.
+
+        True by default: only this host's libvirt knows what it has.
+        """
+        return True
+
     def inject_into_provider_config(
         self, provider_config: dict[str, Any]
     ) -> dict[str, Any]:

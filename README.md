@@ -10,7 +10,7 @@ The main goal is to avoid having many dependencies and to keep it simple and cus
 - Declarative VM provisioning via YAML configuration
 - Supports libvirt/KVM with QEMU
 - Network and disk management
-- **Networking**: per-cluster libvirt networks (`nat`, `route`, `bridge`), host bridges for hybrid labs via `shared_networks`, automatic reconciliation of network changes on `up`/`update`, and self-healing host isolation for routed networks — see [Networking](doc/network.md)
+- **Networking**: per-cluster libvirt networks (`nat`, `route`, `bridge`, and an address-free `isolated` for labs), host bridges for hybrid labs via `shared_networks`, automatic reconciliation of network changes on `up`/`update`, and self-healing host isolation for routed networks — see [Networking](doc/network.md)
 - Snapshot support
 - Cloud-init integration
 - **Cloud-init template creation**: build template VMs from cloud images with inline cloud-init config
@@ -392,7 +392,7 @@ export BOXMAN_ADMIN_PASS=$(cat ~/.onlyme/rocky-95-minimal-base-template-admin-pa
 boxman provision
 boxman snapshot take --name "pre-upgrade" --compress-memory
 # ... upgrade the kernel and then end up with a kernel panic
-boxman restore --name "pre-upgrade"
+boxman snapshot restore --name "pre-upgrade"
 ````
 
 The `--compress-memory` flag zstd-compresses the snapshot memory dump
@@ -1100,8 +1100,12 @@ boxman update --restart
 ## Tasks
 
 Tasks are named shell commands defined in the `tasks:` section of `conf.yml`.
-They run inside the workspace environment (env vars from `env_file` are loaded
-before execution), with the working directory set to `workspace.path`.
+They run inside the workspace environment (env vars from `env_file`, then from
+each of `workspace.extra_env_files`, your own, are loaded before execution),
+with the working directory set to the task's `workdir:`, else
+`workspace.workdir`, else `workspace.path`. The env file's relative paths
+(`INVENTORY`, `SSH_CONFIG`, `ANSIBLE_CONFIG`) are handed to the task absolute,
+under `workspace.path`, so they hold from any of those.
 
 Placeholders like `{flags}` and `{tags}` are filled from CLI arguments:
 

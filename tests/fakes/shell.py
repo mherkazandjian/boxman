@@ -41,9 +41,10 @@ exception an answer raises is what running the command raised: an
 ``OSError`` for a program that is not there, a timeout.
 
 What wraps a command is taken off before it is matched, and kept on the
-call: ``exec``, ``sudo``, ``docker exec <container>``, ``sh -c``. So the
-answer for ``virsh list`` is the same whether boxman runs it as itself, with
-``sudo`` or in the libvirt container.
+call: ``exec``, ``sudo``, ``docker exec <container>``, ``sh -c``, and each
+``NAME=value`` the shell sets for it. So the answer for ``virsh list`` is the
+same whether boxman runs it as itself, with ``sudo``, in the libvirt
+container or in another locale.
 
 A command line is often several commands: ``cd dir && guard || exit 97;
 qemu-img create ...``. An answer is for a line that has its command
@@ -70,6 +71,7 @@ from __future__ import annotations
 
 import locale
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -91,6 +93,8 @@ _DOCKER_EXEC_VALUED = ("-u", "--user", "-e", "--env", "-w", "--workdir",
 _SHELLS = ("sh", "bash", "dash")
 #: what stands between the commands of one command line
 _BETWEEN_COMMANDS = ("&&", "||", ";", "|", "&")
+#: a word the shell takes for an assignment, before the command it is for
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 
 #: Whether the test's own call failed, which ``conftest.py`` notes for the
 #: ``fake_shell`` fixture.
@@ -172,7 +176,8 @@ class Call:
     #: every command of the line, each as :attr:`argv` is
     simple: list[list[str]]
     #: what wrapped them, outermost first: ``"exec"``, ``"sudo"``,
-    #: ``"docker exec <container>"``, ``"bash -c"``
+    #: ``"docker exec <container>"``, ``"bash -c"``, and each assignment
+    #: the shell made for the command, as written: ``"LC_ALL=C"``
     wrappers: list[str]
     #: ``"shell"`` for ``boxman.utils.shell``, ``"subprocess"`` for
     #: ``subprocess.run``
@@ -191,6 +196,14 @@ class Call:
     @property
     def sudo(self) -> bool:
         return "sudo" in self.wrappers
+
+    @property
+    def assigned(self) -> dict[str, str]:
+        """The variables the line sets for its command, ``NAME=value``
+        before it, by name. :attr:`wrappers` keeps where each one stands:
+        before a ``sudo``, it is in sudo's environment, which sudo filters."""
+        return dict(wrapper.split("=", 1) for wrapper in self.wrappers
+                    if _ASSIGNMENT.fullmatch(wrapper))
 
     @property
     def container(self) -> str | None:
@@ -245,7 +258,10 @@ def _unwrap(argv: list[str]) -> tuple[list[str], list[str]]:
     wrappers: list[str] = []
     while len(argv) > 1:
         head = os.path.basename(argv[0])
-        if head == "exec":
+        if _ASSIGNMENT.fullmatch(argv[0]):
+            wrappers.append(argv[0])
+            argv = argv[1:]
+        elif head == "exec":
             wrappers.append("exec")
             argv = argv[1:]
         elif head == "sudo":

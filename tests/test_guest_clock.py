@@ -34,6 +34,7 @@ from boxman.providers.libvirt.guest_clock import (
 )
 from boxman.providers.libvirt.session import LibVirtSession
 from boxman.providers.libvirt.snapshot import SnapshotManager
+from boxman.utils.shell import ENGLISH
 from fakes.shell_doubles import shell_answered_by
 
 pytestmark = pytest.mark.unit
@@ -557,10 +558,12 @@ class TestUnderTheDockerRuntime:
             set_guest_clock(virsh, VM, came_back_from="a pause",
                             logger=MagicMock())
 
+        # the English locale inside the container's shell, where virsh is
         assert ran[0] == ("docker exec --user root boxman-c bash -c "
-                          f"'virsh -c qemu:///system dumpxml {VM}'")
+                          f"'{ENGLISH} virsh -c qemu:///system dumpxml {VM}'")
         assert ran[-1] == ("docker exec --user root boxman-c bash -c "
-                           f"'virsh -c qemu:///system domtime {VM} --now'")
+                           f"'{ENGLISH} virsh -c qemu:///system domtime {VM} "
+                           f"--now'")
 
 
 # ── where boxman calls it ──────────────────────────────────────────────────

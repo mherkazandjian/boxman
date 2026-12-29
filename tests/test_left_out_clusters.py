@@ -68,7 +68,7 @@ class TestUpdate:
     def no_ssh_step(self, monkeypatch):
         """update's last step, its ssh access, is not the subject"""
         monkeypatch.setattr(BoxmanManager, "setup_ssh_access",
-                            lambda self, fresh=(): None)
+                            lambda self, fresh=(), **_: None)
 
     def test_the_vm_of_the_cluster_that_can_is_changed(
             self, tmp_path, monkeypatch, fake_shell, captured_logs):

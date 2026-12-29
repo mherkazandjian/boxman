@@ -91,11 +91,12 @@ def test_a_malformed_mac_exits_2_and_builds_nothing(tmp_path, mac):
     assert code == 2, f"expected a clean exit 2, got {code}"
     # argparse exits 2 for a usage error too, so the code alone proves
     # nothing -- an earlier version of this test passed with `--conf` after the
-    # subcommand, never reaching boxman at all. `provision` running is what
-    # separates the two.
-    reached.assert_called()
-    # ...and that the exit came from *this* validation, not some later failure
+    # subcommand, never reaching boxman at all. The message separates the two:
+    # the exit came from *this* validation, not some later failure...
     assert any("mac" in m.lower() for m in _run.last_messages), _run.last_messages
+    # ...made before provision itself runs, and the runtime is started
+    # (Verb.precheck)
+    reached.assert_not_called()
 
     templates.assert_not_called()
     clone.assert_not_called()
@@ -113,8 +114,9 @@ def test_a_blank_network_entry_exits_2(tmp_path):
         code = _run(["--conf", str(path), "provision"])
 
     assert code == 2, f"expected a clean exit 2, got {code}"
-    reached.assert_called()
     assert any("blank" in m.lower() for m in _run.last_messages), _run.last_messages
+    # before provision itself runs (Verb.precheck)
+    reached.assert_not_called()
 
     templates.assert_not_called()
     clone.assert_not_called()
@@ -155,9 +157,10 @@ def test_a_list_shaped_isos_section_exits_2_and_builds_nothing(tmp_path):
         code = _run(["--conf", str(path), "provision", "--force"])
 
     assert code == 2, f"expected a clean exit 2, got {code}"
-    reached.assert_called()
     assert any("'isos:' must be a mapping" in m for m in _run.last_messages), \
         _run.last_messages
+    # before provision itself runs (Verb.precheck)
+    reached.assert_not_called()
 
     deprovision.assert_not_called()
     templates.assert_not_called()

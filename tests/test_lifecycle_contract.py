@@ -789,6 +789,8 @@ def _iso_manager(tmp_path, isos, cdroms):
         'clusters': {
             'web': {
                 'workdir': '/tmp/wd',
+                # a cloned VM with its cdroms: it has what it is cloned from
+                'base_image': 'tpl',
                 'vms': {'node01': {'cdroms': cdroms}},
             },
         },

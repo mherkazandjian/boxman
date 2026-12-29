@@ -28,7 +28,10 @@ class BoxmanCache:
     """
     def __init__(self):
         """
-        Initialize the boxman cache handler object
+        Initialize the boxman cache handler object. Nothing is made: the
+        cache directory is made when the projects cache is first written
+        (:meth:`create_dir`), so a command refused before it writes one
+        leaves no directory behind.
         """
 
         #: str: the path to the cache directory where boxman stores its data
@@ -39,8 +42,6 @@ class BoxmanCache:
 
         #: dict: contains information about projects that are managed by boxman
         self.projects = None
-
-        self.create_dir()
 
     def create_dir(self):
         """
@@ -86,6 +87,7 @@ class BoxmanCache:
         it into place, so a crashed or concurrent writer can never leave a
         truncated projects.json behind.
         """
+        self.create_dir()
         fd, tmp_file = mkstemp_in(
             self.cache_dir, prefix='.projects.json.', suffix='.tmp')
         try:

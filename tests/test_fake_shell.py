@@ -237,6 +237,12 @@ class TestWhatWrapsACommand:
          ["docker exec boxman-libvirt"]),
         ("docker exec -i c1 bash -c 'sudo -n virsh list --all'",
          ["docker exec c1", "bash -c", "sudo"]),
+        ("LC_ALL=C.UTF-8 LANGUAGE= virsh list --all",
+         ["LC_ALL=C.UTF-8", "LANGUAGE="]),
+        ("LC_ALL=C.UTF-8 LANGUAGE= sudo virsh list --all",
+         ["LC_ALL=C.UTF-8", "LANGUAGE=", "sudo"]),
+        ("docker exec --user root c1 bash -c 'LC_ALL=C virsh list --all'",
+         ["docker exec c1", "bash -c", "LC_ALL=C"]),
     ])
     def test_is_taken_off_and_kept(self, fake_shell, command, wrappers):
         fake_shell.on("virsh", "list", stdout="vm01\n")
@@ -247,6 +253,15 @@ class TestWhatWrapsACommand:
         assert call.wrappers == wrappers
         assert call.command == command
         assert call.sudo is ("sudo" in wrappers)
+
+    def test_what_the_shell_sets_for_the_command_is_on_the_call(
+            self, fake_shell):
+        fake_shell.on("virsh", "list")
+        boxman_shell.run("LC_ALL=C.UTF-8 LANGUAGE= sudo virsh list")
+        assert fake_shell.ran("virsh").assigned == {"LC_ALL": "C.UTF-8",
+                                                    "LANGUAGE": ""}
+        boxman_shell.run("sudo virsh list")
+        assert fake_shell.runs("virsh")[-1].assigned == {}
 
     def test_the_container_is_on_the_call(self, fake_shell):
         fake_shell.on("test")
@@ -265,7 +280,8 @@ class TestWhatWrapsACommand:
     @pytest.mark.parametrize("argv", [
         ["sudo"], ["exec"], ["sudo", "-n"], ["docker", "exec", "c1"],
         ["docker", "ps", "-a"], ["sh", "-c", ""], ["sh", "-c", "it's"],
-        ["sh", "script.sh"]])
+        ["sh", "script.sh"], ["LC_ALL=C"], ["--opt=a", "virsh"],
+        ["1A=b", "virsh"]])
     def test_what_only_looks_like_a_wrapper_is_left_as_it_is(self, argv):
         assert _unwrap(argv) == (argv, [])
 
@@ -916,7 +932,8 @@ class TestAnAnswerThatRefuses:
         """``check_vm_exists`` answers False for a ``virsh list`` that was
         refused, as it does for one that failed. The block still fails."""
         with pytest.raises(pytest.fail.Exception,
-                           match="must not be run here: virsh -c"):
+                           match="must not be run here: LC_ALL=C.UTF-8 "
+                                 "LANGUAGE= virsh -c"):
             with FakeShell() as shell:
                 shell.on("virsh", "list", does=_must_not_run)
                 assert _importer().check_vm_exists("vm1") is False

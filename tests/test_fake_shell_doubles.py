@@ -117,9 +117,10 @@ def test_a_refusal_the_code_under_test_swallows_fails_at_the_end_of_the_block():
         with shell_answered_by(_refuse) as shell:
             assert _importer().check_vm_exists("vm1") is False
 
-    assert ("    virsh -c qemu:///system list --all --name\n"
-            "        AssertionError: the fake host cannot run: "
-            "virsh -c qemu:///system list --all --name") in str(raised.value)
+    line = f"{boxman_shell.ENGLISH} virsh -c qemu:///system list --all --name"
+    assert (f"    {line}   [in: LC_ALL=C.UTF-8, LANGUAGE=]\n"
+            f"        AssertionError: the fake host cannot run: {line}"
+            ) in str(raised.value)
     (call,) = shell.unexpected
     assert isinstance(call.refused, AssertionError)
     assert boxman_shell._run.__module__ == "boxman.utils.shell"
@@ -186,7 +187,7 @@ def test_a_test_whose_double_refused_a_command_fails(pytester):
     result.assert_outcomes(passed=1, failed=1)
     text = result.stdout.str()
     assert "FAILED" in text and "::test_with_a_double_that_refuses" in text
-    assert ("the fake host cannot run: "
+    assert ("the fake host cannot run: LC_ALL=C.UTF-8 LANGUAGE= "
             "virsh -c qemu:///system list --all --name") in text
 
 

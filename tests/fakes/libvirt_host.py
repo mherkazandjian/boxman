@@ -24,7 +24,9 @@ below were captured:
 
 A command wrapped as ``docker exec --user root <container> bash -c '...'``
 or prefixed with ``sudo`` (``sudo -n``, ``sudo -n sh -c '...'`` too) runs
-as root, which reads every file, and searches every directory, unless
+as root (the shell assignments a line starts with, the English locale
+boxman runs virsh in, are taken off first, as the shell takes them; one
+after ``sudo`` is no program it runs), which reads every file, and searches every directory, unless
 :attr:`FakeHost.root_reads` is off (a container root without
 ``CAP_DAC_OVERRIDE``). The user may not search the directories in
 :attr:`FakeHost.hidden` (another user's 0700 home): what is below one the
@@ -48,6 +50,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -180,6 +183,8 @@ class FakeHost:
         if command.startswith("docker exec "):
             command = shlex.split(command)[-1]
             root = True
+        # what the shell sets for the command, before any sudo
+        command = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S* +)+", "", command)
         if command.startswith("sudo "):
             if self.sudo_refused:
                 return Result(stderr="sudo: a password is required\n", code=1)

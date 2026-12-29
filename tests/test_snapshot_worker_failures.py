@@ -18,8 +18,8 @@ from unittest.mock import ANY, MagicMock
 import pytest
 
 from boxman.exceptions import SnapshotError
-from boxman.manager_parts.snapshots import SnapshotsMixin
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.storage_workers import StorageWorkers
 
 pytestmark = pytest.mark.unit
 
@@ -49,7 +49,7 @@ def _collapse(**kw):
     args = dict(provider_config={}, full_vm_name="vm1", workdir="/tmp/ws",
                 vm_info={}, target="snap1", no_shutdown=False, dry_run=False)
     args.update(kw)
-    return SnapshotsMixin._collapse_one_vm(**args)
+    return StorageWorkers._collapse_one_vm(**args)
 
 
 def _compact(**kw):
@@ -57,7 +57,7 @@ def _compact(**kw):
                 vm_info={}, method="in-place", drop_snapshots=False,
                 no_shutdown=False, dry_run=False)
     args.update(kw)
-    return SnapshotsMixin._compact_one_vm(**args)
+    return StorageWorkers._compact_one_vm(**args)
 
 
 @pytest.fixture
@@ -258,6 +258,28 @@ class TestCompactWorkerShutdown:
 
         storage.shutdown_and_wait.assert_not_called()
         storage.compact_disk.assert_not_called()
+
+    def test_a_count_it_could_not_read_runs_nothing_on_the_vm(self, managers, disk):
+        """Counted strictly, before the shutdown: refused, the VM is not
+        shut down, so there is nothing to start again; virsh's reason, of
+        two lines, is on one."""
+        _snapshot_mgr, storage = managers
+        storage.is_running.return_value = True
+        storage.count_snapshots.side_effect = SnapshotError(
+            "could not list the snapshots of vm vm1: error: failed to connect\n"
+            "error: no socket")
+
+        with pytest.raises(SnapshotError) as raised:
+            _compact()
+
+        assert str(raised.value) == (
+            "could not list the snapshots of vm vm1: error: failed to connect "
+            "error: no socket; whether a compact would drop one cannot be told, "
+            "so its disks were left untouched")
+        storage.count_snapshots.assert_called_once_with("vm1")
+        storage.shutdown_and_wait.assert_not_called()
+        storage.compact_disk.assert_not_called()
+        storage.start.assert_not_called()
 
 
 class TestCompactWorkerRestartOrdering:

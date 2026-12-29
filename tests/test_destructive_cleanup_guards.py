@@ -37,6 +37,7 @@ from boxman.providers.libvirt.disk_cleanup import (
     record_scan_failure,
 )
 from boxman.providers.libvirt.session import LibVirtSession
+from boxman.providers.libvirt.vm_teardown import VMTeardown
 from boxman.utils import retained_tree
 from conftest import make_bare_manager
 from fakes import libvirt_pools
@@ -257,14 +258,19 @@ class _TeardownGate:
     @pytest.fixture(autouse=True)
     def _removal(self, monkeypatch):
         self.remove = MagicMock(return_value=StorageOutcome())
-        monkeypatch.setattr("boxman.manager_parts.vms.remove_vm_storage",
-                            self.remove)
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.vm_teardown.remove_vm_storage",
+            self.remove)
+        # the teardown's inventory, which the session's teardown takes; a
+        # mock on the class is not bound, so it is called as the method is
+        self.capture = MagicMock()
+        monkeypatch.setattr(VMTeardown, "_capture_vm_storage", self.capture)
 
     def _base_manager(self):
         mgr = make_bare_manager({"project": "demo"})
         self.inventory = SimpleNamespace(saved_at=None, locator_at=None,
                                          memory_images={})
-        mgr._capture_vm_storage = MagicMock(return_value=self.inventory)
+        self.capture.return_value = self.inventory
         return mgr
 
 
@@ -314,7 +320,7 @@ class TestDestroyVmAndDisksGate(_TeardownGate):
         mgr, session = self._manager()
         session.confirm_vm_absent.return_value = True
         parent = MagicMock()
-        parent.attach_mock(mgr._capture_vm_storage, "capture")
+        parent.attach_mock(self.capture, "capture")
         parent.attach_mock(session.destroy_vm, "destroy_vm")
         self._run(mgr)
         assert [c[0] for c in parent.mock_calls][:2] == [
@@ -342,7 +348,7 @@ class TestDestroyRemovedVmGate(_TeardownGate):
         mgr = self._manager()
         mgr.provider.confirm_vm_absent.return_value = True
         parent = MagicMock()
-        parent.attach_mock(mgr._capture_vm_storage, "capture")
+        parent.attach_mock(self.capture, "capture")
         parent.attach_mock(mgr.provider.destroy_vm, "destroy_vm")
         mgr._destroy_removed_vm("bprj__demo__bprj_cluster_1_old01")
         assert [c[0] for c in parent.mock_calls][:2] == [
@@ -1534,8 +1540,9 @@ class TestDestroyRetiresPools:
         the absence probe is the real one (it runs no virsh)."""
         libvirt_pools.reset()
         self.virsh = FakePools()
-        monkeypatch.setattr("boxman.manager_parts.flows.VirshCommand",
-                            lambda provider_config=None: self.virsh)
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.storage_pools.VirshCommand",
+            lambda provider_config=None: self.virsh)
         yield
         deleted = [c for c in libvirt_pools.ISSUED
                    if c[0] == "pool-delete"]
@@ -1546,6 +1553,8 @@ class TestDestroyRetiresPools:
                           "cluster_1/vm.qcow2", "env.sh")
         mgr = _destroy_manager(workspace)
         del mgr._pools_on_trees           # the real one, on self.virsh
+        # the session reads and retires the pools, and says what it did
+        mgr.provider.logger = mgr.logger
         mgr.deprovision = MagicMock()
         mgr.destroy_compose_clusters = MagicMock()
         mgr.deprovision_files = MagicMock()
@@ -1939,6 +1948,43 @@ class TestDestroyRetiresPools:
             mgr.destroy(ARGS)
 
         assert self.virsh.calls == []
+
+    def test_they_are_read_and_retired_on_the_sessions_own_connection(
+            self, tmp_path, monkeypatch):
+        """The libvirt the project names, not this host's own: that one may
+        have a pool of another project on a directory of the same path."""
+        asked = []
+
+        def virsh(provider_config=None):
+            asked.append((provider_config or {}).get("uri"))
+            return self.virsh
+        monkeypatch.setattr(
+            "boxman.providers.libvirt.storage_pools.VirshCommand", virsh)
+        mgr, workspace = self._manager(tmp_path)
+        mgr.provider.provider_config["uri"] = "qemu+ssh://hv/system"
+        self.virsh.define("cluster_1", str(workspace / "cluster_1"))
+
+        mgr.destroy(ARGS)
+
+        assert self.virsh.retired() == ["cluster_1"]
+        assert asked == ["qemu+ssh://hv/system"] * 2
+
+    def test_a_session_without_storage_is_asked_for_no_pool(self, tmp_path):
+        """A docker-compose cluster's session has no storage pools: only
+        the libvirt session reads and retires them, and docker-compose's is
+        asked nothing."""
+        mgr, workspace = self._manager(tmp_path)
+        mgr.config["clusters"]["web"] = {
+            "provider": "docker-compose", "workdir": str(workspace / "web"),
+            "boxes": {}}
+        compose = session_double("docker-compose")
+        mgr._sessions["docker-compose"] = compose
+        self.virsh.define("cluster_1", str(workspace / "cluster_1"))
+
+        mgr.destroy(ARGS)
+
+        assert self.virsh.retired() == ["cluster_1"]
+        assert compose.mock_calls == []
 
     def test_pools_are_read_before_and_retired_after_the_removals(
             self, tmp_path):

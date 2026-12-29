@@ -28,6 +28,8 @@ Helpers (plain importable functions, not fixtures):
                        bypassed, so no config files are loaded) with an
                        in-memory config dict and a mocked logger, for unit
                        tests that exercise manager methods in isolation.
+    project_context   — what a session or a ``Network`` is told of its
+                       project, for a test with no manager to ask.
     _result           — what a mocked command returns: an ``invoke.Result``
                        stand-in with ``stdout``, ``stderr``, ``ok``,
                        ``failed`` and ``return_code``.
@@ -53,8 +55,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from boxman.config_cache import BoxmanCache
 from boxman.manager import BoxmanManager
+from boxman.project_context import ProjectContext
 from boxman.providers.libvirt import disk_cleanup, revert_locks, session
+from boxman.runtime import create_runtime
 from boxman.utils import shell as boxman_shell
 from fakes.shell import CALL_FAILED, fake_shell  # noqa: F401  (a fixture)
 
@@ -463,8 +468,10 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     The constructor is bypassed (``__new__`` only), so no config files are
     loaded and no provider/runtime is created; only the attributes unit
     tests rely on are populated: ``config``, ``config_path`` (None), a
-    mocked ``logger`` and ``_netlab`` (None). Callers set any further
-    attributes on the returned instance as needed.
+    mocked ``logger``, ``_netlab`` (None), the ``local`` runtime a manager
+    starts with, under no app config, and a projects cache, as the
+    constructor makes it (nothing is read or written until it is asked).
+    Callers set any further attributes on the returned instance as needed.
 
     *session*, when given, becomes the manager's session the way a test
     installs one by hand, ``mgr.provider = session``: the setter also
@@ -477,9 +484,29 @@ def make_bare_manager(config: dict[str, Any] | None = None,
     mgr.config_path = None
     mgr.logger = MagicMock()
     mgr._netlab = None
+    mgr.app_config = None
+    mgr.runtime = 'local'
+    mgr.cache = BoxmanCache()
     if session is not None:
         mgr.provider = session
     return mgr
+
+
+def project_context(project: str | None = "demo", *,
+                    config_path: str | None = None,
+                    runtime_name: str = "local",
+                    cache: Any = None) -> ProjectContext:
+    """
+    The :class:`ProjectContext` a session or a ``Network`` is given, for a
+    test that has no manager to ask for one (``manager.project_context()``).
+
+    The runtime is a real one of that name. The cache is a mock unless one is
+    given: set what it holds with ``context.cache.projects = {...}``.
+    """
+    return ProjectContext(
+        project=project, config_path=config_path, runtime_name=runtime_name,
+        runtime=create_runtime(runtime_name),
+        cache=MagicMock(name="BoxmanCache") if cache is None else cache)
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +559,109 @@ def _run_cli(argv: list[str]) -> int:
 def domain_uuid(name: str) -> str:
     """A stable UUID for the test domain *name*."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"libvirt-domain:{name}"))
+
+
+#: what libvirt's German catalogue makes of the words of ``virsh list``,
+#: as a host with its translations installed prints them
+#: (/usr/share/locale/de/LC_MESSAGES/libvirt.mo)
+GERMAN = {"shut off": "ausgeschaltet", "running": "laufend",
+          "paused": "pausiert", "State": "Status"}
+
+
+def in_german(text: str) -> str:
+    """*text*, the words of :data:`GERMAN` in German."""
+    for english, german in GERMAN.items():
+        text = text.replace(english, german)
+    return text
+
+
+def net_info(active: bool) -> tuple[str, str]:
+    """
+    What ``virsh net-info default`` prints for a network that is *active*
+    or not: in English, and on a host whose language is German (libvirt's
+    own catalogue, ``de/LC_MESSAGES/libvirt.mo``).
+    """
+    rows = [("Name:", "Name:", "default"),
+            ("UUID:", "UUID:", "0c1b2a3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"),
+            ("Active:", "Aktiv:", ("yes", "ja") if active else ("no", "nein")),
+            ("Persistent:", "Bleibend:", ("yes", "ja")),
+            ("Autostart:", "Automatischer Start:", ("yes", "ja")),
+            ("Bridge:", "Brücke:", "virbr0")]
+
+    def table(german: bool) -> str:
+        lines = []
+        for english, translated, value in rows:
+            if isinstance(value, tuple):
+                value = value[german]
+            label = translated if german else english
+            lines.append(f"{label:<15} {value}")
+        return "\n".join(lines) + "\n\n"
+    return table(False), table(True)
+
+
+def german_host_env(bindir: Path) -> dict[str, str]:
+    """
+    This process's environment as a host whose language is German gives it
+    (``LANG`` and ``LANGUAGE`` German, no ``LC_*``), with *bindir* first on
+    ``PATH``: for a script boxman ships, run with :func:`german_virsh`.
+    """
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("LC_")}
+    env.update(LANG="de_DE.UTF-8", LANGUAGE="de_DE:de",
+               PATH=os.pathsep.join([str(bindir), os.environ["PATH"]]))
+    return env
+
+
+def german_virsh(bindir: Path, answers: dict) -> Path:
+    """
+    A stand-in ``virsh`` in *bindir*, for a script boxman ships that runs
+    virsh itself. It answers as virsh does on a host whose language is
+    German, unless glibc would give it English: ``LC_ALL=C``, or
+    ``LC_ALL=C.UTF-8`` with ``LANGUAGE`` empty or unset (glibc still
+    translates by ``LANGUAGE`` under C.UTF-8). *answers* maps a sub-command
+    to its ``(english, german)`` output, or ``(english, german, exit
+    code)``; any other prints nothing. Returns the file each call is logged
+    to, one line each: ``LC_ALL|LANGUAGE|arguments``, ``unset`` for a
+    variable that is not set. Put *bindir* first on the script's ``PATH``
+    (:func:`german_host_env`).
+    """
+    bindir.mkdir(parents=True, exist_ok=True)
+    log = bindir / "virsh.log"
+    arms = []
+    for sub, (english, german, *code) in answers.items():
+        arms.append(
+            f"    {shlex.quote(sub)})\n"
+            f"        if [ $lang = en ]; then printf '%s' {shlex.quote(english)}\n"
+            f"        else printf '%s' {shlex.quote(german)}; fi\n"
+            f"        exit {code[0] if code else 0} ;;\n")
+    stand_in = bindir / "virsh"
+    stand_in.write_text(
+        "#!/bin/sh\n"
+        'case "${LC_ALL-}" in\n'
+        "    C|POSIX) lang=en ;;\n"
+        '    C.UTF-8|C.utf8) if [ -n "${LANGUAGE-}" ]; then lang=de;'
+        " else lang=en; fi ;;\n"
+        "    *) lang=de ;;\n"
+        "esac\n"
+        "printf '%s|%s|%s\\n' \"${LC_ALL-unset}\" \"${LANGUAGE-unset}\" \"$*\""
+        f" >>{shlex.quote(str(log))}\n"
+        "while [ $# -gt 0 ]; do\n"
+        '    case "$1" in -c|--connect) shift 2 ;; -*) shift ;; *) break ;; esac\n'
+        "done\n"
+        'case "${1-}" in\n' + "".join(arms) + "esac\n")
+    stand_in.chmod(0o755)
+    return log
+
+
+def virsh_in_english(call) -> bool:
+    """
+    Whether the fake shell's *call* reaches virsh in English: its line
+    sets ``LC_ALL=C.UTF-8`` for it and empties ``LANGUAGE``, which glibc
+    would otherwise translate by even then. A ``when=`` that is not this
+    answers a host whose libvirt speaks German.
+    """
+    return (call.assigned.get("LC_ALL") == "C.UTF-8"
+            and call.assigned.get("LANGUAGE") == "")
 
 
 def domain_listing(args: tuple, *domains: str | tuple[str, str]) -> str:

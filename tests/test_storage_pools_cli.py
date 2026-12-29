@@ -342,3 +342,26 @@ class TestDispatch:
                          tmp_path)
         assert code == 2
         assert host.verbs("pool-destroy", "pool-undefine") == []
+
+
+class TestTheSession:
+
+    def test_it_is_made_over_the_provider_config_resolved(
+            self, tmp_path, host, capsys):
+        """The verb makes its session as create-templates does, over the
+        provider config it resolved, and that session tells the targets'
+        status."""
+        mgr = _manager(tmp_path)
+        over, made = mgr._libvirt_session_over, []
+
+        def session_over(provider_config):
+            made.append((provider_config, over(provider_config)))
+            return made[-1][1]
+        mgr._libvirt_session_over = session_over
+
+        mgr.storage_pools(_args())
+
+        [(provider_config, session)] = made
+        assert provider_config == PROVIDER
+        assert session.provider_config["uri"] == PROVIDER["uri"]
+        assert _rows(capsys.readouterr().out)["cluster_1-11"][3] == "gone"

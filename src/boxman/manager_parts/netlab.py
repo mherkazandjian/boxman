@@ -5,7 +5,8 @@ import os
 from pathlib import Path
 
 from boxman.exceptions import ConfigError
-from boxman.netlab import shared_bridges
+from boxman.hostnet import shared_bridges
+from boxman.manager_parts.config import _block, _not_a_mapping
 from boxman.runtime import canonical_runtime_name
 
 
@@ -13,12 +14,18 @@ class NetlabMixin:
 
     ### end register the project in the cache
     ### networks define / remove / destroy
-    def ensure_shared_bridges(self) -> None:
-        """Create host Linux bridges declared under top-level ``shared_networks:``.
+    def validate_shared_networks(self) -> None:
+        """
+        Check top-level ``shared_networks:`` from the config alone, running
+        nothing: refused under the docker runtime, then each entry's values
+        (:func:`boxman.hostnet.shared_bridges.validate`).
+        :meth:`validate_network_config` runs it with the other config-only
+        checks, and :meth:`ensure_shared_bridges` first. Found there alone,
+        a refusal on a first ``up`` came once the project was registered and
+        its templates built.
 
-        Idempotent and cross-project safe. No-op when ``shared_networks`` is
-        absent. Bridges are intentionally *not* removed on destroy — multiple
-        boxman projects can share the same bridge.
+        Raises:
+            ConfigError: naming the runtime, or the entry and its value.
         """
         shared = (self.config or {}).get('shared_networks')
         if not shared:
@@ -43,6 +50,19 @@ class NetlabMixin:
                 f"the host, while the VMs run in the runtime container's "
                 f"network namespace and cannot see them. Use "
                 f"`--runtime local`, or drop the shared_networks block.")
+        shared_bridges.validate(shared)
+
+    def ensure_shared_bridges(self) -> None:
+        """Create host Linux bridges declared under top-level ``shared_networks:``.
+
+        Idempotent and cross-project safe. No-op when ``shared_networks`` is
+        absent. Bridges are intentionally *not* removed on destroy — multiple
+        boxman projects can share the same bridge.
+        """
+        shared = (self.config or {}).get('shared_networks')
+        if not shared:
+            return
+        self.validate_shared_networks()
 
         self.logger.info(f"ensuring {len(shared)} shared bridge(s) exist on host")
         # Deliberately no privilege argument. Host bridge commands need
@@ -52,6 +72,21 @@ class NetlabMixin:
         # project with `use_sudo: false` unable to bring its bridges up at
         # all. shared_bridges decides from the process's own euid.
         shared_bridges.ensure(shared)
+
+    def plan_shared_bridges(self) -> None:
+        """Say what :meth:`ensure_shared_bridges` would do to the host, and
+        do none of it: ``update --dry-run``."""
+        shared = (self.config or {}).get('shared_networks')
+        if not shared:
+            return
+        self.validate_shared_networks()
+        shared_bridges.plan(shared)
+
+    def _shared_bridge_names(self) -> set[str]:
+        """The host bridges :meth:`ensure_shared_bridges` makes and brings
+        up."""
+        shared = (self.config or {}).get('shared_networks') or {}
+        return {entry['bridge'] for entry in shared.values()}
 
     def deploy_netlab(self) -> None:
         """Render and deploy the containerlab topology, if configured.
@@ -125,10 +160,11 @@ class NetlabMixin:
     def validate_netlab_config(self, templates: bool = True) -> None:
         """
         Refuse a ``containerlab:`` block no lab can be made from, before
-        anything is: one without ``lab_name``, and, with *templates*, a
-        ``startup-config: *.j2`` that is not there, resolved as
-        :meth:`deploy_netlab` resolves it. A project with no enabled block
-        has nothing to check.
+        anything is: one without ``lab_name``, and, with *templates* (for a
+        verb that renders the topology), a topology the lab cannot read
+        (:meth:`_lab_nodes`) or a ``startup-config: *.j2`` that is not
+        there, resolved as :meth:`deploy_netlab` resolves it. A project
+        with no enabled block has nothing to check.
 
         Raises:
             ConfigError: naming the key, and the node of each template.
@@ -145,16 +181,46 @@ class NetlabMixin:
             return
         root = (Path(os.path.dirname(os.path.abspath(self.config_path)))
                 if self.config_path else lab.workdir)
-        nodes = (lab.lab_config.get("topology") or {}).get("nodes") or {}
+        nodes = self._lab_nodes(lab.lab_config)
         missing = []
         for node, info in nodes.items():
-            startup = str((info or {}).get("startup-config") or "")
+            startup = str(info.get("startup-config") or "")
             if startup.endswith(".j2") and not (root / startup).resolve().exists():
                 missing.append(
                     f"containerlab.topology.nodes.{node}.startup-config: "
                     f"template not found: {(root / startup).resolve()}")
         if missing:
             raise ConfigError("; ".join(missing))
+
+    @staticmethod
+    def _lab_nodes(lab_config: dict) -> dict:
+        """
+        ``containerlab.topology.nodes``, as the lab reads them to render the
+        topology and to look a node up: the topology and its nodes are
+        mappings, and one with nothing under it, or ``[]``, has no node;
+        each node is a mapping. ``links:`` and what is inside a node are
+        containerlab's to check.
+
+        Raises:
+            ConfigError: naming the block by its path, for a topology, its
+                nodes or a node that is something else, or a node with
+                nothing under it. They ended up, provision, ``netlab
+                deploy`` and ``netlab ssh`` in an ``AttributeError`` or
+                ``TypeError`` traceback.
+        """
+        topology = lab_config.get("topology")
+        if topology is None or topology == []:
+            return {}
+        if not isinstance(topology, dict):
+            raise _not_a_mapping("containerlab.topology", topology)
+        nodes = topology.get("nodes")
+        if nodes is None or nodes == []:
+            return {}
+        if not isinstance(nodes, dict):
+            raise _not_a_mapping("containerlab.topology.nodes", nodes)
+        for node in nodes:
+            _block(nodes, node, f"containerlab.topology.nodes.{node}", 'refused')
+        return nodes
 
     def _lab(self, templates: bool = False):
         """The project's lab, for a ``boxman netlab`` verb to act on;
@@ -196,14 +262,48 @@ class NetlabMixin:
 
     def netlab_ssh(self, cli_args):
         """``boxman netlab ssh <node>`` — print ssh command for a lab node."""
+        print(self.netlab_ssh_command(cli_args))
+
+    def netlab_checks(self, cli_args=None) -> None:
+        """
+        What ``netlab destroy`` and ``netlab inspect`` refuse from the
+        config alone (:meth:`_lab`): no lab to act on, or one with no name.
+        The CLI makes the check before it starts the runtime
+        (``Verb.precheck``); the verb makes it again.
+        """
+        self._lab()
+
+    def netlab_deploy_checks(self, cli_args=None) -> None:
+        """
+        What ``netlab deploy`` refuses from the config alone: as
+        :meth:`netlab_checks`, and a ``startup-config`` template that is not
+        there (:meth:`_lab` with its templates).
+        """
+        self._lab(templates=True)
+
+    def netlab_ssh_command(self, cli_args) -> str:
+        """
+        The command ``netlab ssh`` prints: the lab's block and the
+        arguments alone decide it. The lab's containers are containerlab's,
+        on this host whatever the runtime, and are reached by their names
+        (``clab-<lab>-<node>``), so the verb needs only the project
+        (``Needs.PROJECT``): no app config, no runtime, no session. Under
+        ``Needs.SESSIONS`` it started the docker runtime, made the workdirs
+        and wrote a default boxman.yml, only to print this.
+
+        Raises:
+            ConfigError: no lab to act on (:meth:`_lab`), or no node of it
+                named.
+        """
         lab = self._lab()
+        # the node is looked up in the topology
+        self._lab_nodes(lab.lab_config)
         node_name = getattr(cli_args, "node", None)
         if not node_name:
             raise ConfigError("missing required argument: node name")
         user = getattr(cli_args, "user", None)
         try:
-            command = lab.ssh_command(node_name, user=user)
+            return lab.ssh_command(node_name, user=user)
         except KeyError as exc:
             # the lab's own message: the node is not one of its nodes
             raise ConfigError(exc.args[0]) from exc
-        print(command)

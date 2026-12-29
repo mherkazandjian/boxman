@@ -16,15 +16,8 @@ from boxman.exceptions import (
     ProvisionError,
     SSHAccessError,
 )
-from boxman.providers.libvirt.commands import VirshCommand
 from boxman.providers.libvirt.disk_cleanup import last_scan_failure
-from boxman.providers.libvirt.storage_pools import (
-    Pool,
-    domain_pool_refs,
-    pools_under,
-    read_pools,
-    retire_pool,
-)
+from boxman.providers.libvirt.storage_pools import Pool
 from boxman.utils.retained_tree import (
     InUse,
     RetainedTree,
@@ -35,13 +28,107 @@ from boxman.utils.retained_tree import (
 
 class FlowsMixin:
 
-    def provision(self, cli_args):
+    #: the verbs whose checks of the config alone this manager has made
+    #: (:meth:`_first_checks`)
+    _checks_made: frozenset[str] = frozenset()
+
+    def _first_checks(self, verb: str) -> bool:
+        """
+        Whether *verb*'s checks of the config alone are yet to be made on
+        this manager; from now on they are. The CLI makes them before it
+        starts the runtime (``Verb.precheck``), and the verb then finds
+        them made: made twice, a warning they give (a VM key that is no
+        hostname, under ``clone_hostname: auto``) was said twice.
+        """
+        if verb in self._checks_made:
+            return False
+        self._checks_made = self._checks_made | {verb}
+        return True
+
+    def provision_checks(self, cli_args=None) -> None:
+        """
+        What ``provision`` refuses from the config alone, before anything
+        is made: they need nothing built, so a typo'd mac or an
+        unresolvable network costs nothing -- no forced deprovision, no
+        template build, no virt-install (#171 A3). The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``provision``
+        makes them when the CLI has not (``up`` on a project that is not
+        there), once on a manager (:meth:`_first_checks`).
+
+        Not among them: whether the files it writes can be written
+        (:meth:`validate_workspace_files`), which the host says once the
+        runtime's start has made the workdirs, or repaired them
+        (``prepare_runtime_workdirs``).
+        """
+        if not self._first_checks('provision'):
+            return
+        self.validate_cluster_workdirs()
+        self.validate_direct_boot_config()
+        # a VM with no base_image to clone from, an ISO boot with no cdrom
+        # to boot: met once the project was registered and its templates
+        # built, so the corrected provision needed --force
+        try:
+            self.validate_base_images()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        self.validate_clone_identity_config()
+        self.validate_network_config()
+        self.validate_iso_runtime()
+        # a cdrom naming no isos: entry, beside an ISO boot's first: met as
+        # its VM was cloned, once the project was registered
+        self.validate_cdroms()
+        self.validate_snapshot_dirs()
+        # os: windows, and the answer ISOs of the VMs this run installs: a
+        # password Windows would refuse at OOBE stops the run here, not a
+        # guest at a prompt nobody answers
+        self.validate_guest_os_config()
+        self.validate_answer_media()
+        self.validate_netlab_config()
+        self.validate_files_keys()
+        self.validate_compose_config()
+
+    def up_checks(self, cli_args=None) -> None:
+        """
+        What ``up`` refuses from the config alone, before anything is made:
+        ``provision`` makes these checks itself (:meth:`provision_checks`),
+        but a project already there never reaches them. The CLI makes them
+        before it starts the runtime (``Verb.precheck``); ``up`` makes them
+        when the CLI has not, once on a manager (:meth:`_first_checks`).
+
+        ``provision`` has checks a project already there is not held to:
+        what a clone needs, say. Whether it is there, only its libvirt can
+        tell, once the runtime is started; but a runtime that was never
+        started has no VM (:meth:`RuntimeBase.may_hold_vms`), so this ``up``
+        provisions, and ``provision``'s checks, these among them, are made
+        now.
+        """
+        if not self._first_checks('up'):
+            return
+        if self.runtime_instance.may_hold_vms():
+            self.validate_cluster_workdirs()
+            self.validate_snapshot_dirs()
+            self.validate_netlab_config()
+            self.validate_files_keys()
+            self.validate_network_config()
+            # a project already there brings its docker-compose clusters up too
+            self.validate_compose_config()
+        else:
+            self.provision_checks(cli_args)
+        if not self._get_project_vm_names() and not self._compose_clusters:
+            raise ConfigError("no VMs defined in configuration")
+
+    def provision(self, cli_args, closing_line: bool = True):
         """Provision the project, then report every clone that degraded.
 
         The report sits in a ``finally`` because it matters most when the run
         does not finish cleanly: a batch where one clone failed and another
         merely kept its template's identity raises out of the clone step, and
         the degraded clone would otherwise never reach the closing summary.
+
+        Args:
+            cli_args: Parsed CLI arguments.
+            closing_line: Whether to end by saying it is complete. ``up``
+                passes False: it ends with a line of its own.
         """
         # what a hooked `up` attributes to itself: only resources that a
         # provision of this run created (manager_parts/hooks.py)
@@ -50,6 +137,9 @@ class FlowsMixin:
             self._provision(cli_args)
         finally:
             self.report_clone_degradations()
+        if closing_line:
+            # what the verb did: printed by default, hidden by -q
+            self.logger.status("provision complete")
 
     def _provision(self, cli_args):
 
@@ -60,19 +150,10 @@ class FlowsMixin:
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
 
-        # Config-only checks first: they need nothing built, and running them
-        # here means a typo'd mac or an unresolvable network costs nothing --
-        # no forced deprovision, no template build, no virt-install (#171 A3).
-        self.validate_direct_boot_config()
-        self.validate_clone_identity_config()
-        self.validate_iso_runtime()
-        self.validate_snapshot_dirs()
-        # os: windows, and the answer ISOs of the VMs this run installs: a
-        # password Windows would refuse at OOBE stops the run here, not a
-        # guest at a prompt nobody answers
-        self.validate_guest_os_config()
-        self.validate_answer_media()
-        self.validate_netlab_config()
+        self.provision_checks(cli_args)
+        # whether the files it writes can be written is the host's to say,
+        # once the runtime's start has made the workdirs, or repaired them
+        self.validate_workspace_files()
 
         # --- Pre-check: detect state that would block a clean provision ---
         # Block on either (a) live VMs from this project, or (b) a stale
@@ -136,11 +217,6 @@ class FlowsMixin:
             if not self.ensure_templates_exist():
                 raise ProvisionError(
                     "aborting: not every template could be created")
-
-        try:
-            self.validate_base_images()
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
 
         self.provision_files()
 
@@ -238,12 +314,19 @@ class FlowsMixin:
         except SSHAccessError as exc:
             ssh_failures = exc.failures
 
-        # display connection information (after ssh setup so connections are ready)
-        self.connect_info()
-
         # bring up docker-compose clusters (no-op for libvirt-only projects);
         # after libvirt VMs, mirroring the netlab hook's "extra infra last" order
-        self.provision_compose_clusters()
+        try:
+            self.provision_compose_clusters()
+        except Exception:
+            # the VMs are up: a cluster that is not must not cost the
+            # operator their connection information
+            self.connect_info()
+            raise
+
+        # display connection information (after ssh setup so connections are
+        # ready, and after the containers, which it shows the state of)
+        self.connect_info()
 
         # render and deploy the containerlab topology (no-op if not configured)
         self.deploy_netlab()
@@ -284,16 +367,26 @@ class FlowsMixin:
 
         Reuses the same provider methods as ``boxman control start`` and
         ``boxman control resume``.
+
+        Whichever of these it did, it ends by saying the infrastructure is
+        up, as ``down`` ends by saying it is down.
         """
-        # provision makes these checks itself, but a project already there
-        # never reaches them
-        self.validate_snapshot_dirs()
-        self.validate_netlab_config()
+        self._bring_infrastructure_up(cli_args)
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("infrastructure is up")
+
+    def _bring_infrastructure_up(self, cli_args) -> None:
+        """
+        :meth:`up`'s work. It returns once the project is up, on every
+        branch; one that could not bring something up raises.
+        """
+        self.up_checks(cli_args)
         config = self.config
         expected_vms = self._get_project_vm_names()
 
         if not expected_vms:
-            # No libvirt VMs. A docker-compose-only project still has work to do.
+            # No libvirt VMs. A docker-compose-only project still has work to
+            # do; a project with neither, up_checks() refuses.
             if self._compose_clusters:
                 # A first run (project not yet registered) must go through full
                 # provision() — cache registration, provision_files() (cluster
@@ -305,6 +398,8 @@ class FlowsMixin:
                 self.cache.read_projects_cache()
                 project_name = config.get('project')
                 if project_name and project_name in (self.cache.projects or {}):
+                    # as on a VM project's Case 3 below
+                    self.write_missing_files()
                     # Shared bridges must exist before macvlan-attached
                     # containers come up: a host reboot drops the
                     # (non-persistent) Linux bridge, so recreate it on this
@@ -328,9 +423,8 @@ class FlowsMixin:
                 else:
                     self.logger.info(
                         "no existing project state found, running full provision...")
-                    self.provision(cli_args)
+                    self.provision(cli_args, closing_line=False)
                 return
-            raise ConfigError("no VMs defined in configuration")
 
         vm_states = self._get_vm_states()
         existing_names = set(vm_states.keys())
@@ -339,7 +433,7 @@ class FlowsMixin:
         # --- Case 1: No VMs exist → full provision ---
         if not existing_names:
             self.logger.info("no existing VMs found, running full provision...")
-            self.provision(cli_args)
+            self.provision(cli_args, closing_line=False)
             return
 
         # --- Case 2: Partial state (some exist, some don't) ---
@@ -358,10 +452,13 @@ class FlowsMixin:
                     f"partial state detected (missing: {names_str}). "
                     f"Deprovisioning and re-provisioning (--force)..."
                 )
-                self.provision(cli_args)
+                self.provision(cli_args, closing_line=False)
                 return
 
         # --- Case 3: All VMs exist → check states ---
+        # a workspace file deleted since provision comes back; one there,
+        # edited or not, is left as it is
+        self.write_missing_files()
         non_running = {
             name: state for name, state in vm_states.items()
             if state != 'running'
@@ -542,8 +639,6 @@ class FlowsMixin:
                 f"{'; '.join(problems)}. The rest of the project was "
                 f"reconciled — see the preceding errors for the cause.")
 
-        self.logger.info("infrastructure is up")
-
     def _rewrite_ssh_config(self) -> list[str]:
         """Rewrite the ssh config for ``up``, returning its problems.
 
@@ -638,7 +733,7 @@ class FlowsMixin:
         vm_list = self._control_vm_targets(cli_args)
 
         if not vm_list and not self._compose_clusters:
-            self.logger.info("no VMs found in configuration")
+            self.logger.status("no VMs found in configuration")
             return
 
         use_suspend = getattr(cli_args, 'suspend', False)
@@ -663,7 +758,7 @@ class FlowsMixin:
                 self.logger.info(f"suspending VM '{vm_name}'...")
                 if not self.session_for_vm(vm_name).suspend_vm(vm_name):
                     raise ProvisionError(f"could not suspend vm '{vm_name}'")
-                self.logger.info(f"VM '{vm_name}' suspended")
+                self.logger.status(f"VM '{vm_name}' suspended")
 
             processes = [
                 (vm_name, _suspend, (vm_name,))
@@ -677,14 +772,15 @@ class FlowsMixin:
                 # Not "to <workdir>": the memory image belongs to libvirt
                 # now, under /var/lib/libvirt/qemu/save (#164 FB-3).
                 if state == 'paused':
-                    self.logger.info(
+                    # by default: it does not come back paused, as it was
+                    self.logger.status(
                         f"VM '{vm_name}' is paused; saving it, and the next "
                         f"'up' brings it back running")
                 self.logger.info(f"saving VM '{vm_name}' state...")
                 if not self.session_for_vm(vm_name).save_vm(vm_name, workdir):
                     raise ProvisionError(
                         f"could not save vm '{vm_name}' to '{workdir}'")
-                self.logger.info(f"VM '{vm_name}' state saved")
+                self.logger.status(f"VM '{vm_name}' state saved")
 
             processes = [
                 (vm_name, _save, (vm_name, workdir, states.get(vm_name)))
@@ -715,7 +811,7 @@ class FlowsMixin:
                 f"{'; '.join(problems)} — see the preceding errors for "
                 f"the cause.")
 
-        self.logger.info("infrastructure is down")
+        self.logger.status("infrastructure is down")
 
     def _already_down(self, vm_name: str, state: str | None,
                       use_suspend: bool) -> bool:
@@ -739,7 +835,7 @@ class FlowsMixin:
             what = 'suspended'
         else:
             return False
-        self.logger.info(
+        self.logger.status(
             f"VM '{vm_name}' is already {what}; leaving it as it is")
         return True
 
@@ -771,6 +867,7 @@ class FlowsMixin:
         # Project-level provider settings (from conf.yml) always take
         # precedence over app-level defaults (from boxman.yml).
         self._update_sessions_with_runtime()
+        self._name_snapshot_dirs_not_looked_in()
 
         # Tear down the containerlab lab first so its veths release any
         # shared bridges before we touch libvirt state.
@@ -840,6 +937,9 @@ class FlowsMixin:
 
         self.unregister_from_cache()
 
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("deprovision complete")
+
     def destroy_runtime(self, cli_args):
         """
         Destroy the Docker Compose runtime environment and remove
@@ -858,7 +958,7 @@ class FlowsMixin:
         plan = runtime.plan_destroy_runtime()
 
         if not plan["actions"]:
-            self.logger.info("nothing to do")
+            self.logger.status("nothing to do")
             return
 
         # Display the plan
@@ -894,6 +994,10 @@ class FlowsMixin:
             self._force_rmtree(boxman_dir)
         else:
             self.logger.info("no .boxman directory to remove")
+        # none: there was no compose file to tear down with, as the runtime
+        # has warned
+        if boxman_dir:
+            self.logger.status("destroy-runtime complete")
 
     @staticmethod
     def _safe_delete_target(path: str) -> str:
@@ -1141,12 +1245,14 @@ class FlowsMixin:
         What it covers: the workspace (step 5) and the generated files step
         4 removes (``deprovision_files``). Not a docker-compose cluster's
         generated ``docker-compose.yml``, which step 2b removed with the
-        cluster before this scan ran.
+        cluster before this scan ran. A file ``workspace.extra_env_files``
+        lists, the user's own, stays too.
 
         Returns:
             ``(in_use, tree)`` — *tree* ``None`` when there is no workspace
-            to walk — or ``None`` when the project has no libvirt clusters:
-            no domains to ask about, and its workspace is not walked.
+            to walk — or ``None`` when the project has no libvirt clusters
+            and no ``workspace.extra_env_files`` in the workspace: no domains
+            to ask about, nothing to keep, and its workspace is not walked.
 
         Raises:
             ProvisionError: If that cannot be told: the workspace cannot be
@@ -1160,7 +1266,9 @@ class FlowsMixin:
         entry = self._lookup(real)
         # the libvirt session of every libvirt cluster, each scanned once
         sessions = self._libvirt_sessions()
-        if not sessions:
+        mine = {os.path.realpath(path) for path in self._extra_env_paths()}
+        if not sessions and not any(path.startswith(real + os.sep)
+                                    for path in mine):
             return None
         in_use = InUse()
         for session in sessions.values():
@@ -1178,7 +1286,12 @@ class FlowsMixin:
             in_use.add(found)
         if entry is None or not stat.S_ISDIR(entry.st_mode):
             return in_use, None
-        return in_use, scan_tree(real, in_use.why_kept)
+
+        def why_kept(path, target):
+            if os.path.realpath(path) in mine:
+                return "workspace.extra_env_files names it"
+            return in_use.why_kept(path, target)
+        return in_use, scan_tree(real, why_kept)
 
     def _remove_workspace(self, workspace_path: str,
                           scan: tuple[InUse, RetainedTree | None] | None,
@@ -1204,11 +1317,12 @@ class FlowsMixin:
                 f"the way to it stay too")
 
     def _libvirt_sessions(self) -> dict[int, Any]:
-        """The libvirt session of every libvirt cluster, by ``id()``, each
-        once: clusters on one connection share one."""
+        """The session of every cluster whose provider has ``storage``
+        (libvirt's: its storage pools), by ``id()``, each once: clusters on
+        one connection share one."""
         sessions = {}
         for name in ((self.config or {}).get('clusters') or {}):
-            if self.provider_type_for_cluster(name) == 'libvirt':
+            if self.cluster_can(name, 'storage'):
                 session = self.session_for_cluster(name)
                 sessions[id(session)] = session
         return sessions
@@ -1219,7 +1333,7 @@ class FlowsMixin:
         Step 2d of ``destroy``, once the in-use scan has passed: the storage
         pools on the trees steps 5 and 6 remove (the workspace, and the
         template directories with ``--templates``), on each libvirt session
-        of the project, once each (:func:`pools_under`). Read before the
+        of the project, once each (``pools_on_trees``). Read before the
         removal, since whether a pool's target is in a tree is told by where
         it resolves to, and a removed directory resolves nowhere.
 
@@ -1235,20 +1349,7 @@ class FlowsMixin:
         if not trees:
             return captured
         for key, session in self._libvirt_sessions().items():
-            pools = read_pools(
-                VirshCommand(provider_config=session.provider_config))
-            if pools is None:
-                self.logger.warning(
-                    f"could not read libvirt's storage pools, so none on "
-                    f"{', '.join(trees)} is removed along with it; find the "
-                    f"ones left on a directory that is gone with `boxman "
-                    f"storage pools --stale`, and remove them with `boxman "
-                    f"storage pools --prune POOL`, or by hand with "
-                    f"`{session.virsh_invocation('pool-destroy', 'POOL')}` "
-                    f"(if it is active), then "
-                    f"`{session.virsh_invocation('pool-undefine', 'POOL')}`")
-                continue
-            found = pools_under(pools, trees)
+            found = session.pools_on_trees(trees)
             if found:
                 captured[key] = (session, found)
         return captured
@@ -1256,55 +1357,15 @@ class FlowsMixin:
     def _retire_pools_on_removed_dirs(
             self, captured: dict[int, tuple[Any, list[Pool]]]) -> None:
         """
-        Step 6c of ``destroy``: retire each storage pool found on the trees
-        steps 5 and 6 removed (:meth:`_pools_on_trees`) whose target is now
-        confirmed gone (``LibVirtSession.path_absent``) and that no domain
-        names in a volume disk (:func:`domain_pool_refs`, read only once a
-        target is gone). The pool is stopped and undefined, never deleted
-        (:func:`retire_pool`), whatever its name: boxman's, or one
-        virt-install defined as ``<basename>-<n>`` because boxman's name for
-        it was taken by a pool on another directory (#277).
-
-        A pool whose directory stays is kept: a file another domain uses was
-        kept in it, and the in-use scan reads root-owned files through the
-        pool on their directory (#221). Nothing here fails ``destroy``: a
-        pool that is not retired is named in a warning, with the commands
-        that retire it by hand.
+        Step 6c of ``destroy``: on each session, retire the storage pools
+        :meth:`_pools_on_trees` found on the trees steps 5 and 6 removed
+        whose directory is now confirmed gone, and that no domain names
+        (``retire_pools``). Nothing here fails ``destroy``: a pool that is
+        not retired is named in a warning, with the commands that retire it
+        by hand.
         """
         for session, pools in captured.values():
-            gone = []
-            for pool in pools:
-                if session.path_absent(pool.target):
-                    gone.append(pool)
-                else:
-                    self.logger.info(
-                        f"kept storage pool {pool.name}: its directory "
-                        f"{pool.target} is not confirmed gone")
-            if not gone:
-                continue
-            virsh = VirshCommand(provider_config=session.provider_config)
-            refs = domain_pool_refs(virsh)
-            for pool in gone:
-                if refs is None:
-                    why = "which domains use it could not be read"
-                elif pool.name in refs:
-                    why = (f"{', '.join(refs[pool.name])} name(s) it in a "
-                           f"volume disk")
-                else:
-                    why = retire_pool(virsh, pool)
-                    if why is None:
-                        self.logger.info(
-                            f"removed storage pool {pool.name}: its "
-                            f"directory {pool.target} is gone")
-                        continue
-                self.logger.warning(
-                    f"left storage pool {pool.name} in place, although its "
-                    f"directory {pool.target} is gone: {why}. Once nothing "
-                    f"needs it, remove it with `boxman storage pools "
-                    f"--prune {pool.name}`, or by hand with "
-                    f"`{session.virsh_invocation('pool-destroy', pool.name)}`"
-                    f" (if it is active), then "
-                    f"`{session.virsh_invocation('pool-undefine', pool.name)}`")
+            session.retire_pools(pools)
 
     def destroy(self, cli_args):
         """
@@ -1406,7 +1467,7 @@ class FlowsMixin:
 
         if not (in_cache or ws_present or boxman_dir_present
                 or container_present or templates_present or compose_present):
-            self.logger.info(
+            self.logger.status(
                 f"nothing to do — project '{project_name or '?'}' "
                 f"is not registered, no workspace dir, no runtime "
                 f"state on disk")
@@ -1637,4 +1698,5 @@ class FlowsMixin:
         #    still in the cache and `boxman list` still shows what survived.
         self.unregister_from_cache()
 
-        self.logger.info("destroy complete")
+        # what the verb did: printed by default, hidden by -q
+        self.logger.status("destroy complete")

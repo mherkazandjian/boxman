@@ -6,7 +6,6 @@ Focus on the high-value surface:
     upstream by boxman.providers.merge_provider_configs)
   - uri / use_sudo property delegation + setters
   - update_provider_config_with_runtime
-  - destroy_disks filesystem cleanup including snapshot leftovers
   - Simple delegators (destroy_vm, start_vm)
 
 The huge orchestration methods (configure_vm_*, update_vm_*, verify_*,
@@ -41,7 +40,9 @@ from boxman.providers.libvirt.session import (
     _enoent_probe,
     _ScanFailedError,
 )
-from conftest import _result, domain_listing, domain_uuid
+from boxman.utils import fs_safety
+from boxman.utils.shell import ENGLISH
+from conftest import _result, domain_listing, domain_uuid, project_context
 from fakes.libvirt_host import FakeHost
 from fakes.libvirt_host import Result as FakeResult
 from fakes.shell import FakeShell
@@ -115,7 +116,7 @@ def _remove_vm_a(layout, in_use):
         vm_name="vm-a", disk_sources=[], media_sources=[], records=None,
         records_state=disk_cleanup.RECORDS_NONE, chains={},
         boot_family=[a], legacy_disks=None,
-        identities=disk_cleanup.file_identities([a]))
+        identities=fs_safety.file_identities([a]))
     return disk_cleanup.remove_vm_storage(
         inventory, [str(layout.work)], lambda: in_use)
 
@@ -191,24 +192,21 @@ class TestUriAndUseSudoProperties:
 
 class TestUpdateProviderConfigWithRuntime:
 
-    def test_noop_when_manager_is_none(self):
+    def test_noop_without_a_project_context(self):
         s = _session({"uri": "qemu:///system"})
         s.update_provider_config_with_runtime()
         assert s.provider_config["uri"] == "qemu:///system"
 
-    def test_delegates_to_manager_and_applies_runtime_keys(self):
+    def test_the_projects_runtime_adds_its_keys_to_the_sessions_config(self):
         s = _session({"use_sudo": True})
-        manager = MagicMock()
-        # get_provider_config_with_runtime derives from the session's own
-        # config and adds runtime metadata on top
-        manager.get_provider_config_with_runtime.return_value = {
-            "use_sudo": True, "runtime": "docker-compose",
-        }
-        s.manager = manager
+        s.project_context = project_context(runtime_name="docker-compose")
+        s.project_context.runtime.project_name = "demo"
 
         s.update_provider_config_with_runtime()
-        # Runtime was applied
         assert s.provider_config["runtime"] == "docker-compose"
+        assert s.provider_config["runtime_container"] == (
+            s.project_context.runtime.container_name)
+        assert "demo" in s.provider_config["runtime_container"]
         assert s.provider_config["use_sudo"] is True
 
 
@@ -231,7 +229,7 @@ class TestBridgeTransitionPlanning:
             "uri": "qemu+ssh://hypervisor.example/system",
             "use_sudo": False,
         })
-        session.manager = MagicMock()
+        session.project_context = project_context()
         return session
 
     @staticmethod
@@ -281,37 +279,6 @@ class TestBridgeTransitionPlanning:
 
         assert plan["action"] == "recreate"
         assert plan["replacement_bridge_name"] == "virbr1"
-
-
-class TestDestroyDisks:
-
-    def test_removes_boot_disk_and_named_extras_and_snapshot_leftovers(
-        self, tmp_path: Path
-    ):
-        # set up fake workdir
-        (tmp_path / "vm01.qcow2").write_bytes(b"x")
-        (tmp_path / "vm01_data.qcow2").write_bytes(b"x")
-        (tmp_path / "vm01.2026-04-21T08:00:00").write_bytes(b"x")
-        (tmp_path / "vm01_snapshot_s1.raw").write_bytes(b"x")
-        (tmp_path / "other-vm.qcow2").write_bytes(b"x")   # untouched
-
-        s = _session({"use_sudo": False})
-        assert s.destroy_disks(
-            str(tmp_path), "vm01", [{"name": "data"}],
-        ) is True
-
-        # vm01-prefixed files are gone
-        assert not (tmp_path / "vm01.qcow2").exists()
-        assert not (tmp_path / "vm01_data.qcow2").exists()
-        assert not (tmp_path / "vm01.2026-04-21T08:00:00").exists()
-        assert not (tmp_path / "vm01_snapshot_s1.raw").exists()
-        # other-vm left alone
-        assert (tmp_path / "other-vm.qcow2").exists()
-
-    def test_missing_files_are_silently_ignored(self, tmp_path: Path):
-        s = _session({})
-        # nothing in tmp_path — should not raise
-        assert s.destroy_disks(str(tmp_path), "no-vm", []) is True
 
 
 class TestDestroyVMDelegation:
@@ -1807,14 +1774,15 @@ class TestInUseWhileDomainsGoAway:
     REPLACED = (domain_uuid("vm-b, again"), "vm-b")
 
     def _run(self, relists, failing=frozenset(), active=frozenset(),
-             missing=False, unprobed=False, mirror="", first=None):
+             missing=False, unprobed=False, mirror="", first=None,
+             provider=None):
         """vm-a, then vm-b, each read as listed first (or as *first* says,
         raw); the *failing* ``(query, domain)`` pairs fail. Each listing
         after the first answers the next of *relists*: the domains it
         lists, its raw output, or ``None`` for one that fails. vm-b's disk
         carries *mirror*; it has a CD-ROM that no longer exists when
         *missing*, and a second disk, spelled with ``..``, whose chain
-        cannot be read when *unprobed*."""
+        cannot be read when *unprobed*. *provider* is the libvirt block."""
         calls = []
         relists = iter(relists)
         blk_b = (TestDiskPathsInUse.HEADER
@@ -1867,7 +1835,7 @@ class TestInUseWhileDomainsGoAway:
              patch("boxman.providers.libvirt.session.LibVirtCommandBase") as cmd:
             virsh.return_value.execute.side_effect = virsh_execute
             cmd.return_value.execute_shell.side_effect = shell
-            return _session({}).disk_paths_in_use(), calls
+            return _session(provider).disk_paths_in_use(), calls
 
     @pytest.mark.parametrize("failure", FAILURES)
     def test_a_domain_gone_since_is_skipped(self, captured_logs, tmp_path,
@@ -1927,10 +1895,13 @@ class TestInUseWhileDomainsGoAway:
 
     def test_each_failure_lists_anew(self):
         """vm-b is still listed when vm-a is found gone, and goes away
-        before its own query: a listing older than a failure cannot tell."""
+        before its own query: a listing older than a failure cannot tell.
+        One domain is read at a time, so that vm-a's failure is the one the
+        first of the listings answers."""
         in_use, calls = self._run(
             [("vm-b",), ()], failing={("domblklist", "vm-a"),
-                                      ("domblklist", "vm-b")})
+                                      ("domblklist", "vm-b")},
+            provider={"in_use_scan_workers": 1})
 
         assert in_use == {}
         assert sum(c[:2] == ("list", "--all") for c in calls) == 3
@@ -3267,7 +3238,8 @@ class _SnapshotHost:
         return None
 
     def run(self, command: str, **_kwargs) -> FakeResult:
-        argv = shlex.split(command)
+        # virsh -c <uri> <sub> ..., in the English locale boxman gives it
+        argv = shlex.split(command.removeprefix(f"{ENGLISH} "))
         sub, args = argv[3], tuple(argv[4:])
         hook = self.before.pop(sub, None)
         if hook is not None:

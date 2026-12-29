@@ -266,15 +266,23 @@ fi
 # A failure here is reported, not fatal. Exiting under `set -e` turned any
 # problem with the network definition into a restart loop (#205), and
 # libvirtd and sshd are worth keeping up while it is fixed.
+#
+# `net-info` is read in English, as boxman reads virsh: libvirt translates
+# its labels and values (`Aktiv: nein` in a container set to German), and
+# LANGUAGE would translate them even under C.UTF-8.
+start_default_network() {
+    if LC_ALL=C.UTF-8 LANGUAGE= virsh net-info default 2>/dev/null | grep -q "Active.*no"; then
+        echo "Starting default network..."
+        virsh net-start default || return 1
+    elif ! virsh net-info default &>/dev/null; then
+        echo "Defining and starting default network..."
+        { virsh net-define /etc/libvirt/qemu/networks/default.xml &&
+            virsh net-start default; } || return 1
+    fi
+}
+
 default_network_ok=1
-if virsh net-info default 2>/dev/null | grep -q "Active.*no"; then
-    echo "Starting default network..."
-    virsh net-start default || default_network_ok=
-elif ! virsh net-info default &>/dev/null; then
-    echo "Defining and starting default network..."
-    { virsh net-define /etc/libvirt/qemu/networks/default.xml &&
-        virsh net-start default; } || default_network_ok=
-fi
+start_default_network || default_network_ok=
 
 if [ -n "$default_network_ok" ]; then
     echo "libvirt is ready."

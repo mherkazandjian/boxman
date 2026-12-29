@@ -138,7 +138,7 @@ class TestStorageScoping:
 
     def test_storage_compress_snapshots_scoped_by_vms(self):
         mgr = _manager()
-        mgr.provider.compress_snapshots_memory.return_value = (1, 1)
+        mgr.provider.compress_snapshots_memory.return_value = (1, 1, [])
         mgr.storage_compress_snapshots(
             types.SimpleNamespace(vms="node01"))
         compressed = {

@@ -41,6 +41,7 @@ from boxman.exceptions import ConfigError, ProvisionError
 from boxman.images.iso_image import build_iso
 from boxman.images.media import INSTALL_ONLY_KEY
 from boxman.runtime import DEFAULT_RUNTIME, shares_host_filesystem
+from boxman.utils.env_loader import workspace_file_path
 from boxman.utils.jinja_env import create_jinja_env
 from boxman.utils.shell import run
 
@@ -668,9 +669,9 @@ class GuestOSMixin:
                                            vm_info)
             answer = render_answer_file(self._answer_template(vm_info),
                                         context)
-            pub_key = os.path.join(
-                os.path.expanduser(ws_path or cluster['workdir']),
-                f"{cluster.get('admin_key_name', 'id_ed25519_boxman')}.pub")
+            pub_key = workspace_file_path(
+                f"{cluster.get('admin_key_name', 'id_ed25519_boxman')}.pub",
+                ws_path or cluster['workdir'])
             try:
                 with open(pub_key, encoding='utf-8') as fobj:
                     keys = [fobj.read().strip()]

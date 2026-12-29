@@ -24,18 +24,28 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def cache(tmp_path: Path) -> BoxmanCache:
+    """A cache whose directory is there, as once a project was registered."""
     with patch("boxman.config_cache.DEFAULT_CACHE_DIR", str(tmp_path / "cache")):
-        return BoxmanCache()
+        cache = BoxmanCache()
+    cache.create_dir()
+    return cache
 
 
 class TestInit:
 
-    def test_creates_cache_dir_if_missing(self, tmp_path: Path):
+    def test_makes_the_cache_dir_only_when_it_is_written(self, tmp_path: Path):
+        """A command refused before it writes the cache leaves no directory
+        behind; one that reads it finds no file there, an empty cache."""
         target = tmp_path / "new-cache-dir"
-        assert not target.exists()
         with patch("boxman.config_cache.DEFAULT_CACHE_DIR", str(target)):
-            BoxmanCache()
+            cache = BoxmanCache()
+        assert not target.exists()
+        assert cache.list_projects() == {}
+        assert not target.exists()
+
+        assert cache.register_project("p1", "/tmp/p1/conf.yml") is True
         assert target.is_dir()
+        assert (target / "projects.json").is_file()
 
     def test_does_not_fail_if_dir_already_exists(self, tmp_path: Path):
         (tmp_path / "cache").mkdir()

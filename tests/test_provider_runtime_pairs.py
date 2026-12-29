@@ -62,7 +62,7 @@ clusters:
       vm01:
         hostname: vm01
         network_adapters:
-          - network: mgmt
+          - network_source: mgmt
 """
 
 VIRTUALBOX = LIBVIRT.replace("  libvirt:\n", "  virtualbox:\n")
@@ -288,13 +288,13 @@ class TestTheComposeProviderNeedsTheLocalRuntime:
     @pytest.mark.parametrize("runtime", DOCKER, ids=_ids(DOCKER))
     def test_a_mixed_project_is_refused_at_its_compose_cluster(
             self, tmp_path, runtime):
-        """Providers are taken in order: libvirt's session is built, then
-        the compose cluster's provider is refused."""
+        """Every provider is asked before any session is built: libvirt
+        runs under it, the compose cluster's provider is refused."""
         run = Run(tmp_path, MIXED, ["snapshot", "list"], "snapshot_list", runtime)
         assert run.code == 2
         assert run.errors == [
             COMPOSE_REFUSED.format(runtime=RUNTIMES[runtime][2])]
-        assert [provider for provider, _block in run.built] == ["libvirt"]
+        assert run.built == []
 
     def test_a_mixed_project_runs_locally(self, tmp_path):
         run = Run(tmp_path, MIXED, ["snapshot", "list"], "snapshot_list")
@@ -327,17 +327,18 @@ class TestVirtualBoxNeedsTheLocalRuntime:
         assert run.reached is None
 
 
-class TestARefusalComesAfterTheRuntimeIsStarted:
-    """The runtime is bound and started before the providers are looked at,
-    so a refused pair has started the docker runtime by then."""
+class TestARefusalComesBeforeTheRuntimeIsStarted:
+    """The runtime is bound, which does nothing, and the providers are
+    looked at before it is given the workdirs or started: a refused pair
+    had started the docker runtime by then."""
 
     @pytest.mark.parametrize("conf", [COMPOSE, VIRTUALBOX],
                              ids=["compose", "virtualbox"])
-    def test_the_docker_runtime_was_started_once(self, tmp_path, conf):
+    def test_the_docker_runtime_was_not_started(self, tmp_path, conf):
         run = Run(tmp_path, conf, ["snapshot", "list"], "snapshot_list",
                   "flag docker")
         assert run.code == 2
-        assert (run.started, run.collected, len(run.prepared)) == (1, 1, 1)
+        assert (run.started, run.collected, len(run.prepared)) == (0, 0, 0)
 
 
 class TestAProviderNothingRegisters:

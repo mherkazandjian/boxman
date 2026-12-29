@@ -26,6 +26,7 @@ from boxman.exceptions import ProvisionError, RuntimeUnavailable
 from boxman.runtime.base import RuntimeBase
 from boxman.runtime.tar_stream import ArchiveError, extract_archive
 from boxman.utils.compose_names import sanitize_project_name
+from boxman.utils.shell import ENGLISH
 from boxman.utils.shell import run as _shell_run
 
 #: ``${VAR}``/``${VAR:-default}``/``$VAR`` in a compose value. The default
@@ -663,6 +664,30 @@ class DockerComposeRuntime(RuntimeBase):
         """
         return os.path.abspath(
             os.path.join(self._get_local_runtime_dir(), "data"))
+
+    def may_hold_vms(self) -> bool:
+        """
+        See :meth:`RuntimeBase.may_hold_vms`. The container's libvirt keeps
+        its VMs in :meth:`_data_dir`, which is made before the container is
+        first started (:meth:`_prepare_data_dir`): with no such directory it
+        never was. One that an older boxman kept beside the user's own
+        compose file counts too (:meth:`_assert_no_stranded_data_dir`), and
+        so does one that cannot be looked up.
+        """
+        places = [self._data_dir()]
+        own_compose = self.compose_file or os.environ.get("BOXMAN_COMPOSE_FILE")
+        if own_compose:
+            places.append(os.path.join(os.path.dirname(os.path.abspath(
+                os.path.expanduser(own_compose))), "data"))
+        for place in places:
+            try:
+                os.lstat(place)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     def _state_host_dir(self, subdir: str) -> str:
         """Host directory bind-mounted at one of the state trees."""
@@ -1709,7 +1734,7 @@ class DockerComposeRuntime(RuntimeBase):
         deadline = time.monotonic() + self.ready_timeout
         interval = 3
         while time.monotonic() < deadline:
-            check_cmd = self.wrap_command("virsh version")
+            check_cmd = self.wrap_command(f"{ENGLISH} virsh version")
             result = _shell_run(check_cmd, hide=True, warn=True)
             if result.ok:
                 self.logger.info("libvirtd is responsive inside the container")

@@ -6,133 +6,53 @@ storage through (#208): it decides, from a :class:`StorageInventory` taken
 before the domain was undefined, which files the VM owns, and unlinks only
 those, each through :func:`remove_if_unchanged`. libvirt itself deletes
 nothing.
-
-:func:`remove_vm_disks` is the older name-based sweep behind
-:meth:`LibVirtSession.destroy_disks`, pinned by
-``tests/test_libvirt_session.py::TestDestroyDisks``: the boot disk, the
-named extra disks and the snapshot artifacts prefixed with the VM name. No
-teardown uses it any more.
 """
 
 from __future__ import annotations
 
 import contextlib
-import glob as _glob
 import json
 import os
-import re
 import stat
-import tempfile
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from boxman import log
+from boxman.utils.fs_safety import (
+    MOUNTINFO,
+    _directory_identities,
+    _may_exist,
+    mount_points,
+    remove_if_unchanged,
+)
 from boxman.utils.io import mkstemp_in
 
-from .disk import disk_path_for
 from .disk_ownership import ROLE_DATA, DiskRecord
 
 
-def remove_vm_disks(
-    workdir: str,
-    vm_name: str,
-    extra_disks: Iterable[dict[str, str]] = (),
-    protected: Iterable[str] = (),
-) -> bool:
-    """
-    Delete the files on disk belonging to *vm_name* under *workdir*.
-
-    Files removed:
-
-    - ``<workdir>/<vm_name>.qcow2`` — the boot disk.
-    - ``<workdir>/<vm_name>_<d['name']>.qcow2`` for each entry in
-      *extra_disks*.
-    - Snapshot artifacts matching ``<workdir>/<vm_name>.<suffix>``
-      (overlay files such as ``<vm>.2026-04-21T08:00:00`` or
-      ``<vm>.1772465824`` — note the literal dot separator) and
-      ``<workdir>/<vm_name>_snapshot_*`` (memory snapshot ``.raw``
-      files).
-
-    Other VMs' disks in the same workdir are untouched because every
-    pattern requires the VM name to be followed by a literal ``.`` or
-    ``_snapshot_`` separator — a VM named ``web`` never matches files
-    belonging to a VM named ``web2``.
-
-    Args:
-        workdir: Directory the VM's files live in. ``~`` is expanded.
-        vm_name: Full VM name (typically ``bprj__<project>__bprj_<cluster>_<vm>``).
-        extra_disks: Iterable of extra-disk config dicts; each dict is
-            expected to have a ``name`` key used to build the filename.
-        protected: Paths the sweep must leave alone whatever their name,
-            because the caller decides them on recorded ownership. The
-            ``<vm>_snapshot_*`` pattern also matches an extra disk whose
-            logical name starts with ``snapshot_``.
-
-    Returns:
-        ``True`` once the sweep completes (even if there was nothing to
-        delete). Always ``True`` today — mirrors the legacy method
-        signature; a future revision may promote individual failures
-        to exceptions.
-    """
-    workdir = os.path.expanduser(workdir)
-    # compared resolved, so a workdir reached through a symlink still
-    # matches the paths libvirt reports
-    kept = {os.path.realpath(os.path.expanduser(path)) for path in protected}
-
-    def removable(path: str) -> bool:
-        return os.path.isfile(path) and os.path.realpath(path) not in kept
-
-    boot_disk = disk_path_for(workdir, vm_name)
-    if removable(boot_disk):
-        os.remove(boot_disk)
-
-    for disk in extra_disks:
-        disk_path = disk_path_for(workdir, disk["name"], disk_prefix=vm_name)
-        if removable(disk_path):
-            os.remove(disk_path)
-
-    for leftover in boot_family_files(workdir, vm_name):
-        if removable(leftover):
-            log.info(f"removing snapshot artifact: {leftover}")
-            os.remove(leftover)
-
-    return True
-
-
-def boot_family_files(workdir: str, vm_name: str) -> list[str]:
+def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
     """
     The files under boxman's exclusive names for *vm_name* in *workdir*:
     its boot disk and overlays ``<vm>.<suffix>`` (``<vm>.qcow2``,
     ``<vm>.2026-04-21T08:00:00``, ``<vm>.1772465824`` — the literal dot
     separates the VM name from the suffix) and its memory-snapshot files
-    ``<vm>_snapshot_*``.
+    ``<vm>_snapshot_*``, each a regular file or a symlink.
 
-    A plain ``<vm>*`` prefix glob would also match the disks of another VM
-    whose name starts with this one's (destroying ``web`` would delete
-    ``web2.qcow2``), so both patterns require a separator. The second one
-    also matches every file of an extra disk whose logical name starts with
+    A plain ``<vm>*`` prefix would also match the disks of another VM whose
+    name starts with this one's (destroying ``web`` would delete
+    ``web2.qcow2``), so both names require a separator. The second one also
+    matches every file of an extra disk whose logical name starts with
     ``snapshot_``; callers that know the VM's extra disks must keep those
     out (see :func:`remove_vm_storage`).
-    """
-    workdir = os.path.expanduser(workdir)
-    found = []
-    for pattern in (f'{vm_name}.*', f'{vm_name}_snapshot_*'):
-        found.extend(path for path in _glob.glob(os.path.join(workdir, pattern))
-                     if os.path.isfile(path) or os.path.islink(path))
-    return sorted(found)
 
-
-def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
-    """
-    :func:`boot_family_files`, for a teardown to decide with — which may not
-    take "cannot tell" for "nothing there".
-
-    ``glob`` and the ``isfile``/``islink`` filter both swallow errors, so a
-    directory that exists but cannot be listed, or can be listed but not
-    searched (every entry's lookup then fails), read as holding none: a
-    VM-named qcow2 CD-ROM there was never a candidate, never refused and
-    never kept, and the saved inventory that protected it was dropped (#208).
+    A teardown decides with it, so it may not take "cannot tell" for
+    "nothing there". ``glob`` and an ``isfile``/``islink`` filter both
+    swallow errors, so with them a directory that exists but cannot be
+    listed, or can be listed but not searched (every entry's lookup then
+    fails), read as holding none: a VM-named qcow2 CD-ROM there was never a
+    candidate, never refused and never kept, and the saved inventory that
+    protected it was dropped (#208).
     Here only a directory that does not exist holds none, and an entry
     under the VM's names that cannot be looked up stays a candidate (the
     refusals, which look up every candidate, then keep it).
@@ -141,9 +61,7 @@ def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
     teardown is (``<vm>.``, ``<vm>_snapshot_``, ``<vm>_<name>.``): a glob
     took ``node[1]`` for a pattern, listed ``node1.qcow2`` — another VM's
     disk — and missed ``node[1].qcow2``. *workdir* is taken as the path it
-    is, never as a pattern, too. A directory that lists fine gives exactly
-    what :func:`boot_family_files` gives, for a vm name and a *workdir*
-    without glob metacharacters.
+    is, never as a pattern, too.
 
     Raises:
         OSError: If *workdir* exists but cannot be listed.
@@ -166,7 +84,6 @@ def boot_family_candidates(workdir: str, vm_name: str) -> list[str]:
         except OSError:
             found.append(path)
             continue
-        # what boot_family_files keeps: a symlink, or a regular file
         if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
             found.append(path)
     return sorted(found)
@@ -220,44 +137,6 @@ def snapshot_only_overlays(overlays: dict[str, list[str]] | None,
             if path not in sources and path not in found:
                 found.append(path)
     return found
-
-
-def file_identities(paths: Iterable[str]) -> dict[str, tuple[int, int]]:
-    """
-    ``(st_dev, st_ino)`` of each path that exists, without following a
-    final symlink. Paths that cannot be inspected are left out, so they can
-    never match later.
-    """
-    identities = {}
-    for path in paths:
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        identities[path] = (st.st_dev, st.st_ino)
-    return identities
-
-
-def _directory_identities(directories: Iterable[str],
-                          ) -> tuple[set[tuple[int, int]], dict[str, OSError]]:
-    """
-    ``(st_dev, st_ino)`` of each of *directories* that exists, links followed
-    by the filesystem — never a path folded by its spelling, which
-    ``os.path.realpath`` does past a link it cannot read — and, apart, each
-    one that could not be looked up for a reason other than not existing.
-    """
-    identities: set[tuple[int, int]] = set()
-    unreadable: dict[str, OSError] = {}
-    for directory in directories:
-        try:
-            st = os.stat(os.path.expanduser(directory))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            unreadable[directory] = exc
-            continue
-        identities.add((st.st_dev, st.st_ino))
-    return identities, unreadable
 
 
 def _directory_is_one_of(path: str,
@@ -509,31 +388,6 @@ def _version(data: dict, expected: int) -> None:
         raise ValueError(f"unknown layout {version!r}")
 
 
-#: the kernel's table of the mounts this process sees
-MOUNTINFO = "/proc/self/mountinfo"
-
-_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
-
-
-def mount_points(mountinfo: str) -> set[str] | None:
-    """
-    Every mount point the *mountinfo* table lists, unescaped as the kernel
-    escapes them (a space as ``\\040``), or None when it cannot be read.
-    """
-    try:
-        # undecodable bytes as os.fsdecode() gives them in a path; only a
-        # line feed ends a line, which the kernel escapes in a mount point,
-        # while a carriage return and the like are left as they are
-        with open(mountinfo, encoding="utf-8", errors="surrogateescape",
-                  newline="") as fh:
-            lines = fh.read().split("\n")
-    except OSError:
-        return None
-    return {_OCTAL_ESCAPE.sub(lambda m: chr(int(m.group(1), 8)),
-                              line.split(" ")[4])
-            for line in lines if line.count(" ") >= 4}
-
-
 def load_teardown_inventory(path: str, vm_name: str) -> StorageInventory:
     """
     Read back what :func:`save_teardown_inventory` saved for *vm_name*.
@@ -679,37 +533,6 @@ def read_teardown_locator(locator: str, vm_name: str) -> str:
     return inventory
 
 
-def entry_exists(path: str) -> bool:
-    """
-    Whether *path* has a directory entry (a dangling symlink counts).
-
-    Only ``FileNotFoundError`` is absence. ``os.path.lexists`` answers
-    ``False`` for an entry that cannot be looked up at all — a directory on
-    the way that cannot be searched, a component that is not a directory, a
-    symlink loop — and a retried teardown that took an unsearchable locator
-    directory for "no locator" fell back to deleting by name what the
-    inventory protected (#208).
-
-    Raises:
-        OSError: If it cannot be looked up for any other reason, for the
-            caller to fail closed on.
-    """
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _may_exist(path: str) -> bool:
-    """``False`` only when *path* is confirmed absent (:func:`entry_exists`):
-    one that cannot be looked up may still be there, so it is kept."""
-    try:
-        return entry_exists(path)
-    except OSError:
-        return True
-
-
 @dataclass
 class StorageOutcome:
     """What :func:`remove_vm_storage` removed and what it kept, and why."""
@@ -732,6 +555,10 @@ def _regular_file_refusal(path: str) -> str | None:
 _MEDIA = "it is a CD-ROM or other media source of the vm"
 _UNDER_MEDIA = "it backs a CD-ROM or other media source of the vm"
 _OUTSIDE = "it is outside every cluster workdir of the project"
+#: a disk of its own, under its names, in a cluster workdir that is not the
+#: directory its boot disk was looked for in
+_NOT_LISTED = ("it is not in the directory its boot disk was looked for in, "
+               "where a teardown finds the files under its names")
 _CHAINS_UNREAD = ("the backing chains of the vm's disks could not be read, "
                   "so whether a CD-ROM is built on it cannot be told")
 
@@ -992,6 +819,12 @@ class _Admission:
         """Admitted under this name, or under another name of its file."""
         return bool(self._same_file(path))
 
+    def is_refused_as(self, path: str) -> bool:
+        """Refused under this name, or under another name of its file."""
+        return (os.path.realpath(path) in self.refused
+                or not self._refused_ids.isdisjoint(
+                    self._identities.of(path)))
+
 
 def _refuse_incomplete_chains(chains: dict[str, list[str]],
                               admission: _Admission) -> None:
@@ -1090,6 +923,10 @@ def remove_vm_storage(
        disks, by name. A VM gone from conf.yml keeps them, and so does a
        domain already undefined when inventoried (a retried teardown):
        its record, if it had one, is gone.
+
+    A disk of the VM's under its own names (``<vm>.``) that none of these
+    admits — its boot disk, where no directory listed in 1 holds it — is
+    kept, and named with the reason.
 
     Every admitted file must be a regular file, not a symlink, inside one
     of the cluster *workdirs* once symlinks are resolved (a recorded memory
@@ -1385,6 +1222,19 @@ def remove_vm_storage(
                     for layer in layers:
                         admission.admit(layer)
 
+    # -- 2c. a disk under its names that no rule above decided ------------
+    # its boot disk where no directory its boot disk was looked for in
+    # holds it (a workdir spelled otherwise when it was made, #294 finding
+    # 4): kept, as it always was, but never without a word. After every
+    # route that admits, so a file one of them admits is not refused here
+    for path in unique(inventory.disk_sources):
+        if (not os.path.basename(path).startswith(f"{vm}.")
+                or not _may_exist(path)
+                or admission.is_admitted_as(path)
+                or admission.is_refused_as(path)):
+            continue
+        admission.refuse(path, static_refusal(path) or _NOT_LISTED)
+
     # -- dependencies across the whole inventory ---------------------------
     # an overlay only a snapshot records is held up by its chain as a disk
     # is by its own: kept, unless it goes with its data disk (2b) — else
@@ -1616,65 +1466,3 @@ def _owned_layer_refusal(vm: str, record: DiskRecord, layer: str,
     if reason:
         return f"{layer} in its chain: {reason}"
     return None
-
-
-def remove_if_unchanged(path: str,
-                        identity: tuple[int, int] | None,
-                        ) -> tuple[str, str | None]:
-    """
-    Unlink *path* only if it is still the file *identity* names.
-
-    Comparing a stat of the pathname and then unlinking the pathname
-    deletes whatever replaced the file in between. Instead the entry is
-    moved into a private directory beside it — the same filesystem, so the
-    rename is atomic — and only that moved entry is checked and unlinked; a
-    writer that recreates the name meanwhile is never touched. A moved
-    entry that is not the attached file goes back under its name with a
-    link, which fails rather than replaces, so a name taken again in the
-    meantime is never overwritten.
-
-    Returns:
-        ``(outcome, where)``: ``"removed"``; ``"restored"`` (it was not the
-        attached file and is back under its name); ``"stranded"`` (it was
-        not the attached file and the name was taken again, so it stays at
-        *where*, inside the private directory); or ``"gone"`` (someone
-        removed it first).
-
-    Raises:
-        OSError: If it could not be moved aside for any other reason, the
-            private directory having gone too among them; it is left as it
-            was.
-    """
-    directory, name = os.path.split(path)
-    # mkdtemp makes it under *directory* as given, but since Python 3.12
-    # returns its name made absolute, and that folds ``link/..`` as text
-    # into what can be another directory: only the last component is kept
-    # (#257)
-    private = os.path.join(directory, os.path.basename(
-        tempfile.mkdtemp(prefix=".boxman-removing-", dir=directory)))
-    moved = os.path.join(private, name)
-    try:
-        os.rename(path, moved)
-    except OSError as exc:
-        # Nothing was moved, so the private directory is still empty: a
-        # plain rmdir (never a recursive delete) removes it, and a failure
-        # there must not hide why the rename failed.
-        with contextlib.suppress(OSError):
-            os.rmdir(private)
-        # what is missing can be the private directory: only a file
-        # confirmed absent is gone
-        if isinstance(exc, FileNotFoundError) and not _may_exist(path):
-            return "gone", None
-        raise
-    st = os.lstat(moved)
-    if (st.st_dev, st.st_ino) == identity:
-        os.unlink(moved)
-        os.rmdir(private)
-        return "removed", None
-    try:
-        os.link(moved, path, follow_symlinks=False)
-    except OSError:
-        return "stranded", moved
-    os.unlink(moved)
-    os.rmdir(private)
-    return "restored", None

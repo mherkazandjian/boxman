@@ -14,6 +14,7 @@ is in a cluster left out, nothing would be acted on, and that is refused.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
 from typing import NamedTuple
@@ -131,12 +132,16 @@ def _said(captured_logs, level: int) -> list[str]:
 @pytest.fixture
 def handled(monkeypatch) -> list[str]:
     """The handlers that were reached, each replaced by one that only notes
-    that it was: what a handler does once reached is not the subject."""
+    that it was, and its own checks of the config and the arguments
+    (``Verb.precheck``) left out with it: what a handler does once reached
+    is not the subject."""
     reached: list[str] = []
     for handler in {row.handler for row in [*ROWS, PXE_BOOT]}:
         monkeypatch.setattr(
             BoxmanManager, handler,
             lambda self, args, _name=handler: reached.append(_name))
+        monkeypatch.setitem(VERBS, handler, dataclasses.replace(
+            VERBS[handler], precheck=None))
     return reached
 
 
