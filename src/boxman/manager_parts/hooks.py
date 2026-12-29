@@ -33,6 +33,12 @@ UP_RECORD_NAME = 'boxman-up-record.json'
 #: bumped when the record's layout changes incompatibly
 UP_RECORD_VERSION = 1
 
+#: what to do about a pending receipt that cannot be used
+PENDING_RECOVERY = (
+    "it says what an earlier up created for post_up hooks that did not all "
+    "succeed. Removing the file is safe for the VMs and networks; the next "
+    "boxman up then cannot tell its hooks that the earlier one created them")
+
 
 class HooksMixin:
     """``hooks:`` validation, hook execution and the ``up`` record."""
@@ -297,7 +303,8 @@ class HooksMixin:
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as exc:
-            raise HookError(f"cannot read pending up record {path}: {exc}") from exc
+            raise HookError(f"cannot read pending up record {path}: {exc}; "
+                            f"{PENDING_RECOVERY}") from exc
         if (not isinstance(record, dict) or record.get('boxman_up_record') != 1
                 or record.get('project') != self.config.get('project')
                 or record.get('scope') != self._up_scope()
@@ -305,7 +312,7 @@ class HooksMixin:
                 or not isinstance(record.get('created'), dict)
                 or any(not isinstance(record['created'].get(kind), dict)
                        for kind in ('domains', 'networks'))):
-            raise HookError(f"invalid pending up record {path}; inspect it before retrying")
+            raise HookError(f"invalid pending up record {path}; {PENDING_RECOVERY}")
         return record
 
     def _save_up_pending(self, run_id, status, force, created, present) -> None:
@@ -410,7 +417,13 @@ class HooksMixin:
             except Exception as exc:   # never hide why up failed
                 self.logger.warning(f"could not write the up record of a failed up: {exc}")
             raise
-        after = self._inventory_after_up()
+        try:
+            after = self._inventory_after_up()
+        except ProvisionError as exc:
+            raise HookError(
+                f"cannot read what boxman up created: {exc}; the infrastructure "
+                "is up; the post_up hooks did not run; the next boxman up runs "
+                "them, but cannot tell them what this one created") from exc
         created = claims(after)
         try:
             self._save_up_pending(run_id, 'succeeded', force, created, after)

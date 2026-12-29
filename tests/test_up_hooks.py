@@ -841,6 +841,32 @@ def test_one_failed_post_creation_inventory_is_retried_before_losing_the_receipt
     assert _hook_lines(m)
 
 
+def test_two_failed_reads_after_up_say_it_is_up_and_what_the_next_one_will_not_know(mgr, monkeypatch, caplog):
+    """It said only that libvirt could not be read, and the next up handed
+    its hooks an empty `created` with no word of why."""
+    m = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
+    reads = iter([EMPTY, ProvisionError("no first answer"), ProvisionError("no second answer")])
+    def inventory():
+        value = next(reads)
+        if isinstance(value, Exception):
+            raise value
+        return value
+    m.project_inventory = inventory
+    monkeypatch.setattr("boxman.manager_parts.hooks.time", SimpleNamespace(sleep=lambda _: None))
+    assert _through_main(monkeypatch, m) == 2
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
+        "cannot read what boxman up created: no second answer; the infrastructure is up; the post_up hooks did not "
+        "run; the next boxman up runs them, but cannot tell them what this one created"]
+    assert "up" in m.events and [line.split()[0] for line in _hook_lines(m)] == ["a"]
+    assert not m.record.exists() and not os.path.exists(m.up_pending_path())
+
+    # and it is as the line says
+    again = mgr(hooks={"post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    again.up(_args())
+    assert json.loads(again.record.read_text())["created"] == EMPTY
+    assert [line.split()[0] for line in _hook_lines(again)] == ["a", "c"]
+
+
 def test_a_workspace_write_failure_keeps_the_receipt_for_a_retry(mgr, monkeypatch):
     first = mgr(hooks={"post_up": ["c"]})
     def fail(*args, **kwargs):
@@ -864,16 +890,31 @@ def test_pre_up_gets_the_pending_receipt_before_a_retry_changes_anything(mgr):
     retry.up(_args())
 
 
-def test_an_unreadable_pending_receipt_stops_before_hooks(mgr):
+@pytest.mark.parametrize("break_it,said", [
+    (lambda receipt: "not json", "cannot read pending up record"),
+    (lambda receipt: "[]", "invalid pending up record"),
+    (lambda receipt: json.dumps({**receipt, "created": {"domains": []}}), "invalid pending up record"),
+    (lambda receipt: json.dumps({**receipt, "project": "another"}), "invalid pending up record"),
+    (lambda receipt: json.dumps({**receipt, "scope": {}}), "invalid pending up record"),
+], ids=["no-json", "a-list", "no-mappings", "another-project", "another-scope"])
+def test_a_pending_receipt_that_cannot_be_used_stops_before_hooks(mgr, break_it, said):
+    """Naming the file and saying what removing it costs; and removing it
+    is the way on."""
     first = mgr(hooks={"post_up": ["c"]}, tasks={"c": {"command": "exit 1"}})
     with pytest.raises(HookError):
         first.up(_args())
-    with open(first.up_pending_path(), "w") as stream:
-        stream.write("not json")
-    retry = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]})
-    with pytest.raises(HookError, match="cannot read pending up record"):
+    path = first.up_pending_path()
+    with open(path) as stream:
+        text = break_it(json.load(stream))
+    with open(path, "w") as stream:
+        stream.write(text)
+    retry = mgr(hooks={"pre_up": ["a"], "post_up": ["c"]}, inventories=(CREATED, CREATED), provisions=False)
+    with pytest.raises(HookError, match=f"{said} {path}.*Removing the file is safe"):
         retry.up(_args())
-    assert not retry.events
+    assert not retry.events and not retry.log.exists()
+    os.unlink(path)
+    retry.up(_args())
+    assert json.loads(retry.record.read_text())["created"] == EMPTY
 
 
 def test_a_created_network_is_recorded_even_when_its_isolation_fails(mgr):
