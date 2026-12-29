@@ -53,10 +53,10 @@ create workdirs and start or recreate the libvirt container even if a
 a hook's bare `virsh` does not address the container's libvirt automatically.
 Use `BOXMAN_RUNTIME` to reject a runtime your hook cannot support.
 
-The lock is `~/.config/boxman/cache/locks/up-<project>.lock`. It serializes hooked ups by the same user,
-not separate users or other tools. A second hooked up fails immediately
-with `another boxman up of project ... is running`. A hook must not invoke
-another hooked up of its own project.
+The lock is `~/.config/boxman/cache/locks/up-<project>.lock`. It serializes
+hooked ups by the same user, not separate users or other tools. A second
+hooked up fails immediately with `another boxman up of project ... is
+running`. A hook must not invoke another hooked up of its own project.
 
 ## Failures and interruption
 
@@ -69,9 +69,10 @@ including a hook that succeeded before a later hook failed.
 
 A failure or Ctrl-C in the up body runs no post-hook. If the project has
 `post_up` hooks, boxman tries to write a `failed` record containing the
-observed resources, without hiding the original error if recording also fails. This is best effort: an unavailable
-inventory, unwritable storage, a second interruption or SIGKILL can prevent
-it. A stale record must never be treated as the current run's.
+observed resources, without hiding the original error if recording also fails.
+This is best effort: an unavailable inventory, unwritable storage, a second
+interruption or SIGKILL can prevent it. A stale record must never be treated
+as the current run's.
 
 Hooks use boxman's stoppable command runner. Ctrl-C, or SIGTERM, SIGHUP or
 SIGQUIT to boxman under its CLI signal handlers, stops the hook before

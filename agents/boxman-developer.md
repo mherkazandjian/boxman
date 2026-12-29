@@ -1089,18 +1089,19 @@ for reading its source.
 
 ### Lifecycle hook changes
 
-`manager_parts/hooks.py` wraps only `up`; without named hooks it calls the
-old body directly. `hooks:` is checked by `validate_hooks_config()`, one of
+`manager_parts/hooks.py` wraps only `up`; without named hooks it calls the old
+body directly. `hooks:` is checked by `validate_hooks_config()`, one of
 `up_checks()`, so a bad one is refused before the runtime is started; `up()`
 makes those checks before the first hook for a caller that is not the CLI.
-With `post_up` hooks it also asks `_refuse_a_whole_project_run()`
-(`misc.py`), the rule of `run` and `ssh` over several clusters. Keep Talos logic in its box. Hook launch/env and lock/record
-I/O errors become `HookError`, preserving the phase and whether resources
-are already up. Do not catch a stop without re-raising it. The CLI may prepare
-the Docker runtime before the manager runs a pre-hook; hooks run on the host.
-The stoppable hook path supplies stdin EOF through `/dev/null`; task pipes
-and redirections can still supply input. `BOXMAN_UP_PENDING_RECORD` is only
-for pre-hooks; post-hooks use the current `BOXMAN_UP_RECORD`.
+With `post_up` hooks it also asks `_refuse_a_whole_project_run()` (`misc.py`),
+the rule of `run` and `ssh` over several clusters. Keep Talos logic in its
+box. Hook launch/env and lock/record I/O errors become `HookError`, preserving
+the phase and whether resources are already up. Do not catch a stop without
+re-raising it. The CLI may prepare the Docker runtime before the manager runs
+a pre-hook; hooks run on the host. The stoppable hook path supplies stdin EOF
+through `/dev/null`; task pipes and redirections can still supply input.
+`BOXMAN_UP_PENDING_RECORD` is only for pre-hooks; post-hooks use the current
+`BOXMAN_UP_RECORD`.
 
 The pending receipt is private, atomic and scoped to the config and effective
 runtime/libvirt URI. It is acknowledged only after all post-hooks succeed.

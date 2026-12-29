@@ -337,10 +337,11 @@ class HooksMixin:
     def up_with_hooks(self, cli_args: Any, up_body) -> None:
         """Run *up_body* between hooks while holding the per-project lock.
 
-        ``up`` has checked ``hooks:`` (:meth:`validate_hooks_config`), with
-        the rest of what the config alone refuses. Without hooks, call the body alone. With post-hooks, persist the
-        observed creation UUIDs before dispatch and acknowledge them only
-        after the last hook succeeds. A failed body runs no post-hooks.
+        ``up`` has checked ``hooks:`` (:meth:`validate_hooks_config`), with the
+        rest of what the config alone refuses. Without hooks, call the body
+        alone. With post-hooks, persist the observed creation UUIDs before
+        dispatch and acknowledge them only after the last hook succeeds. A
+        failed body runs no post-hooks.
         """
         if not self.has_hooks():
             return up_body(cli_args)
