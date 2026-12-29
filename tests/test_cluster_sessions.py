@@ -687,6 +687,35 @@ class TestNetworks:
         assert _virsh_uris(fake_shell) == {URI}
 
 
+class TestAHookedUp:
+    """``hooks:`` hands its ``post_up`` tasks the UUIDs of the VMs and
+    networks, as the VM cluster's own session reads them."""
+
+    def test_records_what_it_made_and_found(
+            self, tmp_path, monkeypatch, fake_shell, project):
+        host = Libvirt(str(tmp_path / "ws" / "c1"), {VM: "running"})
+        (tmp_path / "ws" / "c1").mkdir(parents=True)
+        uuid = "0d381ade-3d0e-4868-92f9-acc00ca7595a"
+        fake_shell.on(when=lambda call: True)
+        fake_shell.on("virsh", does=host.virsh)
+        fake_shell.on("virsh", "list", "--uuid", stdout=f"{uuid} {VM}\n")
+        fake_shell.on("virsh", "net-uuid", stdout="net-uuid-1\n")
+
+        assert _run(tmp_path, monkeypatch, project + (
+            "tasks:\n  note:\n    command: echo noted\n"
+            "hooks:\n  post_up: [note]\n"), "up") == 0
+
+        record = json.loads(
+            (tmp_path / "ws" / "boxman-up-record.json").read_text())
+        net = "bprj__pairs__bprj__clstr__c1__clstr__mgmt"
+        assert record["created"] == {"domains": {},
+                                     "networks": {net: "net-uuid-1"}}
+        assert record["present"] == {"domains": {VM: uuid},
+                                     "networks": {net: "net-uuid-1"}}
+        assert fake_shell.calls[-1].command.endswith("echo noted")
+        assert _virsh_uris(fake_shell) == {URI}
+
+
 class TestTemplates:
     """A template is checked through the session of a cluster that clones
     from it."""
