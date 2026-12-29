@@ -247,6 +247,16 @@ def test_control_template_is_a_non_secret_recipe(monkeypatch):
         assert word not in cloudinit, word
 
 
+@pytest.mark.parametrize("name", sorted(n for n in os.listdir(os.path.join(BOX, "scripts")) if n.endswith(".sh")))
+def test_no_script_pipes_into_a_reader_that_stops_early(name):
+    """Under pipefail the writer it leaves dies of SIGPIPE, now and then, and
+    with it the script: exit 141 and no message."""
+    early = re.compile(r"""\|\s*(head\b|grep\s+(-\S+\s+)*-\w*[qm]|sed\s[^|]*\dq\b|awk\s[^|]*\bexit\b)""")
+    with open(os.path.join(BOX, "scripts", name)) as fobj:
+        lines = [re.sub(r"\bEND\s*\{[^}]*\}", "", line) for line in fobj]
+    assert not [line.strip() for line in lines if early.search(line)]
+
+
 def test_only_the_fail_fast_script_can_mark_the_template_ready(monkeypatch):
     # runcmd runs under /bin/sh without errexit, so a marker
     # written by its own entry published a template whose tools had failed

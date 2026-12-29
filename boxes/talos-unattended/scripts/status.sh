@@ -60,7 +60,7 @@ if [ "${1:-}" = --control ]; then
             else flag kube "$target NOT rolled out"; fi
         done
         pod=$(kc -n talos-smoke get pods -l app=smoke \
-            -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.spec.nodeName}{"\n"}{end}' 2>/dev/null | head -1)
+            -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.spec.nodeName}{"\n"}{end}' 2>/dev/null | sed -n 1p)
         case "$pod" in
             *" Running "?*) say kube "test pod: $pod" ;;
             *) flag kube "test pod: ${pod:-none}" ;;

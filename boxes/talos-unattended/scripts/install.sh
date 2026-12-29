@@ -226,10 +226,10 @@ stage "control: verify the control VM"
 step control cexec verify
 tool_version() {   # tool_version TOOL: the version the control VM's TOOL reports
     case "$1" in
-        talosctl) cexec run -- talosctl version --client --short | awk '/Talos/ {print $2; exit}' ;;
+        talosctl) cexec run -- talosctl version --client --short | awk '/Talos/ && !n++ {print $2}' ;;
         kubectl)  cexec run -- kubectl version --client -o json \
                       | "$PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])' ;;
-        flux)     cexec run -- flux version --client | awk '/flux/ {print $2; exit}' ;;
+        flux)     cexec run -- flux version --client | awk '/flux/ && !n++ {print $2}' ;;
     esac
 }
 for pair in "talosctl $TALOS_VERSION" "kubectl $KUBECTL_VERSION" "flux $FLUX_VERSION"; do

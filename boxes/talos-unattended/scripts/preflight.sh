@@ -373,7 +373,7 @@ our_bridge=""
 if [ $net_present = 1 ]; then
     xml=$(vsh net-dumpxml "$NETWORK") || inventory_fail "read this project's network $NETWORK"
     facts=$(printf '%s' "$xml" | "$PYTHON" -c "$NET_XML_FACTS") || inventory_fail "parse this project's network $NETWORK"
-    our_bridge=$(printf '%s\n' "$facts" | awk '$1 == "bridge" {print $2; exit}')
+    our_bridge=$(printf '%s\n' "$facts" | awk '$1 == "bridge" && !n++ {print $2}')
     [ -n "$our_bridge" ] || inventory_fail "find the bridge of this project's network $NETWORK"
 fi
 n_nets=0

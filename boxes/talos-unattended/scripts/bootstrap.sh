@@ -65,7 +65,7 @@ members() { tauth "$1" etcd members 2>/dev/null | awk 'NR > 1 && NF' | grep -c .
 has_members() { local n; n=$(members "$1") && [ "$n" -gt 0 ]; }
 time_synced() { tauth "$1" get timestatus -o yaml 2>/dev/null | yaml_rows synced | awk '$2 == "true" {f=1} END {exit !f}'; }
 # etcd_state ADDR: the etcd service's state on ADDR (empty if unknown)
-etcd_state() { tauth "$1" service etcd 2>/dev/null | awk '$1 == "STATE" {print $2; exit}'; }
+etcd_state() { tauth "$1" service etcd 2>/dev/null | awk '$1 == "STATE" && !n++ {print $2}'; }
 
 # etcd_data ADDR: "empty" when ADDR's etcd data directory is positively
 # empty or absent, "data" when it holds anything, "unknown" otherwise. Read

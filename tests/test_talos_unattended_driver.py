@@ -1058,6 +1058,29 @@ def test_the_preflight_calls_a_uuid_it_cannot_read_unread_not_replaced(lab, quer
     assert "refusing to touch it" not in result.stderr
 
 
+#: more than a pipe holds, so what writes it outlives a reader that stops early
+MORE = "more\n" * 40_000
+
+
+@pytest.mark.slow
+def test_the_preflight_reads_all_of_its_own_networks_answer(lab):
+    """It took the first line and left, and what wrote the rest died of
+    SIGPIPE: a rerun ended in exit 141 and no message, now and then."""
+    _ok(_install(lab))
+    ips = "<ip address='192.168.53.1' prefix='24'/>" * 8_000
+    lab.edit(lambda w: w["networks"][NETWORK].update(xml=f"<network><bridge name='virbr53'/>{ips}</network>"))
+    assert "ready:" in _ok(lab.run("preflight.sh")).stderr
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("entry,first", [
+    ("talosctl version --client", f"Talos {TALOS_VERSION}"),
+    ("flux version --client", f"flux: {PINS['FLUX_VERSION']}")])
+def test_a_tool_that_says_more_than_its_version_is_not_missing(lab, entry, first):
+    lab.set_world(garbage={entry: f"{first}\n{MORE}"})
+    _ok(_install(lab))
+
+
 @pytest.mark.slow
 def test_a_vm_that_is_gone_or_replaced_is_still_said_so(lab):
     _ok(_install(lab))

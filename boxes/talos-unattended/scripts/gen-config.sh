@@ -259,7 +259,7 @@ fi
 
 # ---- generate ---------------------------------------------------------------
 command -v talosctl >/dev/null 2>&1 || die "talosctl is not on PATH"
-have=$(talosctl version --client --short 2>/dev/null | awk '/Talos/ {print $2; exit}')
+have=$(talosctl version --client --short 2>/dev/null | awk '/Talos/ && !n++ {print $2}')
 [ "$have" = "$TALOS_VERSION" ] || die "talosctl is ${have:-unknown}, inputs pin $TALOS_VERSION"
 CHECK=$(dirname "$0")/check-node-config.py
 [ -r "$CHECK" ] || die "missing $CHECK (ship it beside this script)"
