@@ -98,6 +98,24 @@ def net_xml(name: str, net: dict) -> str:
             "</network>")
 
 
+#: the words of virsh the box reads, as libvirt's German catalogue has them
+#: (/usr/share/locale/de/LC_MESSAGES/libvirt.mo)
+GERMAN = {"running": "laufend", "shut off": "ausgeschaltet", "paused": "pausiert",
+          "Capacity:": "Kapazität:", "Allocation:": "Zuordnung:", "Physical:": "Physisch:"}
+
+
+def word(english: str) -> str:
+    """*english* as virsh prints it here: in German when ``LANG`` is, unless
+    glibc would give English (``LC_ALL=C``, or ``LC_ALL=C.UTF-8`` with
+    ``LANGUAGE`` empty; the rule of ``german_virsh`` in tests/conftest.py)."""
+    lc_all = os.environ.get("LC_ALL", "")
+    asked = lc_all in ("C", "POSIX") or (
+        lc_all in ("C.UTF-8", "C.utf8") and not os.environ.get("LANGUAGE"))
+    if asked or not os.environ.get("LANG", "").startswith("de"):
+        return english
+    return GERMAN.get(english, english)
+
+
 def virsh(world: dict, argv: list[str]) -> None:
     if argv[:1] == ["-c"]:
         argv = argv[2:]
@@ -126,7 +144,7 @@ def virsh(world: dict, argv: list[str]) -> None:
         if dom is None:
             fail(f"error: failed to get domain '{args[0]}'")
         if cmd == "domstate":
-            print(dom["state"])
+            print(word(dom["state"]))
         elif cmd == "domuuid":
             print(dom["uuid"])
         elif cmd == "domiflist":
@@ -139,8 +157,10 @@ def virsh(world: dict, argv: list[str]) -> None:
                 print(f" file   {disk['device']}   {disk['target']}   {disk['source']}")
         elif cmd == "domblkinfo":
             disk = next(d for d in dom.get("disks", []) if d["target"] == args[1])
-            print(f"Capacity:       {disk['capacity']}\nAllocation:     {disk.get('allocation', 200704)}\n"
-                  f"Physical:       {disk.get('allocation', 200704)}")
+            allocation = disk.get("allocation", 200704)
+            for label, value in (("Capacity:", disk["capacity"]), ("Allocation:", allocation),
+                                 ("Physical:", allocation)):
+                print(f"{word(label):<15} {value}")
         else:
             agent(dom, json.loads(args[1]))
             save(world)

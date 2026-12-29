@@ -28,6 +28,8 @@ import sys
 
 import pytest
 
+from conftest import german_virsh
+
 pytestmark = pytest.mark.unit
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -192,6 +194,10 @@ def host(tmp_path):
             meminfo.write_text(f"MemTotal: {128 << 20} kB\nMemAvailable: {avail_kib} kB\n")
 
     return Host()
+
+
+#: a host whose language is German, as its login shell sets it
+GERMAN_HOST = {"LANG": "de_DE.UTF-8", "LANGUAGE": "de_DE:de"}
 
 
 def _ok(proc):
@@ -471,6 +477,48 @@ def test_a_backup_symlinked_to_a_place_outside_the_workspace_passes(host):
     _ok(host.run("preflight.sh"))
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("use_sudo", ["true", "false"])
+def test_a_running_lab_is_seen_running_on_a_host_that_speaks_german(host, use_sudo):
+    """The scripts read virsh's words. In German a running VM is ``laufend``:
+    preflight then asked for the memory of a lab that was already up. virsh is
+    asked for English, and the two variables stand before sudo, whose command
+    stays virsh itself, as a sudoers rule names it."""
+    uid = "0c1b2a3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+    _set_inputs(host, TALOS_LIBVIRT_USE_SUDO=use_sudo)
+    host.driver.mkdir(parents=True, mode=0o700)
+    (host.driver / "run.env").write_text("".join(
+        f"{line}\n" for line in [f"project={PROJECT}", "profile=smoke", "created=yes", "identity=abc",
+                                 *(f"{key}={uid}" for key in ("uuid.control", "uuid.cp-01", "uuid.worker-01",
+                                                              "net.uuid"))]))
+    host.meminfo(5 << 20)    # the headroom fits, the 12 GiB of guests do not
+
+    def same(text):
+        return (text, text)
+
+    log = german_virsh(host.bin, {
+        "list": same(f"{CONTROL}\n{CP1}\n{W1}\n\n"), "net-list": same(f"{NETWORK}\n\n"),
+        "domstate": ("running\n\n", "laufend\n\n"), "domuuid": same(uid + "\n\n"),
+        "net-uuid": same(uid + "\n\n"),
+        "net-dumpxml": same("<network><bridge name='virbr53'/>"
+                            "<ip address='192.168.53.1' netmask='255.255.255.0'/></network>\n")})
+    sudo_log = host.root / "sudo.log"
+    sudo = host.bin / "sudo"
+    sudo.write_text(f'#!/bin/sh\necho "$*" >> "{sudo_log}"\n[ "$1" = -n ] || exit 1\nshift\nexec "$@"\n')
+    sudo.chmod(0o755)
+
+    out = _ok(host.run("preflight.sh", **GERMAN_HOST)).stderr
+    assert "ok: memory: 0 MiB for guests not running" in out
+    calls = log.read_text().splitlines()
+    assert calls and all(call.startswith("C.UTF-8||-c qemu:///system ") for call in calls), calls
+    if use_sudo == "true":
+        through_sudo = sudo_log.read_text().splitlines()
+        assert len(through_sudo) == len(calls)
+        assert all(call.startswith("-n virsh -c qemu:///system ") for call in through_sudo)
+    else:
+        assert not sudo_log.exists()
+
+
 # --------------------------------------------------------------------------- #
 # the whole driver: install.sh against a fake lab                             #
 # --------------------------------------------------------------------------- #
@@ -583,6 +631,15 @@ def test_install_converges_from_nothing(lab):
     record = (lab.driver / "run.env").read_text()
     assert "uuid.control=uuid-control" in record and "uuid.cp-01=uuid-cp-01" in record
     assert "identity=" in record
+
+
+@pytest.mark.slow
+def test_install_converges_on_a_host_that_speaks_german(lab):
+    """There virsh says ``laufend`` for a running control VM and
+    ``Zuordnung:`` for a disk's allocation, unless it is asked for English."""
+    _ok(_install(lab, **GERMAN_HOST))
+    assert "alloc.cp-01=200704" in (lab.driver / "run.env").read_text()
+    assert "control    running, uuid as recorded" in lab.run("status.sh", **GERMAN_HOST).stdout
 
 
 @pytest.mark.slow

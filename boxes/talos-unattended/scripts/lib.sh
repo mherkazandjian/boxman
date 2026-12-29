@@ -104,11 +104,16 @@ bind_driver_dir() {
 
 # vsh ARGS: virsh on this box's libvirt connection. Read-only queries and the
 # guest agent only; the driver never changes a domain, network or volume.
+# The scripts read virsh's words (a domain's state, domblkinfo's labels), so
+# virsh is asked for English whatever the host speaks: LC_ALL=C.UTF-8, and an
+# empty LANGUAGE, by which glibc would still translate. The two stand before
+# sudo, so that a sudoers rule naming virsh still matches. Every virsh call
+# of the box goes through here.
 vsh() {
     if [ "${USE_SUDO:-false}" = true ]; then
-        sudo -n virsh -c "$LIBVIRT_URI" "$@"
+        LC_ALL=C.UTF-8 LANGUAGE='' sudo -n virsh -c "$LIBVIRT_URI" "$@"
     else
-        virsh -c "$LIBVIRT_URI" "$@"
+        LC_ALL=C.UTF-8 LANGUAGE='' virsh -c "$LIBVIRT_URI" "$@"
     fi
 }
 
