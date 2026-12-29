@@ -558,25 +558,36 @@ def kubectl(world: dict, argv: list[str]) -> None:
             workers = [n["name"] for n in nodes if n.get("role") == "worker"] or ["?"]
             print(f"smoke-1 Running {workers[0]}")
     elif words[:2] == ["get", "crd"]:
-        if world.get("flux", {}).get("installed") or world.get("flux", {}).get("crd"):
+        if flux_crd(world, words[2]):
             print("customresourcedefinition.apiextensions.k8s.io/" + words[2])
     elif words[:2] == ["get", "gitrepository"] or words[:2] == ["get", "kustomization"]:
-        flux = world.get("flux", {}).get("installed")
-        if not flux and "--ignore-not-found" in argv:
-            return
-        if not flux:
+        if not flux_crd(world, {"gitrepository": "gitrepositories"}.get(words[1], "kustomizations")):
+            fail(f'error: the server doesn\'t have a resource type "{words[1]}"')
+        there = world["flux"].get("installed") or {}
+        if ("url" if words[1] == "gitrepository" else "path") not in there:
+            if "--ignore-not-found" in argv:
+                return
             fail(f'Error from server (NotFound): {words[1]}s "flux-system" not found')
-        if words[1] == "gitrepository":
-            print(f"{flux['url']} {flux['branch']}")
-        else:
-            print(flux["path"])
+        answer = opt(argv, "-o").removeprefix("jsonpath=")
+        for field, value in (("{.metadata.name}", "flux-system"), ("{.spec.url}", there.get("url")),
+                             ("{.spec.ref.branch}", there.get("branch")), ("{.spec.path}", there.get("path"))):
+            answer = answer.replace(field, value or "")
+        print(answer)
     elif words[:1] == ["wait"]:
         flux = world.get("flux", {})
-        if not flux.get("installed") or flux.get("not_ready"):
+        if not {"url", "path"} <= set(flux.get("installed") or {}) or flux.get("not_ready"):
             fail("error: timed out waiting for the condition on gitrepositories/flux-system")
         print("condition met")
     else:
         fail("fake kubectl: unexpected " + " ".join(argv))
+
+
+def flux_crd(world: dict, name: str) -> bool:
+    """Whether Flux's CRD *name* is there: ``crd`` is True for all of them, or
+    the beginning of the one an interrupted apply got to."""
+    flux = world.get("flux", {})
+    crd = flux.get("crd")
+    return bool(flux.get("installed")) or (name.startswith(crd) if isinstance(crd, str) else bool(crd))
 
 
 def flux(world: dict, argv: list[str]) -> None:
@@ -591,9 +602,13 @@ def flux(world: dict, argv: list[str]) -> None:
         host, owner = opt(argv, "--hostname"), opt(argv, "--owner")
         path = opt(argv, "--path").removeprefix("./").rstrip("/")
         if state.get("bootstrap_fail"):
-            if state["bootstrap_fail"] == "after-push":
+            if state["bootstrap_fail"] != True:  # noqa: E712 - or the step it got to
                 world.setdefault("gitlab", {}).setdefault("paths", []).append(path)
-                state["crd"] = True
+                state["crd"] = "gitrepositories" if state["bootstrap_fail"] == "among-crds" else True
+                if state["bootstrap_fail"] == "mid-sync":
+                    # flux v2.10.0 applies the two sync objects sorted by API
+                    # group: the Kustomization, then the GitRepository
+                    state["installed"] = {"path": opt(argv, "--path")}
                 save(world)
             fail("✗ injected bootstrap failure")
         world.setdefault("gitlab", {}).setdefault("paths", []).append(path)

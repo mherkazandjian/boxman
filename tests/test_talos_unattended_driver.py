@@ -1438,6 +1438,7 @@ def test_a_hung_request_cannot_outlive_its_stage(lab, world, message):
 @pytest.mark.parametrize("failing,message", [
     ("kubectl get crd", "cannot tell whether Flux is installed"),
     ("kubectl get gitrepository", "cannot read the flux-system GitRepository"),
+    ("kubectl get kustomization", "cannot read the flux-system Kustomization"),
 ])
 @pytest.mark.slow
 def test_a_failed_flux_lookup_is_not_absence(lab, failing, message):
@@ -1457,15 +1458,47 @@ def test_flux_never_bootstraps_into_an_occupied_path(lab):
     assert "bootstrap_calls" not in lab.world()["flux"]
 
 
+@pytest.mark.parametrize("got_to", ["among-crds", "after-push", "mid-sync"])
 @pytest.mark.slow
-def test_flux_resumes_its_own_interrupted_bootstrap(lab):
+def test_flux_resumes_its_own_interrupted_bootstrap(lab, got_to):
     _gitlab(lab)
-    lab.edit(lambda w: w["flux"].update(bootstrap_fail="after-push"))
+    lab.edit(lambda w: w["flux"].update(bootstrap_fail=got_to))
     _refused(_install(lab, **FLUX_ON), "flux: bootstrap failed")
     assert "clusters/lab" in lab.world()["gitlab"]["paths"]
     lab.edit(lambda w: w["flux"].pop("bootstrap_fail"))
     proc = _ok(_install(lab, **FLUX_ON))
     assert "this cluster's own interrupted bootstrap; resuming it" in proc.stderr
+    assert lab.world()["flux"]["bootstrap_calls"] == 2
+
+
+@pytest.mark.parametrize("there,message", [
+    # an interrupted bootstrap to another path, or of another repository
+    ({"path": "./clusters/other"}, "already bootstrapped from ? ? clusters/other, not"),
+    ({"path": ""}, "already bootstrapped from ? ? ?, not"),
+    ({"path": "./clusters/lab"}, "this cluster has no record of bootstrapping there"),
+    # flux applies the Kustomization first: without it, somebody removed it
+    ({"url": "https://gitlab.example/lab-group/fleet.git", "branch": "main"}, "its Kustomization is gone"),
+    ({"url": "https://gitlab.example/other/fleet.git", "branch": "main"}, "already bootstrapped from"),
+])
+@pytest.mark.slow
+def test_half_of_a_flux_bootstrap_that_is_not_this_ones_is_drift(lab, there, message):
+    _gitlab(lab)
+    lab.edit(lambda w: w["flux"].update(installed=there))
+    _refused(_install(lab, **FLUX_ON), message, status=3)
+    assert "bootstrap_calls" not in lab.world()["flux"]
+
+
+@pytest.mark.slow
+def test_a_removed_flux_kustomization_is_not_put_back_unasked(lab):
+    _gitlab(lab)
+    _ok(_install(lab, **FLUX_ON))
+    lab.edit(lambda w: w["flux"]["installed"].pop("path"))
+    proc = _refused(_install(lab, **FLUX_ON), "its Kustomization is gone", status=3)
+    assert "delete gitrepository flux-system" in proc.stderr
+    assert lab.world()["flux"]["bootstrap_calls"] == 1
+    # what the message says to do works
+    lab.edit(lambda w: w["flux"].update(installed=None, crd=True))
+    _ok(_install(lab, **FLUX_ON))
     assert lab.world()["flux"]["bootstrap_calls"] == 2
 
 

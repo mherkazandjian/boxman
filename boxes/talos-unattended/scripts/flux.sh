@@ -11,10 +11,14 @@
 # the calls that need it: never in argv, a file or the log.
 #
 # What exists is established positively, never inferred from a failed read:
-#   - the cluster: the Flux GitRepository CRD and the flux-system
-#     GitRepository are read with --ignore-not-found; a read that fails stops
-#     the run. An existing bootstrap must point at the requested URL, branch
-#     and path, or the run stops as drift; nothing is rewritten.
+#   - the cluster: Flux's CRDs and the flux-system GitRepository and
+#     Kustomization are read with --ignore-not-found; a read that fails stops
+#     the run. What is there of an existing bootstrap must point at the
+#     requested URL, branch and path, or the run stops as drift; nothing is
+#     rewritten. flux applies the Kustomization before the GitRepository, so
+#     an interrupted bootstrap can leave the first alone, and this cluster's
+#     own (journal/flux.intent) is resumed. The GitRepository alone means the
+#     Kustomization was removed since, which stops the run.
 #   - the repository, read-only through the GitLab API before a first
 #     bootstrap: the project and GITOPS_BRANCH must exist (v0 never creates
 #     either; flux bootstrap would), and GITOPS_CLUSTER_PATH on that branch
@@ -59,25 +63,42 @@ api() {
 urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 
 # ---- the cluster: Flux there or positively absent ---------------------------------
-crd=$(kc get crd gitrepositories.source.toolkit.fluxcd.io --ignore-not-found -o name) \
-    || die "flux: cannot tell whether Flux is installed (reading its CRD failed); nothing was changed"
-current=""
-if [ -n "$crd" ]; then
+# has_crd NAME: that CRD's name, empty if it is positively absent. An apply
+# interrupted among the CRDs leaves the first without the second.
+has_crd() {
+    kc get crd "$1" --ignore-not-found -o name \
+        || die "flux: cannot tell whether Flux is installed (reading its CRD failed); nothing was changed"
+}
+source_crd=$(has_crd gitrepositories.source.toolkit.fluxcd.io)
+sync_crd=$(has_crd kustomizations.kustomize.toolkit.fluxcd.io)
+current="" sync=""
+if [ -n "$source_crd" ]; then
     current=$(kc -n flux-system get gitrepository flux-system --ignore-not-found \
         -o jsonpath='{.spec.url} {.spec.ref.branch}') \
         || die "flux: cannot read the flux-system GitRepository; nothing was changed"
 fi
+if [ -n "$sync_crd" ]; then
+    # its name too: a Kustomization that sets no path is there
+    sync=$(kc -n flux-system get kustomization flux-system --ignore-not-found \
+        -o jsonpath='{.metadata.name} {.spec.path}') \
+        || die "flux: cannot read the flux-system Kustomization; nothing was changed"
+fi
+read -r have_url have_branch <<< "$current"
+read -r _ path <<< "$sync"
+path=${path#./} path=${path%/}
+if { [ -n "$current" ] && { [ "${have_url%.git}" != "${URL%.git}" ] || [ "$have_branch" != "$GITOPS_BRANCH" ]; }; } \
+    || { [ -n "$sync" ] && [ "$path" != "$want_path" ]; }; then
+    drift "flux: already bootstrapped from ${have_url:-?} ${have_branch:-?} ${path:-?}, not $URL $GITOPS_BRANCH $GITOPS_CLUSTER_PATH; nothing was changed"
+fi
 
-if [ -n "$current" ]; then
-    path=$(kc -n flux-system get kustomization flux-system -o jsonpath='{.spec.path}') \
-        || die "flux: the flux-system GitRepository exists but its Kustomization cannot be read"
-    read -r have_url have_branch <<< "$current"
-    path=${path#./}
-    if [ "${have_url%.git}" != "${URL%.git}" ] || [ "$have_branch" != "$GITOPS_BRANCH" ] || [ "${path%/}" != "$want_path" ]; then
-        drift "flux: already bootstrapped from $have_url $have_branch ${path:-?}, not $URL $GITOPS_BRANCH $GITOPS_CLUSTER_PATH; nothing was changed"
-    fi
+if [ -n "$current" ] && [ -z "$sync" ]; then
+    drift "flux: the flux-system GitRepository is there but its Kustomization is gone; an interrupted bootstrap does not leave that, so it was removed, and it is not put back unasked. To bootstrap again, delete the GitRepository too (kubectl -n flux-system delete gitrepository flux-system) and rerun. Nothing was changed"
+elif [ -n "$current" ]; then
     log "flux: already bootstrapped from $have_url $have_branch $path"
 else
+    intent=$(journal_get flux.intent)
+    [ -z "$sync" ] || [ "$intent" = "$TARGET" ] \
+        || drift "flux: a flux-system Kustomization for $want_path is there without its GitRepository, and this cluster has no record of bootstrapping there. Nothing was changed"
     # ---- the destination, read-only -----------------------------------------------
     project=$(urlenc "$GITLAB_OWNER/$GITOPS_REPOSITORY")
     out=$(api "projects/$project") || die "flux: cannot reach the GitLab API at $GITLAB_HOST"
@@ -96,7 +117,6 @@ else
     if [ "$status" = 404 ] || { [ "$status" = 200 ] && [ "$(tr -d '[:space:]' <<< "$body")" = "[]" ]; }; then
         log "flux: $want_path on $GITOPS_BRANCH is a new path"
     elif [ "$status" = 200 ]; then
-        intent=$(journal_get flux.intent)
         [ "$intent" = "$TARGET" ] \
             || drift "flux: $want_path on $GITOPS_BRANCH of $GITLAB_OWNER/$GITOPS_REPOSITORY already holds files, and this cluster has no record of bootstrapping there; pick a new GITOPS_CLUSTER_PATH. Nothing was changed"
         log "flux: $want_path holds the files of this cluster's own interrupted bootstrap; resuming it"

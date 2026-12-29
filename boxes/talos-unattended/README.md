@@ -200,7 +200,11 @@ would create them, v0 never does), and the cluster path on that branch must
 be new, unless this cluster's journal records its own interrupted bootstrap
 to exactly that target. An occupied or unreadable destination stops the run.
 Whether Flux is already installed is read with `--ignore-not-found`; a read
-that fails is never taken for absence. It bootstraps with `--deploy-token-auth`, so Flux keeps only a
+that fails is never taken for absence. An interrupted bootstrap of this
+cluster is resumed, also when it got as far as the `flux-system`
+Kustomization, which flux creates before the GitRepository. A Kustomization
+removed later is not put back unasked: the run stops and says how to
+bootstrap again. It bootstraps with `--deploy-token-auth`, so Flux keeps only a
 read-only deploy token. The token travels to the control VM on stdin and
 reaches `flux` and `curl` through the environment and stdin, never argv, a
 file or the log. A rerun leaves an existing bootstrap alone if it points at
