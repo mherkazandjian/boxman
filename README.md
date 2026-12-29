@@ -1139,9 +1139,9 @@ tasks:
 
 ### Hooks: tasks around `boxman up`
 
-`hooks:` names tasks that `boxman up` runs itself: `pre_up` before it
-changes anything, `post_up` after it succeeded, each list in order. A hook
-that fails stops `up` with an error. The `post_up` tasks get
+`hooks:` names tasks that `boxman up` runs itself: `pre_up` before the
+project is provisioned or started, `post_up` after it succeeded, each list in
+order. A hook that fails stops `up` with an error. The `post_up` tasks get
 `BOXMAN_UP_RECORD`, a record of the libvirt domains and networks this `up`
 created. Without `hooks:`, `up` is unchanged. Details: [doc/hooks.md](doc/hooks.md).
 

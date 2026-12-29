@@ -22,27 +22,38 @@ is unchanged.
 
 `hooks` is a mapping with only `pre_up` and `post_up`. Each value is a list
 of task names, or `null`. Every named task must have a nonempty string
-`command`; its optional `workdir` must be a string or `null`. Invalid hooks
-raise `ConfigError` before the manager runs a hook or provisions resources.
+`command`; its optional `workdir` must be a string or `null`.
+
+`up` refuses what is wrong with the config before it starts a runtime or
+runs a hook, in one line and exit 2: an invalid `hooks:`, and everything else
+it can tell from the config alone, such as a cluster with no `workdir` or a
+`files:` key that leads out of its root. With several clusters, `post_up`
+hooks follow the rule of a `boxman run` with no `--cluster`: the project needs
+a `workspace.path`, and its VM clusters must write one `ssh_config` between
+them. What only a *first* up needs, such as a VM's `base_image`, is checked
+after the `pre_up` hooks: only libvirt can tell whether the VMs are there.
+(Under a Docker runtime never started there are none, so it is checked with
+the rest.)
+
+An up then goes through these steps:
 
 1. Take a nonblocking, per-project lock in the user's boxman cache.
 2. Run `pre_up` tasks in order, before provisioning or starting project
    resources. These tasks cannot depend on a newly generated workspace.
-3. If there are `post_up` tasks, read the project's declared libvirt domain
-   and network UUIDs.
+3. If there are `post_up` tasks, read the UUIDs of the project's libvirt VMs
+   and networks, those the config names.
 4. Run the normal `up`: provision, start, resume or reconcile an already
    running project.
 5. Read the UUIDs again and save the creation receipt and up record.
 6. Run `post_up` tasks in order, then acknowledge the receipt when all succeed.
 
-**Docker runtime:** CLI runtime preparation precedes this sequence. It may
+**Docker runtime:** CLI runtime preparation precedes these steps. It may
 create workdirs and start or recreate the libvirt container even if a
 `pre_up` hook later fails. Hooks always run on the **host**, as shell tasks;
 a hook's bare `virsh` does not address the container's libvirt automatically.
 Use `BOXMAN_RUNTIME` to reject a runtime your hook cannot support.
 
-The lock is `~/.config/boxman/cache/locks/up-<project>.lock` (under the
-configured cache directory). It serializes hooked ups by the same user,
+The lock is `~/.config/boxman/cache/locks/up-<project>.lock`. It serializes hooked ups by the same user,
 not separate users or other tools. A second hooked up fails immediately
 with `another boxman up of project ... is running`. A hook must not invoke
 another hooked up of its own project.
@@ -56,15 +67,15 @@ without a traceback. After a post-hook failure, infrastructure remains up;
 fix the cause and run `boxman up` again. Hooks must be safe to repeat,
 including a hook that succeeded before a later hook failed.
 
-A failure or Ctrl-C in the up body runs no post-hook. Boxman tries to write a
-`failed` record containing the observed resources, without hiding the
-original error if recording also fails. This is best effort: an unavailable
+A failure or Ctrl-C in the up body runs no post-hook. If the project has
+`post_up` hooks, boxman tries to write a `failed` record containing the
+observed resources, without hiding the original error if recording also fails. This is best effort: an unavailable
 inventory, unwritable storage, a second interruption or SIGKILL can prevent
 it. A stale record must never be treated as the current run's.
 
-Hooks use boxman's stoppable command runner. Ctrl-C, or SIGTERM/SIGHUP to
-boxman under its CLI signal handlers, stops the hook before releasing the
-lock: SIGINT, up to 10 seconds for cleanup, then SIGTERM, then SIGKILL after
+Hooks use boxman's stoppable command runner. Ctrl-C, or SIGTERM, SIGHUP or
+SIGQUIT to boxman under its CLI signal handlers, stops the hook before
+releasing the lock: SIGINT, up to 10 seconds for cleanup, then SIGTERM, then SIGKILL after
 2 more seconds. Later hooks do not run and boxman ends as an interrupted
 command (130). SIGKILL cannot run boxman cleanup; the lock disappears with
 the process and the command guardian only provides best-effort cleanup.
@@ -78,10 +89,14 @@ foreground-program signal behaviour.
 A hook uses its nonempty task `workdir`, otherwise conf.yml's directory.
 An explicit relative `workdir` is relative to boxman's starting directory.
 An empty string or `null` counts as unset. `pre_up` uses the process
-environment; `post_up` adds the workspace environment as `boxman run` does.
-Workspace env logging prints names, not values.
+environment; `post_up` adds the workspace environment as `boxman run` does,
+with the project's one `ssh_config` as `SSH_CONFIG` when the env file names
+none. With `-v`, boxman logs the names of the workspace variables, not their
+values.
 Hooks receive EOF on stdin (`/dev/null`). Commands needing input must supply
-their own pipe or redirection; they cannot read from boxman's terminal.
+their own pipe or redirection. A command that opens the terminal itself
+(`/dev/tty`, as `sudo` and `ssh` do to ask for a password) still reaches it,
+and waits there for an answer.
 
 The following values override inherited and workspace values:
 
@@ -104,6 +119,9 @@ private `inputs.env`. Export the inputs before invoking boxman, or use the
 box's documented wrapper.
 
 ## The up record and retry receipts
+
+Both exist only for `post_up` hooks: an up with `pre_up` hooks alone reads no
+inventory and records nothing.
 
 Before post-hooks, boxman writes `<workspace.path>/boxman-up-record.json`
 atomically, mode 0600. A relative workspace is resolved against boxman's
@@ -149,12 +167,21 @@ earlier receipt remains valid; the workspace record separately reports the
 failed invocation. If the cache cannot save a receipt at all, boxman reports
 that ownership needs inspection rather than promising automatic recovery.
 
+A receipt that cannot be read, or is not one (`cannot read pending up record`,
+`invalid pending up record`), stops every hooked up of the project before its
+hooks. The error names the file. Removing it is safe for the VMs and networks;
+the next up then cannot tell its hooks that an earlier one created them.
+
 Check the current record's project and `run_id == BOXMAN_UP_RUN_ID` before
 using it. Every inventory query checks its exit status. A failed after-up
-inventory is retried once after two seconds while the lock is held, so one transient failure
-does not discard the creation receipt. If both observations fail, boxman
-stops: it cannot safely invent UUIDs or later adopt resources by name.
-Persistent inventory/storage failures may still require operator recovery.
+inventory is retried once after two seconds while the lock is held, so one
+transient failure does not discard the creation receipt. If both reads fail,
+boxman stops with `cannot read what boxman up created: …; the infrastructure
+is up; the post_up hooks did not run`. The VMs and networks stay as they are.
+The next up runs the `post_up` hooks, but its `created` does not hold what this
+one made: boxman does not invent UUIDs, nor adopt resources later by name. A
+hook that must know what is its own has to be told by hand, or the project
+destroyed and brought up again.
 
 ## `--force`
 

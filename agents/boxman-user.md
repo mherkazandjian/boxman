@@ -369,11 +369,18 @@ hooks:
 resources; `post_up` runs after successful provision, start, resume or
 reconciliation. Hooks run on the host in the task's nonempty `workdir`, or
 conf.yml's directory. Pre-hooks use the process environment; post-hooks also
-load the workspace env. The Docker runtime may already have prepared its
+load the workspace env. What `up` can refuse from the config alone, a bad
+`hooks:` included, it refuses before the runtime is started and before any
+hook; what only a first up needs (a VM's `base_image`) comes after the
+pre-hooks. The Docker runtime may already have prepared its
 container/workdirs before the first hook. Hooks have no execution timeout.
 Their stdin is `/dev/null`; commands needing input must supply a pipe or
-redirection. An explicit relative `workdir` uses boxman's starting directory.
-A per-user project lock lasts through hook cleanup on Ctrl-C/SIGTERM/SIGHUP.
+redirection (a `sudo` or `ssh` that asks on the terminal itself still does,
+and waits). With several clusters, post-hooks follow the rule of a
+`boxman run` with no `--cluster`: a `workspace.path`, and one `ssh_config` for
+the VM clusters. An explicit relative `workdir` uses boxman's starting directory.
+A per-user project lock lasts through hook cleanup on
+Ctrl-C/SIGTERM/SIGHUP/SIGQUIT.
 
 Hooks get authoritative `BOXMAN_CONF_DIR`, `BOXMAN_CONF_FILE`,
 `BOXMAN_PROJECT`, `BOXMAN_RUNTIME`, `BOXMAN_HOOK`, `BOXMAN_UP_RUN_ID`,
@@ -471,7 +478,7 @@ template time:
 | `boxman conf [--json]` | Dump the effective merged config; writes `<conf>.rendered.yml` as a side effect. |
 | `boxman ssh [<vm>] [--cluster <c>]` | Interactive SSH into a **VM** (default: `GATEWAYHOST`). `<vm>` is an `ssh_config` alias (`<cluster>_<hostname>`) or a numeric id from `boxman ps`, reached through its own cluster's `ssh_config`. Not for containers. With no `<vm>` and no `--cluster`, the whole project (see *Multi-cluster projects*). |
 | `boxman exec <cluster>.<box> [--shell sh] [-- <cmd>]` | `docker compose exec` into a **container**. No command opens a shell. Put a command with its own flags after `--`. |
-| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `--ansible-flags` applies **only** to `--cmd`. With no `tasks:` and no `--cmd` it is refused in one line, exit 2, before anything runs. |
+| `boxman run [<task>] [-- args] [-l] [--cmd '<sh>'] [--ansible-flags '<f>'] [--cluster <c>]` | Run a named `tasks:` entry (or ad-hoc `--cmd`) with the workspace env loaded. `-v` logs the names of the workspace variables, not their values. `--ansible-flags` applies **only** to `--cmd`. With no `tasks:` and no `--cmd` it is refused in one line, exit 2, before anything runs. |
 | `boxman create-templates [--templates a,b] [--force]` | Build `templates:` base images. `--force` rebuilds one that exists: the new disk and seed are built first, and the old template is removed only once they are ready, so a failure before that (no DHCP, an image that cannot be had, a seed file that cannot be written) leaves it in place. One template's failure does not stop the others (#238). |
 | `boxman import-image --uri <file://\|http(s)://> [--name N] [--directory D] [--provider libvirt]` | Import a VM from a `manifest.json` package (XML + qcow2), local or remote. Strict schema validation; every failure exits 2. |
 | `boxman image push <ref> --qcow2 <path> [--metadata vmimage.json]` | Push a qcow2 to an OCI registry via `oras`. |
@@ -1914,6 +1921,18 @@ qcow2 disks grow and do not shrink on their own.
   infrastructure remains up. Fix the cause and retry; do not destroy it
   merely because a post-hook failed. The pending UUID receipt supports
   retry where it was successfully saved.
+- `cannot read what boxman up created: …`: libvirt could not be read, twice,
+  after an `up` that succeeded. The VMs are up and the post-hooks did not
+  run. The next `up` runs them, with a `created` that lacks what this one
+  made; a hook that claims resources by it (the `talos-unattended` box) may
+  refuse them, and then needs `boxman destroy` and a new `up`.
+- `cannot read pending up record <file>` or `invalid pending up record`: the
+  receipt of an earlier up is damaged. Removing the file is safe for the VMs
+  and networks; the hooks are then not told that up created them.
+- `… cannot reach every host: give them one for the hooks.post_up tasks to run
+  with`, or `… no workspace.path …: set it for the hooks.post_up tasks to run
+  with`: a project of several clusters with post-hooks. Set `workspace.path`,
+  and one `ssh_config:` for its VM clusters.
 - `another boxman up of project ... is running`: the same user's hooked
   up holds the project lock. Wait for it to finish or stop it cleanly.
   Hook/lock/record failures are CLI exit 2, without a traceback.
